@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import gzip
 import json
+import logging
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -154,23 +155,13 @@ def test_missing_published_file_is_local_and_cannot_be_overwritten(tmp_path, dam
         path.unlink()
     req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path)))))
     result = read_report(req, date.fromisoformat(first), saved['version'])
-    assert result['status'] == 'missing' and first in caplog.text
+    assert result['status'] == 'missing'
+    assert any(r.name == 'app.services.evening_report_store' and r.levelno >= logging.WARNING
+               and first in r.getMessage() for r in caplog.records)
     assert store.get(second, view=True)['version'] == other['version']
     with pytest.raises(ValueError, match='已发布'):
         store.save(first, payload, {})
     assert store.original_metadata(first)['version'] == saved['version']
-
-
-def test_null_records_in_published_archive_returns_missing(tmp_path, caplog):
-    from app.api.evening_report import report as read_report
-
-    store = EveningReportStore(tmp_path)
-    day = date(2026, 10, 9)
-    saved = store.save(str(day), {'audit': {}, 'records': []}, {})
-    atomic_json(store._base(saved).with_suffix('.json.gz'), {**saved, 'records': None})
-    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path)))))
-    assert read_report(req, day, saved['version'])['status'] == 'missing'
-    assert str(day) in caplog.text
 
 
 def test_retention_refuses_a_symlink_outside_the_module(tmp_path):

@@ -15,9 +15,9 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import polars as pl
 
@@ -30,6 +30,9 @@ from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
 from app.tickflow.rate_limits import chunked, resolve_limit, sleep_between_batches
 from app.tickflow.repository import KlineRepository, replace_with_retry
+
+if TYPE_CHECKING:
+    from app.data_providers.custom.provider import GenericHTTPProvider
 
 logger = logging.getLogger(__name__)
 
@@ -1069,32 +1072,17 @@ def _write_minute_partition(
     return written
 
 
-def _resolve_minute_provider(
-    provider_name: str,
-) -> tuple[object | None, bool, str | None]:
-    """统一解析 custom minute provider, 把所有 resolver 调用纳入同一异常边界。
-
-    供 _try_custom_minute 和 sync_and_persist_minute 共用, 避免两处分别调
-    provider_has_dataset / get_provider 时漏掉异常边界 (Issue 2 加固项)。
-
-    返回 (provider, should_fallback_to_tickflow, error_msg):
-      - provider_name == "tickflow" 或未配 minute dataset → (None, True, None)  静默降级
-      - resolver 异常 (registry 损坏 / 插件失效 / provider name 不存在) → (None, True, str(e))
-      - 成功 → (provider, False, None)
-
-    上层依据 error_msg 决定是否 logger.warning (区分"未配"与"异常")。
-    注意: provider.get_minute() 仍由调用方在自身 try 块内调用 (业务异常, 非解析异常)。
-    """
+def _resolve_minute_provider(provider_name: str) -> GenericHTTPProvider | None:
+    """返回可用的自定义分钟源。插件不可用时由调用方按原生能力路由。"""
     if provider_name == "tickflow":
-        return (None, True, None)
+        return None
     from app.data_providers import custom as custom_sources
     try:
-        if not custom_sources.provider_has_dataset(provider_name, "minute"):
-            return (None, True, None)
-        provider = custom_sources.get_provider(provider_name)
-        return (provider, False, None)
-    except Exception as e:  # noqa: BLE001
-        return (None, True, str(e))
+        if custom_sources.provider_has_dataset(provider_name, "minute"):
+            return custom_sources.get_provider(provider_name)
+    except Exception:  # noqa: BLE001 — 插件能力声明可能失败，重载也可能撤销已声明的源
+        logger.warning("custom minute provider %s resolution failed", provider_name, exc_info=True)
+    return None
 
 
 def _try_custom_minute(
@@ -1104,31 +1092,12 @@ def _try_custom_minute(
     asset_type: AssetType,
     freq: str = "1m",
     on_chunk_done: Callable[[int, int, str], None] | None = None,
-) -> tuple[pl.DataFrame | None, bool]:
-    """尝试从自定义分钟源拉取。返回 (df, should_fallback_to_tickflow)。
-
-    返回契约:
-      (None, True)   → 未配自定义源 / 未配 minute dataset / 自定义源异常 → 走 TickFlow
-      (df, False)    → 自定义源成功(含空 df) → 直接用, 不回退
-
-    自定义源异常时返回 fallback=True。单股拉取调用方另行检查 TickFlow 原生
-    能力, 避免自定义源增广能力误放行无权限请求。
-
-    resolver 异常边界由 _resolve_minute_provider 统一兜底; 业务调用
-    (provider.get_minute) 仍在本函数 try 块内, 与 resolver 异常分离
-    便于日志区分 ("resolution failed" vs "call failed")。
-
-    on_chunk_done 适配: 上层回调是 3 参 (cur, total, seg_label), provider
-    实现内部以 2 参 (cur, total) 调用。这里包装一层, provider 调 2 参时补
-    默认 seg_label="custom" 转发给上层, 保证进度展示不降级。
-    """
+) -> pl.DataFrame | None:
+    """返回自定义源的北京墙钟分钟帧。空帧是有效响应，None 表示走原生路由。"""
     provider_name = preferences.get_minute_data_provider()
-    provider, fallback, err = _resolve_minute_provider(provider_name)
-    if fallback:
-        if err is not None:
-            logger.warning("custom minute provider %s resolution failed, falling back to TickFlow: %s",
-                           provider_name, err)
-        return (None, True)
+    provider = _resolve_minute_provider(provider_name)
+    if provider is None:
+        return None
 
     # 包装 on_chunk_done: provider 调 2 参 → 补 seg_label="custom" → 转发上层 3 参
     wrapped_cb: Callable[[int, int], None] | None = None
@@ -1145,15 +1114,15 @@ def _try_custom_minute(
     except Exception as e:  # noqa: BLE001 — 第三方分钟 provider 任意异常沿用现有路由失败契约
         logger.warning("custom minute provider %s call failed, falling back to TickFlow: %s",
                        provider_name, e, exc_info=True)
-        return (None, True)
+        return None
     try:
         # 时区契约守卫: 插件/自定义源帧同样收口为北京墙钟 (CONTRIBUTING §3.3)
         df = _enforce_minute_beijing_wallclock(df, source=provider_name)
     except Exception as e:  # noqa: BLE001 — 第三方分钟帧校验失败拒绝该帧，保持现有路由失败契约
         logger.warning("custom minute provider %s datetime 契约校验失败, falling back to TickFlow: %s",
                        provider_name, e, exc_info=True)
-        return (None, True)
-    return (df, False)
+        return None
+    return df
 
 
 def sync_minute_batch(
@@ -1183,19 +1152,14 @@ def sync_minute_batch(
     on_segment: 每个时间段拉完后回调 (传入该段拼接后的 DataFrame)。
         传入时走「流式落盘」: 段内结果累积到 seg_out, 段末 concat 后回调并清空,
         不进入全局 out → 内存峰值从「全量」降到「单段」。适用于 sync_and_persist_minute。
-        不传时 (如 get_minute_batch 的实时补拉) 保持原契约: 累积进 out 末尾一次性返回。
+        普通分时采集不传回调，直接取回本次所有分段的结果。
     """
-    df, fallback = _try_custom_minute(
+    df = _try_custom_minute(
         symbols, start_time=start_time, end_time=end_time,
         asset_type=asset_type, freq="1m", on_chunk_done=on_chunk_done,
     )
-    if not fallback:
-        # 自定义源成功: 遵守与 TickFlow 路径一致的 on_segment 契约。
-        # 传了 on_segment (如 sync_and_persist_minute 流式落盘) → 调 on_segment, 返回空 df;
-        # 未传 on_segment (如 fetch_minute_single 实时补拉) 或空 df → 原样返回 df。
-        df = df if df is not None else pl.DataFrame()
+    if df is not None:
         if on_segment and not df.is_empty():
-            # 空 df 不调 on_segment, 与 TickFlow 路径 `if seg_out:` (L684) 对称
             on_segment(df)
             return pl.DataFrame()
         return df
@@ -1289,14 +1253,11 @@ def sync_minute_batch(
 def intraday_monitor_support(capset: CapabilitySet | None) -> dict[str, object]:
     """返回分时信号监控可用的数据能力和单轮标的上限。"""
     provider_name = preferences.get_minute_data_provider()
-    _, fallback, error = _resolve_minute_provider(provider_name)
-    if not fallback:
+    if _resolve_minute_provider(provider_name) is not None:
         return {
             "available": True, "source": "custom_minute", "max_symbols": 100,
             "reason": "使用已配置的分钟数据插件",
         }
-    if error is not None:
-        logger.warning("minute provider resolution failed while checking monitor support: %s", error)
     if capset is None:
         return {
             "available": False, "source": None, "max_symbols": 0,
@@ -1499,7 +1460,6 @@ def _resolve_full_minute_provider(
     - resolver 异常 (registry 损坏 / 插件失效 / 源不存在) → (None, True, str(e))
     - 成功 → (provider, False, None)
 
-    与 _resolve_minute_provider 同构, 仅数据集名不同。
     """
     if provider_name == "tickflow":
         return (None, True, None)
@@ -1582,70 +1542,6 @@ def fetch_intraday_custom_latest(
         logger.warning("custom full_minute datetime 契约校验失败 (%s): %s", provider_name, e)
         return (pl.DataFrame(), 0)
     return (df, 1)
-
-
-def fetch_minute_single(
-    symbol: str,
-    trade_date: date,
-    asset_type: AssetType = "stock",
-    *,
-    capset: CapabilitySet,
-    raw_basis: bool = False,
-) -> pl.DataFrame:
-    """实时拉取单股单日分钟 K(不写入本地)。
-
-    优先使用当前自定义分钟源。仅当 TickFlow 原生单股分钟能力存在时才允许
-    回退 TickFlow; 自定义源增广只授予 batch 能力, 不会误放行该回退路径。
-    """
-    from datetime import datetime
-    # 北京时间窗口必须带时区: naive datetime 会被 .timestamp() 按服务器本地时区解释,
-    # UTC 容器上窗口整体偏移 8 小时, 分时补拉必然为空。
-    start_time = datetime(trade_date.year, trade_date.month, trade_date.day, 9, 25, 0, tzinfo=CN_TZ)
-    end_time = datetime(trade_date.year, trade_date.month, trade_date.day, 15, 5, 0, tzinfo=CN_TZ)
-
-    # 自定义数据源分流: 与 sync_minute_batch 一致, 配了自定义分钟源时走 custom provider,
-    # 避免无 TickFlow Pro+ 权限的用户分时图首次打开(本地无数据)时补拉失败返回空。
-    df, fallback = _try_custom_minute(
-        [symbol], start_time=start_time, end_time=end_time,
-        asset_type=asset_type, freq="1m",
-    )
-    if not fallback:
-        # 见 sync_minute_batch 同分支注释: df 在此必非 None。
-        return df if df is not None else pl.DataFrame()
-
-    if not capset.has(Cap.KLINE_MINUTE_BY_SYMBOL):
-        return pl.DataFrame()
-
-    tf = get_client()
-    try:
-        raw = tf.klines.batch(
-            [symbol], period="1m",
-            start_time=_datetime_to_ms(start_time),
-            end_time=_datetime_to_ms(end_time),
-            count=10000,
-            adjust="none" if raw_basis else "forward",
-            as_dataframe=False, show_progress=False,
-        )
-    except Exception as e:  # noqa: BLE001 — 单股 SDK 读取错误按既有空结果契约报告，不影响其他标的
-        logger.warning("fetch_minute_single(%s, %s) failed: %s", symbol, trade_date, e, exc_info=True)
-        return pl.DataFrame()
-
-    return _normalize_minute(_compact_klines_to_df(raw, default_symbol=symbol))
-
-
-def fetch_adj_factor_single(symbol: str) -> pl.DataFrame:
-    """从 TickFlow 实时拉取单股除权因子(不写入本地), 用于单股 K 线即时前复权。
-
-    返回结构: symbol, trade_date, ex_factor (空 DataFrame 表示无除权事件或拉取失败)。
-    与 _apply_adj_factor / compute_enriched 的 factors 参数格式一致。
-    """
-    tf = get_client()
-    try:
-        raw = tf.klines.ex_factors([symbol], as_dataframe=False, show_progress=False)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("fetch_adj_factor_single(%s) failed: %s", symbol, e)
-        return pl.DataFrame()
-    return _normalize_adj_factor(raw)
 
 
 def _as_beijing(d: datetime) -> datetime:
@@ -1783,17 +1679,10 @@ def sync_and_persist_minute(
     extend_backward=True 或 force_full_days=True 的窗口按 days 个交易日估算，
     使用自然日区间拉取，不保证精确交易日数量；单标的手动采集走 ordinary_minute。
     """
-    minute_provider = preferences.get_minute_data_provider()
-    # resolver 调用统一走 _resolve_minute_provider, 与 _try_custom_minute 共用异常边界。
-    # resolver 异常时视为非 custom (minute_is_custom=False), 走 capset 检查 →
-    # sync_minute_batch 内 _try_custom_minute 会再次 resolver 异常 → fallback TickFlow。
-    _, fallback, resolve_err = _resolve_minute_provider(minute_provider)
-    minute_is_custom = not fallback
-    if resolve_err is not None:
-        logger.warning("custom minute provider %s resolution failed at sync_and_persist_minute, treating as non-custom: %s",
-                       minute_provider, resolve_err)
     if not symbols:
         return 0
+    minute_provider = preferences.get_minute_data_provider()
+    minute_is_custom = _resolve_minute_provider(minute_provider) is not None
     if not minute_is_custom and not capset.has(Cap.KLINE_MINUTE_BATCH):
         return 0
 

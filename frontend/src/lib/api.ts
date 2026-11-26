@@ -3470,9 +3470,9 @@ export const api = {
     ),
   klineDailyBatch: (symbols: string[], days = 12, signal?: AbortSignal) =>
     requestKlineBatch<KlineRow>('/api/kline/daily-batch', symbols, { days }, signal),
-  klineMinuteBatch: (symbols: string[], date?: string, preferLocal?: boolean, since?: string, signal?: AbortSignal) =>
+  klineMinuteBatch: (symbols: string[], date?: string, since?: string, signal?: AbortSignal) =>
     requestKlineBatch<MinuteKlineRow>('/api/kline/minute-batch', symbols,
-      { date, ...(preferLocal ? { prefer_local: true } : {}), ...(since ? { since } : {}) }, signal),
+      { date, since }, signal),
   instrumentSearch: (q: string, limit = 20, assetTypes?: string) =>
     request<{ results: { symbol: string; name: string; code: string; asset_type?: string }[] }>(
       `/api/kline/instruments/search?q=${encodeURIComponent(q)}&limit=${limit}${assetTypes ? `&asset_types=${encodeURIComponent(assetTypes)}` : ''}`,

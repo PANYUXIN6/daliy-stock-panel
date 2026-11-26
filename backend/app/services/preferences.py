@@ -137,7 +137,7 @@ def get_realtime_quote_interval() -> float:
 
 
 def set_realtime_quote_interval(interval: float) -> float:
-    """保存行情轮询间隔（不在此做 min/max 校验，由调用方按档位限制）。
+    """保存行情轮询间隔（不在此做 min/max 校验，由调用方限制采集间隔）。
 
     走 save() 而不是自己 load + write_text: 锁外的 read-modify-write 会用旧快照
     整体覆盖文件, 把并发写入的另一个偏好丢掉 (见 save 的 docstring)。

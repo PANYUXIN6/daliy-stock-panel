@@ -1,93 +1,69 @@
-"""get_enriched_range 的预热守卫测试 — 预热期间不得触发同步全量重算。
-
-启动后台预热线程正在 _refresh_enriched (300 天 scan + compute, 低配机 50s+)
-时, 请求线程进入 get_enriched_range 应返回 None (缓存不覆盖语义),
-不能在请求线程里并发跑第二次全量重算。与 get_enriched_latest 守卫对齐。
-"""
-from __future__ import annotations
-
+"""历史范围查询在冷启动、后台预热和已缓存状态下的契约。"""
 from datetime import date
+from threading import Event
 
 import polars as pl
 import pytest
 
-from app.tickflow.repository import KlineRepository
+from app.tickflow.repository import DataStore, KlineRepository
+
+DAY = date(2026, 1, 5)
+STOCK = "600000.SH"
 
 
-def _bare_repo() -> KlineRepository:
-    """跳过 __init__ (避免 DataStore/目录依赖), 只装配守卫涉及的属性。"""
-    repo = KlineRepository.__new__(KlineRepository)
-    repo._enriched_history_cache = None
-    repo._enriched_warming = True
-    return repo
+@pytest.fixture
+def repo(tmp_path):
+    repo = KlineRepository(DataStore(tmp_path))
+    try:
+        repo.append_enriched(pl.DataFrame({
+            "symbol": [STOCK, "600001.SH"], "date": [DAY, DAY],
+            "open": [10., 11.], "high": [10., 11.], "low": [10., 11.], "close": [10., 11.],
+            "volume": [1000., 2000.], "amount": [10000., 22000.],
+            "raw_close": [10., 11.], "raw_high": [10., 11.], "raw_low": [10., 11.],
+        }))
+        repo.rebuild_views()
+        yield repo
+    finally:
+        repo.db.close()
 
 
-def test_get_enriched_range_returns_none_while_warming():
-    repo = _bare_repo()
-    refresh_calls: list[int] = []
+def test_range_during_background_warmup_returns_without_rebuilding(repo, monkeypatch):
+    resume = Event()
+    warmup = repo._warmup_enriched
 
-    def _spy_refresh():
-        refresh_calls.append(1)
+    def wait_then_warm():
+        if resume.wait(5):
+            warmup()
 
-    repo._refresh_enriched = _spy_refresh  # type: ignore[method-assign]
-
-    result = repo.get_enriched_range(date(2026, 1, 1), date(2026, 8, 14))
-
-    assert result is None
-    assert refresh_calls == [], "预热期间不得触发 _refresh_enriched"
-
-
-def test_get_enriched_range_rebuilds_when_cold_and_not_warming():
-    repo = _bare_repo()
-    repo._enriched_warming = False
-    built = pl.DataFrame({
-        "symbol": ["600000.SH", "600000.SH"],
-        "date": [date(2026, 1, 1), date(2026, 8, 14)],
-    })
-
-    def _fake_refresh():
-        repo._enriched_history_cache = built
-
-    repo._refresh_enriched = _fake_refresh  # type: ignore[method-assign]
-
-    result = repo.get_enriched_range(date(2026, 1, 1), date(2026, 8, 14))
-
-    assert result is not None
-    assert result.height == 2
-    assert result["symbol"].unique().to_list() == ["600000.SH"]
+    monkeypatch.setattr(repo, "_warmup_enriched", wait_then_warm)
+    repo.refresh_cache(background=True)
+    try:
+        assert repo.get_enriched_range(DAY, DAY) is None
+    finally:
+        resume.set()
+        repo._warmup_thread.join(5)
+    assert repo.get_enriched_history_span() == (DAY, DAY)
+    assert repo.get_enriched_range(DAY, DAY)["close"].to_list() == [10., 11.]
 
 
-@pytest.mark.parametrize("symbols", [None, ["600000.SH"], ["missing"], []])
-def test_range_projects_before_filter_and_preserves_empty_schema(monkeypatch, symbols):
-    repo = _bare_repo()
-    cache = pl.DataFrame({
-        "symbol": ["600000.SH", "600001.SH"],
-        "date": [date(2026, 1, 1), date(2026, 1, 2)],
-        "close": [10.0, 11.0], "unused": [100.0, 200.0],
-    })
-    repo._enriched_history_cache = cache
-    original_filter = pl.DataFrame.filter
-
-    def narrow_filter(frame, *args, **kwargs):
-        assert "unused" not in frame.columns
-        return original_filter(frame, *args, **kwargs)
-
-    monkeypatch.setattr(pl.DataFrame, "filter", narrow_filter)
-    result = repo.get_enriched_range(date(2026, 1, 1), date(2026, 1, 2), symbols, ["close", "absent"])
-    assert result is not None
-    if symbols is not None and "600000.SH" not in symbols:
-        assert result.is_empty()
-        assert result.schema == cache.schema
-    else:
-        assert result.columns == ["symbol", "date", "close"]
-        assert result.height == (2 if symbols is None else 1)
+def test_cold_range_projects_requested_columns_and_preserves_empty_schema(repo):
+    full = repo.get_enriched_range(DAY, DAY)
+    assert full["symbol"].to_list() == [STOCK, "600001.SH"]
+    selected = repo.get_enriched_range(DAY, DAY, [STOCK], ["close", "absent"])
+    assert selected.to_dicts() == [{"symbol": STOCK, "date": DAY, "close": 10.}]
+    empty = repo.get_enriched_range(DAY, DAY, ["missing"], ["close"])
+    assert empty.is_empty() and empty.schema == full.schema
 
 
-def test_range_duplicate_columns_keep_legacy_empty_behavior():
-    repo = _bare_repo()
-    cache = pl.DataFrame({"symbol": ["600000.SH"], "date": [date(2026, 1, 1)], "close": [10.0]})
-    repo._enriched_history_cache = cache
-    empty = repo.get_enriched_range(date(2026, 1, 1), date(2026, 1, 1), [], ["close", "close"])
-    assert empty.schema == cache.schema
-    with pytest.raises(pl.exceptions.DuplicateError):
-        repo.get_enriched_range(date(2026, 1, 1), date(2026, 1, 1), None, ["close", "close"])
+def test_range_filter_only_processes_projected_columns(repo, monkeypatch):
+    # 大缓存的内存约束：只请求收盘价时，不让行过滤复制整张指标宽表。
+    repo.get_enriched_range(DAY, DAY)
+    original = pl.DataFrame.filter
+
+    def bounded_filter(frame, *args, **kwargs):
+        assert frame.width <= 3
+        return original(frame, *args, **kwargs)
+
+    monkeypatch.setattr(pl.DataFrame, "filter", bounded_filter)
+    result = repo.get_enriched_range(DAY, DAY, [STOCK], ["close"])
+    assert result["close"].to_list() == [10.]

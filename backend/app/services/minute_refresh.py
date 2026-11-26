@@ -71,11 +71,6 @@ _EMPTY_ROUNDS_TO_REPAIR = 2
 _REPAIR_ONLY_MIN_INTERVAL_S = 60
 
 
-def _in_continuous_session(now=None) -> bool:
-    """A股连续竞价时段 (北京时间): 9:30-11:30 / 13:00-15:00, 仅工作日。"""
-    return in_continuous_session(now)
-
-
 @dataclass
 class _RefreshState:
     """服务运行状态 (status() 的内存镜像, 循环线程内更新)。"""
@@ -205,7 +200,7 @@ class MinuteRefreshService:
             return "disabled"
         if not self.capability_ok():
             return "capability"
-        if not _in_continuous_session():
+        if not in_continuous_session():
             return "outside_trading_hours"
         # 仅在本地日历确认的交易日采集。
         # 日历未覆盖 (None) 或确认休市时停止本轮。
@@ -418,7 +413,7 @@ class MinuteRefreshService:
             "repair_only": self.repair_only(),
             "interval_seconds": preferences.get_minute_refresh_interval(),
             "capability_ok": self.capability_ok(),
-            "in_trading_hours": _in_continuous_session(),
+            "in_trading_hours": in_continuous_session(),
             "gate_reason": gate if (enabled and running) else (gate or "disabled"),
             "rounds": self._state.rounds,
             "last_round_at": self._state.last_round_at,

@@ -34,10 +34,10 @@ it('分钟分块保留同一日期和续传边界，任一块全量返回则不�
   vi.mocked(sessionFetch).mockImplementation(async (_url, init) => {
     const body = JSON.parse(String(init!.body))
     requests.push(body)
-    expect(body).toMatchObject({ date: '2026-11-02', since, prefer_local: true })
+    expect(body).toMatchObject({ date: '2026-11-02', since })
     return new Response(JSON.stringify({ data: {}, full_minute_local: true, incremental: requests.length === 1 }))
   })
-  expect(await api.klineMinuteBatch(symbols.slice(0, 401), '2026-11-02', true, since)).toEqual({
+  expect(await api.klineMinuteBatch(symbols.slice(0, 401), '2026-11-02', since)).toEqual({
     data: {}, full_minute_local: true, incremental: false,
   })
   expect(requests).toHaveLength(2)

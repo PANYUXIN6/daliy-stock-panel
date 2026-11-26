@@ -62,7 +62,7 @@ def test_minute_loop_timeout_keeps_heartbeat(monkeypatch):
     """分钟分块超时 → 本批放弃并继续, on_chunk_done 心跳仍被调用
     (保留进度上报与协作取消的检查点, 防僵尸线程滞留独占槽)。"""
     _fast_deadline(monkeypatch)
-    monkeypatch.setattr(kline_sync, "_try_custom_minute", lambda *a, **k: (None, True))
+    monkeypatch.setattr(kline_sync.preferences, "get_minute_data_provider", lambda: "tickflow")
     monkeypatch.setattr(kline_sync, "get_client", lambda: _HangingClient())
 
     beats: list[tuple[int, int, str]] = []

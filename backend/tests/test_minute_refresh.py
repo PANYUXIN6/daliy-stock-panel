@@ -20,7 +20,7 @@ import polars as pl
 import pytest
 
 from app.services import minute_refresh, preferences
-from app.services.minute_refresh import MinuteRefreshService, _in_continuous_session
+from app.services.minute_refresh import MinuteRefreshService
 
 
 def _isolated_prefs(tmp_path, monkeypatch):
@@ -61,20 +61,6 @@ class _FakeRepo:
         return self._inst
 
 
-# ── 时段判定 ────────────────────────────────────────────────────────
-
-
-def test_continuous_session_boundaries():
-    wk = datetime(2026, 8, 25, 10, 0)  # 周二
-    assert _in_continuous_session(wk)
-    assert not _in_continuous_session(datetime(2026, 8, 25, 9, 29))
-    assert not _in_continuous_session(datetime(2026, 8, 25, 11, 31))   # 午休
-    assert _in_continuous_session(datetime(2026, 8, 25, 13, 0))        # 午后恢复
-    assert _in_continuous_session(datetime(2026, 8, 25, 15, 0))        # 收盘瞬时
-    assert not _in_continuous_session(datetime(2026, 8, 25, 15, 1))
-    assert not _in_continuous_session(datetime(2026, 8, 22, 10, 0))    # 周六
-
-
 # ── 门控链 ──────────────────────────────────────────────────────────
 
 
@@ -96,7 +82,7 @@ def _svc(tmp_path, monkeypatch, *, enabled=True, capability=True, in_hours=True,
     repo.store.data_dir = tmp_path
     svc = MinuteRefreshService(repo)
     svc.set_app_state(_FakeAppState(capability))
-    monkeypatch.setattr(minute_refresh, "_in_continuous_session", lambda now=None: in_hours)
+    monkeypatch.setattr(minute_refresh, "in_continuous_session", lambda now=None: in_hours)
     # 模拟本地日历已确认交易日；未知/节假日在 test_trading_day.py 覆盖。
     from app.services import trading_day
     monkeypatch.setattr(trading_day, "is_trading_day", lambda now=None, **kwargs: True)

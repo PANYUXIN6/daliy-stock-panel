@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import types
 from datetime import date, timedelta
 
@@ -170,7 +171,8 @@ def test_history_strategy_without_required_features_falls_back_to_full(caplog):
 
     assert plan.full_feature_fallback is True
     assert "rsi_14" in plan.indicator_columns
-    assert "falls back to full feature computation" in caplog.text
+    assert any(record.name == "app.backtest.strategy" and record.levelno >= logging.WARNING
+               for record in caplog.records)
 
 
 def test_history_strategy_required_features_avoids_fallback():

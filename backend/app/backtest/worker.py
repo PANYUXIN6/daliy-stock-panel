@@ -61,9 +61,7 @@ def _effective_rss_limit_bytes() -> int:
     return preferences.get_backtest_worker_rss_limit_gib() * 1024**3
 
 
-def _process_rss_bytes(pid: int | None) -> int:
-    if pid is None:
-        return 0
+def _process_rss_bytes(pid: int) -> int:
     try:
         return psutil.Process(pid).memory_info().rss
     except psutil.Error:
@@ -376,8 +374,7 @@ def run_worker_task(
                 and now - last_rss_check >= _RSS_CHECK_INTERVAL_S
             ):
                 last_rss_check = now
-                # getattr: 测试替身进程可能没有 pid 属性, 缺失时按 0 处理 (不触发)
-                rss = _process_rss_bytes(getattr(process, "pid", None))
+                rss = _process_rss_bytes(process.pid)
                 if rss > rss_limit_bytes:
                     logger.error(
                         "backtest worker rss %.2f GiB exceeds limit %.2f GiB, terminating",

@@ -433,6 +433,7 @@ def test_worker_terminates_child_after_cancel_grace(monkeypatch, tmp_path):
             self.alive = False
             self.exitcode = -15
 
+    monkeypatch.setenv("TICK_WORKER_RSS_LIMIT_BYTES", "0")
     process = FakeProcess()
     context = SimpleNamespace(
         Queue=FakeQueue,
@@ -494,6 +495,7 @@ def test_worker_accepts_delivered_result_when_child_exit_is_slow(monkeypatch, tm
             self.alive = False
             self.exitcode = -15
 
+    monkeypatch.setenv("TICK_WORKER_RSS_LIMIT_BYTES", "0")
     process = FakeProcess()
     context = SimpleNamespace(
         Queue=FakeQueue,

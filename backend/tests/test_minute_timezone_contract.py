@@ -162,11 +162,7 @@ def test_custom_provider_utc_frame_selfhealed(monkeypatch):
         [datetime(2026, 1, 15, 1, 30), datetime(2026, 1, 15, 5, 0)]))
     _setup_custom_provider(monkeypatch, mock_provider)
 
-    df, fallback = kline_sync._try_custom_minute(
-        ["600519.SH"], datetime(2026, 1, 15, 9, 25), datetime(2026, 1, 15, 15, 5),
-        asset_type="stock",
-    )
-    assert fallback is False
+    df = kline_sync.sync_minute_batch(["600519.SH"])
     assert df["datetime"].to_list() == [datetime(2026, 1, 15, 9, 30), datetime(2026, 1, 15, 13, 0)]
 
 
@@ -177,9 +173,8 @@ def test_custom_provider_garbage_datetime_falls_back(monkeypatch):
         [datetime(2026, 1, 15, 21, 30)]))
     _setup_custom_provider(monkeypatch, mock_provider)
 
-    df, fallback = kline_sync._try_custom_minute(
-        ["600519.SH"], datetime(2026, 1, 15, 9, 25), datetime(2026, 1, 15, 15, 5),
-        asset_type="stock",
-    )
-    assert fallback is True
-    assert df is None
+    sdk = MagicMock()
+    sdk.klines.batch.return_value = {"600519.SH": {"timestamp": [1768440900000], "close": [12.5]}}
+    monkeypatch.setattr(kline_sync, "get_client", lambda: sdk)
+    df = kline_sync.sync_minute_batch(["600519.SH"])
+    assert df["close"].to_list() == [12.5]

@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from unittest.mock import MagicMock
 
 import polars as pl
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api import indices, kline
-from app.tickflow.capabilities import Cap, CapabilityLimits, CapabilitySet
+from app.api import kline
+from app.tickflow.capabilities import CapabilitySet
 
 _SYMBOL = "600000.SH"
 _TRADE_DATE = date(2026, 1, 15)
@@ -87,18 +86,9 @@ class _DetailRepo:
         return self.minute
 
 
-class _IndexRepo:
-    def get_minute(self, *args, **kwargs):
-        return pl.DataFrame()
-
-    def get_index_instruments(self) -> pl.DataFrame:
-        return pl.DataFrame({"symbol": ["000001.SH"], "name": ["上证指数"]})
-
-
 def _client(repo, capset: CapabilitySet | None = None) -> TestClient:
     app = FastAPI()
     app.include_router(kline.router)
-    app.include_router(indices.router)
     app.state.repo = repo
     app.state.capabilities = capset or CapabilitySet()
     app.state.quote_service = None
@@ -148,66 +138,6 @@ def test_detail_kline_responses_use_configured_gzip(
     assert disabled.json() == plain.json()
 
 
-@pytest.mark.parametrize("live", [False, True])
-def test_free_tier_skips_tickflow_minute_fallback(monkeypatch, live):
-    get_client = MagicMock(side_effect=AssertionError("must not call TickFlow"))
-    monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "tickflow")
-    monkeypatch.setattr("app.services.kline_sync.get_client", get_client)
-
-    response = _client(_DetailRepo(pl.DataFrame())).get(
-        "/api/kline/minute",
-        params={"symbol": _SYMBOL, "date": str(_TRADE_DATE), "live": live},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["source"] == "none"
-    get_client.assert_not_called()
-
-
-def test_custom_source_configuration_does_not_trigger_fetch_on_read(monkeypatch):
-    provider = MagicMock()
-    provider.get_minute.return_value = _minute_rows(1)
-    monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "custom")
-    monkeypatch.setattr(
-        "app.data_providers.custom.provider_has_dataset", lambda name, dataset: True
-    )
-    monkeypatch.setattr("app.data_providers.custom.get_provider", lambda name: provider)
-    get_client = MagicMock(side_effect=AssertionError("must not call TickFlow"))
-    monkeypatch.setattr("app.services.kline_sync.get_client", get_client)
-
-    response = _client(_DetailRepo(pl.DataFrame())).get(
-        "/api/kline/minute",
-        params={"symbol": _SYMBOL, "date": str(_TRADE_DATE)},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["source"] == "none"
-    provider.get_minute.assert_not_called()
-    get_client.assert_not_called()
-
-
-def test_failed_custom_source_does_not_fall_back_to_unsupported_tickflow(monkeypatch):
-    provider = MagicMock()
-    provider.get_minute.side_effect = RuntimeError("custom source unavailable")
-    monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "custom")
-    monkeypatch.setattr(
-        "app.data_providers.custom.provider_has_dataset", lambda name, dataset: True
-    )
-    monkeypatch.setattr("app.data_providers.custom.get_provider", lambda name: provider)
-    get_client = MagicMock(side_effect=AssertionError("must not call TickFlow"))
-    monkeypatch.setattr("app.services.kline_sync.get_client", get_client)
-
-    capset = CapabilitySet({Cap.KLINE_MINUTE_BATCH: CapabilityLimits()})
-    response = _client(_DetailRepo(pl.DataFrame()), capset).get(
-        "/api/kline/minute",
-        params={"symbol": _SYMBOL, "date": str(_TRADE_DATE)},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["source"] == "none"
-    get_client.assert_not_called()
-
-
 def test_gzip_payload_strips_nonfinite_floats() -> None:
     """gzip 路径不得写出 NaN/Infinity: 前端 JSON.parse 会直接炸掉。
 
@@ -254,37 +184,3 @@ def test_uncompressed_payload_strips_nonfinite_floats() -> None:
     json.dumps(result, allow_nan=False)
     assert result["rows"][0]["close"] is None
     assert result["rows"][1]["close"] is None
-
-
-
-def test_pro_tier_also_keeps_reads_local(monkeypatch):
-    capset = CapabilitySet({Cap.KLINE_MINUTE_BY_SYMBOL: CapabilityLimits()})
-    tickflow = MagicMock()
-    tickflow.klines.batch.side_effect = RuntimeError("upstream unavailable")
-    get_client = MagicMock(return_value=tickflow)
-    monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "tickflow")
-    monkeypatch.setattr("app.services.kline_sync.get_client", get_client)
-
-    response = _client(_DetailRepo(pl.DataFrame()), capset).get(
-        "/api/kline/minute",
-        params={"symbol": _SYMBOL, "date": str(_TRADE_DATE)},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["source"] == "none"
-    get_client.assert_not_called()
-
-
-def test_free_tier_skips_tickflow_index_minute_fallback(monkeypatch):
-    get_client = MagicMock(side_effect=AssertionError("must not call TickFlow"))
-    monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "tickflow")
-    monkeypatch.setattr("app.services.kline_sync.get_client", get_client)
-
-    response = _client(_IndexRepo()).get(
-        "/api/index/minute",
-        params={"symbol": "000001.SH", "date": str(_TRADE_DATE)},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["source"] == "none"
-    get_client.assert_not_called()

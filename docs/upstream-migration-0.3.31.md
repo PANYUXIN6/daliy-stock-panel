@@ -44,7 +44,7 @@
 - 最终 `0.3.31` 后端全量回归：4,485 项通过、6 项跳过，耗时 371.51 秒；无失败。既有依赖弃用与性能提示未作为本次迁移扩大清理。
 - 关键页面已检查桌面和 380px 窄屏：日 K／分时、自检修补、配置导入、回测核查；临时 HTTP 联调覆盖扩展序列与权限，固定样本覆盖 ETF 精度。未执行真实市场数据修补或服务器发布。
 
-复现入口：后端 `uv run --no-sync pytest tests -q`；前端 `pnpm exec vitest run --exclude src/components/DimensionMembersDialog.test.ts --exclude src/lib/neighborPrefetch.test.ts`，随后 `node --experimental-strip-types --test src/components/DimensionMembersDialog.test.ts src/lib/neighborPrefetch.test.ts`，以及 `pnpm build`。后端应指定临时 `DATA_DIR` 和 `TICKFLOW_ENV_FILE=/dev/null`，避免读取本机运行配置。
+复现入口：后端 `uv run --no-sync pytest tests -q`；前端 `pnpm exec vitest run --exclude src/lib/neighborPrefetch.test.ts`，随后 `node --experimental-strip-types --test src/lib/neighborPrefetch.test.ts`，以及 `pnpm build`。后端应指定临时 `DATA_DIR` 和 `TICKFLOW_ENV_FILE=/dev/null`，避免读取本机运行配置。
 
 ## 复核修复与补迁（2026-11-06 至 2026-11-07）
 

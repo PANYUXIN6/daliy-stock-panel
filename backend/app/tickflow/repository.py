@@ -1191,9 +1191,7 @@ class KlineRepository:
     def _assert_daily_usable(self, asset_type="stock", *, symbols=None, end=None) -> None:
         from app.services.daily_health import assert_usable
 
-        root = getattr(getattr(self, "store", None), "data_dir", None)
-        if root is not None:
-            assert_usable(root, asset_type, symbols=symbols, end=end, enriched_only=True)
+        assert_usable(self.store.data_dir, asset_type, symbols=symbols, end=end, enriched_only=True)
 
     def get_enriched_latest(self, *, refresh: bool = True, symbols=None, end=None) -> tuple[pl.DataFrame, date | None]:
         """返回缓存的 enriched 最新日 DataFrame + 日期。如无缓存则懒加载。
@@ -1281,14 +1279,12 @@ class KlineRepository:
                 return None
             self._refresh_enriched()
         cache = self._enriched_history_cache
-        data_dir = getattr(getattr(self, "store", None), "data_dir", None)
-        if data_dir is not None:
-            try:
-                current_generation = self.get_matrix_data_generation("stock")
-            except EnrichedGenerationUnavailableError:
-                return None
-            if self._enriched_history_generation != current_generation:
-                return None
+        try:
+            current_generation = self.get_matrix_data_generation("stock")
+        except EnrichedGenerationUnavailableError:
+            return None
+        if self._enriched_history_generation != current_generation:
+            return None
         if cache is None or cache.is_empty() or "date" not in cache.columns:
             return None
 
@@ -1304,13 +1300,12 @@ class KlineRepository:
                 existing.insert(0, "symbol")
             if "date" not in existing and "date" in df.columns:
                 existing.insert(1, "date")
-            df = df.select(list(dict.fromkeys(existing)))
+            df = df.select(existing)
         df = df.filter((pl.col("date") >= start) & (pl.col("date") <= end))
         if symbols is not None:
             df = df.filter(pl.col("symbol").is_in(symbols))
-        if columns:
-            # 保持旧接口空结果的完整 schema, 非空时沿用请求列校验。
-            df = cache.clear() if df.is_empty() else df.select(existing)
+        if columns and df.is_empty():
+            return cache.clear()
         return df.sort(["symbol", "date"])
 
     def get_enriched_history_span(self) -> tuple[date, date] | None:

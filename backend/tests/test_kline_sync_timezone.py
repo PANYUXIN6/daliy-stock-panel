@@ -1,50 +1,17 @@
-"""时区契约测试 — 分时拉取窗口必须按北京时间解释, 与服务器本地时区无关。
-
-fetch_minute_single 构造的 naive datetime 会被 _datetime_to_ms 的 .timestamp()
-按服务器本地时区解释: UTC 容器 (Docker 默认) 上窗口偏移 8 小时, 补拉必为空。
-"""
+"""分钟采集使用北京交易时段，供应商接收的毫秒时间戳与服务器本地时区无关。"""
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+import time
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import polars as pl
+import pytest
 
 from app.market_time import CN_TZ
 from app.services import kline_sync
 from app.tickflow.capabilities import Cap, CapabilityLimits, CapabilitySet
-
-
-def test_fetch_minute_single_window_is_beijing_wall_clock(monkeypatch):
-    captured: dict[str, int] = {}
-
-    def _fake_try_custom_minute(*args, **kwargs):
-        return (None, True)  # 未配自定义源 → 走 TickFlow 分支
-
-    class _FakeKlines:
-        @staticmethod
-        def batch(symbols, period, start_time, end_time, **kwargs):
-            captured["start_ms"] = start_time
-            captured["end_ms"] = end_time
-            return []
-
-    class _FakeClient:
-        klines = _FakeKlines
-
-    monkeypatch.setattr(kline_sync, "_try_custom_minute", _fake_try_custom_minute)
-    monkeypatch.setattr(kline_sync, "get_client", lambda: _FakeClient())
-
-    kline_sync.fetch_minute_single(
-        "600000.SH",
-        date(2026, 8, 14),
-        capset=CapabilitySet({Cap.KLINE_MINUTE_BY_SYMBOL: CapabilityLimits()}),
-    )
-
-    start = datetime.fromtimestamp(captured["start_ms"] / 1000, tz=CN_TZ)
-    end = datetime.fromtimestamp(captured["end_ms"] / 1000, tz=CN_TZ)
-    assert (start.date(), start.hour, start.minute) == (date(2026, 8, 14), 9, 25)
-    assert (end.date(), end.hour, end.minute) == (date(2026, 8, 14), 15, 5)
 
 
 def _capture_minute_window(monkeypatch, tmp_path, local_dt: datetime | None, **kwargs) -> dict:
@@ -149,14 +116,10 @@ def test_sync_and_persist_minute_extend_backward_window_is_beijing_wall_clock(mo
     ) == local_earliest.replace(tzinfo=CN_TZ)
 
 
-def _capture_tickflow_minute_batch(monkeypatch) -> tuple[list[tuple[datetime, datetime]], list]:
-    """桩掉 TickFlow 客户端, 截获 sync_minute_batch 发出的窗口 (换算回北京时间)。
-
-    同时记录交给 _datetime_to_ms 的 datetime 是否带时区: naive 值经 .timestamp()
-    按服务器本地时区解释, 只有带北京时区才与主机时区无关。
-    """
+@pytest.fixture
+def sdk_windows(monkeypatch):
+    """在 UTC 主机环境观察发给 SDK 的实际窗口。"""
     windows: list[tuple[datetime, datetime]] = []
-    offsets: list = []
 
     class _FakeKlines:
         @staticmethod
@@ -170,21 +133,19 @@ def _capture_tickflow_minute_batch(monkeypatch) -> tuple[list[tuple[datetime, da
     class _FakeClient:
         klines = _FakeKlines
 
-    real_to_ms = kline_sync._datetime_to_ms
-
-    def _spy_to_ms(dt: datetime) -> int:
-        offsets.append(dt.utcoffset())
-        return real_to_ms(dt)
-
-    monkeypatch.setattr(kline_sync, "_try_custom_minute", lambda *a, **kw: (None, True))
+    monkeypatch.setattr(kline_sync.preferences, "get_minute_data_provider", lambda: "tickflow")
     monkeypatch.setattr(kline_sync, "get_client", lambda: _FakeClient())
-    monkeypatch.setattr(kline_sync, "_datetime_to_ms", _spy_to_ms)
-    return windows, offsets
+    try:
+        with monkeypatch.context() as clock:
+            clock.setenv("TZ", "UTC")
+            time.tzset()
+            yield windows
+    finally:
+        time.tzset()
 
 
-def test_sync_minute_batch_naive_window_is_beijing_wall_clock(monkeypatch):
+def test_sync_minute_batch_naive_window_is_beijing_wall_clock(sdk_windows):
     """naive 窗口按北京墙钟解释 (分钟 K 的落盘与接口口径), 不随服务器本地时区漂移。"""
-    windows, offsets = _capture_tickflow_minute_batch(monkeypatch)
 
     kline_sync.sync_minute_batch(
         ["600000.SH"],
@@ -192,19 +153,17 @@ def test_sync_minute_batch_naive_window_is_beijing_wall_clock(monkeypatch):
         end_time=datetime(2026, 8, 14, 15, 5),
     )
 
-    assert offsets and all(offset == timedelta(hours=8) for offset in offsets)
-    assert windows == [(
+    assert sdk_windows == [(
         datetime(2026, 8, 14, 9, 25, tzinfo=CN_TZ),
         datetime(2026, 8, 14, 15, 5, tzinfo=CN_TZ),
     )]
 
 
-def test_explicit_minute_collection_window_is_beijing_wall_clock(monkeypatch, tmp_path):
+def test_explicit_minute_collection_window_is_beijing_wall_clock(monkeypatch, tmp_path, sdk_windows):
     """显式采集沿本地日历构造北京时间窗口，服务器时区不改变供应商请求。"""
     from app.services import ordinary_minute
     from app.tickflow.repository import DataStore, KlineRepository
 
-    windows, offsets = _capture_tickflow_minute_batch(monkeypatch)
     repo = KlineRepository(DataStore(tmp_path))
     monkeypatch.setattr(repo, 'resolve_asset_type', lambda symbol: 'stock')
     monkeypatch.setattr(ordinary_minute, 'cn_now', lambda: datetime(2026, 8, 14, 15, tzinfo=CN_TZ))
@@ -213,5 +172,4 @@ def test_explicit_minute_collection_window_is_beijing_wall_clock(monkeypatch, tm
         ordinary_minute.sync_symbol_minutes(repo, CapabilitySet({Cap.KLINE_MINUTE_BATCH: CapabilityLimits()}), '600000.SH', 1)
     finally:
         repo.db.close()
-    assert offsets and all(offset == timedelta(hours=8) for offset in offsets)
-    assert windows == [(datetime(2026, 8, 14, 9, 30, tzinfo=CN_TZ), datetime(2026, 8, 14, 15, tzinfo=CN_TZ))]
+    assert sdk_windows == [(datetime(2026, 8, 14, 9, 30, tzinfo=CN_TZ), datetime(2026, 8, 14, 15, tzinfo=CN_TZ))]

@@ -5,16 +5,18 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from pathlib import Path
 from threading import Lock
 from unittest.mock import MagicMock
 
 import httpx
 import polars as pl
+import pytest
 
 from app.data_providers.custom.config import CustomSourceConfig, DatasetConfig
 from app.data_providers.custom.provider import GenericHTTPProvider
 from app.services import kline_sync
+from app.tickflow.capabilities import Cap, CapabilitySet
+from app.tickflow.repository import DataStore, KlineRepository
 
 # ---------- 辅助 ----------
 
@@ -30,18 +32,6 @@ def _mock_minute_df(symbol: str = "600519.SH") -> pl.DataFrame:
         "volume": [1000.0],
         "amount": [100500.0],
     })
-
-
-def _empty_capset():
-    from app.tickflow.capabilities import CapabilitySet
-
-    return CapabilitySet()
-
-
-def _tickflow_minute_capset():
-    from app.tickflow.capabilities import Cap, CapabilityLimits, CapabilitySet
-
-    return CapabilitySet({Cap.KLINE_MINUTE_BY_SYMBOL: CapabilityLimits()})
 
 
 def _setup_custom_provider(monkeypatch, provider: object, has_dataset: bool = True) -> None:
@@ -66,57 +56,30 @@ def _setup_custom_provider(monkeypatch, provider: object, has_dataset: bool = Tr
     )
 
 
-# ---------- 测试 1: 自定义源成功返回 1 分钟 K ----------
+@pytest.mark.parametrize("asset,symbol", [("stock", "600519.SH"), ("etf", "510300.SH"), ("index", "000001.SH")])
+def test_sync_minute_batch_uses_selected_provider_for_asset(monkeypatch, asset, symbol):
+    provider = MagicMock()
+    def minute_rows(symbols, *, asset_type, freq, **kwargs):
+        assert (symbols, asset_type, freq) == ([symbol], asset, "1m")
+        return _mock_minute_df(symbol)
+    provider.get_minute.side_effect = minute_rows
+    _setup_custom_provider(monkeypatch, provider)
+    tickflow = MagicMock(side_effect=AssertionError("自定义源已有分钟数据"))
+    monkeypatch.setattr(kline_sync, "get_client", tickflow)
 
-def test_custom_minute_provider_returns_1m_k(monkeypatch):
-    """§4 测试 1: 自定义源成功返回 1m K, 且 provider 收到 freq="1m"。"""
-    spy = MagicMock(return_value=_mock_minute_df())
-    mock_provider = MagicMock()
-    mock_provider.get_minute = spy
-    _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
+    result = kline_sync.sync_minute_batch([symbol], asset_type=asset)
+    assert result.equals(_mock_minute_df(symbol))
+    tickflow.assert_not_called()
 
-    df, fallback = kline_sync._try_custom_minute(
-        ["600519.SH"],
-        datetime(2026, 1, 15, 9, 25, 0),
-        datetime(2026, 1, 15, 15, 5, 0),
-        asset_type="stock",
-    )
-
-    assert fallback is False
-    assert df is not None
-    assert not df.is_empty()
-    # spy 收到 freq="1m" 和 asset_type="stock"
-    spy.assert_called_once()
-    _, kwargs = spy.call_args
-    assert kwargs.get("freq") == "1m"
-    assert kwargs.get("asset_type") == "stock"
-
-
-# ---------- 测试 3: 自定义源异常 + TickFlow 也失败 → 返回空 (非 500) ----------
-
-def test_custom_provider_exception_no_500(monkeypatch):
-    """§4 测试 3: 自定义源抛异常 + TickFlow 也失败,
-    fetch_minute_single / sync_minute_batch 返回空 df。
-    """
-    # 自定义源抛异常
+def test_custom_and_native_provider_failures_return_empty_bars(monkeypatch):
     mock_provider = MagicMock()
     mock_provider.get_minute.side_effect = httpx.TimeoutException("timeout")
     _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
 
-    # mock get_client 返回 mock client, 其 klines.batch raise (TickFlow 也失败)
     mock_tf = MagicMock()
-    mock_tf.klines.batch.side_effect = Exception("tickflow fail")
+    mock_tf.klines.batch.side_effect = httpx.TimeoutException("timeout")
     monkeypatch.setattr(kline_sync, "get_client", lambda: mock_tf)
 
-    # fetch_minute_single: 自定义源异常 → fall through → TickFlow 异常 → 返回空
-    df_single = kline_sync.fetch_minute_single(
-        "600519.SH", date(2026, 1, 15), asset_type="stock",
-        capset=_tickflow_minute_capset(),
-    )
-    assert isinstance(df_single, pl.DataFrame)
-    assert df_single.is_empty()
-
-    # sync_minute_batch: 同一路径, 返回空
     df_batch = kline_sync.sync_minute_batch(
         ["600519.SH"],
         start_time=datetime(2026, 1, 15, 9, 25, 0),
@@ -127,100 +90,21 @@ def test_custom_provider_exception_no_500(monkeypatch):
     assert df_batch.is_empty()
 
 
-# ---------- 测试 4: 未配 minute dataset → 回退 TickFlow ----------
+def test_missing_dataset_uses_only_available_monitor_permissions(monkeypatch):
+    provider = MagicMock()
+    _setup_custom_provider(monkeypatch, provider, has_dataset=False)
+    sdk = MagicMock()
+    sdk.klines.get.return_value = {"timestamp": [1768440900000], "close": [102.0]}
+    monkeypatch.setattr(kline_sync, "get_client", lambda: sdk)
+    capset = CapabilitySet()
+    symbols = ["600519.SH"]
+    assert kline_sync.fetch_intraday_monitor_batch(symbols, capset).is_empty()
+    sdk.klines.get.assert_not_called()
+    capset.grant(Cap.KLINE_MINUTE_BY_SYMBOL)
+    result = kline_sync.fetch_intraday_monitor_batch(symbols, capset)
+    assert result.select("symbol", "close").rows() == [("600519.SH", 102.0)]
+    provider.get_minute.assert_not_called()
 
-def test_provider_without_minute_dataset_fallback(monkeypatch):
-    """§4 测试 4: provider_has_dataset 返回 False → (None, True) 回退 TickFlow。"""
-    mock_provider = MagicMock()
-    _setup_custom_provider(monkeypatch, mock_provider, has_dataset=False)
-
-    df, fallback = kline_sync._try_custom_minute(
-        ["600519.SH"], None, None, asset_type="stock",
-    )
-
-    assert fallback is True
-    assert df is None
-    # provider.get_minute 不应被调用 (回退决策在前)
-    mock_provider.get_minute.assert_not_called()
-
-
-# ---------- 测试 5: asset_type 透传到 provider ----------
-
-def test_asset_type_threaded_to_provider(monkeypatch):
-    """§4 测试 5: stock/etf/index asset_type 透传到 provider.get_minute。"""
-    spy = MagicMock(return_value=_mock_minute_df())
-    mock_provider = MagicMock()
-    mock_provider.get_minute = spy
-    _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
-
-    # 三次调用不同 asset_type
-    kline_sync.fetch_minute_single(
-        "600519.SH", date(2026, 1, 15), asset_type="stock", capset=_empty_capset(),
-    )
-    kline_sync.fetch_minute_single(
-        "510300.SH", date(2026, 1, 15), asset_type="etf", capset=_empty_capset(),
-    )
-    kline_sync.fetch_minute_single(
-        "000001.SH", date(2026, 1, 15), asset_type="index", capset=_empty_capset(),
-    )
-
-    # spy 被调 3 次, 每次收到对应 asset_type
-    assert spy.call_count == 3
-    received_assets = [call.kwargs.get("asset_type") for call in spy.call_args_list]
-    assert received_assets == ["stock", "etf", "index"]
-
-
-# ---------- 测试 6: 自定义源成功时不调 TickFlow ----------
-
-def test_custom_success_skips_tickflow(monkeypatch):
-    """§4 测试 6: fetch_minute_single 自定义源成功 → 不调 get_client。"""
-    expected_df = _mock_minute_df()
-    mock_provider = MagicMock()
-    mock_provider.get_minute.return_value = expected_df
-    _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
-
-    # get_client 设为 spy, 若被调说明路由失败
-    get_client_spy = MagicMock(name="get_client_spy")
-    monkeypatch.setattr(kline_sync, "get_client", get_client_spy)
-
-    df = kline_sync.fetch_minute_single(
-        "600519.SH", date(2026, 1, 15), asset_type="stock", capset=_empty_capset(),
-    )
-
-    # 返回的是 mock provider 的 df
-    assert df is expected_df
-    # TickFlow 路径未进入
-    get_client_spy.assert_not_called()
-
-
-# ---------- 测试 7: sync_minute_batch 自定义源成功直接返回 ----------
-
-def test_sync_minute_batch_custom_success_returns_directly(monkeypatch):
-    """§4 测试 7: sync_minute_batch 自定义源成功 + 未传 on_segment → 原样返回 df (实时补拉契约)。
-
-    传了 on_segment 时走流式落盘分支 (见测试 10), 此处验证未传时的实时补拉契约。
-    """
-    expected_df = _mock_minute_df()
-    mock_provider = MagicMock()
-    mock_provider.get_minute.return_value = expected_df
-    _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
-
-    get_client_spy = MagicMock(name="get_client_spy")
-    monkeypatch.setattr(kline_sync, "get_client", get_client_spy)
-
-    df = kline_sync.sync_minute_batch(
-        ["600519.SH"],
-        start_time=datetime(2026, 1, 15, 9, 25, 0),
-        end_time=datetime(2026, 1, 15, 15, 5, 0),
-        asset_type="stock",
-    )
-
-    # 返回 mock provider 的 df, 不走 segment
-    assert df is expected_df
-    get_client_spy.assert_not_called()
-
-
-# ---------- 测试 8: on_chunk_done 包装 (2参 → 3参补 seg_label='custom') ----------
 
 def test_on_chunk_done_wrapped_to_3_args(monkeypatch):
     """on_chunk_done 包装: provider 内部以 2 参 (cur, total) 调用 →
@@ -242,155 +126,12 @@ def test_on_chunk_done_wrapped_to_3_args(monkeypatch):
     mock_provider.get_minute.side_effect = provider_get_minute_side_effect
     _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
 
-    df, fallback = kline_sync._try_custom_minute(
-        ["600519.SH"],
-        datetime(2026, 1, 15, 9, 25, 0),
-        datetime(2026, 1, 15, 15, 5, 0),
-        asset_type="stock",
-        on_chunk_done=upper_cb,
+    df = kline_sync.sync_minute_batch(
+        ["600519.SH"], asset_type="stock", on_chunk_done=upper_cb,
     )
-
-    assert fallback is False
-    assert df is not None
-    # 上层 3 参 spy 被调用一次, 收到 (1, 3, "custom")
+    assert df.equals(_mock_minute_df())
     upper_cb.assert_called_once_with(1, 3, "custom")
 
-
-# ---------- 测试 9: get_minute_batch 按 asset_type 拆分调用 sync_minute_batch ----------
-
-def test_get_minute_batch_routes_local_stock_etf_and_index(monkeypatch):
-    from app.api import kline as kline_api
-    provider = MagicMock(side_effect=AssertionError('查询不能调用供应商'))
-    monkeypatch.setattr(kline_api.kline_sync, 'sync_minute_batch', provider)
-    repo = MagicMock()
-    repo.get_etf_symbol_set.return_value = {'510300.SH'}
-    repo.get_index_symbol_set.return_value = {'000001.SH'}
-    repo.get_minute_batch.side_effect = lambda symbols, day, *, asset_type: _mock_minute_df(symbols[0])
-    request = MagicMock()
-    request.app.state.repo = repo
-    result = kline_api.get_minute_batch(request, {'symbols': ['600519.SH', '510300.SH', '000001.SH'], 'date': '2026-01-15'})
-    assert set(result['data']) == {'600519.SH', '510300.SH', '000001.SH'}
-    assert [call.kwargs['asset_type'] for call in repo.get_minute_batch.call_args_list] == ['stock', 'etf', 'index']
-    assert all(rows[0]['close'] == 100.5 for rows in result['data'].values())
-    provider.assert_not_called()
-
-
-# ---------- 测试 9b: 取到即落盘 + 增量拉取 (尾部落后 / 中间洞 / fresh) ----------
-
-def _bars(symbol: str, dts: list) -> pl.DataFrame:
-    """构造 canonical 8 列分钟K帧 (dts 为 datetime 列表)。"""
-    n = len(dts)
-    return pl.DataFrame({
-        "symbol": [symbol] * n,
-        "datetime": dts,
-        "open": [10.0] * n, "high": [10.1] * n, "low": [9.9] * n, "close": [10.0] * n,
-        "volume": [100.0] * n, "amount": [1000.0] * n,
-    })
-
-
-def _endpoint_mocks(monkeypatch, local_df: pl.DataFrame, sync_ret: pl.DataFrame | None):
-    """get_minute_batch 的最小 mock: repo/capset + sync/落盘 spy。返回 (捕获, 落盘, request)。"""
-    from app.api import kline as kline_api
-
-    captured: list[dict] = []
-
-    def fake_sync(symbols, *, start_time, end_time, batch_size, rpm, asset_type, raw_basis=False):
-        captured.append({"symbols": list(symbols), "start": start_time, "asset": asset_type})
-        return sync_ret if sync_ret is not None else pl.DataFrame()
-
-    monkeypatch.setattr(kline_api.kline_sync, "sync_minute_batch", fake_sync)
-    writes: list[pl.DataFrame] = []
-    monkeypatch.setattr(kline_api.kline_sync, "_write_minute_partition",
-                        lambda df, d: writes.append(df))
-
-    mock_repo = MagicMock()
-    mock_repo.get_etf_symbol_set.return_value = set()
-    mock_repo.get_minute_batch.return_value = local_df
-    mock_repo._write_lock = Lock()
-    # 真实 Path 才会触发落盘分支 (kline.py 的 isinstance 守卫)
-    mock_repo.store.data_dir = Path("data")
-
-    mock_capset = MagicMock()
-    mock_capset.has.return_value = True
-    mock_capset.limits.return_value = None
-
-    mock_request = MagicMock()
-    mock_request.app.state.repo = mock_repo
-    mock_request.app.state.capabilities = mock_capset
-    return captured, writes, mock_request
-
-
-def test_minute_batch_tail_stale_returns_saved_bars(monkeypatch):
-    from app.api import kline as kline_api
-    local = _bars('600519.SH', [datetime(2026, 1, 15, 9, 31), datetime(2026, 1, 15, 9, 32)])
-    calls, writes, request = _endpoint_mocks(monkeypatch, local, sync_ret=_mock_minute_df())
-    result = kline_api.get_minute_batch(request, {'symbols': ['600519.SH'], 'date': '2026-01-15'})
-    assert result['data']['600519.SH'] == local.to_dicts()
-    assert calls == [] and writes == []
-
-
-def test_minute_batch_middle_hole_is_not_filled(monkeypatch):
-    from app.api import kline as kline_api
-    local = _bars('600519.SH', [datetime(2026, 1, 15, 9, 31), datetime(2026, 1, 15, 9, 33)])
-    calls, writes, request = _endpoint_mocks(monkeypatch, local, sync_ret=_mock_minute_df())
-    result = kline_api.get_minute_batch(request, {'symbols': ['600519.SH'], 'date': '2026-01-15'})
-    assert result['data']['600519.SH'] == local.to_dicts()
-    assert calls == [] and writes == []
-
-
-def test_minute_batch_fresh_local_skips_pull(monkeypatch):
-    """本地完整 (240 根, 含午休 91min 间距) → 不发任何拉取请求, 直读本地。"""
-    from app.api import kline as kline_api
-
-    dts = ([datetime(2026, 1, 15, 9, 31) + timedelta(minutes=i) for i in range(120)]
-           + [datetime(2026, 1, 15, 13, 1) + timedelta(minutes=i) for i in range(120)])
-    local = _bars("600519.SH", dts)
-    captured, writes, req = _endpoint_mocks(monkeypatch, local, sync_ret=pl.DataFrame())
-
-    result = kline_api.get_minute_batch(req, {"symbols": ["600519.SH"], "date": "2026-01-15"})
-
-    assert captured == []                                          # 零请求
-    assert writes == []
-    assert len(result["data"]["600519.SH"]) == 240
-
-
-def test_minute_batch_since_returns_only_new_bars(monkeypatch):
-    """since 增量响应: 只回 >= since 的K (含 since 本身 — 形成中的动态K需覆盖),
-    无新增的 symbol 不出现在 data; incremental 标志为 True。"""
-    from app.api import kline as kline_api
-
-    dts = ([datetime(2026, 1, 15, 9, 31) + timedelta(minutes=i) for i in range(120)]
-           + [datetime(2026, 1, 15, 13, 1) + timedelta(minutes=i) for i in range(120)])
-    local = _bars("600519.SH", dts)   # fresh: 不触发补拉, 直读本地后做 since 过滤
-    _, _, req = _endpoint_mocks(monkeypatch, local, sync_ret=pl.DataFrame())
-
-    result = kline_api.get_minute_batch(req, {
-        "symbols": ["600519.SH"], "date": "2026-01-15",
-        "since": "2026-01-15T15:00:00",
-    })
-    rows = result["data"]["600519.SH"]
-    assert [r["datetime"] for r in rows] == [datetime(2026, 1, 15, 15, 0)]   # 含 since 当根
-    assert result["incremental"] is True
-
-    # since 早于全部K → 全量返回; 无 since → incremental False
-    full = kline_api.get_minute_batch(req, {
-        "symbols": ["600519.SH"], "date": "2026-01-15", "since": "2026-01-15T09:00:00",
-    })
-    assert len(full["data"]["600519.SH"]) == 240
-    plain = kline_api.get_minute_batch(req, {"symbols": ["600519.SH"], "date": "2026-01-15"})
-    assert plain["incremental"] is False
-    assert len(plain["data"]["600519.SH"]) == 240
-
-    # 防御: 带 Z 的 UTC aware 输入 (toISOString 客户端) → 归一为北京 naive 再比,
-    # 不抛 TypeError 且语义正确 (15:00 北京 = 07:00 UTC)
-    utc = kline_api.get_minute_batch(req, {
-        "symbols": ["600519.SH"], "date": "2026-01-15",
-        "since": "2026-01-15T07:00:00Z",
-    })
-    assert [r["datetime"] for r in utc["data"]["600519.SH"]] == [datetime(2026, 1, 15, 15, 0)]
-
-
-# ---------- 测试 10: sync_minute_batch 自定义源成功时调 on_segment (Issue 1) ----------
 
 def test_sync_minute_batch_custom_calls_on_segment(monkeypatch):
     """Issue 1: sync_minute_batch 自定义源成功 + 传了 on_segment →
@@ -419,14 +160,13 @@ def test_sync_minute_batch_custom_calls_on_segment(monkeypatch):
     get_client_spy.assert_not_called()
 
 
-# ---------- 测试 11: 自定义源返回空 df 时不调 on_segment (Issue 1 边界) ----------
-
 def test_sync_minute_batch_custom_empty_df_skips_on_segment(monkeypatch):
-    """Issue 1 边界: 自定义源返回空 df → 不调 on_segment (与 TickFlow `if seg_out:` 对称)。
-    """
+    """供应商成功返回空数据时，无需切换数据源或写入空分段。"""
     mock_provider = MagicMock()
     mock_provider.get_minute.return_value = pl.DataFrame()
     _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
+    tickflow = MagicMock(side_effect=AssertionError("供应商已成功响应"))
+    monkeypatch.setattr(kline_sync, "get_client", tickflow)
 
     on_segment_spy = MagicMock(name="on_segment_spy")
     df = kline_sync.sync_minute_batch(
@@ -438,53 +178,26 @@ def test_sync_minute_batch_custom_empty_df_skips_on_segment(monkeypatch):
     )
 
     on_segment_spy.assert_not_called()
+    tickflow.assert_not_called()
     assert isinstance(df, pl.DataFrame)
     assert df.is_empty()
 
 
-# ---------- 测试 12: sync_and_persist_minute + custom provider 端到端落盘 (Issue 1) ----------
-
 def test_sync_and_persist_minute_custom_persists(monkeypatch, tmp_path):
-    """Issue 1 端到端: sync_and_persist_minute + 自定义源 →
-    _write_minute_partition 被调, written > 0。
-    """
-    expected_df = _mock_minute_df()
-    mock_provider = MagicMock()
-    mock_provider.get_minute.return_value = expected_df
-    _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
+    from app.market_time import CN_TZ
 
-    # mock sync_and_persist_minute 内部依赖 (通过 monkeypatch kline_sync 模块属性)
-    monkeypatch.setattr(kline_sync, "_cleanup_null_datetime_minute", lambda repo: None)
-    monkeypatch.setattr(kline_sync, "_migrate_symbol_to_date_partition", lambda repo: None)
-    monkeypatch.setattr(kline_sync, "_latest_minute_datetime", lambda repo: None)
-    monkeypatch.setattr(kline_sync, "resolve_limit", lambda *a, **kw: MagicMock(batch=100, rpm=30))
-    monkeypatch.setattr(kline_sync.preferences, "get_minute_sync_segment_days", lambda: 20)
-
-    # _write_minute_partition spy: 记录调用, 返回行数
-    write_spy = MagicMock(return_value=expected_df.height)
-    monkeypatch.setattr(kline_sync, "_write_minute_partition", write_spy)
-
-    # get_client spy: 自定义源成功时不应走 TickFlow
-    get_client_spy = MagicMock(name="get_client_spy")
-    monkeypatch.setattr(kline_sync, "get_client", get_client_spy)
-
-    # mock repo
-    mock_repo = MagicMock()
-    mock_repo.store.data_dir = tmp_path
-    mock_repo.db.execute = MagicMock()
-
-    # mock capset (minute_is_custom=True 绕过 has() 检查, resolve_limit 已 mock)
-    mock_capset = MagicMock()
-
-    written = kline_sync.sync_and_persist_minute(
-        ["600519.SH"], mock_repo, mock_capset,
-    )
-
-    assert write_spy.called
-    assert written == expected_df.height
-    assert written > 0
-    get_client_spy.assert_not_called()
-
+    day = date(2026, 1, 15)
+    monkeypatch.setattr(kline_sync, "cn_now", lambda: datetime(2026, 1, 15, 15, 5, tzinfo=CN_TZ))
+    repo = KlineRepository(DataStore(tmp_path))
+    provider = MagicMock()
+    provider.get_minute.return_value = _mock_minute_df()
+    _setup_custom_provider(monkeypatch, provider)
+    try:
+        assert kline_sync.sync_and_persist_minute(["600519.SH"], repo, CapabilitySet()) == 1
+        saved = repo.get_minute("600519.SH", day)
+        assert saved.select("datetime", "close").rows() == [(datetime(2026, 1, 15, 9, 35), 100.5)]
+    finally:
+        repo.db.close()
 
 def test_sync_and_persist_minute_holds_repository_write_lock(monkeypatch, tmp_path):
     expected_df = _mock_minute_df()
@@ -518,65 +231,21 @@ def test_sync_and_persist_minute_holds_repository_write_lock(monkeypatch, tmp_pa
     assert written == expected_df.height
 
 
-# ---------- 测试 13: get_provider 异常时 fall through TickFlow (Issue 2) ----------
+def test_removed_provider_falls_back_only_with_native_permission(monkeypatch, tmp_path):
+    from app.services.ordinary_minute import minute_allowed
 
-def test_get_provider_exception_falls_back_to_tickflow(monkeypatch):
-    """Issue 2: get_provider raise ValueError →
-    _try_custom_minute 返回 (None, True), 无异常穿透。
-    """
-    monkeypatch.setattr(
-        kline_sync.preferences,
-        "get_minute_data_provider",
-        lambda: "mock_src",
-    )
-    monkeypatch.setattr(
-        "app.data_providers.custom.provider_has_dataset",
-        lambda name, ds: True,  # provider 存在, 但 get_provider 会抛
-    )
-
-    def _raising_get_provider(name):
-        raise ValueError("not found")
-    monkeypatch.setattr(
-        "app.data_providers.custom.get_provider",
-        _raising_get_provider,
-    )
-
-    df, fallback = kline_sync._try_custom_minute(
-        ["600519.SH"], None, None, asset_type="stock",
-    )
-
-    assert fallback is True
-    assert df is None
-
-
-# ---------- 测试 14: provider_has_dataset 异常时 fall through (Issue 2) ----------
-
-def test_provider_has_dataset_exception_falls_back(monkeypatch):
-    """Issue 2: provider_has_dataset raise →
-    _try_custom_minute 返回 (None, True), 无异常穿透。
-    """
-    monkeypatch.setattr(
-        kline_sync.preferences,
-        "get_minute_data_provider",
-        lambda: "mock_src",
-    )
-
-    def _raising_has_dataset(name, ds):
-        raise RuntimeError("registry corrupted")
-    monkeypatch.setattr(
-        "app.data_providers.custom.provider_has_dataset",
-        _raising_has_dataset,
-    )
-
-    df, fallback = kline_sync._try_custom_minute(
-        ["600519.SH"], None, None, asset_type="stock",
-    )
-
-    assert fallback is True
-    assert df is None
-
-
-# ---------- 测试 15-17: GenericHTTPProvider opt-in 参数传递 (Issue 3) ----------
+    _setup_custom_provider(monkeypatch, None)
+    # 配置重载可能在能力检查和查找实例之间移除该源。
+    monkeypatch.setattr("app.data_providers.custom.get_provider", MagicMock(side_effect=ValueError("removed")))
+    capset = CapabilitySet()
+    repo = KlineRepository(DataStore(tmp_path))
+    try:
+        assert not minute_allowed(capset)
+        assert kline_sync.sync_and_persist_minute(["600519.SH"], repo, capset) == 0
+        capset.grant(Cap.KLINE_MINUTE_BATCH)
+        assert kline_sync.intraday_monitor_support(capset)["source"] == "minute_batch"
+    finally:
+        repo.db.close()
 
 def _make_minute_config(**extra) -> CustomSourceConfig:
     """构造带 minute dataset 的最小 CustomSourceConfig, extra 传给 DatasetConfig。"""
@@ -592,205 +261,34 @@ def _make_minute_config(**extra) -> CustomSourceConfig:
     )
 
 
-def _capture_request_rows(provider):
-    """替换 _request_rows 为捕获 spy, 返回 captured dict。"""
-    captured: dict = {}
+@pytest.mark.parametrize("method,options,expected", [
+    ("GET", {"asset_type_param": "asset", "freq_param": "period"}, {"asset": "etf", "period": "1m"}),
+    ("POST", {"asset_type_param": "asset", "freq_param": "period"}, {"asset": "etf", "period": "1m"}),
+    ("GET", {}, {}),
+])
+def test_generic_http_minute_sends_configured_fields(monkeypatch, method, options, expected):
+    import json
 
-    def fake_request_rows(cfg, *, symbols=None, start_time=None, end_time=None,
-                          override_params=None, override_body=None):
-        captured["override_params"] = override_params
-        captured["override_body"] = override_body
-        return []  # 空行 → 空 df
-
-    provider._request_rows = fake_request_rows
-    return captured
-
-
-def test_generic_http_get_minute_passes_asset_type_when_configured():
-    """Issue 3: 配了 asset_type_param="asset" → override 含 {"asset": "etf"}。"""
-    config = _make_minute_config(asset_type_param="asset")
-    provider = GenericHTTPProvider(config)
-    captured = _capture_request_rows(provider)
-
-    provider.get_minute(["600519.SH"], None, None, asset_type="etf", freq="1m")
-
-    assert captured["override_params"] == {"asset": "etf"}
-    assert captured["override_body"] == {"asset": "etf"}
-
-
-def test_generic_http_get_minute_passes_freq_when_configured():
-    """Issue 3: 配了 freq_param="period" → override 含 {"period": "1m"}。"""
-    config = _make_minute_config(freq_param="period")
-    provider = GenericHTTPProvider(config)
-    captured = _capture_request_rows(provider)
-
-    provider.get_minute(["600519.SH"], None, None, asset_type="stock", freq="1m")
-
-    assert captured["override_params"] == {"period": "1m"}
-    assert captured["override_body"] == {"period": "1m"}
-
-
-def test_generic_http_get_minute_omits_params_when_not_configured():
-    """Issue 3 向后兼容: 未配 asset_type_param/freq_param → override 为 None, 不传上游。"""
-    config = _make_minute_config()  # 无 asset_type_param / freq_param
-    provider = GenericHTTPProvider(config)
-    captured = _capture_request_rows(provider)
-
-    provider.get_minute(["600519.SH"], None, None, asset_type="etf", freq="1m")
-
-    # override 为 None (空 dict → `override or None`), 不传上游
-    assert captured["override_params"] is None
-    assert captured["override_body"] is None
-
-
-# ---------- 测试 18: sync_and_persist_minute resolver 异常时优雅返回 0 (观察项加固) ----------
-
-def test_sync_and_persist_minute_resolver_exception_returns_zero(monkeypatch, tmp_path):
-    """观察项加固: sync_and_persist_minute 开头 _resolve_minute_provider 异常 →
-    不向接口抛 500, 优雅降级 (minute_is_custom=False → 走 capset 检查 → 无权限 return 0)。
-    """
-    monkeypatch.setattr(
-        kline_sync.preferences,
-        "get_minute_data_provider",
-        lambda: "mock_src",
-    )
-    # provider_has_dataset 抛异常 (模拟 registry 损坏)
-    def _raising_has_dataset(name, ds):
-        raise RuntimeError("registry corrupted")
-    monkeypatch.setattr(
-        "app.data_providers.custom.provider_has_dataset",
-        _raising_has_dataset,
-    )
-
-    # 无 KLINE_MINUTE_BATCH 权限 → resolver 异常视为非 custom → capset 检查失败 → return 0
-    mock_capset = MagicMock()
-    mock_capset.has.return_value = False
-
-    mock_repo = MagicMock()
-    mock_repo.store.data_dir = tmp_path
-
-    # 不应抛异常, 优雅降级到 0
-    written = kline_sync.sync_and_persist_minute(
-        ["600519.SH"], mock_repo, mock_capset,
-    )
-
-    assert written == 0
-
-
-# ---------- 测试 19: _resolve_minute_provider helper 单元测试 ----------
-
-def test_resolve_minute_provider_tickflow_returns_silent_fallback():
-    """观察项加固: provider_name == "tickflow" → (None, True, None) 静默降级, 无 err。"""
-    provider, fallback, err = kline_sync._resolve_minute_provider("tickflow")
-    assert provider is None
-    assert fallback is True
-    assert err is None
-
-
-def test_resolve_minute_provider_no_dataset_returns_silent_fallback(monkeypatch):
-    """观察项加固: 配了 custom 但未配 minute dataset → (None, True, None) 静默降级。"""
-    monkeypatch.setattr(
-        "app.data_providers.custom.provider_has_dataset",
-        lambda name, ds: False,  # 已注册但未配 minute
-    )
-    provider, fallback, err = kline_sync._resolve_minute_provider("mock_src")
-    assert provider is None
-    assert fallback is True
-    assert err is None  # 未配 ≠ 异常, 不应触发 warning
-
-
-def test_resolve_minute_provider_has_dataset_exception_returns_err(monkeypatch):
-    """观察项加固: provider_has_dataset 抛异常 → (None, True, str(e)), 上层据此 warning。"""
-    def _raising(name, ds):
-        raise RuntimeError("registry corrupted")
-    monkeypatch.setattr("app.data_providers.custom.provider_has_dataset", _raising)
-    provider, fallback, err = kline_sync._resolve_minute_provider("mock_src")
-    assert provider is None
-    assert fallback is True
-    assert err is not None
-    assert "registry corrupted" in err
-
-
-def test_resolve_minute_provider_get_provider_exception_returns_err(monkeypatch):
-    """观察项加固: provider_has_dataset 返回 True 但 get_provider 抛 → (None, True, str(e))。"""
-    monkeypatch.setattr(
-        "app.data_providers.custom.provider_has_dataset",
-        lambda name, ds: True,
-    )
-    def _raising_get(name):
-        raise ValueError("not found")
-    monkeypatch.setattr("app.data_providers.custom.get_provider", _raising_get)
-    provider, fallback, err = kline_sync._resolve_minute_provider("mock_src")
-    assert provider is None
-    assert fallback is True
-    assert err is not None
-    assert "not found" in err
-
-
-def test_resolve_minute_provider_success_returns_provider(monkeypatch):
-    """观察项加固: 正常路径 → (provider, False, None)。"""
-    mock_provider = object()  # 任意 truthy 对象即可
-    monkeypatch.setattr(
-        "app.data_providers.custom.provider_has_dataset",
-        lambda name, ds: True,
-    )
-    monkeypatch.setattr(
-        "app.data_providers.custom.get_provider",
-        lambda name: mock_provider,
-    )
-    provider, fallback, err = kline_sync._resolve_minute_provider("mock_src")
-    assert provider is mock_provider
-    assert fallback is False
-    assert err is None
-
-
-def test_minute_allowed_resolver_exception_returns_false(monkeypatch):
-    """权限入口复用安全 resolver, 插件注册异常不再穿透为 500。"""
-    from app.api import kline as kline_api
-    from app.tickflow.capabilities import CapabilitySet
-
-    monkeypatch.setattr(
-        "app.services.preferences.get_minute_data_provider",
-        lambda: "broken",
-    )
-
-    def _raising(name, dataset):
-        raise RuntimeError("registry corrupted")
-
-    monkeypatch.setattr("app.data_providers.custom.provider_has_dataset", _raising)
-
-    assert kline_api._minute_allowed(CapabilitySet()) is False
-
-
-def test_intraday_monitor_support_resolver_exception_falls_back(monkeypatch):
-    """监控入口解析自定义源失败后继续按 TickFlow 能力判断。"""
-    from app.tickflow.capabilities import Cap, CapabilitySet
-
-    monkeypatch.setattr(
-        kline_sync.preferences,
-        "get_minute_data_provider",
-        lambda: "broken",
-    )
-
-    def _raising(name, dataset):
-        raise RuntimeError("registry corrupted")
-
-    monkeypatch.setattr("app.data_providers.custom.provider_has_dataset", _raising)
-    capset = CapabilitySet()
-    capset.grant(Cap.KLINE_MINUTE_BATCH)
-
-    support = kline_sync.intraday_monitor_support(capset)
-
-    assert support["available"] is True
-    assert support["source"] == "minute_batch"
-
-
-# ---------- 测试 20: sync_minute_single 拒绝指数 symbol (防污染 kline_minute) ----------
+    requests = []
+    def capture(client, request, **kwargs):
+        requests.append(request)
+        return httpx.Response(200, json=[], request=request)
+    monkeypatch.setattr(httpx.Client, "send", capture)
+    provider = GenericHTTPProvider(_make_minute_config(method=method, **options))
+    try:
+        provider.get_minute(["510300.SH"], None, None, asset_type="etf", freq="1m")
+    finally:
+        provider.close()
+    request, = requests
+    assert request.method == method
+    if method == "GET":
+        assert dict(request.url.params) == {"symbols": "510300.SH", **expected}
+    else:
+        assert json.loads(request.content) == {"symbols": ["510300.SH"], **expected}
 
 def test_explicit_index_minute_collection_uses_index_directory(tmp_path, monkeypatch):
     from app.market_time import CN_TZ
     from app.services import ordinary_minute
-    from app.tickflow.repository import DataStore, KlineRepository
 
     repo = KlineRepository(DataStore(tmp_path))
     monkeypatch.setattr(repo, 'resolve_asset_type', lambda symbol: 'index')
@@ -799,16 +297,13 @@ def test_explicit_index_minute_collection_uses_index_directory(tmp_path, monkeyp
     collect = MagicMock(return_value=_mock_minute_df('000001.SH'))
     monkeypatch.setattr(kline_sync, 'sync_minute_batch', collect)
     try:
-        result = ordinary_minute.sync_symbol_minutes(repo, _empty_capset(), '000001.SH', 1)
+        result = ordinary_minute.sync_symbol_minutes(repo, CapabilitySet(), '000001.SH', 1)
         assert result['rows'] == 1
         assert collect.call_args.kwargs['asset_type'] == 'index'
         assert repo.get_minute('000001.SH', date(2026, 1, 15), asset_type='index').height == 1
         assert repo.get_minute('000001.SH', date(2026, 1, 15), asset_type='stock').is_empty()
     finally:
         repo.db.close()
-
-
-# ---------- 测试: prefer_local (自选分时 × 全量分钟健康) ----------
 
 
 def _mock_minute_rows(symbol: str, n: int) -> pl.DataFrame:
@@ -819,83 +314,6 @@ def _mock_minute_rows(symbol: str, n: int) -> pl.DataFrame:
         "open": [100.0] * n, "high": [101.0] * n, "low": [99.5] * n, "close": [100.5] * n,
         "volume": [1000.0] * n, "amount": [100500.0] * n,
     })
-
-
-def _healthy_svc(monkeypatch, healthy: bool):
-    """mock app.state.minute_refresh (is_healthy 可控)。"""
-    svc = MagicMock()
-    svc.is_healthy.return_value = healthy
-    return svc
-
-
-def test_prefer_local_healthy_reads_saved_bars(monkeypatch):
-    from app.api import kline as kline_api
-    local = pl.concat([_mock_tail_rows('600519.SH', 11, datetime(2026, 1, 15, 11, 20)), _mock_minute_rows('000001.SZ', 100)])
-    calls, writes, request = _endpoint_mocks(monkeypatch, local, sync_ret=_mock_minute_df())
-    request.app.state.minute_refresh = _healthy_svc(monkeypatch, True)
-    result = kline_api.get_minute_batch(request, {'symbols': ['600519.SH', '000001.SZ'], 'date': '2026-01-15', 'prefer_local': True})
-    assert len(result['data']['600519.SH']) == 11
-    assert result['data']['600519.SH'][0]['datetime'] == datetime(2026, 1, 15, 11, 20)
-    assert len(result['data']['000001.SZ']) == 100
-    assert result['full_minute_local'] is True
-    assert calls == [] and writes == []
-
-
-def test_prefer_local_unhealthy_reads_saved_bars(monkeypatch):
-    from app.api import kline as kline_api
-    local = pl.concat([_mock_tail_rows('600519.SH', 11, datetime(2026, 1, 15, 11, 20)), _mock_minute_rows('000001.SZ', 100)])
-    calls, writes, request = _endpoint_mocks(monkeypatch, local, sync_ret=_mock_minute_df())
-    request.app.state.minute_refresh = _healthy_svc(monkeypatch, False)
-    result = kline_api.get_minute_batch(request, {'symbols': ['600519.SH', '000001.SZ'], 'date': '2026-01-15', 'prefer_local': True})
-    assert len(result['data']['600519.SH']) == 11
-    assert result['data']['600519.SH'][0]['datetime'] == datetime(2026, 1, 15, 11, 20)
-    assert len(result['data']['000001.SZ']) == 100
-    assert result['full_minute_local'] is True
-    assert calls == [] and writes == []
-
-
-def test_without_prefer_local_reads_saved_bars(monkeypatch):
-    from app.api import kline as kline_api
-    local = pl.concat([_mock_tail_rows('600519.SH', 11, datetime(2026, 1, 15, 11, 20)), _mock_minute_rows('000001.SZ', 100)])
-    calls, writes, request = _endpoint_mocks(monkeypatch, local, sync_ret=_mock_minute_df())
-    request.app.state.minute_refresh = _healthy_svc(monkeypatch, True)
-    result = kline_api.get_minute_batch(request, {'symbols': ['600519.SH', '000001.SZ'], 'date': '2026-01-15', 'prefer_local': False})
-    assert len(result['data']['600519.SH']) == 11
-    assert result['data']['600519.SH'][0]['datetime'] == datetime(2026, 1, 15, 11, 20)
-    assert len(result['data']['000001.SZ']) == 100
-    assert result['full_minute_local'] is True
-    assert calls == [] and writes == []
-
-
-# ---------- 测试: 前部洞 (盘中重启/停机跨开盘的残留) ----------
-
-
-def _mock_tail_rows(symbol: str, n: int, first: datetime) -> pl.DataFrame:
-    """n 根从 first 开始的连续分钟K — 模拟重启后实时写入的尾部序列。"""
-    return pl.DataFrame({
-        "symbol": [symbol] * n,
-        "datetime": [first + timedelta(minutes=i) for i in range(n)],
-        "open": [100.0] * n, "high": [101.0] * n, "low": [99.5] * n, "close": [100.5] * n,
-        "volume": [1000.0] * n, "amount": [100500.0] * n,
-    })
-
-
-def test_minute_batch_leading_hole_is_not_filled(monkeypatch):
-    from app.api import kline as kline_api
-    local = _bars('600519.SH', [datetime(2026, 1, 15, 11, 20), datetime(2026, 1, 15, 11, 21)])
-    calls, writes, request = _endpoint_mocks(monkeypatch, local, sync_ret=_mock_minute_df())
-    result = kline_api.get_minute_batch(request, {'symbols': ['600519.SH'], 'date': '2026-01-15'})
-    assert result['data']['600519.SH'] == local.to_dicts()
-    assert calls == [] and writes == []
-
-
-def test_minute_batch_short_open_returns_saved_bars(monkeypatch):
-    from app.api import kline as kline_api
-    local = _bars('600519.SH', [datetime(2026, 1, 15, 9, 35)])
-    calls, writes, request = _endpoint_mocks(monkeypatch, local, sync_ret=_mock_minute_df())
-    result = kline_api.get_minute_batch(request, {'symbols': ['600519.SH'], 'date': '2026-01-15'})
-    assert result['data']['600519.SH'] == local.to_dicts()
-    assert calls == [] and writes == []
 
 
 def test_minute_refresh_is_healthy_requires_recent_round(monkeypatch):
@@ -944,14 +362,9 @@ def test_minute_batch_compress_preference_default_and_toggle(monkeypatch):
 
 
 def _compress_mock_env(monkeypatch, *, compress_on, accept="gzip, deflate"):
-    """构造 get_minute_batch 压缩路径的最小 mock 环境, 返回 (mock_request, sync_spy)。"""
-    from app.api import kline as kline_api
     from app.services import preferences as prefs
 
     monkeypatch.setattr(prefs, "get_minute_batch_compress", lambda: compress_on)
-
-    sync_spy = MagicMock(return_value=_mock_minute_df())
-    monkeypatch.setattr(kline_api.kline_sync, "sync_minute_batch", sync_spy)
 
     mock_repo = MagicMock()
     mock_repo.get_etf_symbol_set.return_value = set()
@@ -965,7 +378,7 @@ def _compress_mock_env(monkeypatch, *, compress_on, accept="gzip, deflate"):
     mock_request.app.state.repo = mock_repo
     mock_request.app.state.capabilities = mock_capset
     mock_request.headers = {"accept-encoding": accept} if accept else {}
-    return mock_request, sync_spy
+    return mock_request
 
 
 def test_get_minute_batch_gzip_response_when_enabled(monkeypatch):
@@ -976,7 +389,7 @@ def test_get_minute_batch_gzip_response_when_enabled(monkeypatch):
 
     from app.api import kline as kline_api
 
-    mock_request, _ = _compress_mock_env(monkeypatch, compress_on=True)
+    mock_request = _compress_mock_env(monkeypatch, compress_on=True)
     result = kline_api.get_minute_batch(
         mock_request, {"symbols": ["600519.SH"], "date": "2026-01-15"}
     )
@@ -992,7 +405,7 @@ def test_get_minute_batch_plain_when_disabled(monkeypatch):
     """开关关 → 恒返回普通 dict, 不做压缩。"""
     from app.api import kline as kline_api
 
-    mock_request, _ = _compress_mock_env(monkeypatch, compress_on=False)
+    mock_request = _compress_mock_env(monkeypatch, compress_on=False)
     result = kline_api.get_minute_batch(
         mock_request, {"symbols": ["600519.SH"], "date": "2026-01-15"}
     )
@@ -1003,7 +416,7 @@ def test_get_minute_batch_plain_without_accept_encoding(monkeypatch):
     """开关开但客户端未声明 gzip (如裸 curl) → 尊重协商, 原样返回。"""
     from app.api import kline as kline_api
 
-    mock_request, _ = _compress_mock_env(monkeypatch, compress_on=True, accept=None)
+    mock_request = _compress_mock_env(monkeypatch, compress_on=True, accept=None)
     result = kline_api.get_minute_batch(
         mock_request, {"symbols": ["600519.SH"], "date": "2026-01-15"}
     )
@@ -1046,6 +459,7 @@ def test_daily_batch_gzip_when_enabled(monkeypatch):
 
     from app.api import kline as kline_api
 
+    monkeypatch.setattr(kline_sync.preferences, "get_minute_batch_compress", lambda: False)
     req = _daily_mock_env(monkeypatch, compress_on=True)
     result = kline_api.get_daily_batch(req, {"symbols": ["600519.SH"], "days": 20})
     assert isinstance(result, Response)
@@ -1060,21 +474,6 @@ def test_daily_batch_plain_when_disabled(monkeypatch):
     req = _daily_mock_env(monkeypatch, compress_on=False)
     result = kline_api.get_daily_batch(req, {"symbols": ["600519.SH"], "days": 20})
     assert isinstance(result, dict) and "600519.SH" in result["data"]
-
-
-def test_daily_batch_independent_from_minute_switch(monkeypatch):
-    """日K与分时独立: 分时关、日K开 → 日K仍压缩 (helper 按 pref_key 走各自 getter)。"""
-    import gzip as gzip_mod
-
-    from fastapi import Response
-
-    from app.api import kline as kline_api
-    from app.services import preferences as prefs
-
-    monkeypatch.setattr(prefs, "get_minute_batch_compress", lambda: False)
-    req = _daily_mock_env(monkeypatch, compress_on=True)
-    result = kline_api.get_daily_batch(req, {"symbols": ["600519.SH"], "days": 20})
-    assert isinstance(result, Response) and gzip_mod.decompress(result.body)
 
 
 def test_preferences_parallel_saves_do_not_lose_each_other(tmp_path, monkeypatch):

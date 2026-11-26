@@ -58,26 +58,25 @@ export async function fetchMinuteBatchIncremental(
   qc: QueryClient,
   cacheKey: readonly unknown[],
   symbols: string[],
-  preferLocal?: boolean,
 ): Promise<MinuteBatchResult> {
   const cached = qc.getQueryData<MinuteBatchResult>(cacheKey)
-  const prev = cached?.data
+  const prev = cached?.data ?? {}
   const pending = cached?.fullReadSymbols ?? []
   const fullRead = pending.some(symbol => symbols.includes(symbol))
-  const since = !fullRead && prev ? lastBarTs(prev, symbols) ?? undefined : undefined
-  const resp = await api.klineMinuteBatch(symbols, undefined, preferLocal, since)
+  const since = fullRead ? undefined : lastBarTs(prev, symbols) ?? undefined
+  const resp = await api.klineMinuteBatch(symbols, undefined, since)
   const remaining = fullRead ? pending.filter(symbol => !symbols.includes(symbol)) : pending
   const metadata = remaining.length ? { fullReadSymbols: remaining } : {}
-  if (fullRead && prev) {
+  if (fullRead) {
     // 视口请求只替换本次范围，避免清掉其他股票的完整序列；跨日结果仍整体换日。
     const previousDate = lastBarTs(prev)?.slice(0, 10)
-    const responseDate = lastBarTs(resp.data ?? {})?.slice(0, 10)
+    const responseDate = lastBarTs(resp.data)?.slice(0, 10)
     if (!previousDate || !responseDate || previousDate === responseDate) {
       const data = { ...prev }
       for (const symbol of symbols) delete data[symbol]
       return { data: { ...data, ...resp.data }, ...metadata }
     }
   }
-  if (!since || !resp.incremental) return { data: resp.data ?? {}, ...metadata }
-  return { data: mergeInto(prev ?? {}, resp.data ?? {}), ...metadata }
+  if (!since || !resp.incremental) return { data: resp.data, ...metadata }
+  return { data: mergeInto(prev, resp.data), ...metadata }
 }

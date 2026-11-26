@@ -255,7 +255,6 @@ class QuoteService:
         self._repo = None          # 延迟注入, 避免循环导入
         # SSE 订阅者集合: 每个 /stream 连接一个 QuoteSubscriber, 事件广播到所有订阅者
         self._subscribers: set[QuoteSubscriber] = set()
-        self._strategy_monitor = None            # 延迟注入
         self._app_state = None                   # 延迟注入 (FastAPI app.state)
         # 异动边缘规则上次评估时间戳 (秒)。异动快照历史部分有 60s 缓存,
         # 但每次构建仍有全市场循环, 轮询线程里限频到 30s 一次。
@@ -410,7 +409,7 @@ class QuoteService:
         self._repo = repo
 
     def set_app_state(self, app_state) -> None:
-        """注入 FastAPI app.state, 用于获取 strategy_monitor 等单例。"""
+        """注入应用状态，供行情轮询访问账号运行实例和盘口服务。"""
         self._app_state = app_state
 
     def set_interval(self, interval: float) -> float:

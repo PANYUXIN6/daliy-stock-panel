@@ -1,11 +1,4 @@
-"""稳健性指标测试 — Sortino + 蒙特卡罗回撤分位 + per-trade 明细。
-
-被测新增:
-- BacktestEngine._sortino_ratio(returns, periods_per_year): 下行波动调整收益比
-- BacktestEngine._mc_drawdown_percentiles(pnls, n_sims): 自助重抽样估计最大回撤分布
-- _calc_stats / _calc_portfolio_stats 输出新增 sortino / mc_maxdd_p50 / mc_maxdd_p95 /
-  median_pnl / best / worst / avg_holding_days 字段
-"""
+"""持仓与全量候选回测的 Sortino、蒙特卡罗回撤分位和逐笔交易统计。"""
 from __future__ import annotations
 
 from datetime import date
@@ -120,34 +113,28 @@ def _trades(pnls: list[float], durations: list[int]) -> list[TradeRecord]:
     return out
 
 
-def test_calc_stats_emits_robustness_fields():
-    trades = _trades([0.10, -0.05, 0.08, -0.06], [3, 2, 5, 4])
-    stats = BacktestEngine._calc_stats(trades, 100_000, date(2024, 1, 1), date(2024, 6, 1))
-    for k in ("sortino", "mc_maxdd_p50", "mc_maxdd_p95", "median_pnl", "best", "worst", "avg_holding_days"):
-        assert k in stats, f"缺字段 {k}"
-    assert stats["best"] == round(0.10, 4)
-    assert stats["worst"] == round(-0.06, 4)
-    assert stats["median_pnl"] == round(float(np.median([0.10, -0.05, 0.08, -0.06])), 4)
-    assert stats["avg_holding_days"] == round(float(np.mean([3, 2, 5, 4])), 1)
-
-
-def test_calc_stats_empty_trades_safe():
-    """空交易不应因新字段计算崩溃。"""
-    stats = BacktestEngine._calc_stats([], 100_000, date(2024, 1, 1), date(2024, 6, 1))
+def test_portfolio_stats_without_trades():
+    stats = BacktestEngine._calc_portfolio_stats_from_values(
+        [100_000.0, 100_000.0], [0.0, 0.0], [], 100_000,
+    )
     assert stats["n_trades"] == 0
 
 
 def test_portfolio_stats_emits_robustness_fields():
     """portfolio 分支同样输出 sortino / mc / per-trade 字段。"""
-    trades = _trades([0.06, -0.02, 0.04], [2, 1, 3])
+    trades = _trades([0.10, -0.05, 0.08, -0.06], [3, 2, 5, 4])
     stats = BacktestEngine._calc_portfolio_stats_from_values(
         [100_000.0, 103_000.0, 101_000.0, 105_000.0],
         [0.0, 0.5, 0.5, 0.5],
         trades,
         100_000,
     )
-    for k in ("sortino", "mc_maxdd_p50", "mc_maxdd_p95", "median_pnl", "best", "worst", "avg_holding_days"):
+    for k in ("sortino", "mc_maxdd_p50", "mc_maxdd_p95"):
         assert k in stats, f"缺字段 {k}"
+    assert stats["best"] == 0.10
+    assert stats["worst"] == -0.06
+    assert stats["median_pnl"] == 0.015
+    assert stats["avg_holding_days"] == 3.5
 
 
 def test_independent_candidate_stats_emits_sortino_and_mc():
@@ -193,8 +180,9 @@ def test_lightweight_candidate_stats_do_not_call_monte_carlo(monkeypatch):
     assert result.per_symbol_stats == []
 
 
-def test_calc_stats_all_wins_reports_sortino_none():
-    """全盈利交易在 stats 集成层: 无下行波动 → sortino 序列化为 None (非 0)。"""
+def test_independent_candidate_stats_without_downside_reports_sortino_none():
     trades = _trades([0.10, 0.05, 0.08], [3, 2, 4])
-    stats = BacktestEngine._calc_stats(trades, 100_000, date(2024, 1, 1), date(2024, 6, 1))
-    assert stats["sortino"] is None
+    result = BacktestEngine._calc_independent_candidate_result(
+        trades, n_candidates=3, execution_stats={},
+    )
+    assert result.stats["sortino"] is None

@@ -1361,11 +1361,6 @@ def delete_strategy(strategy_id: str, request: Request):
     return {"ok": True, "warnings": warnings}
 
 
-# ── 监控 ─────────────────────────────────────────────────────────────
-# 注: 策略监控已统一迁移到 MonitorRuleEngine (监控通知页), 旧的 start/stop/status
-# 路由已移除。StrategyMonitorService 类保留 (其 _check_signals 被 MonitorRuleEngine 复用)。
-
-
 # ── 热重载 ───────────────────────────────────────────────────────────
 
 

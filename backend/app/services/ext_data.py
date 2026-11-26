@@ -699,30 +699,6 @@ def ensure_utf8_csv(file_path: Path) -> Path:
     return file_path
 
 
-def parse_upload_file(file_path: Path, symbol_col: str = "symbol", data_dir: Path | None = None) -> pl.DataFrame:
-    """解析上传的 CSV / Excel 文件为 Polars DataFrame。"""
-    suffix = file_path.suffix.lower()
-    if suffix == ".csv":
-        df = pl.read_csv(ensure_utf8_csv(file_path), infer_schema_length=10000)
-    elif suffix in (".xlsx", ".xls"):
-        df = pl.read_excel(file_path)
-    else:
-        raise ValueError(f"不支持的文件格式: {suffix}")
-
-    if symbol_col not in df.columns:
-        # 尝试模糊匹配
-        candidates = [c for c in df.columns if c.lower() in ("symbol", "code", "代码", "标的")]
-        if candidates:
-            df = df.rename({candidates[0]: symbol_col})
-        else:
-            raise ValueError(f"未找到标的代码列 (symbol)，可选列: {df.columns}")
-
-    # 确保 symbol 列为字符串并标准化
-    lookup = build_code_lookup(data_dir) if data_dir else None
-    df = df.with_columns(normalize_symbol(df[symbol_col].cast(pl.Utf8), lookup))
-    return df
-
-
 def cast_df_to_schema(df: pl.DataFrame, fields: list[ExtField]) -> pl.DataFrame:
     """按配置的字段类型转换 DataFrame 列类型。
 
@@ -845,25 +821,6 @@ def _invalidate_ext_derived(data_dir: Path, *, keep_strategy_cache: bool = False
         invalidate_ext_caches(data_dir, keep_strategy_cache=keep_strategy_cache)
     except Exception as e:  # noqa: BLE001 — 可选派生缓存刷新失败留痕，沿用数据写入后的隔离契约
         logger.warning("扩展数据缓存失效失败: %s", e, exc_info=True)
-
-
-def delete_ext_parquet(config_id: str, data_dir: Path) -> None:
-    """删除扩展数据源关联的所有 Parquet 数据（保留 config.json）。
-
-    - snapshot: 删除 ext_data/{id}/part.parquet
-    - timeseries: 删除 ext_data/{id}/timeseries/ 目录
-    """
-    cfg_dir = _config_dir(config_id, data_dir)
-    # 删除快照文件
-    snap = cfg_dir / "part.parquet"
-    if snap.exists():
-        snap.unlink()
-    # 删除时序目录
-    ts_dir = cfg_dir / "timeseries"
-    if ts_dir.exists():
-        import shutil
-        shutil.rmtree(ts_dir, ignore_errors=True)
-    _invalidate_ext_derived(data_dir)
 
 
 def fix_symbol_format(config: ExtConfig, data_dir: Path) -> int:

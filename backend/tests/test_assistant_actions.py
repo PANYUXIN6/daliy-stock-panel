@@ -22,8 +22,8 @@ from fastapi.testclient import TestClient
 from app.custom.assistant import actions as assistant_actions
 from app.custom.assistant import chat_service
 from app.custom.assistant import tools as assistant_tools
+from app.custom.assistant.catalog import workspace_data
 from app.extensions.loader import configure_backend_extensions
-from app.services.user_context import user_data_dir
 
 pytestmark = pytest.mark.usefixtures("authenticated_actor")
 
@@ -181,52 +181,6 @@ def test_decision_endpoint_rejects_unknown_call() -> None:
 
 # ── 写工具往返 ────────────────────────────────────────────────────
 
-def test_create_signal_strategy_roundtrip(tmp_path: Path) -> None:
-    ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
-    args = {
-        "name": "放量站上20日线",
-        "kind": "entry",
-        "conditions": [
-            {"left": "close", "op": ">", "right": "field:ma20"},
-            {"left": "close", "op": "<=", "right": "field:ma20", "leftDays": 1, "rightDays": 1},
-            {"left": "vol_ratio_5d", "op": ">=", "right": 1.5},
-        ],
-    }
-    payload = assistant_tools._create_signal_strategy(args, ctx)
-
-    assert payload["created"] is True
-    sig = payload["signal"]
-    assert sig["id"].startswith("csg_a")
-    files = list((user_data_dir(tmp_path) / "user_data" / "custom_signals").glob("*.json"))
-    assert len(files) == 1
-    saved = json.loads(files[0].read_text(encoding="utf-8"))
-    assert saved["id"] == sig["id"]
-    assert saved["timeframe"] == "daily" and saved["enabled"] is True
-    # 数字右值归一化为字符串, 与信号库页面保存的格式一致
-    assert saved["conditions"][2]["right"] == "1.5"
-    assert saved["conditions"][1]["leftDays"] == 1
-
-
-def test_create_signal_strategy_rejects_unknown_field(tmp_path: Path) -> None:
-    ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
-    with pytest.raises(ValueError, match="不在白名单"):
-        assistant_tools._create_signal_strategy(
-            {"name": "坏信号", "kind": "entry",
-             "conditions": [{"left": "no_such_field", "op": ">", "right": "1"}]},
-            ctx,
-        )
-    # 校验失败不应落盘
-    assert not list((user_data_dir(tmp_path) / "user_data" / "custom_signals").glob("*.json"))
-
-
-def test_create_signal_strategy_requires_conditions(tmp_path: Path) -> None:
-    ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
-    with pytest.raises(ValueError, match="conditions"):
-        assistant_tools._create_signal_strategy(
-            {"name": "空条件", "kind": "entry", "conditions": []}, ctx,
-        )
-
-
 async def test_add_to_watchlist_roundtrip(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from app.services import watchlist as watch_service
 
@@ -301,10 +255,6 @@ async def test_action_tool_timeout_is_not_reported_as_refusal(monkeypatch: pytes
 # ── 摘要: 拒绝/超时的足迹卡一行文案 ──────────────────────────────
 
 def test_summarize_action_results() -> None:
-    assert "创建信号" in assistant_tools.summarize_tool_result(
-        "create_signal_strategy",
-        {"ok": True, "result": {"signal": {"id": "csg_a1", "name": "金叉"}}},
-    )
     denied = assistant_tools.summarize_tool_result(
         "add_to_watchlist", {"ok": False, "error": "用户已拒绝该操作, 未执行。"},
     )
@@ -327,7 +277,7 @@ def test_check_data_coverage_reports_gaps(tmp_path: Path) -> None:
     _make_partitions(tmp_path, "kline_daily", [str(old - timedelta(days=2)), str(old)])
     ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
 
-    result = assistant_tools._check_data_coverage({}, ctx)
+    result = workspace_data._check_data_coverage({}, ctx)
 
     assert result["daily"]["present"] is True
     assert result["daily"]["latest_date"] == str(old)
@@ -341,7 +291,7 @@ def test_check_data_coverage_reports_gaps(tmp_path: Path) -> None:
 def test_check_data_coverage_fresh_data_has_few_issues(tmp_path: Path) -> None:
     import polars as pl
 
-    today_str = assistant_tools.cn_today().isoformat()
+    today_str = workspace_data.cn_today().isoformat()
     _make_partitions(tmp_path, "kline_daily", [today_str])
     _make_partitions(tmp_path, "kline_daily_enriched", [today_str])
     _make_partitions(tmp_path, "kline_minute", [today_str])
@@ -350,7 +300,7 @@ def test_check_data_coverage_fresh_data_has_few_issues(tmp_path: Path) -> None:
     pl.DataFrame({"symbol": ["600519.SH"], "period_end": ["2026-06-30"]}).write_parquet(fin)
     ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
 
-    result = assistant_tools._check_data_coverage({}, ctx)
+    result = workspace_data._check_data_coverage({}, ctx)
 
     assert result["issues"] == []
     assert result["financials"]["metrics"]["latest_period"] == "2026-06-30"
@@ -360,11 +310,11 @@ def test_biz_days_behind_counts_workdays_after_latest_up_to_today() -> None:
     from datetime import date as date_cls
 
     fri, sat, sun, mon = (date_cls(2026, 9, d) for d in (25, 26, 27, 28))
-    assert assistant_tools._biz_days_behind("2026-09-25", sat) == 0  # 周五数据, 周六不落后
-    assert assistant_tools._biz_days_behind("2026-09-25", sun) == 0
-    assert assistant_tools._biz_days_behind("2026-09-25", mon) == 1  # 周一的日K还没有
-    assert assistant_tools._biz_days_behind("2026-09-24", sat) == 1  # 缺周五
-    assert assistant_tools._biz_days_behind("2026-09-25", fri) == 0
+    assert workspace_data._biz_days_behind("2026-09-25", sat) == 0  # 周五数据, 周六不落后
+    assert workspace_data._biz_days_behind("2026-09-25", sun) == 0
+    assert workspace_data._biz_days_behind("2026-09-25", mon) == 1  # 周一的日K还没有
+    assert workspace_data._biz_days_behind("2026-09-24", sat) == 1  # 缺周五
+    assert workspace_data._biz_days_behind("2026-09-25", fri) == 0
 
 
 def test_check_data_coverage_weekend_with_friday_data_has_no_lag_issue(
@@ -372,12 +322,12 @@ def test_check_data_coverage_weekend_with_friday_data_has_no_lag_issue(
 ) -> None:
     from datetime import date as date_cls
 
-    monkeypatch.setattr(assistant_tools, "cn_today", lambda: date_cls(2026, 9, 26))  # 周六
+    monkeypatch.setattr(workspace_data, "cn_today", lambda: date_cls(2026, 9, 26))  # 周六
     for sub in ("kline_daily", "kline_daily_enriched", "kline_minute"):
         _make_partitions(tmp_path, sub, ["2026-09-24", "2026-09-25"])  # 截至周五
     ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
 
-    result = assistant_tools._check_data_coverage({}, ctx)
+    result = workspace_data._check_data_coverage({}, ctx)
 
     assert not any("日线停留在" in issue for issue in result["issues"])
 
@@ -398,7 +348,7 @@ def test_check_data_coverage_symbol_lagging(tmp_path: Path) -> None:
     _make_partitions(tmp_path, "kline_daily", ["2026-09-26"])
     ctx = assistant_tools.ToolContext.build(data_dir=tmp_path, repo=_StubRepo())
 
-    result = assistant_tools._check_data_coverage({"symbol": "600519.SH"}, ctx)
+    result = workspace_data._check_data_coverage({"symbol": "600519.SH"}, ctx)
 
     sym = result["symbol"]
     assert sym["symbol"] == "600519.SH"
@@ -426,7 +376,7 @@ async def test_assistant_cannot_start_collection(monkeypatch, tmp_path):
     monkeypatch.setattr(financials, "trigger_financial_sync", forbidden)
     schemas = {schema["function"]["name"] for schema in assistant_tools.build_tool_schemas()}
     assert "sync_data" not in schemas
-    assert {"get_stock_quote", "get_financials", "get_sync_status", "run_backtest", "create_signal_strategy"} <= schemas
+    assert {"get_stock_quote", "get_financials", "get_sync_status", "run_backtest"} <= schemas
     assert "sync_data" not in assistant_actions.ACTION_TOOLS
     assert "sync_data" not in build_system_prompt(None)
     ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
@@ -449,7 +399,7 @@ async def test_assistant_cannot_start_collection(monkeypatch, tmp_path):
 
 def test_sync_status_and_summaries(tmp_path: Path) -> None:
     ctx = assistant_tools.ToolContext.build(data_dir=tmp_path, financial_scheduler=_StubFinScheduler())
-    status = assistant_tools._get_sync_status({}, ctx)
+    status = workspace_data._get_sync_status({}, ctx)
     assert status["financial_syncing"] is True
     assert isinstance(status["recent_jobs"], list)
 

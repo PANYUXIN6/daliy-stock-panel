@@ -527,11 +527,9 @@ def test_signal_edits_do_not_clear_shared_repository(tmp_path):
     from unittest.mock import Mock
 
     from app.api.signals import _invalidate
-    from app.custom.assistant.tools import _invalidate_custom_signals
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), clear_cache=Mock())
     with user_scope(UserContext(UID_A, 'admin', tmp_path)):
         _invalidate(SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo))))
-        _invalidate_custom_signals(tmp_path, repo)
     repo.clear_cache.assert_not_called()
 
 

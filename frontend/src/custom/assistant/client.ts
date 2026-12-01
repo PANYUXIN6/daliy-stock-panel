@@ -28,6 +28,8 @@ export interface QuickSuggest {
 export type AssistantChart =
   | {
       kind: 'daily_kline'
+      bull_bear_line?: (number | null)[]
+      active_box?: { lower: number; upper: number; start_date?: string; end_date?: string } | null
       symbol: string
       name?: string
       /** [date, open, high, low, close, volume] 按日期升序, 后端封顶 120 根 */
@@ -63,6 +65,8 @@ export interface ChatHistoryMessage {
 }
 
 export interface AssistantContext {
+  name?: string
+  report_date?: string
   page?: string
   symbol?: string
 }

@@ -4,23 +4,22 @@ import datetime
 import polars as pl
 import pytest
 
-from app.strategy import market_data
-from app.strategy.ai_generator import AIStrategyGenerator
+from app.strategy import code_validator, market_data
 
 
 def test_whitelist_allows_market_data_import():
-    AIStrategyGenerator._validate_safety(
+    code_validator.validate_safety(
         "from app.strategy.market_data import get_index_daily, get_daily"
     )
 
 
 def test_whitelist_still_blocks_dangerous():
     with pytest.raises(ValueError):
-        AIStrategyGenerator._validate_safety("import os")
+        code_validator.validate_safety("import os")
     with pytest.raises(ValueError):
-        AIStrategyGenerator._validate_safety("from os import path")
+        code_validator.validate_safety("from os import path")
     with pytest.raises(ValueError):
-        AIStrategyGenerator._validate_safety("getattr(obj, '__globals__')")
+        code_validator.validate_safety("getattr(obj, '__globals__')")
 
 
 class _FakeRepo:

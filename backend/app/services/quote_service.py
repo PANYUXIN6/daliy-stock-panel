@@ -32,7 +32,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date, datetime
 from datetime import time as dt_time
-from typing import ClassVar
 
 import polars as pl
 
@@ -232,16 +231,8 @@ def rule_event_to_alert(ev: dict) -> dict:
 class QuoteService:
     """全局实时行情服务 — 单例。"""
 
-    # 档位 → 最小轮询间隔 (秒) — TickFlow 档位限速保护, 仅实时源为 tickflow 时适用
-    TIER_MIN_INTERVAL: ClassVar[dict[str, float]] = {
-        "expert": 30.0,
-        "pro": 30.0,
-        "starter": 30.0,
-        "free": 30.0,
-    }
-    # 插件/自定义源与内置源统一采用 30s 最小间隔。
-    CUSTOM_PROVIDER_MIN_INTERVAL = 30.0
-    DEFAULT_INTERVAL = 30.0
+    MIN_INTERVAL = 30.0
+    DEFAULT_INTERVAL = MIN_INTERVAL
     MAX_INTERVAL = 60.0
 
     def __init__(self) -> None:
@@ -264,7 +255,6 @@ class QuoteService:
         self._repo = None          # 延迟注入, 避免循环导入
         # SSE 订阅者集合: 每个 /stream 连接一个 QuoteSubscriber, 事件广播到所有订阅者
         self._subscribers: set[QuoteSubscriber] = set()
-        self._strategy_monitor = None            # 延迟注入
         self._app_state = None                   # 延迟注入 (FastAPI app.state)
         # 异动边缘规则上次评估时间戳 (秒)。异动快照历史部分有 60s 缓存,
         # 但每次构建仍有全市场循环, 轮询线程里限频到 30s 一次。
@@ -419,7 +409,7 @@ class QuoteService:
         self._repo = repo
 
     def set_app_state(self, app_state) -> None:
-        """注入 FastAPI app.state, 用于获取 strategy_monitor 等单例。"""
+        """注入应用状态，供行情轮询访问账号运行实例和盘口服务。"""
         self._app_state = app_state
 
     def set_interval(self, interval: float) -> float:
@@ -432,8 +422,8 @@ class QuoteService:
         return clamped
 
     def get_min_interval(self) -> float:
-        """返回当前档位允许的最小间隔。"""
-        return self._tier_min_interval()
+        """返回行情采集允许的最小间隔。"""
+        return self.MIN_INTERVAL
 
     # ================================================================
     # SSE 订阅管理 — 每个 /stream 连接一个订阅者, 事件广播
@@ -564,18 +554,8 @@ class QuoteService:
         """当前档位是否允许使用实时行情。"""
         return cls.realtime_mode() != "none"
 
-    @classmethod
-    def _tier_min_interval(cls) -> float:
-        # 实时源路由到插件/自定义源时, TickFlow 档位限速不适用 (中立能力原则):
-        # 下限放宽到通用 1s, 默认/已保存间隔不变
-        from app.services import preferences
-        if preferences.get_realtime_data_provider() != "tickflow":
-            return cls.CUSTOM_PROVIDER_MIN_INTERVAL
-        tier = cls._current_tier()
-        return cls.TIER_MIN_INTERVAL.get(tier, cls.DEFAULT_INTERVAL)
-
     def _clamp_interval(self, interval: float) -> float:
-        return max(self._tier_min_interval(), min(self.MAX_INTERVAL, interval))
+        return max(self.MIN_INTERVAL, min(self.MAX_INTERVAL, interval))
 
     # ================================================================
     # 行情数据访问

@@ -620,14 +620,14 @@ uv run --frozen ruff check app/services/sector_review.py app/services/sector_rev
 # 项目根进入前端：先运行新页及受影响测试，再运行全部适用Vitest测试
 cd frontend
 pnpm exec vitest run src/pages/SectorReview.test.tsx
-pnpm exec vitest run --exclude src/lib/neighborPrefetch.test.ts --exclude src/components/DimensionMembersDialog.test.ts
+pnpm exec vitest run --exclude src/lib/neighborPrefetch.test.ts
 pnpm build
 ```
 
 当前有独立`node:test`文件，不能因为从Vitest排除就算完成全量验证。在支持类型剥离的Node环境，从前端目录执行：
 
 ```bash
-node --experimental-strip-types --test src/lib/neighborPrefetch.test.ts src/components/DimensionMembersDialog.test.ts
+node --experimental-strip-types --test src/lib/neighborPrefetch.test.ts
 ```
 
 按 [DEVELOPMENT.md](DEVELOPMENT.md#验证入口) 重新盘点所有测试的运行器，其他新增同类文件也须覆盖。若环境只支持Node 20，应先确认现有兼容运行方式并报告限制，不能直接宣称全量通过。

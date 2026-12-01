@@ -235,7 +235,7 @@ it('收盘同时在多个已形成箱体内时只画较窄的箱体，详情选�
     breakout: { status: 'returned', direction: 'up', first_date: '2026-01-28', confirmed_date: null },
     events: [{ type: 'returned', date: '2026-01-29', direction: 'up' }] }
   mocks.boxes.mockResolvedValue({ symbol: '600000.SH', period: 'daily', status: 'ready', history_start: '2020-01-01', as_of: range.end, as_of_close: 11, diagnostics: [], rows: [],
-    config: { min_bars: 8, breakout_margin_ratio: 0.15, breakout_closes: 2 },
+    active_box_ids: ['small', 'large'], config: { min_display_bars: 15, min_bars: 8, breakout_margin_ratio: 0.15, breakout_closes: 2 },
     boxes: [{ ...base, id: 'large', level: 'long', lower: 8, upper: 15, width: 7, width_pct: 87.5, duration_bars: 70 },
       { ...base, id: 'small', level: 'short', parent_id: 'large', lower_zone: [9.6, 10.4], upper_zone: [11.6, 12.4] }] })
   await render()
@@ -307,7 +307,7 @@ it('活跃箱体要求完成收盘在箱内，候选仅能主动查看并保留1
     missing_conditions: [], upper_touches: [], lower_touches: [],
     breakout: { status: 'none', direction: null, first_date: null, confirmed_date: null }, events: [] }
   const report = { symbol: '600000.SH', period: 'daily', status: 'ready', as_of: range.end, as_of_close: 10,
-    diagnostics: [], config: { min_bars: 8 }, rows: [{ date: '2026-02-01', close: 21, is_complete: false }], boxes: [
+    diagnostics: [], active_box_ids: ['near-upper'], config: { min_display_bars: 15, min_bars: 8 }, rows: [{ date: '2026-02-01', close: 21, is_complete: false }], boxes: [
       { ...base, id: 'near-upper', lower: 8, upper: 10, upper_zone: [9.6, 10] },
       { ...base, id: 'far-current', lower: 13, upper: 15 },
       { ...base, id: 'short-confirmed', lower: 9, upper: 11, duration_bars: 14 },
@@ -321,7 +321,7 @@ it('活跃箱体要求完成收盘在箱内，候选仅能主动查看并保留1
   const selector = host.querySelector<HTMLSelectElement>('[aria-label="选择箱体"]')!
   expect([...selector.options].map(option => option.value)).toEqual(['near-upper', 'far-current', 'far-candidate'])
 
-  await act(async () => client.setQueryData(QK.klineBoxes('600000.SH', 'daily', range.start, range.end), { ...report, as_of_close: 16 }))
+  await act(async () => client.setQueryData(QK.klineBoxes('600000.SH', 'daily', range.start, range.end), { ...report, as_of_close: 16, active_box_ids: [] }))
   await settle()
   expect(host.querySelector('[data-boxes]')?.textContent).toBe('')
   expect(host.textContent).toContain('暂无活跃箱体')

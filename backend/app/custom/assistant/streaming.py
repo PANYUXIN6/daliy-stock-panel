@@ -1,8 +1,6 @@
 """OpenAI 兼容 SSE 流式工具调用 — 助手模块自建, 不改核心。
 
-为什么不复用核心: generate_ai_text_with_tools 是非流式的(全部工具轮次
-结束后一次性返回全文); stream_ai_text 流式但不支持 tools 协议。这里只
-复用核心的公开配置读取(Key/模型/Base URL/URL 规范化), 自行驱动
+复用核心的公开配置读取(Key/模型/Base URL/URL 规范化)，自行驱动
 stream=True + tools= 的对话: 文本 delta 逐段产出, 同一个流里累积
 tool_calls 分片, 流结束时统一返回本轮结果, 由 chat_service 决定是否
 执行工具并进入下一轮。

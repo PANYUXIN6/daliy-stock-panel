@@ -50,3 +50,15 @@ def test_connection_probe_reports_provider_failure(client, monkeypatch):
     assert response.status_code == 200
     assert response.json()["ok"] is False
     assert response.json()["error"] == "AI 服务连接失败"
+
+
+def test_retired_generation_routes_are_absent(client):
+    from app.api.signals import router as signals
+
+    paths = {route.path for route in [*router.routes, *signals.routes]}
+    assert {"/api/strategies/ai/test", "/api/custom-signals/options", "/api/custom-signals"} <= paths
+    assert paths.isdisjoint({
+        "/api/strategies/build", "/api/strategies/build/stream", "/api/strategies/ai/generate",
+        "/api/strategies/ai/iterate", "/api/strategies/ai/save", "/api/strategies/ai/status",
+        "/api/strategies/{strategy_id}/publish", "/api/custom-signals/ai/generate",
+    })

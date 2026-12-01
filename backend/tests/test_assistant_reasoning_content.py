@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from openai.types.chat import ChatCompletionChunk, ChatCompletionMessage
+from openai.types.chat import ChatCompletionChunk
 
 from app.custom.assistant import chat_service, streaming
 from app.custom.assistant import tools as assistant_tools
@@ -148,29 +148,6 @@ def test_http_followup_roundtrips_reasoning_with_existing_credit_response(monkey
         assert second.status_code == 200
         assert captured[1][-2]["reasoning_content"] == reasoning
         assert not any(json.loads(line).get("type") == "error" for line in second.text.splitlines() if line)
-
-
-@pytest.mark.parametrize("reasoning", ["思考内容", ""])
-async def test_nonstream_tool_and_final_round_preserve_reasoning(monkeypatch, reasoning):
-    replies = [ChatCompletionMessage.model_validate({
-        "role": "assistant", "content": None, "reasoning_content": reasoning,
-        "tool_calls": [{"id": "one", "type": "function", "function": {"name": "test", "arguments": "{}"}}],
-    }), ChatCompletionMessage.model_validate({"role": "assistant", "content": "完成", "reasoning_content": reasoning})]
-
-    async def once(*args, **kwargs):
-        return replies.pop(0)
-
-    async def execute(*args):
-        return {"ok": True}
-
-    monkeypatch.setattr(ai_provider, "is_codex_cli_provider", lambda: False)
-    monkeypatch.setattr(ai_provider, "_run_openai_message_once", once)
-    monkeypatch.setattr(ai_provider, "_check_input_budget", lambda *args, **kwargs: None)
-    result = await ai_provider.generate_ai_text_with_tools(
-        [{"role": "user", "content": "hi"}], [{"type": "function", "function": {"name": "test"}}],
-        execute_tool=execute,
-    )
-    assert result[1]["reasoning_content"] == result[-1]["reasoning_content"] == reasoning
 
 
 def test_reasoning_identity_isolated_by_provider_protocol_endpoint_and_model(monkeypatch):

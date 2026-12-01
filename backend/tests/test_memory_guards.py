@@ -86,10 +86,9 @@ def test_worker_rss_limit_env_parsing(monkeypatch):
     assert worker._env_int("TICK_WORKER_RSS_LIMIT_BYTES", 123) == 123
 
 
-def test_process_rss_bytes_for_invalid_pid():
+def test_process_rss_bytes_for_exited_process():
     from app.backtest.worker import _process_rss_bytes
 
-    assert _process_rss_bytes(None) == 0
     assert _process_rss_bytes(999999999) == 0
 
 

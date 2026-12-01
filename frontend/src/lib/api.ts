@@ -445,10 +445,13 @@ export interface BoxOscillationResponse {
   as_of_close?: number | null
   rows: KlineRow[]
   boxes: BoxOscillation[]
+  /** 截至最新完成收盘、满足主图门槛的活跃箱体，按展示优先级排列。 */
+  active_box_ids?: string[]
   diagnostics: string[]
   config: {
     pivot_window: number
     min_bars: number
+    min_display_bars?: number
     medium_bars: number
     long_bars: number
     touch_tolerance_ratio: number
@@ -1141,7 +1144,7 @@ export interface StrategyDetail {
   name: string
   description: string
   tags: string[]
-  source: 'builtin' | 'custom' | 'ai' | 'composite'
+  source: 'builtin' | 'custom' | 'composite'
   research_only?: boolean
   realtime_supported?: boolean
   execution_backend: 'polars_expr' | 'matrix_native' | 'python_history_legacy' | 'composite' | 'minute_filter'
@@ -1172,41 +1175,13 @@ export interface StrategyDetail {
 
 export type ScoringDirection = 'high' | 'low'
 
-export interface StrategyBuildResult {
-  code: string
-  meta: Record<string, any>
-  valid: boolean
-  error: string | null
-}
-
-export type StrategyBuildStreamEvent =
-  | { type: 'meta'; strategy_id?: string; step?: number }
-  | { type: 'delta'; content: string }
-  | ({ type: 'result' } & StrategyBuildResult)
-  | { type: 'error'; message: string }
-  | { type: 'ping' }
-
 export interface StrategyCodeSaveResult {
   ok: boolean
   strategy_id: string
-  source: 'ai' | 'custom' | 'composite'
+  source: 'custom' | 'composite'
   path: string
   meta: Record<string, any>
   research_only?: boolean
-}
-
-/** AI 迭代每一轮的回测证据 (stats 为比率, 0.15 = 15%) */
-export interface AiIterateRound {
-  round: number
-  stats: Record<string, number> | null
-  change_summary: string
-}
-
-export interface AiIterateResult {
-  draft_strategy_id: string
-  rounds: AiIterateRound[]
-  final_code: string
-  final_meta: Record<string, any>
 }
 
 // ===== Custom Signals (自定义信号) =====
@@ -1241,11 +1216,6 @@ export interface CustomSignalOptions {
   stringFields?: string[]
   stringOperators?: string[]
   kinds: { key: string; label: string }[]
-}
-
-export interface CustomSignalAIGenerateResult {
-  name: string
-  conditions: CustomSignalCondition[]
 }
 
 // ===== Monitor (监控规则 + 触发记录) =====
@@ -3470,9 +3440,9 @@ export const api = {
     ),
   klineDailyBatch: (symbols: string[], days = 12, signal?: AbortSignal) =>
     requestKlineBatch<KlineRow>('/api/kline/daily-batch', symbols, { days }, signal),
-  klineMinuteBatch: (symbols: string[], date?: string, preferLocal?: boolean, since?: string, signal?: AbortSignal) =>
+  klineMinuteBatch: (symbols: string[], date?: string, since?: string, signal?: AbortSignal) =>
     requestKlineBatch<MinuteKlineRow>('/api/kline/minute-batch', symbols,
-      { date, ...(preferLocal ? { prefer_local: true } : {}), ...(since ? { since } : {}) }, signal),
+      { date, since }, signal),
   instrumentSearch: (q: string, limit = 20, assetTypes?: string) =>
     request<{ results: { symbol: string; name: string; code: string; asset_type?: string }[] }>(
       `/api/kline/instruments/search?q=${encodeURIComponent(q)}&limit=${limit}${assetTypes ? `&asset_types=${encodeURIComponent(assetTypes)}` : ''}`,
@@ -4718,10 +4688,6 @@ export const api = {
   strategyGet: (id: string) =>
     request<StrategyDetail>(`/api/strategies/${id}`),
 
-  /** 发布 research_only 的 AI 草稿策略(翻转为公开) */
-  strategyPublish: (strategyId: string) =>
-    request<{ ok: boolean; strategy_id: string }>(`/api/strategies/${encodeURIComponent(strategyId)}/publish`, { method: 'POST' }),
-
   strategyRun: (strategyId: string, params?: Record<string, any>, asOf?: string, pool?: string[]) =>
     request<ScreenerResult>('/api/strategies/run', {
       method: 'POST',
@@ -4771,12 +4737,6 @@ export const api = {
 
   customSignalDelete: (id: string) =>
     request<{ ok: boolean }>(`/api/custom-signals/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-
-  customSignalsAiGenerate: (description: string) =>
-    request<CustomSignalAIGenerateResult>('/api/custom-signals/ai/generate', {
-      method: 'POST',
-      body: JSON.stringify({ description }),
-    }),
 
   // ===== Abnormal Moves (异动监控: 竞价/盘中/偏移) =====
   abnormalOverview: (minCloseness = 0.5, limit = 200) =>
@@ -4950,10 +4910,6 @@ export const api = {
   /** 生成演示触发记录 (Dev 页用) */
   alertSeed: (count = 12, recent = true) =>
     request<{ ok: boolean; generated: number }>(`/api/alerts/seed?count=${count}&recent=${recent}`, { method: 'POST' }),
-
-  /** 检查 AI 配置状态 */
-  strategyAiStatus: () =>
-    request<{ configured: boolean; has_key: boolean; has_model: boolean; provider?: string }>('/api/strategies/ai/status'),
 
   /** 测试 AI 连通性 */
   strategyAiTest: () =>

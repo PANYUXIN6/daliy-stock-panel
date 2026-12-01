@@ -106,11 +106,10 @@ const quickRangeTitle = (range: QuickRangeConfig) => range.unit === 'all'
 const INPUT_CLS = `w-full px-2.5 py-1.5 rounded-input bg-surface border border-border text-xs
   focus:outline-none focus:border-accent transition-colors duration-150 ease-smooth`
 
-const SRC_MAP: Record<string, string> = { builtin: '内置', custom: '自定义', ai: 'AI', composite: '叠加' }
+const SRC_MAP: Record<string, string> = { builtin: '内置', custom: '自定义', composite: '叠加' }
 const TRADE_PAGE_SIZE_OPTIONS = [10, 20, 30, 50, 100]
 const BADGE_CLS_MAP: Record<string, string> = {
   builtin: 'bg-secondary/10 text-muted border-border',
-  ai: 'bg-purple-500/10 text-purple-400 border-purple-500/30',
   custom: 'bg-amber-400/10 text-amber-400 border-amber-400/30',
   composite: 'bg-teal-500/10 text-teal-400 border-teal-500/30',
 }
@@ -138,11 +137,10 @@ const BASIC_FILTER_RANGES = [
   { minKey: 'turnover_min', maxKey: 'turnover_max', label: '换手率', unit: '%', step: '0.5' },
 ]
 type AdvancedSettingsTab = 'params' | 'filter' | 'entry' | 'exit' | 'scoring' | 'risk' | 'range'
-type StrategyGroup = 'all' | 'custom' | 'ai' | 'builtin' | 'composite'
+type StrategyGroup = 'all' | 'custom' | 'builtin' | 'composite'
 const STRATEGY_GROUPS: { id: StrategyGroup; label: string }[] = [
   { id: 'all', label: '全部' },
   { id: 'custom', label: '自定义' },
-  { id: 'ai', label: 'AI' },
   { id: 'composite', label: '叠加' },
   { id: 'builtin', label: '内置' },
 ]
@@ -3040,7 +3038,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
                 恢复默认
               </button>
               {/* 应用到策略: 把当前配置持久化为策略定义(仅用户自有策略可改) */}
-              {(detail.source === 'custom' || detail.source === 'ai' || detail.source === 'composite') && (
+              {(detail.source === 'custom' || detail.source === 'composite') && (
                 <button
                   type="button"
                   onClick={handleApplyToStrategy}

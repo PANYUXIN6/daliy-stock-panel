@@ -117,7 +117,8 @@ def list_recent(
     except (OSError, UnicodeError, TypeError, AttributeError) as e:
         logger.warning("alert_store read failed: %s", e, exc_info=True)
         return []
-    # 时间倒序 + 截断
+    # 同一轮监控可共用毫秒时间戳；先反转写入顺序，让稳定排序把同毫秒内后写入的排在前面。
+    out.reverse()
     out.sort(key=lambda x: x.get("ts", 0), reverse=True)
     return out[:limit]
 

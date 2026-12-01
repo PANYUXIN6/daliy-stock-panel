@@ -10,7 +10,6 @@ import math
 import re
 from contextlib import suppress
 from datetime import date, timedelta
-from functools import lru_cache
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
@@ -86,53 +85,6 @@ def _gzip_payload(request: Request, payload: dict, *, pref_key: str) -> dict | R
     return payload
 
 
-@lru_cache(maxsize=8192)
-def _name_pinyin_keys(name: str) -> tuple[str, ...]:
-    """返回中文名称所有可能的拼音首字母串 (多音字展开为笛卡尔积)。
-
-    '平安银行' -> ('PAYH',); '重庆百货' -> ('CQBH', 'CQMH', 'ZQBH', 'ZQMH')。
-    非汉字字符原样保留: '万科A' -> ('WKA',)。
-    股票名总量有限且不变, lru_cache 命中后单次查询 ≈ dict 查找, 全市场遍历 < 1ms。
-    """
-    from pypinyin import Style, pinyin
-    if not name:
-        return ()
-    keys = [""]
-    for group in pinyin(name, style=Style.FIRST_LETTER, heteronym=True):
-        keys = [k + g.upper() for k in keys for g in group]
-    return tuple(keys)
-
-
-def _init_pinyin_dict() -> None:
-    """加载 A 股高频多音字地名/词组词典, 使常见误读也能命中。
-
-    pypinyin 默认词典对部分地名取常见读音 (如「重」→ chóng), 补充后「重庆」
-    同时接受 zhòng/qìng (zq) 与 chóng/qīng (cq) 两种首字母, 与同花顺行为一致。
-    幂等: 多次调用安全。
-    """
-    try:
-        from pypinyin import load_phrases_dict
-        # value 用二维 list: 每个字给一个或多个读音
-        load_phrases_dict({
-            "重庆": [["zhòng", "chóng"], ["qīng"]],
-            "长安": [["cháng", "zhǎng"], ["ān"]],
-            "长春": [["cháng", "zhǎng"], ["chūn"]],
-            "长沙": [["cháng", "zhǎng"], ["shā"]],
-            "长城": [["cháng", "zhǎng"], ["chéng"]],
-            "长江": [["cháng", "zhǎng"], ["jiāng"]],
-        })
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("pypinyin phrases dict load failed (polyphone coverage may degrade): %s", exc)
-
-
-_init_pinyin_dict()
-
-
-def _match_pinyin(name: str, keyword: str) -> bool:
-    """keyword 是否匹配 name 任一拼音首字母串的前缀 (支持多音字)。"""
-    return any(k.startswith(keyword) for k in _name_pinyin_keys(name))
-
-
 @router.get("/instruments/search")
 def search_instruments(
     request: Request,
@@ -145,77 +97,9 @@ def search_instruments(
     默认只搜股票, 保持既有调用方行为不变; 自选等场景传 asset_types=stock,etf
     可一并搜出 ETF, 结果附带 asset_type 字段供前端区分。
     """
-    if not q.strip():
-        return {"results": []}
+    from app.services.security_search import search_instruments as search
 
-    repo = request.app.state.repo
-    import polars as pl
-
-    types = [t.strip() for t in asset_types.split(",") if t.strip()]
-    parts: list[pl.DataFrame] = []
-    for t in types:
-        df_t = repo.get_instruments_asset(t)
-        if df_t.is_empty() or "symbol" not in df_t.columns:
-            continue
-        # dtype 全部归一到 Utf8: 股票/ETF 两份缓存来源不同 (ETF 含 legacy 合并), 防 concat SchemaError
-        parts.append(df_t.with_columns([
-            pl.col("symbol").cast(pl.Utf8).alias("symbol"),
-            (pl.col("name").cast(pl.Utf8) if "name" in df_t.columns else pl.lit("")).alias("name"),
-            (pl.col("code").cast(pl.Utf8) if "code" in df_t.columns else pl.lit("")).alias("code"),
-            pl.lit(t).alias("asset_type"),
-        ]).select(["symbol", "name", "code", "asset_type"]))
-    if not parts:
-        return {"results": []}
-    df = pl.concat(parts, how="vertical")
-
-    keyword = q.strip().upper()
-    is_pinyin_query = keyword.isalpha() and keyword.isascii()
-
-    # code/symbol 前缀优先，再 name 包含匹配
-    prefix_mask = (
-        pl.col("code").str.starts_with(keyword)
-        | pl.col("symbol").str.to_uppercase().str.starts_with(keyword)
-    )
-    contains_mask = (
-        pl.col("code").str.contains(keyword, literal=True)
-        | pl.col("symbol").str.to_uppercase().str.contains(keyword, literal=True)
-        | pl.col("name").str.contains(keyword, literal=True)
-    )
-
-    # 分层匹配: ① code/symbol 前缀 → ② 拼音首字母前缀(纯字母输入) → ③ 包含匹配
-    prefix_hits = df.filter(prefix_mask).head(limit)
-    if prefix_hits.height >= limit:
-        matched = prefix_hits
-    else:
-        collected = [prefix_hits] if prefix_hits.height else []
-        seen = set(prefix_hits["symbol"].to_list()) if prefix_hits.height else set()
-        remaining = limit - prefix_hits.height
-
-        # ② 拼音首字母前缀: 仅纯字母输入触发 (如 payh → 平安银行); 中文/代码输入零开销跳过
-        if is_pinyin_query and remaining > 0:
-            pinyin_rows = []
-            for row in df.filter(~pl.col("symbol").is_in(seen)).iter_rows(named=True):
-                if _match_pinyin(row["name"], keyword):
-                    pinyin_rows.append(row)
-                    if len(pinyin_rows) >= remaining:
-                        break
-            if pinyin_rows:
-                collected.append(pl.DataFrame(pinyin_rows))
-                seen.update(r["symbol"] for r in pinyin_rows)
-                remaining -= len(pinyin_rows)
-
-        # ③ 包含匹配补充
-        if remaining > 0:
-            contain_hits = df.filter(contains_mask & ~pl.col("symbol").is_in(seen)).head(remaining)
-            if contain_hits.height:
-                collected.append(contain_hits)
-
-        matched = (
-            pl.concat(collected, how="vertical") if len(collected) > 1
-            else (collected[0] if collected else df.head(0))
-        )
-    rows = matched.select(["symbol", "name", "code", "asset_type"]).to_dicts()
-    return {"results": rows}
+    return search(request.app.state.repo, q, limit, [t.strip() for t in asset_types.split(",") if t.strip()])
 
 
 @router.post("/instruments/names")
@@ -487,68 +371,10 @@ def _latest_live_candle(
 ) -> dict | None:
     """从内存缓存读取单只标的的当日实时 enriched 行。"""
 
-    if asset_type == "stock":
-        qs = getattr(request.app.state, "quote_service", None)
-        if not qs:
-            return None
-        df_today, enriched_date = qs.get_enriched_today()
-    elif asset_type in {"etf", "index"}:
-        df_today, enriched_date = request.app.state.repo.get_enriched_latest_asset(
-            asset_type, refresh=refresh_asset,
-        )
-    else:
-        return None
-    if df_today.is_empty():
-        return None
+    from app.services.live_candle import latest_live_candle
 
-    # 非交易日(周末/假日)缓存日期 != 北京今天, 跳过注入避免产生重复蜡烛。
-    # 必须用 cn_today(): 美洲时区主机整个 A 股交易时段本地日期落后北京一天,
-    # 旧代码盘中直接丢K。UTC 主机盘中(UTC 1:30-7:00)本地日期与北京相同, 并不丢K;
-    # UTC 的旧症状是北京 00:00-08:00 把昨日残留快照误当实时K注入。
-    if not enriched_date or enriched_date != cn_today():
-        return None
-
-    # 查找该 symbol 的实时 enriched 行
-    import polars as pl
-    try:
-        q = df_today.filter(pl.col("symbol") == symbol).to_dicts()
-        if not q:
-            return None
-        q = q[0]
-    except Exception:
-        logger.exception("live candle read failed: %s", symbol)
-        return None
-
-    close_price = q.get("close")
-    if not close_price or close_price <= 0:
-        return None
-
-    # 沿用完整日K接口原有的实时行投影, 避免增量接口形成第二套字段契约。
-    # API 在非交易时段可能返回 open/high/low=0, 用 close 填充避免异常蜡烛。
-    raw_open = q.get("open")
-    raw_high = q.get("high")
-    raw_low = q.get("low")
-    live_row = {
-        "date": str(enriched_date),
-        "symbol": symbol,
-        "open": raw_open if raw_open and raw_open > 0 else close_price,
-        "high": raw_high if raw_high and raw_high > 0 else close_price,
-        "low": raw_low if raw_low and raw_low > 0 else close_price,
-        "close": close_price,
-        "volume": q.get("volume"),
-        "amount": q.get("amount"),
-        "change_pct": q.get("change_pct"),
-        "is_live": True,
-    }
-    for key in ("ma5", "ma10", "ma20", "ma30", "ma60", "bull_bear_line",
-                "macd_dif", "macd_dea", "macd_hist",
-                "kdj_k", "kdj_d", "kdj_j",
-                "boll_upper", "boll_lower",
-                "rsi_6", "rsi_14", "rsi_24",
-                "atr_14", "vol_ratio_5d"):
-        if key in q and q[key] is not None:
-            live_row[key] = q[key]
-    return live_row
+    return latest_live_candle(request.app.state.repo, getattr(request.app.state, "quote_service", None),
+                              symbol, asset_type, cn_today(), refresh_asset=refresh_asset)
 
 
 def _maybe_inject_live_candle(

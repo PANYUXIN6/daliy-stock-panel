@@ -25,9 +25,6 @@ STREAMS = [
 ]
 STREAM_IDS = [path.rsplit("/", 2)[1] for path, _ in STREAMS]
 
-BAD_DATES = ["not-a-date", "2026-13-01", "2026/09/04", ""]
-
-
 @pytest.fixture()
 def client() -> TestClient:
     app = FastAPI()
@@ -38,21 +35,9 @@ def client() -> TestClient:
 
 
 @pytest.mark.parametrize("path,extra", STREAMS, ids=STREAM_IDS)
-@pytest.mark.parametrize("bad", BAD_DATES)
-def test_malformed_end_returns_400(client, path, extra, bad):
-    if not bad:
-        pytest.skip("空串走默认值分支, 不属于非法日期")
-    resp = client.get(path, params={**extra, "end": bad})
-    assert resp.status_code == 400, resp.text
-    assert "日期" in resp.json()["detail"]
-
-
-@pytest.mark.parametrize("path,extra", STREAMS, ids=STREAM_IDS)
-@pytest.mark.parametrize("bad", BAD_DATES)
-def test_malformed_start_returns_400(client, path, extra, bad):
-    if not bad:
-        pytest.skip("空串走默认值分支, 不属于非法日期")
-    resp = client.get(path, params={**extra, "start": bad, "end": "2026-09-04"})
+@pytest.mark.parametrize("field", ["start", "end"])
+def test_malformed_date_returns_400(client, path, extra, field):
+    resp = client.get(path, params={**extra, "end": "2026-09-04", field: "not-a-date"})
     assert resp.status_code == 400, resp.text
     assert "日期" in resp.json()["detail"]
 

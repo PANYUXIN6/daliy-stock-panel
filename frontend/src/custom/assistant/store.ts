@@ -39,7 +39,7 @@ export interface ToolCallRecord {
 }
 
 export type ChatMessage =
-  | { id: string; role: 'user'; content: string; ts: number }
+  | { id: string; role: 'user'; content: string; ts: number; context?: AssistantContext }
   | { id: string; role: 'assistant'; content: string; ts: number; streaming: boolean; reasoningContent?: string; reasoningContext?: string }
   | { id: string; role: 'footprint'; calls: ToolCallRecord[]; ts: number }
   | { id: string; role: 'error'; kind: string; message: string; hint?: string; ts: number }
@@ -53,6 +53,7 @@ export interface AssistantSession {
 }
 
 interface AssistantState {
+  draft?: { text: string; context: AssistantContext }
   sessions: AssistantSession[]
   activeId: string
   open: boolean
@@ -75,6 +76,18 @@ const listeners = new Set<() => void>()
 const toolSuccessListeners = new Set<(name: string) => void>()
 let abortController: AbortController | null = null
 let pageContext: AssistantContext = {}
+const previews = new Map<symbol, AssistantContext>()
+
+export function registerPreview(context: AssistantContext) {
+  const key = Symbol()
+  previews.set(key, context)
+  return () => { previews.delete(key) }
+}
+
+export function openAssistantWithDraft(text: string, context: AssistantContext) {
+  ensureSession()
+  setState({ open: true, draft: { text, context: { ...pageContext, ...context } } }, false)
+}
 
 function emit() {
   for (const listener of listeners) listener()
@@ -163,7 +176,7 @@ function buildHistory(messages: ChatMessage[]): ChatHistoryMessage[] {
 }
 
 /** 一轮生成的完整编排: 建占位 → 流事件落库 → 终态收敛。 */
-async function runGeneration() {
+async function runGeneration(context: AssistantContext) {
   const history = buildHistory(activeMessages())
   const assistantId = uid()
   const footprintId = uid()
@@ -174,7 +187,7 @@ async function runGeneration() {
   abortController = new AbortController()
   try {
     for await (const event of assistantChatStream(
-      { messages: history, context: pageContext },
+      { messages: history, context },
       abortController.signal,
     )) {
       applyEvent(event, footprintId, assistantId)
@@ -313,15 +326,17 @@ function applyEvent(event: AssistantEvent, footprintId: string, assistantId: str
 
 // ===== 对外动作 =====
 
-export function sendMessage(textRaw: string) {
+export function sendMessage(textRaw: string, context?: AssistantContext) {
   const text = textRaw.trim().slice(0, MAX_INPUT_CHARS)
   if (!text || state.sending) return
   const session = ensureSession()
   if (!session.messages.length) {
     patchActiveSession(s => ({ ...s, title: text.slice(0, 16) }))
   }
-  appendMessage({ id: uid(), role: 'user', content: text, ts: Date.now() })
-  void runGeneration()
+  setState({ draft: undefined }, false)
+  const submittedContext = context ?? { ...pageContext, ...Array.from(previews.values()).at(-1) }
+  appendMessage({ id: uid(), role: 'user', content: text, ts: Date.now(), context: submittedContext })
+  void runGeneration(submittedContext)
 }
 
 /** 重试: 丢弃最后一个 user 消息之后的失败产物, 用同一上下文重新生成。 */
@@ -331,7 +346,8 @@ export function retryLast() {
   const lastUserIdx = findLastIndex(messages, m => m.role === 'user')
   if (lastUserIdx < 0) return
   patchActiveSession(session => ({ ...session, messages: session.messages.slice(0, lastUserIdx + 1) }))
-  void runGeneration()
+  const last = messages[lastUserIdx]
+  if (last.role === 'user') void runGeneration(last.context ?? pageContext)
 }
 
 export function stopSending() {
@@ -344,7 +360,7 @@ export function openAssistant() {
 }
 
 export function closeAssistant() {
-  setState({ open: false }, false)
+  setState({ open: false, draft: undefined }, false)
 }
 
 export function toggleAssistant() {
@@ -355,20 +371,20 @@ export function toggleAssistant() {
 export function newSession() {
   if (state.sending) stopSending()
   const session: AssistantSession = { id: uid(), title: '新对话', createdAt: Date.now(), messages: [] }
-  setState({ sessions: [session, ...state.sessions].slice(0, MAX_SESSIONS), activeId: session.id })
+  setState({ draft: undefined, sessions: [session, ...state.sessions].slice(0, MAX_SESSIONS), activeId: session.id })
 }
 
 export function selectSession(id: string) {
   if (id === state.activeId) return
   if (state.sending) stopSending()
-  setState({ activeId: id }, false)
+  setState({ draft: undefined, activeId: id }, false)
 }
 
 export function deleteSession(id: string) {
   if (state.sending && id === state.activeId) stopSending()
   const sessions = state.sessions.filter(s => s.id !== id)
   const activeId = id === state.activeId ? sessions[0]?.id ?? '' : state.activeId
-  setState({ sessions, activeId })
+  setState({ sessions, activeId, draft: activeId === state.activeId ? state.draft : undefined })
 }
 
 /** 确认卡按钮: POST 决策并立刻反馈; 后端随后以 tool_result 终态覆盖该记录。 */

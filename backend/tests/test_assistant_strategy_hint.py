@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 from app.custom.assistant import tools as assistant_tools
-from app.services import tool_catalog
+from app.custom.assistant.catalog import strategy_factor
 
 pytestmark = pytest.mark.usefixtures("authenticated_actor")
 
@@ -39,11 +39,10 @@ async def test_run_strategy_unknown_id_lists_available() -> None:
 
 
 async def test_run_backtest_unknown_id_lists_available() -> None:
-    payload = await tool_catalog.execute_tool(
+    payload = await assistant_tools.execute_assistant_tool(
         "run_backtest",
         {"strategy_id": "nope"},
-        engine=_StubEngine(),
-        data_dir=".",
+        assistant_tools.ToolContext.build(engine=_StubEngine(), data_dir="."),
     )
     assert payload["ok"] is False
     assert "策略 nope 不存在" in payload["error"]
@@ -54,7 +53,7 @@ def test_hint_sync_path_covers_thread_runner() -> None:
     """_run_strategy 为同步函数, 直接调用确认提示文案(to_thread 路径同文案)。"""
     ctx = assistant_tools.ToolContext.build(data_dir=".", repo=object(), engine=_StubEngine())
     try:
-        assistant_tools._run_strategy({"strategy_id": "x"}, ctx)
+        strategy_factor._run_strategy({"strategy_id": "x"}, ctx)
         raise AssertionError("应当抛 ValueError")
     except ValueError as exc:
         assert "可用策略: boll_breakout, limit_up_momentum" in str(exc)

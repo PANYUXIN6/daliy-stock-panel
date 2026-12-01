@@ -68,3 +68,20 @@ def test_valid_params_still_return_all_records(tmp_path):
         resp = client.get("/api/alerts", params=params)
         assert resp.status_code == 200, resp.text
         assert len(resp.json()["alerts"]) == min(3, params["limit"])
+
+
+def test_latest_triggers_first_on_refresh(tmp_path):
+    now_ms = int(time.time() * 1000)
+    first = {"ts": now_ms, "rule_id": "first", "source": "price"}
+    alert_store.append(tmp_path, first)
+    client = _client(tmp_path)
+    params = {"source": "price", "limit": 2}
+    assert client.get("/api/alerts", params=params).json()["alerts"] == [first]
+
+    second = {**first, "rule_id": "second"}
+    alert_store.append_many(tmp_path, [
+        second,
+        {**first, "ts": now_ms - 1000, "rule_id": "older"},
+        {**first, "source": "signal"},
+    ])
+    assert client.get("/api/alerts", params=params).json()["alerts"] == [second, first]

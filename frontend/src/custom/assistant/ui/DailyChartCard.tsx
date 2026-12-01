@@ -5,6 +5,9 @@
  * 符合本模块"结果可核对"铁律; 配色沿用 A 股口径: 涨红跌绿(仅用于价格/K线)。
  */
 import { memo, type ReactNode } from 'react'
+import { openStockPreview } from '@/extensions/stockPreview'
+import { BULL_BEAR_UP, BULL_BEAR_DOWN } from '@/lib/bullBearLine'
+import { closeAssistant } from '../store'
 import type { AssistantChart } from '../client'
 
 const W = 100
@@ -47,7 +50,12 @@ function ChartShell({
   return (
     <div className="overflow-hidden rounded-card border border-border bg-base/60">
       <div className="flex min-w-0 items-center justify-between gap-2 px-3 py-1.5 text-xs">
-        <span className="truncate font-medium text-foreground">{titleOf(chart)}</span>
+        {chart.kind === 'daily_kline' ? (
+          <button className="truncate text-left font-medium text-foreground hover:underline" type="button"
+            onClick={() => { if (openStockPreview({ symbol: chart.symbol, name: chart.name })) closeAssistant() }}>
+            {titleOf(chart)}
+          </button>
+        ) : <span className="truncate font-medium text-foreground">{titleOf(chart)}</span>}
         <span className="shrink-0 font-mono text-muted">{meta}</span>
       </div>
       <svg
@@ -80,8 +88,17 @@ function KlineCard({ chart }: { chart: Extract<AssistantChart, { kind: 'daily_kl
   const lows = points.map(p => p[3])
   const closes = points.map(p => p[4])
   const volumes = points.map(p => p[5])
-  const min = Math.min(...lows)
-  const max = Math.max(...highs)
+  const line = chart.bull_bear_line?.length === points.length ? chart.bull_bear_line : []
+  const values = line.filter((v): v is number => v != null && Number.isFinite(v))
+  const box = chart.active_box
+  const first = box ? points.findIndex(p => !box.start_date || p[0] >= box.start_date) : -1
+  const after = box?.end_date ? points.findIndex(p => p[0] > box.end_date!) : -1
+  const lastBox = after < 0 ? points.length - 1 : after - 1
+  const visibleBox = first >= 0 && lastBox >= first ? box : null
+  const candleLow = Math.min(...lows)
+  const candleHigh = Math.max(...highs)
+  const min = Math.min(candleLow, ...values, visibleBox?.lower ?? Infinity)
+  const max = Math.max(candleHigh, ...values, visibleBox?.upper ?? -Infinity)
   const span = max - min || 1
   const maxVol = Math.max(...volumes, 1)
   const n = points.length
@@ -89,6 +106,9 @@ function KlineCard({ chart }: { chart: Extract<AssistantChart, { kind: 'daily_kl
   // 价格带占上方约 78%, 底部留成交量带
   const py = (v: number) => H * 0.78 - ((v - min) / span) * H * 0.66
   const barW = Math.max((W / n) * 0.55, 0.5)
+  // 覆盖活跃段内的蜡烛实体，重新激活当日只有一根 K 线也可见。
+  const boxLeft = Math.max(0, px(first) - barW / 2)
+  const boxRight = Math.min(W, px(lastBox) + barW / 2)
   const last = closes[n - 1]
   const chg = closes[0] > 0 ? (last - closes[0]) / closes[0] : 0
   const up = chg >= 0
@@ -97,7 +117,7 @@ function KlineCard({ chart }: { chart: Extract<AssistantChart, { kind: 'daily_kl
     <ChartShell
       chart={chart}
       meta={`近 ${n} 日`}
-      footerLeft={`低 ${fmt(min)} · 高 ${fmt(max)}`}
+      footerLeft={`低 ${fmt(candleLow)} · 高 ${fmt(candleHigh)}`}
       footerRight={
         <>
           最新 <span className="text-foreground">{fmt(last)}</span>
@@ -108,6 +128,8 @@ function KlineCard({ chart }: { chart: Extract<AssistantChart, { kind: 'daily_kl
       }
       ariaLabel={`${chart.name || chart.symbol} 近 ${n} 个交易日日K`}
     >
+      {visibleBox && <rect aria-label="活跃箱体" x={boxLeft} width={boxRight - boxLeft} y={py(visibleBox.upper)}
+        height={py(visibleBox.lower) - py(visibleBox.upper)} fill="hsl(var(--accent))" fillOpacity=".13" stroke="hsl(var(--accent))" strokeWidth=".25" />}
       {volumes.map((v, i) => {
         const bullBar = closes[i] >= opens[i]
         const h = (v / maxVol) * H * 0.14
@@ -149,6 +171,12 @@ function KlineCard({ chart }: { chart: Extract<AssistantChart, { kind: 'daily_kl
             />
           </g>
         )
+      })}
+      {line.map((v, i) => {
+        const prev = line[i - 1]
+        if (v == null || prev == null || !Number.isFinite(v) || !Number.isFinite(prev)) return null
+        return <line key={i} aria-label="多空线" x1={px(i - 1)} y1={py(prev)} x2={px(i)} y2={py(v)}
+          stroke={v < prev ? BULL_BEAR_DOWN : BULL_BEAR_UP} strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
       })}
     </ChartShell>
   )

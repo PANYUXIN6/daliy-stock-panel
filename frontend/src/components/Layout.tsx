@@ -663,7 +663,7 @@ export function Layout() {
           })}
           <ExtensionSlot
             name="layout.navigation.extra"
-            context={{ collapsed: railMode, pathname: location.pathname }}
+            context={{ collapsed: railMode, pathname: location.pathname, search: location.search }}
             compact
           />
         </nav>

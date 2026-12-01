@@ -161,7 +161,7 @@ function DrawerPanel({
     >
       <DrawerHeader status={status} sessions={sessions} activeId={activeId} sending={sending} />
       <MessageList messages={messages} sending={sending} status={status} suggests={suggests} />
-      <InputArea sending={sending} blocked={status ? !status.supports_tools : false} />
+      <InputArea key={activeId} sending={sending} blocked={status ? !status.supports_tools : false} />
 
       {/* 左缘拖拽调宽 */}
       <div
@@ -473,13 +473,20 @@ function EmptyState({ status, suggests }: { status: AssistantStatus | null; sugg
 function InputArea({ sending, blocked }: { sending: boolean; blocked: boolean }) {
   const quota = useAiFeature('assistant')
   const [text, setText] = useState('')
+  const { draft } = useAssistantStore()
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
+  useEffect(() => {
+    if (draft) {
+      setText(draft.text)
+      textareaRef.current?.focus()
+    }
+  }, [draft])
   const canSend = !sending && !blocked && quota.available && text.trim().length > 0
 
   const submit = () => {
     if (!canSend) return
-    sendMessage(text)
+    sendMessage(text, draft?.context)
     setText('')
     if (textareaRef.current) textareaRef.current.style.height = 'auto'
   }

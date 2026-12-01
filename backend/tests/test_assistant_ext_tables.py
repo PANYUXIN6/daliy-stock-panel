@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from app.custom.assistant import tools as assistant_tools
+from app.custom.assistant.catalog import workspace_data
 from app.services.ext_data import ExtConfig, ExtConfigStore, ExtField, rows_to_parquet
 
 pytestmark = pytest.mark.usefixtures("authenticated_actor")
@@ -66,7 +67,7 @@ def test_list_ext_tables_roundtrip(tmp_path: Path) -> None:
     _make_timeseries_table(tmp_path, ["2026-09-24", "2026-09-25"])
     ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
 
-    result = assistant_tools._list_ext_tables({}, ctx)
+    result = workspace_data._list_ext_tables({}, ctx)
 
     assert result["count"] == 1
     table = result["tables"][0]
@@ -79,7 +80,7 @@ def test_list_ext_tables_roundtrip(tmp_path: Path) -> None:
 
 def test_list_ext_tables_empty_gives_note(tmp_path: Path) -> None:
     ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
-    result = assistant_tools._list_ext_tables({}, ctx)
+    result = workspace_data._list_ext_tables({}, ctx)
     assert result["tables"] == [] and "还没有配置" in result["note"]
 
 

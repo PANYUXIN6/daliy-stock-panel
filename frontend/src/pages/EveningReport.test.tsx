@@ -3,7 +3,8 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { loadFrontendExtensions, finalizeFrontendExtensions } from '@/extensions/registry'
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { EveningReport } from './EveningReport'
 import { EveningReportContent } from '@/components/evening-report/EveningReportContent'
 import { type EveningReport as Report, type EveningFeedback, type EveningObservation, type EveningPerformance, type EveningPersonalRecord, type User } from '@/lib/api'
@@ -29,6 +30,10 @@ function fixture(version = 'v1'): Report {
   }
 }
 let host: HTMLDivElement, root: Root, client: QueryClient
+beforeAll(async () => {
+  await loadFrontendExtensions({ assistant: () => import('@/custom/assistant/extension') })
+  finalizeFrontendExtensions(new Set())
+})
 let saved: Map<string, EveningFeedback>
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })

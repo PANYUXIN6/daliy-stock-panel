@@ -21,6 +21,15 @@ class SnapshotCache:
             self._epoch += 1
             self._values.clear()
 
+    def get_cached(self, key: Hashable):
+        # Never start or join a cold build for cache-only readers.
+        with self._lock:
+            entry = self._values.get(key)
+            if entry is not None and time.monotonic() < entry[0]:
+                self._values.move_to_end(key)
+                return entry[1]
+        return None
+
     def get_or_compute(self, key: Hashable, build: Callable, *, cache_if: Callable | None = None):
         with self._lock:
             entry = self._values.get(key)

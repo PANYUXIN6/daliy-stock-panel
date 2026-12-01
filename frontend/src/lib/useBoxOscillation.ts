@@ -68,7 +68,7 @@ export function useBoxOscillation(symbol: string, range: KlineDateRange, startOv
   const report = !rangeError && !query.isError && query.data?.symbol === symbol && query.data.period === period ? query.data : undefined
   const asOfClose = report?.as_of_close ?? report?.rows.find(row => row.date === report.as_of)?.close
   // 日线主图采用约三周的展示门槛，周月线沿用各自的识别长度。
-  const minDisplayBars = Math.max(period === 'daily' ? 15 : 3, report?.config?.min_bars ?? 0)
+  const minDisplayBars = report?.config?.min_display_bars ?? Math.max(period === 'daily' ? 15 : 3, report?.config?.min_bars ?? 0)
   const filteredBoxes = useMemo(() => (report?.boxes ?? [])
     .filter(box => box.start_date <= requestRange.end
       && (box.end_date >= requestRange.start || (box.confirmed_date != null && box.observed_until >= requestRange.start))
@@ -77,11 +77,8 @@ export function useBoxOscillation(symbol: string, range: KlineDateRange, startOv
     .sort((a, b) => (asOfClose == null ? 0 : distanceToBox(a, asOfClose) - distanceToBox(b, asOfClose))
       || a.width - b.width || b.start_date.localeCompare(a.start_date) || a.id.localeCompare(b.id)),
   [report, level, status, minDisplayBars, asOfClose, requestRange.start, requestRange.end])
-  const nearestBox = asOfClose == null ? undefined : filteredBoxes.find(box =>
-    box.status === 'confirmed' && box.activity?.state === 'active'
-    && box.activity.as_of === report?.as_of && box.breakout.status !== 'pending'
-    && box.lower <= asOfClose && asOfClose <= box.upper
-    && box.active_segments?.some(segment => segment.end_date === null))
+  const visibleById = new Map(filteredBoxes.map(box => [box.id, box]))
+  const nearestBox = report?.active_box_ids?.map(id => visibleById.get(id)).find(box => box != null)
   const selectedBox = filteredBoxes.find(box => box.id === selectedId) ?? nearestBox
     ?? filteredBoxes.find(box => box.confirmed_date != null) ?? filteredBoxes[0]
   const displayedBox = showHistory ? selectedBox : nearestBox

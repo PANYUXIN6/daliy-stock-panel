@@ -29,13 +29,12 @@ class UserRuntimeRegistry:
                     with user_scope(user):
                         existing.monitor_engine.set_rules(monitor_rules.load_all(self.state.repo.store.data_dir))
                         existing.monitor_engine.invalidate_strategy_state()
-                        existing.strategy_monitor.stop_all()
                 return existing
             from app.services.screener import ScreenerService
             from app.services.sector_monitor import SectorMonitorService
             from app.strategy import config, monitor_rules
             from app.strategy.engine import StrategyEngine
-            from app.strategy.monitor import MonitorRuleEngine, StrategyMonitorService
+            from app.strategy.monitor import MonitorRuleEngine
             root = self.state.repo.store.data_dir
             with user_scope(user):
                 engine = StrategyEngine(
@@ -67,7 +66,6 @@ class UserRuntimeRegistry:
                 runtime.paper_monitor_engine = paper_monitor
                 runtime.mining_manager = mining_manager
                 runtime.sector_monitor_service = sector
-                runtime.strategy_monitor = StrategyMonitorService()
                 with self._lock:
                     self._runtimes[user.id] = runtime
                 return runtime
@@ -84,7 +82,6 @@ class UserRuntimeRegistry:
         with self._lock:
             runtime = self._runtimes.get(uid)
         if runtime is not None:
-            runtime.strategy_monitor.stop_all()
             runtime.mining_manager.shutdown()
 
     def forget_user(self, uid: str):

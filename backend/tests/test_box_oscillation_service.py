@@ -257,3 +257,29 @@ def test_data_interruption_closes_active_segment_on_last_valid_bar_even_at_tail(
     assert segment['end_reason'] == 'data_interrupted'
     assert segment['end_event_date'] == days[-1].isoformat()
     assert segment['end_date'] == days[-2].isoformat()
+
+def test_active_display_uses_last_completed_price_and_open_segment(monkeypatch, tmp_path):
+    end = date(2026, 11, 3)
+    day = end.isoformat()
+    repo, _ = repository(prices([end], closes=[10.]), tmp_path)
+    base = {
+        "id": "wide", "status": "confirmed", "duration_bars": 15,
+        "lower": 9., "upper": 11., "width": 2., "start_date": "2026-10-01",
+        "end_date": day, "observed_until": day, "confirmed_date": "2026-10-21",
+        "activity": {"state": "active", "as_of": day}, "breakout": {"status": "none"},
+        "active_segments": [{"start_date": "2026-10-21", "end_date": None}],
+    }
+    narrow = {**base, "lower": 9.5, "upper": 10.5, "width": 1., "confirmed_date": "2026-10-16"}
+    boxes = [
+        base, {**narrow, "id": "old"}, {**narrow, "id": "recent", "start_date": "2026-10-02"},
+        {**base, "id": "too-short", "duration_bars": 10},
+        {**base, "id": "closed", "active_segments": [{"end_date": "2026-11-02"}]},
+        {**base, "id": "pending", "breakout": {"status": "pending"}},
+        {**base, "id": "stale", "activity": {"state": "active", "as_of": "2026-11-02"}},
+        {**base, "id": "outside", "lower": 10.1},
+    ]
+    monkeypatch.setattr(service, "compute_box_oscillation", lambda *args: boxes)
+    report = service.get_box_oscillation(repo, "600000.SH", date(2026, 10, 1), end,
+                                         now=datetime(2026, 11, 4, tzinfo=CN_TZ))
+    assert report["config"]["min_display_bars"] == 15
+    assert report["active_box_ids"] == ["recent", "old", "wide"]

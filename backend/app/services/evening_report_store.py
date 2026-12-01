@@ -130,6 +130,10 @@ class EveningReportStore:
     def _base(self, entry: dict) -> Path:
         return self.root / 'archive' / entry['version']
 
+    def audit(self, day: str, version: str) -> dict | None:
+        entry = self.original_metadata(day, version)
+        return read_json(self._base(entry).with_suffix('.audit.json.gz')) if entry else None
+
     def audit_rows(self, day: str, version: str) -> list[dict] | None:
         entry = self.original_metadata(day, version)
         if not entry:

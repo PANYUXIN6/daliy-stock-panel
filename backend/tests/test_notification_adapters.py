@@ -4,6 +4,10 @@ import hashlib
 import hmac
 import json
 import logging
+import re
+from unittest.mock import Mock
+
+import pytest
 
 from app.services import email_adapter, webhook_adapter
 
@@ -101,40 +105,20 @@ def test_email_adapter_uses_starttls_login_and_multiple_recipients(monkeypatch):
     assert smtp.calls[-1] == ("quit",)
 
 
-def _unreachable(*_args, **_kwargs):
-    raise ConnectionError("unreachable")
+@pytest.mark.parametrize("options,attempts,backoff", [
+    ({"max_attempts": 1}, 1, []),  # 设置页试发
+    ({}, 3, [1, 2]),               # 后台通知的默认重试
+])
+def test_feishu_failure_reports_attempts_and_observes_backoff(monkeypatch, caplog, options, attempts, backoff):
+    post = Mock(side_effect=ConnectionError("unreachable"))
+    waits = []
+    monkeypatch.setattr("httpx.post", post)
+    monkeypatch.setattr(webhook_adapter.time, "sleep", waits.append)
 
-
-def test_feishu_single_attempt_returns_without_backoff_and_logs_the_real_count(monkeypatch, caplog):
-    # 设置页「发送测试消息」传 max_attempts=1: 失败即返回, 不等退避, 日志计数如实。
-    sleeps: list[float] = []
-    monkeypatch.setattr(webhook_adapter.time, "sleep", lambda seconds: sleeps.append(seconds))
-    monkeypatch.setattr("httpx.post", _unreachable)
-    with caplog.at_level(logging.WARNING, logger=webhook_adapter.__name__):
-        ok = webhook_adapter.send_feishu(
-            "https://open.feishu.cn/open-apis/bot/v2/hook/abc", "标题", "正文", max_attempts=1
-        )
-    assert ok is False
-    assert sleeps == []
-    assert "已重试 1 次" in caplog.text
-
-
-def test_feishu_production_retries_keep_backoff(monkeypatch, caplog):
-    # 生产路径 (默认 3 次) 的退避与日志不变: 1s、2s 两次退避, 日志写 3 次。
-    sleeps: list[float] = []
-    calls = {"n": 0}
-
-    def unreachable(*_args, **_kwargs):
-        calls["n"] += 1
-        raise ConnectionError("unreachable")
-
-    monkeypatch.setattr(webhook_adapter.time, "sleep", lambda seconds: sleeps.append(seconds))
-    monkeypatch.setattr("httpx.post", unreachable)
-    with caplog.at_level(logging.WARNING, logger=webhook_adapter.__name__):
-        ok = webhook_adapter.send_feishu(
-            "https://open.feishu.cn/open-apis/bot/v2/hook/abc", "标题", "正文"
-        )
-    assert ok is False
-    assert calls["n"] == 3
-    assert sleeps == [1, 2]
-    assert "已重试 3 次" in caplog.text
+    ok = webhook_adapter.send_feishu("https://open.feishu.cn/open-apis/bot/v2/hook/abc",
+                                     "标题", "正文", **options)
+    assert not ok
+    assert post.call_count == attempts
+    assert waits == backoff
+    assert any(r.name == webhook_adapter.__name__ and r.levelno >= logging.WARNING
+               and re.search(rf"(?<!\d){attempts}(?!\d)", r.getMessage()) for r in caplog.records)

@@ -23,7 +23,7 @@ from app.backtest.candidates import CandidateStore
 from app.backtest.factor import FACTOR_COLUMNS
 from app.backtest.mining import compute_candidate_signature, evaluate_candidate_gate
 from app.services.mining_jobs import SUCCESS_RUN_STATUSES, MiningRunStore
-from app.strategy.ai_generator import AIStrategyGenerator
+from app.strategy import code_validator
 from app.strategy.engine import StrategyEngine
 
 logger = logging.getLogger(__name__)
@@ -638,7 +638,7 @@ class MiningCandidateService:
         signature: str,
         asset_type: str,
     ) -> bool:
-        validation = AIStrategyGenerator().validate_code(source)
+        validation = code_validator.validate_strategy_code(source)
         if not validation.get("valid"):
             raise ValueError(
                 f"rendered strategy failed validation: {validation.get('error')}"

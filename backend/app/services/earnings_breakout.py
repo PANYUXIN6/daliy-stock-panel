@@ -250,7 +250,7 @@ def _filter_earnings_signals(repo, frame: pl.DataFrame, *, gap: bool,
     )
 
 
-def get_earnings_breakout(repo, symbol: str, start: date, end: date, live_row=None) -> dict:
+def get_earnings_breakout(repo, symbol: str, start: date, end: date, live_row=None, *, include_latest=False) -> dict:
     source = preferences.get_financial_provider()
     versions = repo.get_financial_versions("income", symbol, VERSION_COLUMNS)
     if not versions.is_empty() and "source" in versions.columns:
@@ -282,10 +282,31 @@ def get_earnings_breakout(repo, symbol: str, start: date, end: date, live_row=No
         return result
     gap_days = set(frame.filter(pl.col("earnings_gap"))["date"].to_list())
     result["events"] = [e for e in candidates if _day(e["date"]) in gap_days and start <= _day(e["date"]) <= end]
-    frame = frame.filter(pl.col("date") >= start)
+    if include_latest:
+        latest = max((event for event in candidates if _day(event["date"]) in gap_days),
+                     key=lambda event: event["date"], default=None)
+        result["latest_event"] = None
+        if latest:
+            day = _day(latest["date"])
+            lower = frame.filter(pl.col("date") < day)["high"][-1]
+            upper = frame.filter(pl.col("date") == day)["low"][0]
+            breached = frame.filter((pl.col("date") > day) & (pl.col("low") <= lower))["date"].min()
+            result["latest_event"] = {**latest, "gap_lower": lower, "gap_upper": upper,
+                                      "gap_breached": breached is not None,
+                                      "breached_date": breached.isoformat() if breached else None,
+                                      "markers": []}
+    if not include_latest:
+        frame = frame.filter(pl.col("date") >= start)
     for icon in (9, 42):
         for row in frame.filter(pl.col(f"signal_earnings_{icon}")).iter_rows(named=True):
-            result["markers"].append({"date": row["date"].isoformat(), "icon": icon,
-                                      "event_date": row[f"earnings_{icon}_event_date"].isoformat()})
+            marker = {"date": row["date"].isoformat(), "icon": icon,
+                      "event_date": row[f"earnings_{icon}_event_date"].isoformat()}
+            if row["date"] >= start:
+                result["markers"].append(marker)
+            latest_event = result.get("latest_event")
+            if latest_event and marker["event_date"] == latest_event["date"]:
+                latest_event["markers"].append(marker)
+    if result.get("latest_event"):
+        result["latest_event"]["markers"].sort(key=lambda m: (m["date"], m["icon"]))
     result["markers"].sort(key=lambda m: (m["date"], m["icon"]))
     return result

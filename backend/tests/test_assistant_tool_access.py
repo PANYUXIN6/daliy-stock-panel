@@ -17,16 +17,16 @@ from app.services.auth import AuthStore
 from app.services.user_context import UserContext, user_scope
 
 _GUEST_TOOLS = {
-    "get_stock_quote", "get_stock_daily", "get_market_overview", "get_indices",
+    "get_domain_skill", "get_evening_report", "search_securities", "get_stock_quote", "get_stock_daily", "get_market_overview", "get_indices",
     "get_sector_rotation", "get_regime", "get_abnormal", "get_watchlist", "add_to_watchlist",
 }
 _PRO_TOOLS = _GUEST_TOOLS | {
-    "get_stock_analysis", "get_financials", "list_strategies", "run_strategy",
+    "inspect_stock_structure", "explain_evening_stock", "get_sector_review", "get_stock_analysis", "get_financials", "list_strategies", "run_strategy",
     "list_factors", "get_factor_values",
 }
 _ADMIN_TOOLS = _PRO_TOOLS | {
     "list_data_capabilities", "check_data_coverage", "list_ext_tables", "query_ext_table",
-    "get_sync_status", "run_backtest", "list_signals", "create_signal_strategy", "get_lots",
+    "get_sync_status", "run_backtest", "get_lots",
 }
 
 
@@ -70,11 +70,8 @@ async def test_unauthorized_local_and_core_tools_do_not_reach_handlers(
     def forbidden(*args, **kwargs):
         pytest.fail("未授权工具不得执行本地 handler")
 
-    async def forbidden_core(*args, **kwargs):
-        pytest.fail("未授权工具不得透传至核心目录")
-
-    monkeypatch.setitem(assistant_tools._LOCAL_TOOLS, "get_financials", forbidden)
-    monkeypatch.setattr(assistant_tools.tool_catalog, "execute_tool", forbidden_core)
+    from dataclasses import replace
+    monkeypatch.setitem(assistant_tools.TOOLS, name, replace(assistant_tools.TOOLS[name], handler=forbidden))
     with user_scope(owners["guest"]):
         result = await assistant_tools.execute_assistant_tool(
             name, {}, assistant_tools.ToolContext.build(),
@@ -94,7 +91,8 @@ async def test_queued_local_tool_rechecks_latest_role(actors, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("排队期间已失去权限的工具不得执行")
 
-    monkeypatch.setitem(assistant_tools._LOCAL_TOOLS, "get_financials", forbidden)
+    from dataclasses import replace
+    monkeypatch.setitem(assistant_tools.TOOLS, "get_financials", replace(assistant_tools.TOOLS["get_financials"], handler=forbidden))
     monkeypatch.setattr(assistant_tools.asyncio, "to_thread", downgrade_before_worker)
     with user_scope(owners["pro"]):
         result = await assistant_tools.execute_assistant_tool(

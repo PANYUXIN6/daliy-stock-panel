@@ -19,14 +19,10 @@ MINUTE_TABLES = {"stock": "kline_minute", "etf": "kline_etf_minute", "index": "k
 
 def minute_allowed(capset) -> bool:
     """是否有分钟K权限 (TickFlow Pro+ 或 custom minute 源)。"""
-    from app.tickflow.capabilities import Cap
     if capset.has(Cap.KLINE_MINUTE_BATCH):
         return True
     provider = preferences.get_minute_data_provider()
-    _, fallback, error = kline_sync._resolve_minute_provider(provider)
-    if error is not None:
-        logger.warning("minute provider resolution failed while checking access: %s", error)
-    return not fallback
+    return kline_sync._resolve_minute_provider(provider) is not None
 
 
 def collection_pool(repo) -> dict[str, list[str]]:

@@ -1,4 +1,5 @@
 """显式策略、因子和独立研究 worker 在计算之前准备财务输入。"""
+import asyncio
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,9 +10,10 @@ import pytest
 from test_financial_demand import env as env
 
 from app.backtest.factor import FactorBacktestService, FactorConfig
+from app.custom.assistant.tools import ToolContext, execute_assistant_tool, summarize_tool_result
 from app.services import financial_demand as demand
 from app.services.screener import ScreenerService
-from app.strategy.engine import StrategyEngine
+from app.strategy.engine import StrategyDataContext, StrategyEngine
 
 
 def frame():
@@ -43,7 +45,7 @@ BASIC_FILTER = {"enabled": False}
 REQUIRED_FEATURES = {"net_margin_latest"}
 LOOKBACK_DAYS = 1
 def filter(df, params):
-    return pl.lit(True)
+    return pl.col("close") >= 10
 ''')
     engine = StrategyEngine(strategy_dirs=[folder])
     service = ScreenerService(env.repo)
@@ -51,11 +53,71 @@ def filter(df, params):
     plain = service.build_strategy_context(engine, date(2026, 9, 1), ["financial_test"], current=current)
     assert "net_margin_latest" not in plain.current.columns
     env.fetch.assert_not_called()
+    env.repo.enriched_latest_date = lambda: date(2026, 9, 1)
+    env.repo.get_enriched_latest_asset = lambda asset_type, end: (current, end)
+    env.repo.get_instruments_asset = lambda asset_type: pl.DataFrame()
+
+    def assistant_run():
+        response = asyncio.run(execute_assistant_tool(
+            "run_strategy", {"strategy_id": "financial_test"},
+            ToolContext(engine=engine, repo=env.repo, data_dir=env.root),
+        ))
+        assert response["ok"], response
+        return response["result"]
+
+    current = current.with_columns(
+        pl.when(pl.col("symbol") == "600000.SH").then(10.).otherwise(9.).alias("close")
+    )
+    missing = assistant_run()
+    assert missing["status"] == "missing_financial_data" and missing["total"] is None
+    summary = summarize_tool_result("run_strategy", {"ok": True, "result": missing})
+    assert "0/1" in summary and "net_margin_latest" in summary and "命中 0 只" not in summary
+    assert missing["financial_data_gaps"] == [{
+        "strategy_id": "financial_test", "candidate_count": 1, "covered_count": 0,
+        "factor_covered_counts": {"net_margin_latest": 0}, "missing_factors": ["net_margin_latest"],
+    }]
+    env.fetch.assert_not_called()
     prepared = service.build_strategy_context(engine, date(2026, 9, 1), ["financial_test"], current=current,
                                                prepare_financials=True, pool=["600000.SH"])
     assert env.fetch.call_args.args[:2] == ("income", ["600000.SH"])
     assert prepared.current.filter(pl.col("symbol") == "600000.SH")["net_margin_latest"].item() == 10.
     assert prepared.current.filter(pl.col("symbol") == "000001.SZ")["net_margin_latest"].item() is None
+
+    env.fetch.reset_mock()
+    regular = engine.run("financial_test", prepared)
+    assistant = assistant_run()
+    assert "financial_data_gaps" not in assistant and assistant["rows"][0]["score"] == 50
+    assert assistant["total"] == regular.total == 1
+    assert assistant["rows"][0]["symbol"] == regular.rows[0]["symbol"] == "600000.SH"
+    assert assistant["rows"][0]["score"] == regular.rows[0]["score"]
+    env.fetch.assert_not_called()
+
+    # 市场里有一只有财报，但它已被筛掉；只统计真正进入评分的另一只。
+    current = current.with_columns((19. - pl.col("close")).alias("close"))
+    assert assistant_run()["financial_data_gaps"] == missing["financial_data_gaps"]
+    current = current.with_columns(pl.lit(9.).alias("close"))
+    empty = assistant_run()
+    assert empty["total"] == 0 and "financial_data_gaps" not in empty
+    env.fetch.assert_not_called()
+
+
+def test_matrix_financial_coverage_uses_signal_and_pool_on_target_date():
+    engine = StrategyEngine(strategy_dirs=[Path(__file__).parents[1] / "app/strategy/builtin"])
+    day = date(2026, 9, 1)
+    frame_a = frame().with_columns(pl.lit(9.).alias("open"), pl.lit(None, dtype=pl.Float64).alias("net_margin_latest"))
+    frame_b = frame_a.with_columns(pl.lit("000001.SZ").alias("symbol"), pl.lit(12.).alias("net_margin_latest"))
+    panel = pl.concat([frame_a, frame_b])
+    context = StrategyDataContext("stock", "1d", day, current=panel, history=panel,
+                                  local_financial_factors=frozenset({"net_margin_latest"}))
+    kwargs = {"params": {"use_open_gap_filter": False, "use_change_filter": False},
+              "overrides": {"basic_filter": {"enabled": False}, "scoring_replace": True, "scoring": {"net_margin_latest": 1}}}
+    result = engine.run("strong_open", context, pool=["600000.SH"], **kwargs)
+    assert result.total == 0
+    assert result.financial_data_gaps[0]["candidate_count"] == 1
+    assert result.financial_data_gaps[0]["factor_covered_counts"] == {"net_margin_latest": 0}
+    covered = engine.run("strong_open", context, **kwargs)
+    assert covered.financial_data_gaps == []
+    assert covered.scores == {"000001.SZ": 50.}
 
 
 def test_mining_nested_request_prepared_in_parent_for_selected_symbols(env, monkeypatch, authenticated_actor):

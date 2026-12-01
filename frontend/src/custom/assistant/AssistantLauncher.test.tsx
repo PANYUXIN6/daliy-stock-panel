@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { QK } from '@/lib/queryKeys'
 import { activateSession } from '@/lib/sessionRuntime'
 import type { AssistantEvent } from './client'
+import { PreviewAction } from './extension'
 import { AssistantLauncher } from './AssistantLauncher'
 import { decideAction, newSession, sendMessage } from './store'
 
@@ -127,4 +128,23 @@ it('cleans up the host subscription and does not replay saved successful tool re
   await act(async () => sendMessage('重新挂载后添加'))
   await settle()
   expect(host.textContent).toBe('1/1 600519.SH')
+})
+
+it('从预览快捷键发问使用当前标的，预览卸载后只保留页面与晚报日期', async () => {
+  toolStream('get_stock_daily', true)
+  const view = (preview: boolean) => <QueryClientProvider client={client}>
+    <AssistantLauncher pathname="/evening-report" search="?date=2026-11-27" collapsed={false} />
+    {preview && <PreviewAction symbol="600519.SH" name="贵州茅台" view="daily" />}
+  </QueryClientProvider>
+  await act(async () => root.render(view(true)))
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true })) })
+  await act(async () => sendMessage('这只回踩了吗？'))
+  await settle()
+  expect(mocks.stream.mock.calls[0][0].context).toEqual({
+    page: '每日晚报', report_date: '2026-11-27', symbol: '600519.SH', name: '贵州茅台',
+  })
+  await act(async () => root.render(view(false)))
+  await act(async () => sendMessage('看这期晚报'))
+  await settle()
+  expect(mocks.stream.mock.calls[1][0].context).toEqual({ page: '每日晚报', report_date: '2026-11-27' })
 })

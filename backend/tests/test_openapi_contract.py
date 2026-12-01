@@ -81,7 +81,6 @@ EXPECTED_OPEN_ENDPOINTS: set[str] = {
     "POST /api/screener/run_preset",
     "GET /api/screener/strategies",
     "GET /api/strategies",
-    "GET /api/strategies/ai/status",
     "GET /api/strategies/{strategy_id}",
     "GET /api/strategies/{strategy_id}/source",
 }
@@ -118,3 +117,20 @@ def test_open_contract_snapshot():
 def test_observations_inherits_analysis_read_scope():
     assert api_gateway.required_scope("GET", "/api/regime/observations") == "read:analysis"
     assert api_gateway.required_scope("POST", "/api/regime/observations") is None
+
+
+def test_assistant_upgrade_retires_generation_but_keeps_manual_signals_and_connection_test():
+    from fastapi import FastAPI
+
+    from app.api import signals, strategy
+
+    app = FastAPI()
+    app.include_router(strategy.router)
+    app.include_router(signals.router)
+    paths = app.openapi()["paths"]
+    for suffix in ("build", "build/stream", "ai/generate", "ai/iterate", "ai/save", "ai/status",
+                   "{strategy_id}/publish"):
+        assert f"/api/strategies/{suffix}" not in paths
+    assert "/api/custom-signals/ai/generate" not in paths
+    assert "post" in paths["/api/strategies/ai/test"]
+    assert "get" in paths["/api/custom-signals/options"]

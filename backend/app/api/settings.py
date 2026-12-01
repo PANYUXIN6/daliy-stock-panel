@@ -311,9 +311,7 @@ def _minute_history_days() -> int | None:
     """
     from app.services import kline_sync, preferences
     provider_name = preferences.get_minute_data_provider()
-    provider, fallback, _err = kline_sync._resolve_minute_provider(provider_name)
-    if fallback or provider is None:
-        return None
+    provider = kline_sync._resolve_minute_provider(provider_name)
     return getattr(provider, "minute_history_days", None)
 
 
@@ -1449,7 +1447,7 @@ def update_webhook_default_channels(req: WebhookDefaultChannelsIn) -> dict:
 
 @router.put("/preferences/quote-interval")
 def update_quote_interval(req: QuoteIntervalIn, request: Request) -> dict:
-    """更新行情轮询间隔。按档位自动 clamp。"""
+    """更新行情轮询间隔。"""
     qs = getattr(request.app.state, "quote_service", None)
     if not qs:
         return {"interval": max(30.0, req.interval), "min_interval": 30.0, "max_interval": 60.0}
@@ -1463,7 +1461,7 @@ def update_quote_interval(req: QuoteIntervalIn, request: Request) -> dict:
 
 @router.get("/preferences/quote-interval")
 def get_quote_interval(request: Request) -> dict:
-    """获取当前行情轮询间隔和档位限制。"""
+    """获取当前行情轮询间隔及其上下限。"""
     qs = getattr(request.app.state, "quote_service", None)
     if not qs:
         return {"interval": 30.0, "min_interval": 30.0, "max_interval": 60.0}

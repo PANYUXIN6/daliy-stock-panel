@@ -10,36 +10,7 @@ from collections.abc import Collection
 
 from app.market_time import cn_today
 
-_TOOL_GUIDANCE = {
-    "get_stock_quote": "个股实时快照用 get_stock_quote, 会自动附当日分时图。",
-    "get_stock_daily": "历史行情用 get_stock_daily, 会自动附日K图。",
-    "get_stock_analysis": "关键价位用 get_stock_analysis。",
-    "get_financials": "财务五表用 get_financials。",
-    "get_market_overview": "大盘概况用 get_market_overview。",
-    "get_regime": "市场情绪与状态用 get_regime。",
-    "get_indices": "指数行情用 get_indices。",
-    "get_sector_rotation": "板块轮动用 get_sector_rotation。",
-    "get_abnormal": "市场异动用 get_abnormal。",
-    "get_watchlist": "用户自选用 get_watchlist。",
-    "add_to_watchlist": "添加自选用 add_to_watchlist(动作, 须确认)。",
-    "get_lots": "用户持仓提醒用 get_lots。",
-    "list_signals": "信号库与自定义信号用 list_signals。",
-    "list_ext_tables": "扩展数据表列表用 list_ext_tables。",
-    "query_ext_table": "扩展表读行用 query_ext_table: filter=字段:值1|值2 过滤, "
-    "sort=字段:desc 排序, 时序表可给 start_date/end_date。",
-    "list_strategies": "查询可用选股策略用 list_strategies。",
-    "run_strategy": "执行选股策略用 run_strategy, 包括自定义策略。",
-    "list_factors": "查询可用因子用 list_factors。",
-    "get_factor_values": "因子数值与排名用 get_factor_values。",
-    "run_backtest": "深入验证策略假设时用 run_backtest(动作, 须确认)。",
-    "create_signal_strategy": "用户的交易思路(如均线金叉、放量突破、超卖反弹)可用 "
-    "create_signal_strategy 翻译成声明式条件(白名单字段+比较运算符, "
-    "上穿/下穿用天数偏移表达), 条件字段拿不准时先查询核实再生成(动作, 须确认)。",
-    "list_data_capabilities": "了解可查询的数据类型用 list_data_capabilities。",
-    "check_data_coverage": "发现数据停留在旧交易日、指标/财务缺失或用户问「数据是最新的吗」时, "
-    "用 check_data_coverage 检查并按 issues 给结论, 不必每次回答前检查。",
-    "get_sync_status": "已有采集任务进度用 get_sync_status 查看。",
-}
+from .catalog import TOOLS
 
 _SYSTEM_TEMPLATE = """\
 你是小帅工作台的本地行情数据分析助手, 基于面板已落库的真实数据作答。
@@ -56,7 +27,7 @@ _SYSTEM_TEMPLATE = """\
 工具使用策略:
 {tool_guidance}
 - 仅使用本轮提供的工具; 没有相应工具时如实说明当前账号无法使用该能力。
-- 数据缺失时说明缺口, 提示由管理员在数据页同步, 不在对话中采集。
+- 数据缺失时说明缺口。普通股票的财务与业绩断层工具可按需补取单股报表；其余分析读取本地数据。
 - 默认调用一两个最贴切的工具, 首轮结果不足以回答时再补查; \
 不重复查询同类信息。
 
@@ -82,32 +53,21 @@ _SYSTEM_TEMPLATE = """\
 运行环境:
 - 今天日期: {today}(自然日; 非交易日时数据停留在最近交易日, 请提示用户确认)。
 - 问题中的「这只/该股/当前标的」默认指上下文给出的关注标的。
-{context}"""
+- 跨轮追问历史未列出的明细时，直接重调只读工具核实。"""
 
 
 def build_system_prompt(
     context: dict | None, *, allowed_tools: Collection[str] | None = None,
 ) -> str:
-    """组装 system prompt; context 为前端上报的页面上下文(可为空)。"""
-    lines: list[str] = []
-    if context:
-        page = str(context.get("page") or "").strip()
-        symbol = str(context.get("symbol") or "").strip()
-        if page:
-            lines.append(f"- 用户当前所在页面: {page}。")
-        if symbol:
-            lines.append(f"- 用户正在关注的标的: {symbol}。")
-    context_block = "\n".join(lines) if lines else "- 用户未提供页面上下文。"
-    allowed = set(_TOOL_GUIDANCE) if allowed_tools is None else set(allowed_tools)
-    guidance = [f"- {instruction}" for name, instruction in _TOOL_GUIDANCE.items() if name in allowed]
+    """按当日日期与有权工具组装稳定系统前缀，页面信息由聊天层随用户消息发送。"""
+    allowed = set(TOOLS) if allowed_tools is None else set(allowed_tools)
+    guidance = [f"- {tool.prompt_guidance}" for name, tool in TOOLS.items() if name in allowed]
     if {"get_stock_quote", "get_stock_daily"} <= allowed:
         guidance.append("- 个股问题的实时快照与历史行情尽量同轮一起调用。")
-    if {"create_signal_strategy", "run_backtest"} <= allowed:
-        guidance.append("- 生成策略条件后, 建议通过回测验证。")
     index_tools = [name for name in ("get_indices", "get_market_overview") if name in allowed]
     index_sources = f" ({' 与 '.join(index_tools)}) " if index_tools else " "
     return _SYSTEM_TEMPLATE.format(
-        today=cn_today().isoformat(), context=context_block,
+        today=cn_today().isoformat(),
         tool_guidance="\n".join(guidance) or "- 当前账号没有可用工具。",
         index_sources=index_sources,
     )

@@ -1,7 +1,6 @@
 """AI 助手动作工具确认闸门 — 写操作/重计算先经用户点按确认再执行。
 
 动作工具(chat_service.execute 检测 ACTION_TOOLS 时挂闸门):
-- create_signal_strategy: 写 user_data/custom_signals/*.json 并失效多层缓存
 - run_backtest:           spawn 回测子进程(重计算, 占共享限流槽)
 - add_to_watchlist:       修改用户自选列表
 
@@ -21,28 +20,11 @@ from typing import Any
 from app.services.auth import AuthError, require_current_session
 from app.services.user_context import UserContext, current_user
 
-# 须确认才能执行的工具名(工具实现在 tools.py / tool_catalog)。
-ACTION_TOOLS: frozenset[str] = frozenset({
-    "create_signal_strategy",
-    "run_backtest",
-    "add_to_watchlist",
-})
+from .catalog import TOOLS
 
-# 确认卡展示元数据: label=动作名, risk=一句话影响说明。
-ACTION_META: dict[str, dict[str, str]] = {
-    "create_signal_strategy": {
-        "label": "创建自定义信号",
-        "risk": "将在信号库写入一个新的信号定义并清空策略/指标缓存",
-    },
-    "run_backtest": {
-        "label": "运行策略回测",
-        "risk": "将启动回测子进程, 占用共享计算资源, 可能需要数秒到数十秒",
-    },
-    "add_to_watchlist": {
-        "label": "加入自选股",
-        "risk": "将修改你的自选股列表",
-    },
-}
+ACTION_META = {tool.name: {"label": tool.label, "risk": tool.confirm_risk}
+               for tool in TOOLS.values() if tool.requires_confirmation}
+ACTION_TOOLS = frozenset(ACTION_META)
 
 _DECISION_TIMEOUT_S = 120.0
 _MAX_PENDING = 100

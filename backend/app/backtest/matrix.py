@@ -3646,6 +3646,7 @@ class MatrixPipelineConfig:
     asset_mask: np.ndarray | None = None
     protect_strategy_cache: bool = False
     overlay_filter: list[dict] = field(default_factory=list)
+    on_score_candidates: Callable[[np.ndarray], None] | None = None
 
 
 class MatrixStrategyPipeline:
@@ -3705,6 +3706,8 @@ class MatrixStrategyPipeline:
                 from app.strategy.overlay import matrix_mask
                 basic_mask = basic_mask & matrix_mask(market, config.overlay_filter)
             entry = (signals.entry.astype(bool) & basic_mask).astype(np.uint8)
+            if config.on_score_candidates is not None:
+                config.on_score_candidates(entry)
             score = build_matrix_score(
                 market,
                 entry.astype(bool),

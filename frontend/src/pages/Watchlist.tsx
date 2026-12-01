@@ -858,12 +858,11 @@ export function Watchlist() {
   const minuteRequestSymbolsRef = useRef<string[] | null>(null)
   const minuteBatch = useQuery({
     queryKey: QK.minuteBatch(minuteSymbolsKey),
-    // 增量轮询 (prefer_local): 读缓存以最后一根为 since 只拉新增, 本地合并为
-    // 完整序列; 全量分钟健康时服务端零补拉, 不健康时也只增量。
+    // 以缓存尾根为 since 读取已落盘的增量，再合并为完整序列。
     // 请求集合 = 视口内 symbol (缓存按 symbol upsert, 视口外保留旧序列)
     queryFn: () => {
       const reqSymbols = minuteRequestSymbolsRef.current ?? minuteSymbols
-      return fetchMinuteBatchIncremental(qc, QK.minuteBatch(minuteSymbolsKey), reqSymbols, true)
+      return fetchMinuteBatchIncremental(qc, QK.minuteBatch(minuteSymbolsKey), reqSymbols)
     },
     enabled: intradayVisible && minuteSymbols.length > 0 && !groupCardsOpen,
     staleTime: 10_000,

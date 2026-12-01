@@ -153,10 +153,11 @@ async def test_chat_stream_emits_tool_events_in_order(monkeypatch: pytest.Monkey
     assert events[2]["content"] == "你共有 "
     assert events[3]["content"] == "2 个策略。"
 
-    # 传给模型的 system prompt 注入了上下文; schema 含核心与本地两类工具。
+    # 页面信息附在当前用户消息；有权工具统一出自领域目录。
     system = captured["messages"][0][0]
     assert system["role"] == "system"
-    assert "自选" in system["content"]
+    assert "页面上下文" not in system["content"]
+    assert "自选" in captured["messages"][0][-1]["content"]
     schema_names = {s["function"]["name"] for s in captured["schemas"]}
     assert "run_backtest" in schema_names
     assert "get_market_overview" in schema_names
@@ -260,6 +261,9 @@ class _StubRepo:
 
 
 class _StubQuoteService:
+    def get_enriched_today(self):
+        return pl.DataFrame(), None
+
     def get_quotes_compat(self) -> pl.DataFrame:
         return pl.DataFrame({
             "symbol": ["600519.SH", "300750.SZ"],
@@ -284,6 +288,7 @@ async def test_execute_assistant_tool_local_quote_merges_names() -> None:
     rows = payload["result"]["rows"]
     assert rows[0]["name"] == "贵州茅台"
     assert rows[0]["change_pct"] == 0.0123
+    assert rows[0]["pct_display"] == "+1.23%"
 
 
 class _DailyRepo(_StubRepo):
@@ -384,7 +389,7 @@ def test_local_tool_schemas_cover_page_capabilities() -> None:
         "list_factors", "list_strategies", "list_data_capabilities", "run_backtest",
         "get_stock_quote", "get_stock_daily", "get_stock_analysis", "get_financials",
         "get_watchlist", "get_market_overview", "get_indices", "get_sector_rotation",
-        "get_regime", "get_abnormal", "get_lots", "list_signals", "run_strategy",
+        "get_regime", "get_abnormal", "get_lots", "run_strategy",
         "get_factor_values",
     }
     assert expected <= names

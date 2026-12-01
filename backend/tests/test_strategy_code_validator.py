@@ -1,10 +1,10 @@
-"""AI 策略 META 规范化回归测试。"""
+"""静态策略源码与 META 规范化回归。"""
 from __future__ import annotations
 
 import pytest
 
-from app.api.strategy import _normalize_build_result, _normalize_strategy_meta
-from app.strategy.ai_generator import AIStrategyGenerator
+from app.api.strategy import _normalize_strategy_meta
+from app.strategy import code_validator
 
 RAW_CODE = '''"""模型返回的策略"""
 import polars as pl
@@ -41,23 +41,6 @@ def test_normalize_strategy_meta_forces_ai_id_and_chinese_name():
     assert '"description": "中文描述"' in code
     assert "custom_wrong_id" not in code
     assert "English Placeholder" not in code
-
-
-def test_normalize_build_result_updates_code_and_meta():
-    result = {"code": RAW_CODE, "meta": {}, "valid": True, "error": None}
-
-    normalized = _normalize_build_result(
-        result,
-        "ai_from_frontend",
-        name="中文策略名",
-        description="前端描述",
-    )
-
-    assert normalized["valid"] is True
-    assert normalized["meta"]["id"] == "ai_from_frontend"
-    assert normalized["meta"]["name"] == "中文策略名"
-    assert normalized["meta"]["description"] == "前端描述"
-    assert '"id": "ai_from_frontend"' in normalized["code"]
 
 
 def test_normalize_strategy_meta_inserts_missing_name_fields():
@@ -110,9 +93,8 @@ def test_find_meta_dict_accepts_type_annotated_form():
 
 
 def test_extract_meta_accepts_type_annotated_form():
-    from app.strategy.ai_generator import AIStrategyGenerator
 
-    meta = AIStrategyGenerator._extract_meta(ANNOTATED_CODE)
+    meta = code_validator.extract_meta(ANNOTATED_CODE)
     assert meta["id"] == "annotated_wrong_id"
     assert meta["name"] == "Placeholder"
 
@@ -131,20 +113,8 @@ def test_normalize_strategy_meta_works_on_annotated_form():
     assert "annotated_wrong_id" not in code
 
 
-def test_normalize_build_result_succeeds_on_annotated_form():
-    """模拟前端 /build/stream 的完整结果路径 (之前报错的入口)。"""
-    result = {"code": ANNOTATED_CODE, "meta": {}, "valid": True, "error": None}
-
-    normalized = _normalize_build_result(result, "ai_build_ok")
-
-    assert normalized["valid"] is True
-    assert normalized["error"] is None
-    assert normalized["meta"]["id"] == "ai_build_ok"
-
-
 @pytest.mark.parametrize("alias", ["STRATEGY_META", "meta"])
 def test_normalize_strategy_meta_accepts_common_aliases(alias):
-    from app.strategy.ai_generator import AIStrategyGenerator
 
     raw = RAW_CODE.replace("META =", f"{alias} =", 1)
 
@@ -153,11 +123,10 @@ def test_normalize_strategy_meta_accepts_common_aliases(alias):
     compile(code, "<strategy>", "exec")
     assert "META =" in code
     assert f"{alias} =" not in code
-    assert AIStrategyGenerator._extract_meta(code)["id"] == "ai_alias_ok"
+    assert code_validator.extract_meta(code)["id"] == "ai_alias_ok"
 
 
 def test_validate_code_rejects_missing_meta():
-    from app.strategy.ai_generator import AIStrategyGenerator
 
     code = """import polars as pl
 
@@ -165,14 +134,13 @@ def filter(df, params):
     return pl.lit(True)
 """
 
-    result = AIStrategyGenerator().validate_code(code)
+    result = code_validator.validate_strategy_code(code)
 
     assert result["valid"] is False
     assert "找不到 META 字典" in result["error"]
 
 
 def test_validate_code_ignores_meta_inside_function():
-    from app.strategy.ai_generator import AIStrategyGenerator
 
     code = """import polars as pl
 
@@ -181,30 +149,28 @@ def filter(df, params):
     return pl.lit(True)
 """
 
-    result = AIStrategyGenerator().validate_code(code)
+    result = code_validator.validate_strategy_code(code)
 
     assert result["valid"] is False
     assert "找不到 META 字典" in result["error"]
 
 
 def test_validate_code_rejects_missing_strategy_entrypoint():
-    from app.strategy.ai_generator import AIStrategyGenerator
 
-    result = AIStrategyGenerator().validate_code('META = {"id": "no_filter"}')
+    result = code_validator.validate_strategy_code('META = {"id": "no_filter"}')
 
     assert result["valid"] is False
     assert result["error"] == "找不到策略入口函数 filter() 或 filter_history()"
 
 
 def test_validate_code_accepts_matrix_strategy_entrypoint():
-    from app.strategy.ai_generator import AIStrategyGenerator
 
     code = '''META = {"id": "matrix", "execution_backend": "matrix_native"}
 EXECUTION_BACKEND = "matrix_native"
 MATRIX_STRATEGY = object()
 '''
 
-    result = AIStrategyGenerator().validate_code(code)
+    result = code_validator.validate_strategy_code(code)
 
     assert result["valid"] is True
     assert result["error"] is None
@@ -216,7 +182,7 @@ def test_validate_code_accepts_controlled_virtual_scoring_field():
         '"scoring": {"ma20_bias": 0.6, "vol_ratio_5d": 0.4},',
     )
 
-    result = AIStrategyGenerator().validate_code(code)
+    result = code_validator.validate_strategy_code(code)
 
     assert result["valid"] is True
 
@@ -227,7 +193,7 @@ def test_validate_code_rejects_unknown_scoring_field():
         '"scoring": {"close_above_ma20": 1.0},',
     )
 
-    result = AIStrategyGenerator().validate_code(code)
+    result = code_validator.validate_strategy_code(code)
 
     assert result["valid"] is False
     assert "close_above_ma20" in result["error"]
@@ -239,27 +205,25 @@ def test_validate_code_rejects_param_without_id():
         '"params": [{"name": "volume_ratio", "default": 1.5}],',
     )
 
-    result = AIStrategyGenerator().validate_code(code)
+    result = code_validator.validate_strategy_code(code)
 
     assert result["valid"] is False
     assert result["error"] == "META.params[0] 缺少非空 id"
 
 
 def test_validate_code_rejects_missing_matrix_strategy_entrypoint():
-    from app.strategy.ai_generator import AIStrategyGenerator
 
     code = '''META = {"id": "matrix", "execution_backend": "matrix_native"}
 EXECUTION_BACKEND = "matrix_native"
 '''
 
-    result = AIStrategyGenerator().validate_code(code)
+    result = code_validator.validate_strategy_code(code)
 
     assert result["valid"] is False
     assert result["error"] == "找不到 Matrix 策略入口 MATRIX_STRATEGY"
 
 
 def test_extract_code_block_prefers_complete_strategy():
-    from app.strategy.ai_generator import AIStrategyGenerator
 
     content = f"""```python
 print("draft")
@@ -270,4 +234,4 @@ print("draft")
 ```
 """
 
-    assert AIStrategyGenerator._extract_code_block(content) == RAW_CODE.strip()
+    assert code_validator._extract_code_block(content) == RAW_CODE.strip()

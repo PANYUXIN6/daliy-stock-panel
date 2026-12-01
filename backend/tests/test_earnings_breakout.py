@@ -178,6 +178,11 @@ def test_api_local_read_visible_range_live_update_and_unsupported(tmp_path, monk
     params = {"symbol": "600000.SH", "start_date": str(prices["date"][45]), "end_date": str(prices["date"][-1])}
     payload = client.get("/api/kline/earnings-breakout", params=params).json()
     assert payload["status"] == "ready" and payload["events"] == []  # 锚点在可见区间前。
+    latest = service.get_earnings_breakout(repo, "600000.SH", prices["date"][45], prices["date"][-1], include_latest=True)["latest_event"]
+    assert latest["date"] == str(prices["date"][40]) and latest["net_income_yoy"] > 0
+    assert latest["gap_lower"] == prices["high"][39] and latest["gap_upper"] == prices["low"][40]
+    assert latest["gap_breached"] == (prices["low"][41:].min() <= latest["gap_lower"])
+    assert payload["markers"][0] in latest["markers"]
     assert payload["markers"][0] == {"date": str(prices["date"][45]), "icon": 42, "event_date": str(prices["date"][40])}
     assert client.get("/api/kline/earnings-breakout", params={**params, "symbol": "000001.SZ"}).json()["status"] == "no_versions"
     assert client.get("/api/kline/earnings-breakout", params={**params, "symbol": "510300.SH"}).json()["status"] == "unsupported"

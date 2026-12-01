@@ -154,12 +154,6 @@ async def _application_lifespan(app: FastAPI):
     app.state.quote_service = qs
     qs.set_repo(repo)
     qs.boot_check()
-
-    # QuoteService 需要访问 strategy_monitor 等单例
-    # 先创建 strategy_monitor，再注入 app.state
-    from app.strategy.monitor import StrategyMonitorService
-    strategy_monitor = StrategyMonitorService()
-    app.state.strategy_monitor = strategy_monitor
     qs.set_app_state(app.state)
 
     # 五档盘口 sealed 服务(真假涨停/跌停, 独立旁路线)

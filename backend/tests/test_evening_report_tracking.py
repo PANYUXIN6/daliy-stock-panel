@@ -214,7 +214,7 @@ def test_gets_are_readonly_and_feedback_has_exact_guest_permission(history):
     assert tracking.personal_overview(history.root)['starred'] == 0
 
 
-def test_derived_history_failure_keeps_publication_in_a_separate_job(history, monkeypatch, caplog):
+def test_derived_history_failure_keeps_publication_in_a_separate_job(history, monkeypatch):
     report = history.publish(0)
     registry = pipeline_jobs.JobStore(store_dir=history.root / 'jobs')
     monkeypatch.setattr(pipeline_jobs, 'job_store', registry)
@@ -234,8 +234,8 @@ def test_derived_history_failure_keeps_publication_in_a_separate_job(history, mo
     assert jobs._read_attempt(history.root, report['date'])['status'] == 'published'
     derived = registry.list_recent()[0]
     assert derived['request_key'].startswith('evening_tracking:') and derived['status'] == 'failed'
-    assert 'unavailable' in caplog.text
-    assert json.loads(history.store._path(report['date']).read_text())['versions'][0]['version'] == report['version']
+    assert 'unavailable' in derived['error']
+    assert history.store.original_metadata(report['date'])['version'] == report['version']
 
 
 def test_unready_market_inputs_do_not_block_feedback_on_published_reports(history, monkeypatch):

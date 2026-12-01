@@ -10,11 +10,11 @@ import textwrap
 
 import pytest
 
-from app.strategy.ai_generator import AIStrategyGenerator
+from app.strategy import code_validator
 
 
 def _validate(code: str, **kwargs) -> None:
-    AIStrategyGenerator._validate_safety(textwrap.dedent(code), **kwargs)
+    code_validator.validate_safety(textwrap.dedent(code), **kwargs)
 
 
 # ================================================================
@@ -157,7 +157,7 @@ def test_existing_strategies_in_repo_all_pass():
         pytest.skip("no strategy files present")
 
     for path in files:
-        AIStrategyGenerator._validate_safety(path.read_text(encoding="utf-8"))
+        code_validator.validate_safety(path.read_text(encoding="utf-8"))
 
 
 # ================================================================

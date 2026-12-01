@@ -50,6 +50,7 @@ async def test_index_quote_tool_returns_percent_units() -> None:
     row = payload["result"]["rows"][0]
     assert row["change_pct"] == 1.23
     assert row["amplitude"] == 1.56
+    assert row["pct_display"] == "+1.23%"
 
 
 def test_enriched_turnover_is_percent_units() -> None:

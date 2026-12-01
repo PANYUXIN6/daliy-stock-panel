@@ -34,6 +34,7 @@ from app.market_time import CN_TZ, cn_today
 from app.parquet import scan_enriched_parquet
 from app.polars_guard import guarded_collect
 from app.services.minute_adjust import apply_minute_adjustment, minute_basis_is_raw
+from app.tickflow.read_scope import cached_market_only
 
 logger = logging.getLogger(__name__)
 
@@ -1191,9 +1192,7 @@ class KlineRepository:
     def _assert_daily_usable(self, asset_type="stock", *, symbols=None, end=None) -> None:
         from app.services.daily_health import assert_usable
 
-        root = getattr(getattr(self, "store", None), "data_dir", None)
-        if root is not None:
-            assert_usable(root, asset_type, symbols=symbols, end=end, enriched_only=True)
+        assert_usable(self.store.data_dir, asset_type, symbols=symbols, end=end, enriched_only=True)
 
     def get_enriched_latest(self, *, refresh: bool = True, symbols=None, end=None) -> tuple[pl.DataFrame, date | None]:
         """返回缓存的 enriched 最新日 DataFrame + 日期。如无缓存则懒加载。
@@ -1203,7 +1202,7 @@ class KlineRepository:
         """
         self._assert_daily_usable(symbols=symbols, end=end)
         if self._enriched_cache is None:
-            if not refresh or self._enriched_warming:
+            if not refresh or self._enriched_warming or cached_market_only.get():
                 return pl.DataFrame(), None
             self._refresh_enriched()
         if self._enriched_cache is None:
@@ -1220,6 +1219,7 @@ class KlineRepository:
         flush 焐热, 未焐热(无 ETF 实时数据)时返回空表, 本轮跳过 ETF 评估即可。
         """
         self._assert_daily_usable(asset_type, end=end)
+        refresh = refresh and not cached_market_only.get()
         if asset_type == "stock":
             return self.get_enriched_latest(refresh=refresh, end=end)
         if asset_type == "etf":
@@ -1274,21 +1274,19 @@ class KlineRepository:
         """从预计算 enriched 历史缓存返回完整区间；缓存不覆盖时返回 None。"""
         self._assert_daily_usable(symbols=symbols, end=end)
         if self._enriched_history_cache is None:
-            if self._enriched_warming:
+            if self._enriched_warming or cached_market_only.get():
                 # 后台预热中: 返回 None (缓存不覆盖), 调用方各自走慢路径;
                 # 否则请求线程会与预热线程并发重复 300 天全量重算
                 # (同 get_enriched_latest 的守卫语义)。
                 return None
             self._refresh_enriched()
         cache = self._enriched_history_cache
-        data_dir = getattr(getattr(self, "store", None), "data_dir", None)
-        if data_dir is not None:
-            try:
-                current_generation = self.get_matrix_data_generation("stock")
-            except EnrichedGenerationUnavailableError:
-                return None
-            if self._enriched_history_generation != current_generation:
-                return None
+        try:
+            current_generation = self.get_matrix_data_generation("stock")
+        except EnrichedGenerationUnavailableError:
+            return None
+        if self._enriched_history_generation != current_generation:
+            return None
         if cache is None or cache.is_empty() or "date" not in cache.columns:
             return None
 
@@ -1304,13 +1302,12 @@ class KlineRepository:
                 existing.insert(0, "symbol")
             if "date" not in existing and "date" in df.columns:
                 existing.insert(1, "date")
-            df = df.select(list(dict.fromkeys(existing)))
+            df = df.select(existing)
         df = df.filter((pl.col("date") >= start) & (pl.col("date") <= end))
         if symbols is not None:
             df = df.filter(pl.col("symbol").is_in(symbols))
-        if columns:
-            # 保持旧接口空结果的完整 schema, 非空时沿用请求列校验。
-            df = cache.clear() if df.is_empty() else df.select(existing)
+        if columns and df.is_empty():
+            return cache.clear()
         return df.sort(["symbol", "date"])
 
     def get_enriched_history_span(self) -> tuple[date, date] | None:
@@ -1340,6 +1337,10 @@ class KlineRepository:
         date.today() 翻天时发生, 故先用 today 做廉价的 fast-path (μs 级),
         仅当 today 变化时才查磁盘确认 (DuckDB 扫 132 万行约 100ms+) 并按需重建。
         """
+        if cached_market_only.get():
+            if self._live_agg_cache is None or self._live_agg_check_date != cn_today():
+                return pl.DataFrame()
+            return self._live_agg_cache
         if self._live_agg_cache is None:
             if self._enriched_warming:
                 # 后台预热中: 返回空表, 不触发同步重算 (同 get_enriched_latest 守卫)

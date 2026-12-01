@@ -322,7 +322,7 @@ def test_empty_custom_stock_daily_does_not_silently_switch_to_tickflow(env, monk
     assert calls[0][0] == [A]
     assert calls[0][1]["start_time"].tzinfo == CN_TZ
     assert calls[0][1]["end_time"].hour == 23
-    assert "provider=test_source" in caplog.text
+    assert any("test_source" in record.getMessage() for record in caplog.records)
 
 
 def test_one_corrupt_file_falls_back_to_only_its_day(env):

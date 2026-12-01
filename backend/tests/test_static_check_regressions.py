@@ -41,7 +41,7 @@ def test_delayed_sdk_callbacks_keep_original_chunk_and_window(monkeypatch, mode)
         window = {"start_time": datetime(2026, 8, 3), "end_time": datetime(2026, 8, 5)} if mode.endswith("range") else {}
         assert target.sync_daily_batch(symbols, batch_size=1, **window).is_empty()
     elif mode.startswith("minute"):
-        monkeypatch.setattr(target, "_try_custom_minute", lambda *a, **kw: (None, True))
+        monkeypatch.setattr(target.preferences, "get_minute_data_provider", lambda: "tickflow")
         window = {"start_time": datetime(2026, 8, 3), "end_time": datetime(2026, 8, 5)} if mode.endswith("range") else {}
         assert target.sync_minute_batch(symbols, batch_size=1, segment_trading_days=1, **window).is_empty()
     else:

@@ -7,6 +7,7 @@ export interface FrontendSlotContextMap {
   'layout.navigation.extra': {
     collapsed: boolean
     pathname: string
+    search?: string
   }
   /** 个股详情对话框底部扩展区 (日K/分时图表下方) */
   'stock-preview.footer': {
@@ -14,6 +15,7 @@ export interface FrontendSlotContextMap {
     name: string | null
     view: 'daily' | 'intraday'
   }
+  'evening-report.stock-actions': { symbol: string; name: string; tradeDate: string; selected: boolean }
   /** 自选页工具栏扩展区 (按钮行末尾) */
   'watchlist.toolbar': {
     /** 当前筛选/排序后视图中的标的 */

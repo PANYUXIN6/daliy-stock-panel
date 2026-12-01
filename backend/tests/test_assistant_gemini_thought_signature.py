@@ -11,11 +11,10 @@ import json
 from typing import Any
 
 import pytest
-from openai.types.chat import ChatCompletionChunk, ChatCompletionMessage
+from openai.types.chat import ChatCompletionChunk
 
 from app.custom.assistant import chat_service, streaming
 from app.custom.assistant import tools as assistant_tools
-from app.services import ai_provider
 
 pytestmark = pytest.mark.usefixtures("authenticated_actor")
 
@@ -162,37 +161,3 @@ async def test_chat_service_sends_thought_signature_back(monkeypatch: pytest.Mon
         "function": {"name": "check_data_coverage", "arguments": "{}"},
         "extra_content": SIGNATURE,
     }]
-
-
-async def test_tool_loop_sends_thought_signature_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    replies = [
-        ChatCompletionMessage.model_validate({
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [{
-                "id": "function-call-1",
-                "type": "function",
-                "function": {"name": "run_backtest", "arguments": "{}"},
-                "extra_content": SIGNATURE,
-            }],
-        }),
-        ChatCompletionMessage.model_validate({"role": "assistant", "content": "完成"}),
-    ]
-
-    async def fake_once(messages, **kwargs):
-        return replies.pop(0)
-
-    async def fake_execute(name: str, args: dict) -> dict:
-        return {"ok": True, "result": {}}
-
-    monkeypatch.setattr(ai_provider, "is_codex_cli_provider", lambda provider=None: False)
-    monkeypatch.setattr(ai_provider, "_check_input_budget", lambda messages, *, max_tokens: None)
-    monkeypatch.setattr(ai_provider, "_run_openai_message_once", fake_once)
-
-    messages = await ai_provider.generate_ai_text_with_tools(
-        [{"role": "user", "content": "迭代策略"}],
-        [{"type": "function", "function": {"name": "run_backtest", "parameters": {}}}],
-        execute_tool=fake_execute,
-    )
-
-    assert messages[1]["tool_calls"][0]["extra_content"] == SIGNATURE

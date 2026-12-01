@@ -31,7 +31,7 @@ const mocks = vi.hoisted(() => ({
   collectionSyncCheck: vi.fn(), pipelineAdjFactorRun: vi.fn(), intradayRefresh: vi.fn(),
   updateOrdinaryMinute: vi.fn(), syncMinute: vi.fn(), extDataPresetsSync: vi.fn(), dataClear: vi.fn(),
   pipelineJobs: vi.fn(), regimeCoverage: vi.fn(),
-  repairDaily: vi.fn(), extendHistory: vi.fn(), rebuildEnriched: vi.fn(),
+  repairDaily: vi.fn(), rebuildEnriched: vi.fn(),
   updateIndexDailyBatchSize: vi.fn(), updateEnrichedBatchSize: vi.fn(),
   syncEtfReference: vi.fn(),
 }))
@@ -81,7 +81,6 @@ beforeEach(() => {
   mocks.extDataPresetsSync.mockResolvedValue({ job_id: 'classifications-new', reused: false })
   mocks.syncEtfReference.mockResolvedValue({ job_id: 'etf-reference-new', reused: false })
   mocks.repairDaily.mockResolvedValue({ status: 'started', job_id: 'repair-new' })
-  mocks.extendHistory.mockResolvedValue({ status: 'started', job_id: 'extend-new' })
   mocks.rebuildEnriched.mockResolvedValue({ status: 'started', job_id: 'enriched-new' })
   mocks.updateIndexDailyBatchSize.mockResolvedValue({ index_daily_batch_size: 250 })
   mocks.updateEnrichedBatchSize.mockResolvedValue({ enriched_batch_size: 1000 })

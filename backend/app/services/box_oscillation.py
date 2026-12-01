@@ -128,6 +128,25 @@ def _aggregate(bars: pl.DataFrame, period: BoxPeriod, end: date, now: datetime, 
     return grouped
 
 
+def _active_box_ids(report: dict, start: date, end: date) -> list[str]:
+    """两个行情视图共用的可展示活跃箱体，最窄者优先。"""
+    close = report["as_of_close"]
+    if close is None:
+        return []
+    first, last = start.isoformat(), end.isoformat()
+    active = [
+        box for box in report["boxes"]
+        if box["status"] == "confirmed" and box["confirmed_date"]
+        and box["duration_bars"] >= report["config"]["min_display_bars"]
+        and box["start_date"] <= last and max(box["end_date"], box["observed_until"]) >= first
+        and box["activity"]["state"] == "active" and box["activity"]["as_of"] == report["as_of"]
+        and box["breakout"]["status"] != "pending" and box["lower"] <= close <= box["upper"]
+        and box["active_segments"] and box["active_segments"][-1]["end_date"] is None
+    ]
+    active.sort(key=lambda box: (box["width"], -date.fromisoformat(box["start_date"]).toordinal(), box["id"]))
+    return [box["id"] for box in active]
+
+
 def get_box_oscillation(repo, symbol: str, start: date, end: date, period: BoxPeriod = "daily", *, now: datetime | None = None) -> dict:
     """全量已存历史确定结构；图表裁剪不丢弃历史箱体及其后续回访。"""
     now = now or cn_now()
@@ -138,8 +157,9 @@ def get_box_oscillation(repo, symbol: str, start: date, end: date, period: BoxPe
     report = {
         "symbol": symbol, "asset_type": asset, "period": period, "status": "no_prices",
         "history_start": None, "as_of": None, "as_of_close": None,
-        "rows": [], "boxes": [], "diagnostics": [],
+        "rows": [], "boxes": [], "active_box_ids": [], "diagnostics": [],
         "config": {"pivot_window": config.pivot_left, "min_bars": config.min_bars,
+                   "min_display_bars": max(config.min_bars, 15 if period == "daily" else 3),
                    "medium_bars": config.medium_bars, "long_bars": config.long_bars,
                    "touch_tolerance_ratio": config.touch_tolerance_ratio,
                    "release_distance_ratio": config.release_distance_ratio,
@@ -190,6 +210,7 @@ def get_box_oscillation(repo, symbol: str, start: date, end: date, period: BoxPe
     # 已结束结构仍可能在远期再次被触及；保留记录，由显示层决定显隐。
     report["boxes"] = [box for box in boxes if box["confirmed_date"] is not None
                        or box["end_date"] >= start.isoformat()]
+    report["active_box_ids"] = _active_box_ids(report, start, end)
     chart = compute_indicators(periods.with_columns(pl.col("volume").fill_nan(None).fill_null(0)), needed=_CHART_INDICATORS)
     chart = chart.filter(pl.col("date") >= start).select("date", "open", "high", "low", "close", "volume", "amount", "is_complete", *_CHART_INDICATORS)
     float_columns = [column for column, dtype in chart.schema.items() if dtype.is_float()]

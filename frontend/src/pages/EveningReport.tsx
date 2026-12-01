@@ -7,6 +7,7 @@ import { QK } from '@/lib/queryKeys'
 import { eveningPerformanceQueryOptions, refreshEveningPerformance } from '@/lib/useSharedQueries'
 import { useCurrentUser } from '@/lib/auth'
 import { useCollectorJob } from '@/lib/useCollectorJob'
+import { ExtensionSlot } from '@/extensions/ExtensionSlot'
 import { PageHeader } from '@/components/PageHeader'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { WatchlistAddMenu } from '@/components/WatchlistAddMenu'
@@ -24,9 +25,9 @@ function Status({ value }: { value: EveningReportStatus }) {
 export function EveningReport() {
   const user = useCurrentUser()
   const qc = useQueryClient()
-  const [searchParams] = useSearchParams()
-  const [chosenDate, setDate] = useState(searchParams.get('date') ?? '')
-  const [version, setVersion] = useState(searchParams.get('version') ?? '')
+  const [searchParams, setSearchParams] = useSearchParams()
+  const chosenDate = searchParams.get('date') ?? ''
+  const version = searchParams.get('version') ?? ''
   const [submittedJob, setSubmittedJob] = useState<{ date: string; id: string } | null>(null)
   const latest = useQuery({ queryKey: QK.eveningReportStatus(), queryFn: ({ signal }) => api.eveningReportStatus('', signal), refetchInterval: query => query.state.data?.status === 'generating' ? 2_000 : 30_000 })
   const day = chosenDate || latest.data?.date || ''
@@ -44,11 +45,21 @@ export function EveningReport() {
       refresh()
     },
   })
+  function changeDate(value: string) {
+    const next = new URLSearchParams(searchParams)
+    next.delete('version')
+    if (value) next.set('date', value)
+    else next.delete('date')
+    setSearchParams(next, { replace: true })
+    setSubmittedJob(null)
+    rebuild.reset()
+  }
+
   const loading = (!chosenDate && latest.isLoading) || (day && report.isLoading)
   return <div className="mx-auto min-w-0 max-w-[1600px] space-y-5 break-words p-4 pb-8 sm:p-6 sm:pb-10 lg:p-8">
     <PageHeader className="flex-col items-start px-0 pt-0 pb-4 sm:flex-row sm:items-center" title="每日晚报" right={
       <div className="flex w-full items-center gap-2 sm:w-auto">
-        <label className="min-w-0 flex-1 sm:flex-none"><span className="sr-only">报告日期</span><input aria-label="报告日期" type="date" className={`${control} h-9 w-full tabular-nums [color-scheme:light] dark:[color-scheme:dark] sm:w-auto`} value={day} onChange={e => { setDate(e.target.value); setVersion(''); setSubmittedJob(null); rebuild.reset() }} /></label>
+        <label className="min-w-0 flex-1 sm:flex-none"><span className="sr-only">报告日期</span><input aria-label="报告日期" type="date" className={`${control} h-9 w-full tabular-nums [color-scheme:light] dark:[color-scheme:dark] sm:w-auto`} value={day} onChange={e => changeDate(e.target.value)} /></label>
         <button className={`${control} inline-flex h-9 shrink-0 items-center gap-1.5`} onClick={refresh} aria-label="刷新晚报" aria-busy={report.isFetching}><RefreshCw className={`h-3.5 w-3.5 ${report.isFetching ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" />刷新</button>
       </div>
     } />
@@ -98,7 +109,9 @@ function ReportContent({ report }: { report: Report }) {
   }
   const open = (row: EveningRecord, list: EveningRecord[]) => setPreview({ symbol: row.symbol, name: row.name, list: list.map(r => ({ symbol: r.symbol, name: r.name })) })
   const actions = (row: EveningRecord, selected: EveningRecord[], closeDetails: () => void) => <div className="space-y-1 text-xs">
-    <div className="flex flex-wrap gap-2"><button className={control} onClick={() => { closeDetails(); open(row, selected) }}>查看当前行情</button><WatchlistAddMenu disabled={watched.has(row.symbol) || adds[row.symbol]?.pending || !watchlist.data || watchlist.isError} preferredGroupId={adds[row.symbol]?.group} triggerClassName={control} onSelect={group => void add(row, group)} ariaLabel={`${row.name}加入自选`}>{watched.has(row.symbol) ? '已在自选' : adds[row.symbol]?.pending ? '添加中…' : '加入自选'}</WatchlistAddMenu></div>
+    <div className="flex flex-wrap gap-2"><button className={control} onClick={() => { closeDetails(); open(row, selected) }}>查看当前行情</button><WatchlistAddMenu disabled={watched.has(row.symbol) || adds[row.symbol]?.pending || !watchlist.data || watchlist.isError} preferredGroupId={adds[row.symbol]?.group} triggerClassName={control} onSelect={group => void add(row, group)} ariaLabel={`${row.name}加入自选`}>{watched.has(row.symbol) ? '已在自选' : adds[row.symbol]?.pending ? '添加中…' : '加入自选'}</WatchlistAddMenu>
+      <span onClick={closeDetails}><ExtensionSlot name="evening-report.stock-actions" context={{ symbol: row.symbol, name: row.name, tradeDate: report.trade_date, selected: row.selected }} /></span>
+    </div>
     {adds[row.symbol]?.error && <div role="alert" className="text-danger">{adds[row.symbol].error}<button className="ml-2 underline" onClick={() => void add(row, adds[row.symbol].group)}>按原分组重试</button></div>}
   </div>
   return <>

@@ -116,11 +116,11 @@ it('SSE 在任务终态前送达分钟行并卸载按钮时，批量缓存仍完
   expect(client.getQueryData(QK.pipelineJob('fetch-1'))).toMatchObject({ status: 'running' })
   expect(client.getQueryData(batchKey)).toMatchObject({ fullReadSymbols: [symbol] })
   expect(client.getQueryState(batchKey)?.isInvalidated).toBe(true)
-  mocks.batch.mockImplementation(async (_symbols, _date, _preferLocal, since) => ({
+  mocks.batch.mockImplementation(async (_symbols, _date, since) => ({
     data: { [symbol]: rows.filter(row => !since || row.datetime >= since), [other]: rows.slice(-1) },
     incremental: !!since,
   }))
-  const result = await fetchMinuteBatchIncremental(client, batchKey, [symbol, other], true)
+  const result = await fetchMinuteBatchIncremental(client, batchKey, [symbol, other])
   expect(result.data[symbol]).toEqual(rows)
   expect(result.data[outside]).toEqual(outsideRows)
   expect(result.fullReadSymbols).toBeUndefined()
@@ -129,8 +129,8 @@ it('SSE 在任务终态前送达分钟行并卸载按钮时，批量缓存仍完
   await settle()
   expect(client.getQueryState(batchKey)?.isInvalidated).toBe(false)
   expect(client.getQueryData(batchKey)).not.toHaveProperty('fullReadSymbols')
-  await fetchMinuteBatchIncremental(client, batchKey, [symbol, other], true)
-  expect(mocks.batch).toHaveBeenLastCalledWith([symbol, other], undefined, true, `${date} 15:00:00`)
+  await fetchMinuteBatchIncremental(client, batchKey, [symbol, other])
+  expect(mocks.batch).toHaveBeenLastCalledWith([symbol, other], undefined, `${date} 15:00:00`)
   expect(mocks.fetch).toHaveBeenCalledTimes(1)
 })
 

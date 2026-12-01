@@ -110,11 +110,12 @@ def _load_concept_map_df(repo, kind: str = "concept") -> tuple[pl.DataFrame, int
     缓存: 维度成分股是 snapshot, 进程内不变, 缓存 600s。按 kind 分别缓存。
     """
     now = time.time()
-    cached = _map_cache.get(kind)
-    if cached is not None and (now - _map_ts.get(kind, 0)) < 600:
+    data_dir = repo.store.data_dir
+    cache_key = (str(data_dir), kind)
+    cached = _map_cache.get(cache_key)
+    if cached is not None and (now - _map_ts.get(cache_key, 0)) < 600:
         return cached
 
-    data_dir = repo.store.data_dir
     store = ExtConfigStore(data_dir)
     pairs: list[tuple[str, str]] = []
     members_seen: set[str] = set()
@@ -143,14 +144,14 @@ def _load_concept_map_df(repo, kind: str = "concept") -> tuple[pl.DataFrame, int
     # 缓存与返回值同构 ((map_df, count) 元组): 旧版只缓存裸 map_df, 命中路径
     # 返回 DataFrame 被调用方当元组解包, 600s 内二次访问必报错 (#186)
     payload = (map_df, len(members_seen))
-    _map_cache[kind] = payload
-    _map_ts[kind] = now
+    _map_cache[cache_key] = payload
+    _map_ts[cache_key] = now
     return payload
 
 
 # 维度映射缓存: {kind: (map_df, count)}。按 kind 隔离(概念/行业分别缓存)。
-_map_cache: dict[str, tuple[pl.DataFrame, int]] = {}
-_map_ts: dict[str, float] = {}
+_map_cache: dict[tuple[str, str], tuple[pl.DataFrame, int]] = {}
+_map_ts: dict[tuple[str, str], float] = {}
 
 
 def build_rps_rotation(repo, days: int = 12, kind: str = "concept", level: int | None = None) -> dict:

@@ -53,13 +53,6 @@ class IntradayReplayRequest(BaseModel):
     asset_type: str = "stock"
 
 
-class AIGenerateRequest(BaseModel):
-    description: str
-
-
-# ── 字段选项 / 运算符 ───────────────────────────────────
-
-
 @router.get("/options")
 def get_options():
     """返回可选字段与运算符，供前端下拉框使用。"""
@@ -171,41 +164,6 @@ def save_signal(req: SignalModel, request: Request):
 
 
 # ── AI 生成 ─────────────────────────────────────────────
-
-
-@router.post("/ai/generate")
-async def ai_generate_signal(req: AIGenerateRequest):
-    """AI 根据自然语言描述生成自定义信号条件。
-
-    不落盘：只返回 {name, conditions} 供前端回填表单，由用户确认后走
-    常规 save 流程。校验复用 custom_signals.validate()（白名单安全闸门）。
-    """
-    from app.services.ai_provider import generate_ai_text
-    from app.strategy import custom_signals_ai
-
-    description = req.description.strip()
-    if not description:
-        raise HTTPException(status_code=400, detail="请先描述信号思路")
-    if len(description) > 500:
-        raise HTTPException(status_code=400, detail="描述过长（最多 500 字）")
-
-    messages = custom_signals_ai.build_messages(description)
-    try:
-        # max_tokens=None 不传上限: 推理模型思考 token 计入预算, 显式限制
-        # 会挤占正文导致 JSON 截断/0 字 (与四个分析器同因, 见 0ee3aa8)
-        text = await generate_ai_text(messages, temperature=0.2, max_tokens=None)
-    except RuntimeError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"AI 生成失败: {e}") from e
-
-    try:
-        return custom_signals_ai.parse_and_validate(text)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-
-
-# ── 删除 ───────────────────────────────────────────────
 
 
 @router.delete("/{signal_id}")

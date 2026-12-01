@@ -1,7 +1,8 @@
 """明细查询按窗口选分区，并在第一个请求交易日完整预热指标。"""
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import polars as pl
+import pytest
 
 from app.tickflow import repository
 from app.tickflow.repository import DataStore, KlineRepository
@@ -77,5 +78,88 @@ def test_persisted_history_edit_invalidates_old_projected_close(tmp_path):
         repo._enriched_history_generation = repo.get_matrix_data_generation()
         repo.append_enriched(daily_row(day, 12.))
         assert repo.get_daily(SYMBOL, day, day, ["close"])["close"].to_list() == [12.]
+    finally:
+        repo.db.close()
+
+
+@pytest.mark.parametrize("asset,dirname", [
+    ("stock", "kline_daily_enriched"), ("etf", "kline_etf_enriched"), ("index", "kline_index_enriched"),
+])
+def test_daily_range_merges_flat_and_dated_archives(tmp_path, asset, dirname):
+    repo = KlineRepository(DataStore(tmp_path))
+    root = tmp_path / dirname
+    start = date(2026, 10, 9)
+    end = start + timedelta(days=3)
+    try:
+        pl.concat([daily_row(start - timedelta(days=1), 8.), daily_row(start, 10.), daily_row(end, 11.)]).write_parquet(
+            root / "old.parquet"
+        )
+        current = root / f"date={end}"
+        current.mkdir()
+        daily_row(end, 12.).write_parquet(current / "part.parquet")
+        expected = [(start, 10.), (end, 12.)]
+        assert repo.get_daily_asset(asset, SYMBOL, start, end, ["date", "close"]).rows() == expected
+        if asset == "stock":
+            repo.rebuild_views()
+            repo.refresh_cache()
+            assert repo.get_enriched_history_span() is not None
+            assert repo.get_daily_asset(asset, SYMBOL, start, end, ["date", "close"]).rows() == expected
+            assert repo.get_daily_batch([SYMBOL], start, end, ["symbol", "date", "close"]).rows() == [
+                (SYMBOL, day, close) for day, close in expected
+            ]
+    finally:
+        repo.db.close()
+
+
+@pytest.mark.parametrize("asset,dirname", [
+    ("stock", "kline_minute"), ("etf", "kline_etf_minute"), ("index", "kline_index_minute"),
+])
+def test_minute_selection_merges_all_layouts_and_prunes_dates(tmp_path, asset, dirname):
+    repo = KlineRepository(DataStore(tmp_path))
+    root = tmp_path / dirname
+    start = datetime(2026, 10, 9, 9, 31)
+    middle = start + timedelta(days=3)
+    end = start + timedelta(days=4)
+
+    def write(relative, rows):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(rows, schema=["symbol", "datetime", "close"], orient="row").write_parquet(path)
+
+    try:
+        old_minute = start + timedelta(minutes=1)
+        write("old.parquet", [(SYMBOL, start - timedelta(days=1), 7.), (SYMBOL, start, 8.),
+                              (SYMBOL, old_minute, 9.), (SYMBOL, middle, 12.), ("OTHER", start, 20.)])
+        symbol_minute = start + timedelta(minutes=2)
+        write(f"symbol={SYMBOL}/old.parquet", [(SYMBOL, symbol_minute, 11.)])
+        write(f"date={start.date()}/chunk.parquet", [(SYMBOL, start, 10.)])
+        write(f"date={end.date()}/part.parquet", [(SYMBOL, end, 13.)])
+        intraday = [(start, 10.), (old_minute, 9.), (symbol_minute, 11.)]
+
+        for df in (repo.get_minute(SYMBOL, start.date(), asset), repo.get_minute_batch([SYMBOL], start.date(), asset)):
+            assert df.select("datetime", "close").rows() == intraday
+        assert repo.get_minute_range([SYMBOL], start.date(), end.date(), asset).select("datetime", "close").rows() == [
+            *intraday, (middle, 12.), (end, 13.),
+        ]
+        # 稀疏查询既跳过中间日期的分区，也不能泄漏平铺文件中同一天的数据。
+        intervening = root / f"date={middle.date()}"
+        intervening.mkdir()
+        (intervening / "part.parquet").write_bytes(b"must not open")
+        sparse = repo.get_minute_by_dates([SYMBOL], [end.date(), start.date(), start.date()], asset)
+        assert sparse.select("datetime", "close").rows() == [*intraday, (end, 13.)]
+    finally:
+        repo.db.close()
+
+
+def test_chart_combines_history_with_next_session_live_snapshot(tmp_path, monkeypatch):
+    repo = KlineRepository(DataStore(tmp_path))
+    friday, monday = date(2026, 10, 9), date(2026, 10, 12)
+    try:
+        repo._enriched_history_cache = daily_row(friday, 10.)
+        repo._enriched_history_start = friday
+        repo.merge_live_enriched_asset("stock", daily_row(monday, 12.))
+        repo._enriched_history_generation = repo.get_matrix_data_generation()
+        monkeypatch.setattr(repo, "_scan_daily_symbol", lambda *args: pytest.fail("相邻交易日缓存已覆盖请求"))
+        assert repo.get_daily(SYMBOL, friday, monday, ["date", "close"]).rows() == [(friday, 10.), (monday, 12.)]
     finally:
         repo.db.close()

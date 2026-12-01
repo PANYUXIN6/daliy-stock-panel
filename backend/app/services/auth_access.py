@@ -23,6 +23,7 @@ _PERSONAL_PREFERENCES = frozenset(
         "nav-hidden",
         "dashboard-layout",
         "watchlist-columns",
+        "stock-info-bar-fields",
         "screener-result-columns",
         "watchlist-groups-in-nav",
         "realtime-monitor",

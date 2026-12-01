@@ -9,12 +9,12 @@ export function scheduleNeighborPrefetch(
   let stopped = false
   let running = false
   let next = 0
-  let timer: ReturnType<typeof setTimeout> | undefined
+  let cancelIdle: (() => void) | undefined
 
   const schedule = () => {
-    if (stopped || running || timer !== undefined || next >= tasks.length) return
-    timer = setTimeout(() => {
-      timer = undefined
+    if (stopped || running || cancelIdle || next >= tasks.length) return
+    const run = () => {
+      cancelIdle = undefined
       if (stopped || client.isFetching({
         predicate: query => query.isActive() && query.queryKey.includes(symbol),
       })) return
@@ -23,13 +23,20 @@ export function scheduleNeighborPrefetch(
         running = false
         schedule()
       })
-    }, 0)
+    }
+    if (typeof window !== 'undefined' && window.requestIdleCallback) {
+      const id = window.requestIdleCallback(run, { timeout: 750 })
+      cancelIdle = () => window.cancelIdleCallback(id)
+    } else {
+      const timer = setTimeout(run, 0)
+      cancelIdle = () => clearTimeout(timer)
+    }
   }
   const unsubscribe = client.getQueryCache().subscribe(schedule)
   schedule()
   return () => {
     stopped = true
-    clearTimeout(timer)
+    cancelIdle?.()
     unsubscribe()
   }
 }

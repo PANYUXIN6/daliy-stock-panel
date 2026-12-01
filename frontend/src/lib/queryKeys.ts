@@ -50,9 +50,15 @@ export const QK = {
   watchlistQuotes:      ['watchlist-quotes'] as const,
   watchlistEnriched:    (ext?: string) => ['watchlist-enriched', ext] as const,
   // 异动边缘总览 (开启监控时才查询, 参数为 min_closeness/limit)
+  auctionRoot: ['auction-board'] as const,
+  auctionOverviewRoot: ['auction-board', 'overview'] as const,
+  auctionDates: ['auction-board', 'dates'] as const,
+  auctionStatus: ['auction-board', 'status'] as const,
+  auctionOverview: (date: string, userId: string) => ['auction-board', 'overview', date, userId] as const,
+  auctionBenchmark: (date: string) => ['auction-benchmark', date] as const,
   abnormalOverview:     (minCloseness: number, limit: number) => ['abnormal-overview', minCloseness, limit] as const,
   // 盘中异动信号聚合 (异动监控「盘中」tab)
-  abnormalIntraday:     (limit: number) => ['abnormal-intraday', limit] as const,
+  abnormalIntraday:     (limit: number, date?: string) => ['abnormal-intraday', limit, date] as const,
   // 不用 watchlist- 前缀: 日K历史盘中几乎不变, 若被 SSE quotes_updated 高频失效
   // (expert 1s) 会导致全自选日K每秒重拉, staleTime 形同虚设。
   // 刷新点: staleTime 过期 + Watchlist 增删自选/改蜡烛天数时的手动失效;
@@ -209,11 +215,11 @@ export const DATASET_QUERY_PREFIXES: Record<string, readonly string[]> = {
   daily_integrity: ['data-integrity'],
   index_waves: ['index-waves', 'evening-backtest'],
   evening_backtest: ['evening-backtest'],
-  evening_report: ['evening-backtest', 'evening-report'],
+  evening_report: ['auction-board', 'evening-backtest', 'evening-report'],
   evening_report_tracking: ['evening-backtest', 'evening-personal'],
   etf_reference: ['etf-reference'],
   etf_flow: ['etf-flow'],
-  daily: ['index-waves', 'evening-backtest', 'sector-review', 'kline-boxes', 'kline-gaps', 'earnings-breakout', 'kline', 'kline-latest', 'kline-batch', 'index-daily', 'index-quotes', 'screener-kline-batch', 'watchlist-enriched', 'overview-market', 'limit-ladder', 'market-snapshot', 'stock-levels', 'lots-kline', 'sector-rotation-index-daily', 'screener-cached', 'regime-history', 'regime-observations', 'regime-latest', 'regime-states', 'regime-coverage', 'regime-phases', 'regime-mainline', 'rps-rotation'],
+  daily: ['auction-board', 'index-waves', 'evening-backtest', 'sector-review', 'kline-boxes', 'kline-gaps', 'earnings-breakout', 'kline', 'kline-latest', 'kline-batch', 'index-daily', 'index-quotes', 'screener-kline-batch', 'watchlist-enriched', 'overview-market', 'limit-ladder', 'market-snapshot', 'stock-levels', 'lots-kline', 'sector-rotation-index-daily', 'screener-cached', 'regime-history', 'regime-observations', 'regime-latest', 'regime-states', 'regime-coverage', 'regime-phases', 'regime-mainline', 'rps-rotation'],
   minute: ['kline-minute', 'kline-minute-range', 'index-minute', 'minute-batch', 'sector-rotation', 'sector-rotation-index-minute', 'dimension-intraday', 'etf-flow'],
   financials: ['financials', 'earnings-breakout'],
   regime: ['overview-market', 'regime-history', 'regime-observations', 'regime-latest', 'regime-states', 'regime-coverage', 'regime-phases', 'regime-mainline'],
@@ -221,7 +227,8 @@ export const DATASET_QUERY_PREFIXES: Record<string, readonly string[]> = {
   ext_data: ['ext-series', 'sector-review', 'ext-data', 'ext-data-rows', 'ext-data-schema-all', 'ext-schema-all', 'dimension-members', 'dimension-intraday', 'market-snapshot', 'watchlist-enriched', 'kline', 'kline-latest', 'kline-batch', 'screener-kline-batch', 'screener-cached', 'rps-rotation', 'sector-rotation'],
   review: ['review-publication', 'review-reports'],
   dragon_tiger: ['dragon-tiger'],
-  auction_benchmark: ['auction-benchmark', 'abnormal-overview'],
+  auction_snapshot: ['auction-board'],
+  auction_benchmark: ['auction-benchmark', 'auction-board'],
   calendar: ['index-waves', 'evening-backtest', 'sector-review', 'kline-boxes', 'etf-flow', 'evening-report'],
   index: ['index-waves', 'evening-backtest', 'sector-review', 'kline-boxes'],
   etf: ['sector-review', 'kline-boxes'],

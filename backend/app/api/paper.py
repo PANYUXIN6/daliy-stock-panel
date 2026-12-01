@@ -14,6 +14,8 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
+from app.market_time import cn_today, in_continuous_session
+from app.services.trading_day import is_trading_day
 from app.strategy import paper
 
 logger = logging.getLogger(__name__)
@@ -130,6 +132,22 @@ def delete_account(request: Request, force: bool = False, account: str = Query(p
     return {"ok": True, "deleted": _acc(request, account), **(result or {})}
 
 
+def _live_prices(request: Request) -> dict[str, float] | None:
+    qs = getattr(request.app.state, "quote_service", None)
+    if qs is None or not in_continuous_session() or is_trading_day(data_dir=_data_dir(request)) is False:
+        return None
+    try:
+        enriched, day = qs.get_enriched_today()
+        if day == cn_today() and not enriched.is_empty():
+            import polars as pl
+
+            prices = enriched.filter(pl.col("raw_close").is_finite() & (pl.col("raw_close") > 0))
+            return dict(prices.select("symbol", "raw_close").iter_rows()) or None
+    except Exception:  # noqa: BLE001 - 实时估值失败时继续使用本地定版行情。
+        logger.warning("模拟盘实时快照不可用，使用日 K 收盘价", exc_info=True)
+    return None
+
+
 @router.get("/overview")
 def overview(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     """总览: 现金 + 持仓估值 + 账户状态。
@@ -142,22 +160,9 @@ def overview(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     acc = paper.get_account(data_dir, acc_id)
     if acc is None:
         return {"initialized": False, "account_id": acc_id}
-    ov = paper.overview(data_dir, account_id=acc_id)
+    prices = _live_prices(request) if acc.get("status") == "active" else None
+    ov = paper.overview(data_dir, prices, account_id=acc_id)
     ov["fees"] = {k: acc[k] for k in ("commission_pct", "stamp_tax_pct", "slippage_bps")}
-
-    # 盘中实时估算: 从行情服务的当日 enriched 快照取 raw_close (软失败, 降级日线)
-    qs = getattr(request.app.state, "quote_service", None)
-    if qs is not None and acc.get("status") == "active":
-        try:
-            enriched, enriched_date = qs.get_enriched_today()
-            from app.market_time import cn_today
-            if not enriched.is_empty() and enriched_date == cn_today() and ov.get("holdings"):
-                snapshot = dict(zip(enriched["symbol"].to_list(), enriched["raw_close"].to_list(), strict=False))
-                live = paper.overview(data_dir, snapshot, account_id=acc_id)
-                live["fees"] = ov["fees"]
-                return live
-        except Exception as e:  # noqa: BLE001 -- 实时估算是可选展示，失败保留日线结果
-            logger.warning("paper overview 实时估算失败, 降级日线口径: %s", e, exc_info=True)
     return ov
 
 
@@ -206,8 +211,7 @@ def list_trades(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)
 
 @router.get("/positions")
 def list_positions(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
-    data_dir = _data_dir(request)
-    ov = paper.overview(data_dir, account_id=_acc(request, account))
+    ov = overview(request, account)
     return {"holdings": ov.get("holdings", []), "initialized": ov.get("initialized", False)}
 
 
@@ -239,20 +243,7 @@ def compare_accounts(request: Request):
 
     data_dir = _data_dir(request)
 
-    # 盘中实时估算: 当日 enriched 快照就绪时取一次 raw_close 映射, 之后每账户
-    # 纯内存 overview (与 /overview 实时口径一致); 失败降级定版口径
-    live_snapshot: dict[str, float] | None = None
-    qs = getattr(request.app.state, "quote_service", None)
-    if qs is not None:
-        try:
-            enriched, enriched_date = qs.get_enriched_today()
-            from app.market_time import cn_today
-            if not enriched.is_empty() and enriched_date == cn_today():
-                live_snapshot = dict(
-                    zip(enriched["symbol"].to_list(), enriched["raw_close"].to_list(), strict=False)
-                )
-        except Exception as e:  # noqa: BLE001 — 快照来源不定 (行情服务/数据缺失), 软失败降级定版口径
-            logger.warning("paper compare 实时快照不可用, 用定版口径: %s", e)
+    live_snapshot = _live_prices(request)
 
     rows = []
     for acc_id in paper.list_account_ids(data_dir):

@@ -5,8 +5,8 @@
 
 实现数据集:
   - realtime     A 股全市场快照 (分页)
-  - daily        A 股日K, 原始价; 近端窗口走 daily-k-10d 全市场 dump(1 次请求),
-                 深窗口走单标的 historical 接口(≤10 年/次自动分片)
+  - daily        A 股日K, 原始价; 最多 10 只及 dump 缺口使用批量历史接口，缺组单独复查。
+                 全市场按窗口复用 daily-k-10d 或 10 年全量 dump
   - adj_factor   A 股除权因子; adjustment-factors 事件 dump + 自家原始日K前收盘,
                  按交易所公式推导单事件比值, 涨跌停自检
   - financial    财务五表(股本除外): 三表多期序列 + 指标单期, 字段映射为 TickFlow
@@ -49,10 +49,12 @@ from app.indicators.pipeline import filter_halt_days
 from app.market_time import cn_today
 from app.plugins.fuyao import client as fuyao_client
 from app.plugins.fuyao.client import (
+    HISTORICAL_BATCH_LIMIT,
     FuyaoClient,
     FuyaoDataUnavailableError,
     FuyaoError,
     FuyaoRateLimitError,
+    FuyaoUnknownSymbolError,
 )
 
 logger = logging.getLogger(__name__)
@@ -332,7 +334,7 @@ def _map_snapshot_row(row: dict, fetched_ms: int, *, volume_to_hand: bool = True
         "change_amount": change_amount,
         "amplitude": None,  # 快照未提供, 不启发式计算
         "turnover_rate": None,  # 需股本口径 (§3.4), 交给 enriched 管道用历史股本计算
-        "timestamp": fetched_ms,
+        "timestamp": row["timestamp"] if row.get("timestamp") is not None else fetched_ms,
         "session": None,
     }
 
@@ -585,12 +587,11 @@ class FuyaoProvider:
     ) -> pl.DataFrame:
         """A 股日K → 内部契约。原始价(adjust=none 锁定)、volume 股→手(floor /100)。
 
-        取数三档(逐级降级, 全部失败才空手而归):
+        10 只以内优先批量历史接口；更大股票池优先取 dump:
         - 近端窗口(跨度 ≤12 天): daily-k-10d dump(约 1MB), 1 次请求覆盖全部标的;
         - 深窗口: daily-k 10 年全量 dump(约 172MB, 缓存覆盖起点即复用, 不追新 release),
           末端缺口由 10d dump 补尾 — 全市场深回填从"逐票 34 分钟"降为"一次下载+秒级筛选";
-        - 兜底: 单标的 historical 接口(窗口早于 dump 覆盖 / dump 不可用; 10 年自动分片,
-          逐标的节流 + 进度回调)。
+        - dump 以外窗口按最多 10 只、10 年分片，缺失分组单独复查。
         """
         chunks = [
             df
@@ -616,12 +617,14 @@ class FuyaoProvider:
         """分批产出日K,供历史同步逐批落盘,避免全市场结果累积在内存。"""
         if not symbols or asset_type != "stock":
             return
+        symbols = list(dict.fromkeys(symbols))
         end_dt = end_time or datetime.now()
         start_dt = start_time or (end_dt - timedelta(days=365))
         start_d, end_d = start_dt.date(), end_dt.date()
         symset = set(symbols)
 
-        if (end_d - start_d).days <= _RECENT_DUMP_DAYS:
+        prefer_api = len(symbols) <= HISTORICAL_BATCH_LIMIT
+        if not prefer_api and (end_d - start_d).days <= _RECENT_DUMP_DAYS:
             try:
                 dump = self._ensure_dump(_DAILY10_DUMP_KIND, "daily_k_10d")
                 if _dump_covers(dump, start_d, end_d):
@@ -634,7 +637,7 @@ class FuyaoProvider:
             except FuyaoError as e:
                 logger.warning("扶摇 10d dump 不可用: %s", e)
 
-        dump_info = self._daily_dump_info()
+        dump_info = None if prefer_api else self._daily_dump_info()
         sources: list[tuple[str, date, date]] = []
         if dump_info:
             _, dump_min, dump_max = dump_info
@@ -702,13 +705,7 @@ class FuyaoProvider:
                     for i in range(0, len(symbols), _HIST_SYMBOL_BATCH)
                 ]
                 for batch in batches:
-                    rows: list[dict] = []
-                    for symbol in batch:
-                        rows.extend(_kline_rows(
-                            symbol,
-                            self._historical_bars(symbol, source_start, source_end),
-                        ))
-                        time.sleep(_HIST_INTERVAL_S)
+                    rows = self._historical_batch_rows(batch, source_start, source_end)
                     df = normalize_daily(rows, source=self.name)
                     done += 1
                     if on_chunk_done:
@@ -799,6 +796,38 @@ class FuyaoProvider:
         out = filter_halt_days(out)
         cols = [c for c in DAILY_COLS if c in out.columns]
         return out.select(cols).sort(["symbol", "date"]) if not out.is_empty() else out.select(cols)
+
+    def _historical_batch_rows(self, symbols: list[str], start_day: date, end_day: date) -> list[dict]:
+        client = self._get_client()
+        rows = []
+        unknown = set()
+        start, end = _ms_of_date(start_day), _ms_of_date(end_day)
+        while start <= end:
+            stop = min(start + _HIST_MAX_SPAN_MS - 1, end)
+            for offset in range(0, len(symbols), HISTORICAL_BATCH_LIMIT):
+                batch = [s for s in symbols[offset:offset + HISTORICAL_BATCH_LIMIT] if s not in unknown]
+                if not batch:
+                    continue
+                try:
+                    grouped = client.historical_kline_batch(batch, start, stop)
+                except FuyaoRateLimitError:
+                    raise
+                except FuyaoError as exc:
+                    logger.warning("扶摇批量日K不可用，逐股补查: %s", exc)
+                    grouped = {}
+                for symbol in batch:
+                    if symbol not in grouped:
+                        try:
+                            grouped[symbol] = client.historical_kline(symbol, start, stop, adjust="none")
+                        except FuyaoUnknownSymbolError as exc:
+                            if symbol != exc.symbol:
+                                raise
+                            unknown.add(symbol)
+                            logger.warning("扶摇日K未覆盖 %s，本次跳过", symbol)
+                            continue
+                    rows.extend(_kline_rows(symbol, grouped[symbol]))
+            start = stop + 1
+        return rows
 
     def _historical_bars(self, symbol: str, start_d: date, end_d: date) -> list[dict]:
         """按 ≤10 年窗口分片拉取单标的原始日K。中途失败软返回已得行, 不抛出。"""

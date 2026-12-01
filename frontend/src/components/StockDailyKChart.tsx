@@ -176,7 +176,7 @@ export function StockDailyKChart({
 
   const earnings = useQuery({
     queryKey: QK.earningsBreakout(symbol, dateRange.start, dateRange.end),
-    queryFn: () => api.klineEarningsBreakout(symbol, dateRange),
+    queryFn: ({ signal }) => api.klineEarningsBreakout(symbol, dateRange, signal),
     enabled: showEarnings && !!symbol && isDaily,
     staleTime: 30_000,
     refetchInterval: showEarnings && isDaily && dateRange.end >= getDefaultRange().end ? 30_000 : false,
@@ -184,7 +184,7 @@ export function StockDailyKChart({
   const report = !earnings.isError && earnings.data?.symbol === symbol ? earnings.data : undefined
   const gapsQuery = useQuery({
     queryKey: QK.klineGaps(symbol, dateRange.end),
-    queryFn: () => api.klineGaps(symbol, dateRange.end),
+    queryFn: ({ signal }) => api.klineGaps(symbol, dateRange.end, signal),
     enabled: !!symbol && isDaily,
     staleTime: 30_000,
     refetchInterval: isDaily && dateRange.end >= getDefaultRange().end ? 30_000 : false,

@@ -36,6 +36,7 @@ const EtfFlow = lazy(() => import('./pages/EtfFlow').then(m => ({ default: m.Etf
 const Branding = lazy(() => import('./pages/Branding').then(m => ({ default: m.Branding })))
 const Settings = lazy(() => import('./pages/Settings').then(m => ({ default: m.Settings })))
 const Regime = lazy(() => import('./pages/Regime').then(m => ({ default: m.Regime })))
+const AuctionBoard = lazy(() => import('./pages/AuctionBoard').then(m => ({ default: m.AuctionBoard })))
 const AbnormalMoves = lazy(() => import('./pages/AbnormalMoves').then(m => ({ default: m.AbnormalMoves })))
 const Dev = lazy(() => import('./pages/Dev').then(m => ({ default: m.Dev })))
 // Auth 只在登录页用到, 按需加载。
@@ -69,6 +70,7 @@ const CORE_ROUTE_PATHS = new Set([
   '/etf-flow',
   '/regime',
   '/abnormal',
+  '/auction',
   '/branding',
   '/settings',
   '/dev',
@@ -117,6 +119,7 @@ export const router = createBrowserRouter([
       { path: 'indices', element: <Indices /> },
       { path: 'etf-flow', element: <EtfFlow /> },
     { path: 'regime', element: <Regime /> },
+      { path: 'auction', element: <AuctionBoard /> },
       { path: 'abnormal', element: <AbnormalMoves /> },
       { path: 'branding', element: <Branding /> },
       { path: 'settings', element: <Settings /> },

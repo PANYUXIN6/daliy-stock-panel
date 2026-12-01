@@ -304,3 +304,22 @@ def test_polars_panel_minute_fill_independent_of_current_close():
         fills[c5] = result.trades[0].entry_price
     assert fills[10.6] == pytest.approx(fills[9.6])
     assert fills[10.6] == pytest.approx(10.0)
+
+@pytest.mark.parametrize("mode", ["simulate_independent_candidates", "simulate_portfolio"])
+def test_closing_signal_cannot_fill_at_earlier_minute(mode):
+    panel = _ma5_panel(10.6)
+    minutes = _sample_minute_df("A")
+    # 两个信号都在收盘才产生，但分区里有更便宜的早盘成交。
+    days = [date(2024, 1, 5), date(2024, 1, 6)]
+    minutes = pl.concat([
+        minutes.with_columns(pl.col("datetime") + timedelta(days=(day - date(2024, 1, 2)).days))
+        for day in days
+    ])
+    engine = BacktestEngine(repo=_FakeRepo(minutes))
+    result = getattr(engine, mode)(
+        panel, pl.Series([False] * 4 + [True, False]), pl.Series([False] * 5 + [True]),
+        MatcherConfig(entry_fill="close_t", exit_fill="close_t", minute_fill=True, fees_pct=0., slippage_bps=0.),
+    )
+    assert len(result.trades) == 1
+    assert result.trades[0].entry_price == pytest.approx(10.6)
+    assert result.trades[0].exit_price == pytest.approx(10.)

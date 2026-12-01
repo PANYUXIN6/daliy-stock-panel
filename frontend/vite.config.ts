@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite'
+import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from 'node:path'
 
@@ -7,8 +7,30 @@ const proxyHost = ['0.0.0.0', '::'].includes(backendHost) ? '127.0.0.1' : backen
 const backendPort = process.env.BACKEND_PORT || '3018'
 const backendTarget = `http://${proxyHost}:${backendPort}`
 
+// v5.2.1 calculates pointer coordinates in viewport pixels. Its chart API expects
+// layout pixels, so adjust the shared mouse/touch event before any chart handles it.
+function scaleLightweightChartsPointer(): Plugin {
+  return {
+    name: 'scale-lightweight-charts-pointer',
+    enforce: 'pre',
+    transform(code, id) {
+      if (!/\/lightweight-charts\/dist\/lightweight-charts\.(development|production)\.mjs$/.test(id.split('?')[0])) return
+      const coordinates = /localX:\s*\(?([\w$]+)\.clientX\s*-\s*([\w$]+)\.left\)?,\s*localY:\s*\(?\1\.clientY\s*-\s*\2\.top\)?/g
+      if ([...code.matchAll(coordinates)].length !== 1) {
+        this.error('lightweight-charts 的指针换算入口已变化，请重新核对页面缩放。')
+      }
+      return {
+        code: "import { chartPointerPosition } from '@/lib/pageScale';\n" +
+          code.replace(coordinates, '...chartPointerPosition($1.clientX - $2.left, $1.clientY - $2.top)'),
+        map: null,
+      }
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [scaleLightweightChartsPointer(), react()],
+  optimizeDeps: { exclude: ['lightweight-charts'] },
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),

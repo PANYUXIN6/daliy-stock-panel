@@ -7,6 +7,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Trash2, RefreshCw, Star, X, Search, LayoutGrid, List, Rows3, BarChart3, Settings2, Plus, Check, Filter, Eye, EyeOff, Minus, ChevronsUp, Clock, RotateCcw, FileUp, FolderOpen, FolderMinus, FolderPlus } from 'lucide-react'
 import { api, type KlineRow, type MinuteKlineRow, type WatchlistGroup, type WatchlistGroupColor } from '@/lib/api'
+import { readWatchlistChartBatch } from '@/lib/watchlistChartBatch'
 import { fetchMinuteBatchIncremental } from '@/lib/minuteBatchIncremental'
 import { extendMinuteTail } from '@/lib/minuteTailExtend'
 import { QK } from '@/lib/queryKeys'
@@ -836,7 +837,7 @@ export function Watchlist() {
     const nonIndex = rows.filter((r: any) => r.asset_type !== 'index').map((r: any) => r.symbol)
     return {
       minuteSymbols: nonIndex,
-      minuteSymbolsKey: nonIndex.join(','),
+      minuteSymbolsKey: [...nonIndex].sort().join(','),
     }
   }, [enrichedRows])
 
@@ -855,14 +856,24 @@ export function Watchlist() {
   // 视口感知: 虚拟器渲染中的 symbol 集合 (可见 + overscan 缓冲), 由下方虚拟器
   // 区域的 effect 写入; null = 未就绪/非虚拟化视图, 沿用全列表。首轮全量播种
   // 缓存 (queryFn 在挂载时先于 ref 填充执行), 之后各轮只拉视口集合。
-  const minuteRequestSymbolsRef = useRef<string[] | null>(null)
+  const minuteRequestSymbolsRef = useRef<{ key: string; symbols: string[] | null } | null>(null)
+  const previousMinuteKey = useRef<string | null>(null)
   const minuteBatch = useQuery({
     queryKey: QK.minuteBatch(minuteSymbolsKey),
     // 以缓存尾根为 since 读取已落盘的增量，再合并为完整序列。
     // 请求集合 = 视口内 symbol (缓存按 symbol upsert, 视口外保留旧序列)
     queryFn: () => {
-      const reqSymbols = minuteRequestSymbolsRef.current ?? minuteSymbols
-      return fetchMinuteBatchIncremental(qc, QK.minuteBatch(minuteSymbolsKey), reqSymbols)
+      const key = QK.minuteBatch(minuteSymbolsKey)
+      const viewport = minuteRequestSymbolsRef.current
+      const requestSymbols = qc.getQueryData(key) && viewport?.key === minuteSymbolsKey
+        ? viewport.symbols ?? minuteSymbols : minuteSymbols
+      return readWatchlistChartBatch<MinuteKlineRow>({
+        client: qc, key, previousKey: previousMinuteKey.current ? QK.minuteBatch(previousMinuteKey.current) : null,
+        symbols: minuteSymbols, maxAge: 10_000,
+        readCurrent: () => fetchMinuteBatchIncremental(qc, key, requestSymbols),
+        readMissing: symbols => api.klineMinuteBatch(symbols),
+        tradingDate: bar => bar.datetime.slice(0, 10),
+      })
     },
     enabled: intradayVisible && minuteSymbols.length > 0 && !groupCardsOpen,
     staleTime: 10_000,
@@ -878,6 +889,10 @@ export function Watchlist() {
     },
     placeholderData: (prev: any) => prev,
   })
+
+  useEffect(() => {
+    if (minuteBatch.isSuccess && !minuteBatch.isPlaceholderData) previousMinuteKey.current = minuteSymbolsKey
+  }, [minuteSymbolsKey, minuteBatch.isSuccess, minuteBatch.isPlaceholderData])
 
   // 分时图 SSE 续画: enriched 行情列每 tick 刷新 (SSE 触发), 前端本地续写分钟序列
   // 的最后一根 / 分钟滚动追加新K — 轮询间隔内分时图也随实时价跳动, 零额外请求。
@@ -901,7 +916,6 @@ export function Watchlist() {
       qc.setQueryData(QK.watchlist, data)
       qc.invalidateQueries({ queryKey: QK.watchlist })
       qc.invalidateQueries({ queryKey: ['watchlist-enriched'] })
-      qc.invalidateQueries({ queryKey: ['kline-batch'] })
     },
   })
 
@@ -916,7 +930,6 @@ export function Watchlist() {
       // 2. 清除 list 缓存，触发后台 refetch
       qc.invalidateQueries({ queryKey: QK.watchlist })
       qc.invalidateQueries({ queryKey: ['watchlist-enriched'] })
-      qc.invalidateQueries({ queryKey: ['kline-batch'] })
     },
   })
 
@@ -926,7 +939,6 @@ export function Watchlist() {
       qc.setQueryData(QK.watchlist, data)
       qc.invalidateQueries({ queryKey: QK.watchlist })
       qc.invalidateQueries({ queryKey: ['watchlist-enriched'] })
-      qc.invalidateQueries({ queryKey: ['kline-batch'] })
       qc.invalidateQueries({ queryKey: QK.preferences })
       qc.invalidateQueries({ queryKey: QK.quoteStatus })
     },
@@ -940,7 +952,6 @@ export function Watchlist() {
       qc.setQueryData(['watchlist-enriched', extColumnsParam], { rows: [], as_of: null, elapsed_ms: 0 })
       qc.invalidateQueries({ queryKey: QK.watchlist })
       qc.invalidateQueries({ queryKey: ['watchlist-enriched'] })
-      qc.invalidateQueries({ queryKey: ['kline-batch'] })
     },
   })
 
@@ -989,6 +1000,18 @@ export function Watchlist() {
       api.watchlistGroupRemoveMember(groupId, symbol),
     onSuccess: data => qc.setQueryData(QK.watchlist, data),
   })
+
+  const [selectedSymbols, setSelectedSymbols] = useState<Set<string>>(new Set())
+  const [transferTarget, setTransferTarget] = useState('')
+  const transfer = useMutation({
+    mutationFn: ({ symbols, action }: { symbols: string[]; action: 'copy' | 'move' }) =>
+      api.watchlistGroupTransfer(symbols, activeGroupId, transferTarget, action),
+    onSuccess: data => {
+      qc.setQueryData(QK.watchlist, data)
+      setSelectedSymbols(new Set())
+    },
+  })
+  useEffect(() => { setSelectedSymbols(new Set()); setTransferTarget('') }, [selectedGroup])
 
   // 二次确认状态
   const [confirmClear, setConfirmClear] = useState(false)
@@ -1200,6 +1223,10 @@ export function Watchlist() {
     [filteredRows, sortRows, columns],
   )
 
+  const visibleSelection = sortedRows.map(row => row.symbol as string).filter(symbol => selectedSymbols.has(symbol))
+  const transferTargets = groups.filter(group => group.id !== activeGroupId)
+  const canTransfer = visibleSelection.length > 0 && transferTargets.some(group => group.id === transferTarget) && !transfer.isPending
+
   const extSeries = useExtSeries(columns, sortedRows.map(row => row.symbol))
 
   // 切股导航列表: 按列表当前展示顺序 (与 sortedRows 一致, 排序/筛选后行序随之变化)。
@@ -1249,17 +1276,32 @@ export function Watchlist() {
     ? cardRowVirtualizer.getVirtualItems().flatMap(item =>
       sortedRows.slice(item.index * cardColumns, (item.index + 1) * cardColumns).map(row => row.symbol as string))
     : sortedRows.map(row => row.symbol as string)
-  const dailyKSymbolsKey = dailyKSymbols.join(',')
+  const dailyKSymbolsKey = [...dailyKSymbols].sort().join(',')
+  const previousDailyKey = useRef<{ days: number; key: string } | null>(null)
+  const dailyKey = `${dailyKSymbolsKey}|${candleDays}`
   // 批量日k数据 (天数由列配置决定; 分组卡片视图不展示蜡烛, 挂起请求)
   const klineBatch = useQuery({
-    queryKey: QK.watchlistKlineBatch(`${dailyKSymbolsKey}|${candleDays}`),
-    queryFn: ({ signal }) => api.klineDailyBatch(dailyKSymbols, candleDays, signal),
+    queryKey: QK.watchlistKlineBatch(dailyKey),
+    queryFn: ({ signal }) => {
+      const last = previousDailyKey.current
+      return readWatchlistChartBatch<KlineRow>({
+        client: qc, key: QK.watchlistKlineBatch(dailyKey),
+        previousKey: last?.days === candleDays ? QK.watchlistKlineBatch(last.key) : null,
+        symbols: dailyKSymbols, maxAge: 5 * 60_000,
+        readCurrent: () => api.klineDailyBatch(dailyKSymbols, candleDays, signal),
+        readMissing: symbols => api.klineDailyBatch(symbols, candleDays, signal),
+      })
+    },
     enabled: dailyKVisible && dailyKSymbols.length > 0 && !groupCardsOpen,
     staleTime: 5 * 60_000,  // 5 分钟内不重请求
     // 改蜡烛天数/增删自选时沿用上一份批量数据 (按 symbol 查表渲染, 旧键不会被读到),
     // 避免整列蜡烛闪空 — 与 Screener 批量查询同款
     placeholderData: (prev: any) => prev,
   })
+
+  useEffect(() => {
+    if (klineBatch.isSuccess && !klineBatch.isPlaceholderData) previousDailyKey.current = { days: candleDays, key: dailyKey }
+  }, [dailyKey, candleDays, klineBatch.isSuccess, klineBatch.isPlaceholderData])
 
   // 当日蜡烛实时修补: 历史 K 线按 staleTime 周期拉取 (见 queryKeys 注释), 最后一根
   // 蜡烛用每 tick 刷新的 enriched 当日 OHLC 前端覆盖/追加, 蜡烛随实时行情跳动, 零额外请求。
@@ -1291,7 +1333,7 @@ export function Watchlist() {
   const minuteVisibleKey = visibleCardSymbols?.join(',') ?? ''
   const lastVisibleKeyRef = useRef<string | null>(null)
   useEffect(() => {
-    minuteRequestSymbolsRef.current = visibleCardSymbols
+    minuteRequestSymbolsRef.current = { key: minuteSymbolsKey, symbols: visibleCardSymbols }
     if (!minuteVisibleKey) return
     if (lastVisibleKeyRef.current === minuteVisibleKey) return
     const prevKey = lastVisibleKeyRef.current
@@ -1529,6 +1571,26 @@ export function Watchlist() {
         onReorder={orderedIds => reorderGroup.mutateAsync(orderedIds).then(() => undefined)}
       />
 
+      {viewMode === 'table' && !groupCardsOpen && visibleSelection.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-border bg-surface px-4 py-2 text-xs">
+          <span>已选 {visibleSelection.length} 只</span>
+          <select aria-label="目标自选分组" className="max-w-40 rounded border border-border bg-elevated px-2 py-1" value={transferTarget}
+            onChange={event => setTransferTarget(event.target.value)} disabled={transfer.isPending}>
+            <option value="">{transferTargets.length ? '选择目标分组' : '请先创建其他分组'}</option>
+            {transferTargets.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
+          </select>
+          {(['copy', 'move'] as const).map(action => (
+            <button key={action} disabled={!canTransfer} className="rounded border border-border px-2 py-1 hover:bg-elevated disabled:opacity-40"
+              title={action === 'move' && selectedGroup === 'all' ? '移动后仅保留目标分组' : undefined}
+              onClick={() => transfer.mutate({ symbols: visibleSelection, action })}>
+              {action === 'copy' ? '复制到分组' : '移动到分组'}
+            </button>
+          ))}
+          <button disabled={transfer.isPending} onClick={() => setSelectedSymbols(new Set())}>取消选择</button>
+          {transfer.isError && <span role="alert" className="text-danger">{transfer.error.message}</span>}
+        </div>
+      )}
+
       {/* 筛选栏 */}
       {filterOpen && (
         <div className="px-5 py-2 border-b border-border bg-surface/50 max-h-[184px] overflow-y-auto">
@@ -1655,6 +1717,18 @@ export function Watchlist() {
             <StockDataTable
               columns={visibleColumns}
               rows={sortedRows}
+              selection={{
+                header: <input type="checkbox" aria-label="选择当前列表全部标的" disabled={transfer.isPending}
+                  checked={visibleSelection.length > 0 && visibleSelection.length === sortedRows.length}
+                  onChange={e => setSelectedSymbols(new Set(e.target.checked ? sortedRows.map(row => row.symbol as string) : []))} />,
+                cell: row => <input type="checkbox" aria-label={`选择 ${row.symbol}`} disabled={transfer.isPending} checked={selectedSymbols.has(row.symbol)}
+                  onChange={e => {
+                    const next = new Set(selectedSymbols)
+                    if (e.target.checked) next.add(row.symbol)
+                    else next.delete(row.symbol)
+                    setSelectedSymbols(next)
+                  }} />,
+              }}
               headerSticky
               sort={sort}
               onSortToggle={handleSortToggle}

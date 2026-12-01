@@ -73,3 +73,26 @@ def test_missing_signal_columns_degrades():
     repo = _FakeRepo(pl.DataFrame({"symbol": ["A1"], "name": ["甲"]}))
     out = build_intraday(repo)
     assert out["rows"] == [] and out["counts"] == {}
+
+
+def test_dashboard_history_uses_requested_day_not_live_snapshot():
+    previous = date(2026, 8, 27)
+    latest = date(2026, 8, 28)
+
+    class Repo(_FakeRepo):
+        def get_enriched_latest_asset(self, asset, end):
+            return self._df, latest
+
+        def get_enriched_history(self, target_date, lookback_days):
+            return _df([{"symbol": "B", "name": "历史跌停", "signal_limit_down": True}]).with_columns(
+                pl.lit(previous).alias("date")
+            )
+
+        def get_instruments_asset(self, asset):
+            return pl.DataFrame()
+
+    repo = Repo(_df([{"symbol": "A", "name": "今日涨停", "signal_limit_up": True}]))
+    assert build_intraday(repo)["rows"][0]["name"] == "今日涨停"
+    out = build_intraday(repo, as_of=previous)
+    assert out["cache_date"] == previous.isoformat()
+    assert [r["name"] for r in out["rows"]] == ["历史跌停"]

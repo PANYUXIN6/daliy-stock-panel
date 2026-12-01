@@ -1,6 +1,6 @@
 import type { EveningObservation, EveningPerformance, EveningPersonalRecord, EveningVariable } from '@/lib/api'
 import { fmtPct, fmtPrice, fmtVolume, priceColorClass } from '@/lib/format'
-import { boardLabels, dipLabel, roleLabels } from './EveningFilters'
+import { boardLabels, dipLabel, phaseLabels, roleLabels } from './EveningFilters'
 
 const variableNames: Record<string, string> = {
   raw_close: '报告日收盘价', amount_day: '当日成交额', amount_median_20d: '20日成交额中位数',
@@ -48,7 +48,6 @@ export function EveningObservationDetails({ observation, definitions = {} }: { o
   const abnormal = observation.abnormal_move
   const wave = observation.wave
   const points = [['首段起点', wave?.first_wave_start], ['首段高点', wave?.first_wave_high], ['首段回调低点', wave?.first_pullback_low]] as const
-  const phaseLabels = { pullback_ge_5pct: '回撤达到5%', recovered_lt_5pct: '当前回撤不足5%', window_closed: '首波回调窗口已关闭' }
   const closeLabels = { closed_by_start: '第二段量价启动', closed_by_new_high: '第二段收盘创新高', closed_by_stale: '候选极值过期' }
   const waveStatuses = { known: '结构已核验', warming_up: '等待首组摆动点确认', data_gap: '存在日线缺口', rebuilding: '结构连续性待恢复' }
   const variables = Object.entries({ ...observation.variables, ...observation.values }).map(([key]) => {

@@ -206,12 +206,27 @@ def sync_instruments(data_dir: Path, *, require_complete: bool = False) -> int:
     if not all_rows:
         return 0
 
+    out = data_dir / "instruments" / "instruments.parquet"
+    unnamed = [row for row in all_rows if not _valid_name(row.get("name"), row.get("symbol"))]
+    carried_names = set()
+    if unnamed and out.is_file() and {"symbol", "name"}.issubset(pl.read_parquet_schema(out)):
+        previous = pl.read_parquet(out, columns=["symbol", "name"])
+        old_names = dict(previous.iter_rows())
+        for row in unnamed:
+            name = old_names.get(row["symbol"])
+            if _valid_name(name, row["symbol"]):
+                # 旧名只供展示；不能据此更新本轮来源的 ST 状态或观察时刻。
+                row["name"] = name
+                carried_names.add(row["symbol"])
+
     df = pl.DataFrame(all_rows)
     if "is_current" in df.columns:
         df = df.with_columns(pl.col("is_current").cast(pl.Boolean, strict=True))
-    df = df.with_columns(pl.lit(cn_today()).alias("as_of"))
+    df = df.with_columns(
+        pl.col("symbol").is_in(carried_names).alias("name_carried_forward"),
+        pl.lit(cn_today()).alias("as_of"),
+    )
 
-    out = data_dir / "instruments" / "instruments.parquet"
     out.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_parquet(df, out)
 
@@ -262,7 +277,7 @@ def enrich_names_from_quotes(
 
     df = pl.read_parquet(inst_path)
 
-    # 仅补空名称；风险警示派生同步补齐，来源显式声明不由行情覆盖。
+    # 行情可替换空名或沿用的旧名；显式声明的风险警示状态仍由来源负责。
     name_map = {symbol: name for symbol, name in name_map.items() if _valid_name(name, symbol)}
     if not name_map:
         return 0
@@ -274,9 +289,11 @@ def enrich_names_from_quotes(
         "_new_name": list(name_map.values()),
     })
     df = df.join(updates, on="symbol", how="left")
-    fill_name = (pl.col("name").is_null() | (pl.col("name") == "")) & pl.col("_new_name").is_not_null()
+    carried = pl.col("name_carried_forward") if "name_carried_forward" in df.columns else pl.lit(False)
+    fill_name = (pl.col("name").is_null() | (pl.col("name") == "") | carried) & pl.col("_new_name").is_not_null()
     fill_st = fill_name & (pl.col("is_st_source").fill_null("") != "provider_explicit")
     df = df.with_columns(
+        (carried & ~fill_name).alias("name_carried_forward"),
         pl.when(fill_name).then(pl.col("_new_name")).otherwise(pl.col("name")).alias("name"),
         pl.when(fill_st)
         .then(pl.col("_new_name").map_elements(is_risk_warning_name, return_dtype=pl.Boolean))

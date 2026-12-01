@@ -70,7 +70,7 @@ def test_initial_minute_sync_keeps_calendar_day_lookback(monkeypatch, tmp_path):
 
     captured = _capture_minute_window(monkeypatch, tmp_path, None, days=3)
 
-    assert captured["start_time"] == now - timedelta(days=3)
+    assert captured["start_time"] == now.replace(hour=0) - timedelta(days=3)
     assert captured["end_time"] == now
 
 
@@ -83,7 +83,7 @@ def test_forced_minute_sync_keeps_full_lookback(monkeypatch, tmp_path):
         days=3, force_full_days=True,
     )
 
-    assert captured["start_time"] == now - timedelta(days=int(3 * 7 / 5) + 5)
+    assert captured["start_time"] == now.replace(hour=0) - timedelta(days=int(3 * 7 / 5) + 5)
     assert captured["end_time"] == now
 
 
@@ -95,7 +95,7 @@ def test_initial_minute_extension_keeps_trading_day_estimate(monkeypatch, tmp_pa
         monkeypatch, tmp_path, None, days=5, extend_backward=True,
     )
 
-    assert captured["start_time"] == now - timedelta(days=7)
+    assert captured["start_time"] == now.replace(hour=0) - timedelta(days=7)
     assert captured["end_time"] == now
 
 
@@ -110,7 +110,7 @@ def test_sync_and_persist_minute_extend_backward_window_is_beijing_wall_clock(mo
 
     assert start.utcoffset() == timedelta(hours=8)
     assert end.utcoffset() == timedelta(hours=8)
-    assert end - start == timedelta(days=7)  # 5 交易日 x 7/5
+    assert end.replace(hour=0, minute=0) - start == timedelta(days=7)  # 5 交易日 x 7/5
     assert datetime.fromtimestamp(
         kline_sync._datetime_to_ms(end) / 1000, tz=CN_TZ
     ) == local_earliest.replace(tzinfo=CN_TZ)

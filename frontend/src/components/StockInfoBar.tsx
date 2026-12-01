@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { Settings2, RadioTower, Star, ExternalLink } from 'lucide-react'
 import type { KlineRow, FinancialMetricRecord } from '@/lib/api'
-import { fmtPrice, fmtBigNum, fmtVolume, pricePrecision } from '@/lib/format'
+import { fmtPrice, fmtBigNum, fmtPct, fmtVolume, pricePrecision } from '@/lib/format'
 import { ListColumnCustomizer } from '@/components/ListColumnCustomizer'
 import { WatchlistAddMenu } from '@/components/WatchlistAddMenu'
 import { INFO_GROUPS, type ColumnConfig } from '@/lib/stock-info-fields'
@@ -166,11 +166,11 @@ export function StockInfoBar({
 
   const totalShares = stockInfo?.total_shares
   const floatShares = stockInfo?.float_shares
-  const marketCap = totalShares ? close * totalShares : null
-  const floatMarketCap = floatShares ? close * floatShares : null
-  const turnoverRate = floatShares && latest.volume
-    ? (Number(latest.volume) * 100 / floatShares * 100)
-    : null
+  const rawClose = latest.raw_close
+  const marketCap = rawClose > 0 && totalShares ? rawClose * totalShares : null
+  const floatMarketCap = latest.float_market_cap ?? (rawClose > 0 && floatShares ? rawClose * floatShares : null)
+  const turnoverRate = latest.turnover_rate ?? (floatShares && latest.volume != null
+    ? latest.volume * 100 / floatShares * 100 : null)
 
   const displayName = stockInfo?.name ?? name ?? ''
   const extData = stockInfo?.ext ?? {}
@@ -183,6 +183,13 @@ export function StockInfoBar({
       case 'float_market_cap': return floatMarketCap != null ? fmtBigNum(floatMarketCap) : null
       case 'turnover':         return turnoverRate != null ? `${turnoverRate.toFixed(2)}%` : null
       case 'volume':           return latest.volume != null ? fmtVolume(Number(latest.volume)) : null
+      case 'amount':           return latest.amount != null ? fmtBigNum(latest.amount) : null
+      case 'vol_ratio_5d':     return latest.vol_ratio_5d != null ? latest.vol_ratio_5d.toFixed(2) : null
+      case 'consecutive_limit_ups': return latest.consecutive_limit_ups != null ? String(latest.consecutive_limit_ups) : null
+      case 'vwap_bias': {
+        if (!(rawClose > 0 && latest.amount > 0 && latest.volume != null && latest.volume > 0)) return null
+        return fmtPct(rawClose / (latest.amount / (latest.volume * 100)) - 1)
+      }
       case 'amplitude': {
         const prevClose = prev ? Number(prev.close) : null
         if (prevClose == null || prevClose === 0) return null
@@ -205,11 +212,11 @@ export function StockInfoBar({
       // PE/PB 后端无此字段，用现价现算（PE 基于最新一期 EPS，非严格 TTM）
       case 'pe_ttm': {
         const eps = financialMetrics?.eps_basic
-        return eps && eps !== 0 ? fmtPrice(close / eps) : null
+        return eps && rawClose > 0 ? fmtPrice(rawClose / eps) : null
       }
       case 'pb': {
         const bps = financialMetrics?.bps
-        return bps && bps !== 0 ? fmtPrice(close / bps) : null
+        return bps && rawClose > 0 ? fmtPrice(rawClose / bps) : null
       }
       default: return null
     }

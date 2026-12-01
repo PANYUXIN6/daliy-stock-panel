@@ -232,6 +232,12 @@ def test_realtime_uses_server_timestamp(monkeypatch):
     assert provider.get_realtime()[0]["timestamp"] == 1787542612000
 
 
+def test_realtime_keeps_quote_timestamp_when_older_than_response(monkeypatch):
+    previous = 1787542612000
+    provider, _ = _provider_with(monkeypatch, [[_row(timestamp=previous)]], server_ts=previous + 86400000)
+    assert provider.get_realtime()[0]["timestamp"] == previous
+
+
 def test_realtime_falls_back_to_local_time_without_server_ts(monkeypatch):
     provider, _ = _provider_with(monkeypatch, [[_row()]], server_ts=0)
     assert provider.get_realtime()[0]["timestamp"] > 0
@@ -623,10 +629,18 @@ class _FakeHistClient:
         self.errors = set(error_syms)
         self.calls: list[dict] = []
 
+    def historical_kline_batch(self, symbols, start_ms, end_ms):
+        self.calls.append({"symbols": symbols.copy(), "start": start_ms, "end": end_ms, "adjust": "none"})
+        for symbol in symbols:
+            if symbol in self.errors:
+                raise fc.FuyaoUnknownSymbolError(symbol)
+        return {s: [b for b in self.bars.get(s, []) if start_ms <= b["date_ms"] <= end_ms]
+                for s in symbols}
+
     def historical_kline(self, thscode, start_ms, end_ms, adjust="none"):
         self.calls.append({"thscode": thscode, "start": start_ms, "end": end_ms, "adjust": adjust})
         if thscode in self.errors:
-            raise fc.FuyaoError("扶摇接口错误 code=4001: 频率超限")
+            raise fc.FuyaoUnknownSymbolError(thscode)
         return [b for b in self.bars.get(thscode, []) if start_ms <= b["date_ms"] <= end_ms]
 
     def dump_download_url(self, dump_kind):
@@ -781,6 +795,11 @@ def test_daily_empty_symbols_or_non_stock_returns_empty(monkeypatch):
     ).is_empty()
 
 
+def _dump_symbols():
+    """超过批量历史端点上限，覆盖实际全市场任务使用的 dump 路径。"""
+    return ["000001.SZ", *(f"{n:06d}.SZ" for n in range(10, 20))]
+
+
 # ---- daily: 10d dump 路径 ----
 
 
@@ -859,7 +878,7 @@ def test_daily_recent_window_uses_dump_without_api_calls(monkeypatch):
     provider._dump_memo[fp._DAILY10_DUMP_KIND] = _recent_daily_dump()
     progress = []
     df = provider.get_daily(
-        ["000001.SZ"],
+        _dump_symbols(),
         datetime(2026, 8, 26),
         datetime(2026, 8, 28),
         on_chunk_done=lambda c, t: progress.append((c, t)),
@@ -878,7 +897,7 @@ def test_daily_dump_stale_falls_back_to_api(monkeypatch):
     bars = {"000001.SZ": [_bar(date(2026, 8, 27), 11.05)]}
     provider = _hist_provider(monkeypatch, _FakeHistClient(bars))
     provider._dump_memo[fp._DAILY10_DUMP_KIND] = _recent_daily_dump()  # max=08-28
-    provider.get_daily(["000001.SZ"], datetime(2026, 8, 24), datetime(2026, 9, 4))  # 09-04 周五
+    provider.get_daily(_dump_symbols(), datetime(2026, 8, 24), datetime(2026, 9, 4))  # 09-04 周五
     assert provider._get_client().calls != []
 
 
@@ -886,7 +905,7 @@ def test_daily_dump_weekend_end_covered(monkeypatch):
     """end 为周末且紧随 dump 末端 → 自然缺口, 仍走 dump。"""
     provider = _hist_provider(monkeypatch, _FakeHistClient({}))
     provider._dump_memo[fp._DAILY10_DUMP_KIND] = _recent_daily_dump()  # max=周五 08-28
-    df = provider.get_daily(["000001.SZ"], datetime(2026, 8, 26), datetime(2026, 8, 30))  # 周日
+    df = provider.get_daily(_dump_symbols(), datetime(2026, 8, 26), datetime(2026, 8, 30))  # 周日
     assert provider._get_client().calls == []
     assert not df.is_empty()
 
@@ -897,14 +916,14 @@ def test_daily_dump_rejects_non_raw_adjustment(monkeypatch):
     provider = _hist_provider(monkeypatch, _FakeHistClient({}))
     provider._dump_memo[fp._DAILY10_DUMP_KIND] = dump
     assert provider.get_daily(
-        ["000001.SZ"], datetime(2026, 8, 26), datetime(2026, 8, 28)
+        _dump_symbols(), datetime(2026, 8, 26), datetime(2026, 8, 28)
     ).is_empty()
 
 
 def test_daily_old_window_bypasses_dump(monkeypatch):
     """深窗口且 dump 不可用 → 单标的接口兜底。"""
     provider = _hist_provider(monkeypatch, _FakeHistClient({"000001.SZ": []}))
-    df = provider.get_daily(["000001.SZ"], datetime(2020, 1, 1), datetime(2026, 8, 28))
+    df = provider.get_daily(_dump_symbols(), datetime(2020, 1, 1), datetime(2026, 8, 28))
     assert df.is_empty()
     assert provider._get_client().calls  # 走了单标的接口
 
@@ -959,7 +978,7 @@ def test_daily_deep_window_uses_big_dump(monkeypatch, tmp_path):
     provider = _bigdump_provider(monkeypatch, tmp_path, rows)
     progress = []
     df = provider.get_daily(
-        ["000001.SZ"],
+        _dump_symbols(),
         datetime(2026, 1, 5),
         datetime(2026, 8, 14),
         on_chunk_done=lambda c, t: progress.append((c, t)),
@@ -978,7 +997,7 @@ def test_iter_daily_big_dump_reads_bounded_record_batches(monkeypatch, tmp_path)
     provider = _bigdump_provider(monkeypatch, tmp_path, rows)
     monkeypatch.setattr(fp, "_DAILY_DUMP_BATCH_ROWS", 2)
     chunks = list(provider.iter_daily(
-        ["000001.SZ"], datetime(2026, 1, 1), datetime(2026, 1, 5)
+        _dump_symbols(), datetime(2026, 1, 1), datetime(2026, 1, 5)
     ))
     assert [chunk.height for chunk in chunks] == [2, 2, 1]
     assert [d for chunk in chunks for d in chunk["date"].to_list()] == [
@@ -996,10 +1015,10 @@ def test_iter_daily_splits_older_history_from_big_dump(monkeypatch, tmp_path):
     )
     provider._client = _FakeHistClient({"000001.SZ": [_bar(date(2019, 12, 31), 9.0)]})
     rows = pl.concat(list(provider.iter_daily(
-        ["000001.SZ"], datetime(2019, 12, 30), datetime(2020, 1, 2)
+        _dump_symbols(), datetime(2019, 12, 30), datetime(2020, 1, 2)
     )))
     assert rows["date"].to_list() == [date(2019, 12, 31), date(2020, 1, 2)]
-    assert len(provider._get_client().calls) == 1
+    assert len(provider._get_client().calls) == 2
 
 
 def test_daily_big_dump_tail_filled_by_10d(monkeypatch, tmp_path):
@@ -1037,7 +1056,7 @@ def test_daily_big_dump_tail_filled_by_10d(monkeypatch, tmp_path):
         },
     ]
     provider = _bigdump_provider(monkeypatch, tmp_path, big_rows, ten_memo=_daily10_dump(ten_rows))
-    df = provider.get_daily(["000001.SZ"], datetime(2026, 8, 10), datetime(2026, 8, 28))
+    df = provider.get_daily(_dump_symbols(), datetime(2026, 8, 10), datetime(2026, 8, 28))
     assert df["date"].to_list() == [
         date(2026, 8, 10),
         date(2026, 8, 14),
@@ -1059,7 +1078,7 @@ def test_daily_big_dump_weekend_end_needs_no_tail(monkeypatch, tmp_path):
     )
 
     df = provider.get_daily(
-        ["000001.SZ"], datetime(2026, 8, 1), datetime(2026, 8, 30)
+        _dump_symbols(), datetime(2026, 8, 1), datetime(2026, 8, 30)
     )
 
     assert df["date"].to_list() == [date(2026, 8, 1), date(2026, 8, 28)]
@@ -1095,7 +1114,7 @@ def test_daily_big_dump_midgap_falls_back(monkeypatch, tmp_path):
         },
     ]
     provider = _bigdump_provider(monkeypatch, tmp_path, big_rows, ten_memo=_daily10_dump(ten_rows))
-    df = provider.get_daily(["000001.SZ"], datetime(2026, 8, 1), datetime(2026, 8, 28))
+    df = provider.get_daily(_dump_symbols(), datetime(2026, 8, 1), datetime(2026, 8, 28))
     assert df.is_empty()  # 兜底走单标的接口(fake 为空) → 不返回缺口拼接数据
 
 
@@ -1118,7 +1137,7 @@ def test_daily_big_dump_start_before_dmin_falls_back(monkeypatch, tmp_path):
     monkeypatch.setattr(
         fp, "fuyao_client", type("M", (), {"FuyaoClient": lambda **kw: _FakeHistClient(bars)})
     )
-    df = provider.get_daily(["000001.SZ"], datetime(2015, 1, 1), datetime(2015, 12, 31))
+    df = provider.get_daily(_dump_symbols(), datetime(2015, 1, 1), datetime(2015, 12, 31))
     assert df.height == 1 and df["close"][0] == 9.0  # 单标的兜底成功
 
 
@@ -1459,6 +1478,26 @@ def test_client_historical_kline_sends_params(monkeypatch):
         "start": 1,
         "end": 2,
     }
+
+
+def test_client_batch_requires_raw_daily_groups(monkeypatch):
+    bar = _bar(date(2026, 8, 28), 11.65)
+    payload = {"code": 0, "data": {"interval": "1d", "adjust": "none",
+               "item": [{"thscode": "000001.SZ", "item": [bar]}]}}
+    http = _RecordingHttp(payload)
+    monkeypatch.setattr(fc.httpx, "Client", lambda **kw: http)
+    client = fc.FuyaoClient(api_key="k")
+    start = end = bar["date_ms"]
+    assert client.historical_kline_batch(["000001.SZ", "600000.SH"], start, end) == {"000001.SZ": [bar]}
+    assert http.calls[0] == ("/api/a-share/prices/historical-batch", {
+        "thscodes": "000001.SZ,600000.SH", "interval": "1d", "adjust": "none", "start": start, "end": end,
+    })
+    payload["data"]["adjust"] = "forward"
+    with pytest.raises(fc.FuyaoError):
+        client.historical_kline_batch(["000001.SZ"], start, end)
+    http.payload = {"code": 1002, "message": "Unknown thscode: 600000.SH"}
+    with pytest.raises(fc.FuyaoUnknownSymbolError):
+        client.historical_kline("600000.SH", start, end)
 
 
 def test_client_historical_kline_missing_item(monkeypatch):

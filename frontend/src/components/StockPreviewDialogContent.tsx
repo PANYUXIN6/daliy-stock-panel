@@ -40,7 +40,7 @@ export interface Props {
     signals?: string[]
     message?: string
   } | null
-  /** 有序候选列表: 提供后支持左右键/顶栏按钮切股, 标题栏显示 n/N */
+  /** 有序候选列表: 提供后支持方向键/顶栏按钮切股, 标题栏显示 n/N */
   navList?: NavItem[]
   /** 切股回调: 收到目标 symbol/name, 由调用方更新预览状态 */
   onNavigate?: (symbol: string, name?: string) => void
@@ -161,6 +161,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
       : api.watchlistAdd(symbol!, '', groupId),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.watchlist })
+      qc.invalidateQueries({ queryKey: QK.auctionOverviewRoot })
       qc.invalidateQueries({ queryKey: ['watchlist-enriched'] })
     },
   })
@@ -173,6 +174,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
   const nav = useListNav<NavItem>({
     items: navListSource ?? [],
     keyOf: navItemKey,
+    verticalKeys: true,
     currentKey: symbol,
     onNavigate: n => onNavigate?.(n.symbol, n.name),
     // 点位监控弹窗/规则编辑器打开时方向键不切股 (与 ESC 的 !priceAlertDraft 守卫同层级)
@@ -181,9 +183,9 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
   })
 
   // 邻近预取目标: 当前股左右相邻两只 (首↔尾循环), 交由 StockPanel 提前拉取日K/财务/分时缓存
-  const prefetchSymbols = useMemo(() => nav.neighbors.map(n => n.symbol), [nav.neighbors])
+  const prefetchSymbols = useMemo(() => [...new Set(nav.neighbors.map(n => n.symbol))], [nav.neighbors])
 
-  // ESC 关闭 (左右键切股由 useListNav 接管)
+  // ESC 关闭 (方向键切股由 useListNav 接管)
   useEffect(() => {
     if (!symbol) return
     const handler = (e: KeyboardEvent) => {
@@ -272,8 +274,8 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
             exit={{ opacity: 0, scale: 0.97, y: 8 }}
             transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
             className={cn(
-              'relative rounded-dialog border border-border bg-surface shadow-2xl shadow-black/50 overflow-hidden flex flex-col transition-all duration-200 ease-smooth',
-              maximized ? 'w-screen h-screen max-w-none max-h-none' : 'w-[92vw] max-w-[1200px] max-h-[95vh]',
+              'relative rounded-dialog border border-border bg-surface shadow-2xl shadow-black/50 overflow-hidden flex flex-col',
+              maximized ? 'h-full w-full' : 'w-[96%] max-w-[1360px] h-[min(92%,960px)] max-h-[95%]',
             )}
           >
             {/* 顶栏: 单行 = 个股身份 + 视图/区间控件 + 操作按钮。纯样式重排, 交互逻辑不变 */}
@@ -327,7 +329,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                 <span className="h-4 w-px shrink-0 bg-border/70" />
                 {/* 区间选择 — 随视图切换 */}
                 {view === 'daily' ? (
-                  <div className="inline-flex items-center gap-2">
+                  <div className="inline-flex max-w-full flex-wrap items-center gap-2">
                     <div className="inline-flex items-center rounded border border-border/60 bg-base/60 p-0.5">
                     {PRESETS.map(p => {
                       const now = new Date()
@@ -368,7 +370,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                     />
                   </div>
                 ) : (
-                  <div className="inline-flex items-center gap-2">
+                  <div className="inline-flex max-w-full flex-wrap items-center gap-2">
                     <div className="inline-flex shrink-0 items-center rounded border border-border/60 bg-base/60 p-0.5" aria-label="分时周期">
                       {dayOptions.map(days => (
                         <button

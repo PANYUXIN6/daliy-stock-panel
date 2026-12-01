@@ -1,6 +1,7 @@
 import type { EveningDipStatus, EveningFeedback, EveningObservation } from '@/lib/api'
 
 export const roleLabels: Record<string, string> = { historical_leader: '历史龙头', true_leader: '真龙', fallback_leader: '兜底龙', emotion: '情绪股', other: '其他观察' }
+export const phaseLabels = { pullback_ge_5pct: '回撤达到5%', recovered_lt_5pct: '当前回撤不足5%', window_closed: '首波回调窗口已关闭' }
 export const dipLabels: Record<EveningDipStatus, string> = { full: '完全符合', partial: '部分符合', none: '无低吸点' }
 export function dipLabel(dip: EveningObservation['dip']): string { return dipLabels[dip.status] }
 export const boardLabels: Record<string, string> = { main: '沪深主板', chinext: '创业板' }

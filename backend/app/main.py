@@ -440,6 +440,8 @@ def create_app(role: str | None = None) -> FastAPI:
     app.include_router(etf_flow.router)
     app.include_router(overview.router)
     app.include_router(paper.router)
+    from app.api.auction_board import router as auction_board_router
+    app.include_router(auction_board_router)
     app.include_router(abnormal.router)
     app.include_router(regime.router)
     app.include_router(analysis.router)

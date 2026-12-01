@@ -66,3 +66,9 @@ export function getPageScale(): number {
   }
   return 1
 }
+
+/** lightweight-charts measures pointer offsets from getBoundingClientRect() in viewport pixels. */
+export function chartPointerPosition(x: number, y: number) {
+  const scale = getPageScale()
+  return { localX: x / scale, localY: y / scale }
+}

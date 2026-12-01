@@ -168,7 +168,7 @@ _CATALOG: tuple[FactorSpec, ...] = (
     ),
     _virtual(
         "vwap_bias", "VWAP乖离", "价格位置", "收盘价 / 当日成交均价 - 1, 成交均价 = 成交额 / (成交量x100)",
-        deps=frozenset({"close", "volume", "amount"}),
+        deps=frozenset({"raw_close", "volume", "amount"}),
     ),
     # --- 收益形态 (虚拟, 滚动窗口) ---
     _virtual(
@@ -219,7 +219,7 @@ _CATALOG: tuple[FactorSpec, ...] = (
     _virtual(
         "log_float_mv", "流通市值对数", "规模",
         "ln(收盘价 x 当日成交量 / 换手率), 由换手率反推流通股本, 高值代表大盘",
-        deps=frozenset({"close", "volume", "turnover_rate"}), scale_free=False,
+        deps=frozenset({"raw_close", "volume", "turnover_rate"}), scale_free=False,
     ),
     _virtual(
         "momentum_120d", "120日动量", "动量",

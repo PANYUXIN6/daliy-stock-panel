@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { AuctionBoard } from './AuctionBoard'
 import { api, type AuctionRow, type AuctionStatus, type User } from '@/lib/api'
 import { AuthContext } from '@/lib/auth'
+import { dataUpdateQueryPrefixes } from '@/lib/queryKeys'
 import { openStockPreview } from '@/extensions/stockPreview'
 
 vi.mock('@/extensions/stockPreview', () => ({ openStockPreview: vi.fn() }))
@@ -78,4 +79,9 @@ it('仅风向标有历史数据时，明确显示快照尚未采集', async () =
   await mount('guest')
   expect(host.textContent).toContain('当日尚无竞价快照')
   expect(host.textContent).not.toContain('已归档 0 只')
+})
+
+it('竞价归档与自选分组写入通知均刷新竞价看板', () => {
+  expect(dataUpdateQueryPrefixes(['auction_snapshot'])).toContain('auction-board')
+  expect(dataUpdateQueryPrefixes(['config'])).toContain('auction-board')
 })

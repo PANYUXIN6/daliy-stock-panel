@@ -233,7 +233,7 @@ export const DATASET_QUERY_PREFIXES: Record<string, readonly string[]> = {
   index: ['index-waves', 'evening-backtest', 'sector-review', 'kline-boxes'],
   etf: ['sector-review', 'kline-boxes'],
   // ST/主线过滤配置先于重算发布；其他页面也必须立即重读口径有效性。
-  config: ['overview-market', 'regime-history', 'regime-observations', 'regime-latest', 'regime-states', 'regime-coverage', 'regime-phases', 'regime-mainline', 'sector-review', 'preferences', 'settings', 'capabilities', 'capability-matrix', 'data-sources', 'quote-status', 'quote-interval', 'monitor-rules', 'monitor-rule-options', 'screener-strategies', 'screener-cached', 'strategy-detail', 'watchlist', 'watchlist-groups', 'watchlist-enriched', 'watchlist-quotes', 'screener-scoring-columns'],
+  config: ['auction-board', 'overview-market', 'regime-history', 'regime-observations', 'regime-latest', 'regime-states', 'regime-coverage', 'regime-phases', 'regime-mainline', 'sector-review', 'preferences', 'settings', 'capabilities', 'capability-matrix', 'data-sources', 'quote-status', 'quote-interval', 'monitor-rules', 'monitor-rule-options', 'screener-strategies', 'screener-cached', 'strategy-detail', 'watchlist', 'watchlist-groups', 'watchlist-enriched', 'watchlist-quotes', 'screener-scoring-columns'],
 }
 
 export function dataUpdateQueryPrefixes(datasets: readonly string[]): Set<string> {

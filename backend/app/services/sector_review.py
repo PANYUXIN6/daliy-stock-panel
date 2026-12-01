@@ -725,7 +725,7 @@ def _member_observation(row, day):
 
 
 def members(
-    repo, *, sector_id: str, snapshot_id: str, page: int = 1, page_size: int = 50, **context
+    repo, *, sector_id: str, snapshot_id: str, page: int = 1, page_size: int = 50, rank_by_return: bool = False, **context
 ) -> dict:
     snapshot = get_snapshot(repo, **context)
     payload = snapshot.payload
@@ -735,6 +735,11 @@ def members(
     if sector is None:
         raise ReviewParameterError("板块不属于当前复盘上下文")
     selected = snapshot.mapping.filter(pl.col("sector_id") == sector_id).sort("symbol")
+    if rank_by_return:
+        returns = snapshot.grid.select("symbol", "window_return").unique()
+        selected = (selected.filter(pl.col("formation_eligible")).join(returns, on="symbol")
+                    .drop_nulls("window_return").sort(["window_return", "symbol"], descending=[True, False]))
+    total = selected.height
     selected = selected.slice((page - 1) * page_size, page_size)
     symbols = selected["symbol"].to_list()
     grid = snapshot.grid.filter(pl.col("symbol").is_in(symbols))
@@ -784,6 +789,6 @@ def members(
         "sector_id": sector_id,
         "page": page,
         "page_size": page_size,
-        "total": sector["original_members"],
+        "total": total,
         "rows": rows,
     }

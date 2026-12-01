@@ -170,6 +170,7 @@ class StrategyDataContext:
     cache_key: str | None = None
     # Command-local complete earnings prices and precomputed pullback indicators.
     earnings_prices: Any | None = None
+    local_financial_factors: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -206,7 +207,7 @@ class StrategyDef:
     filter_fn: Callable[[pl.DataFrame, dict], pl.Expr] | None
     filter_history_fn: Callable[[pl.DataFrame, dict], pl.DataFrame] | None
     lookback_days: int
-    source: str  # "builtin" | "custom" | "ai" | "composite"
+    source: str  # "builtin" | "custom" | "composite"
     required_features: frozenset[str] = field(default_factory=frozenset)
     file_path: Path | None = None
     execution_backend: str = "polars_expr"
@@ -230,6 +231,26 @@ class StrategyResult:
     scores: dict[str, float] = field(default_factory=dict)
     entry_signal_hits: list[dict] = field(default_factory=list)
     exit_signal_hits: list[dict] = field(default_factory=list)
+    financial_data_gaps: list[dict] = field(default_factory=list)
+
+
+def _financial_score_gaps(strategy_id, candidates, factors):
+    """按实际进入评分的股票统计，只有整批无法同时取齐财务输入才报告。"""
+    if not factors or candidates.is_empty():
+        return []
+    valid = candidates.select([
+        (pl.col(name).is_finite().fill_null(False) if name in candidates.columns
+         else pl.repeat(False, pl.len())).alias(name)
+        for name in sorted(factors)
+    ])
+    if valid.select(pl.all_horizontal(pl.all()).any()).item():
+        return []
+    counts = valid.sum().row(0, named=True)
+    return [{
+        "strategy_id": strategy_id, "candidate_count": candidates.height, "covered_count": 0,
+        "factor_covered_counts": counts,
+        "missing_factors": [name for name, count in counts.items() if count < candidates.height],
+    }]
 
 
 @dataclass
@@ -396,13 +417,13 @@ class StrategyEngine:
         dependency_names = frozenset(candidate.stem for candidate in dependency_paths)
         try:
             code = path.read_text(encoding="utf-8")
-            from app.strategy.ai_generator import AIStrategyGenerator
-            AIStrategyGenerator._validate_safety(
+            from app.strategy import code_validator
+            code_validator.validate_safety(
                 code,
                 extra_allowed_import_modules=dependency_names,
             )
             for dependency_path in dependency_paths:
-                AIStrategyGenerator._validate_safety(
+                code_validator.validate_safety(
                     dependency_path.read_text(encoding="utf-8"),
                     extra_allowed_import_modules=frozenset({
                         "collections.abc",
@@ -498,8 +519,6 @@ class StrategyEngine:
         normalized_path = str(path).replace("\\", "/")
         if "/builtin/" in normalized_path:
             source = "builtin"
-        elif "/ai/" in normalized_path:
-            source = "ai"
         elif "/composite/" in normalized_path:
             source = "composite"
 
@@ -1148,7 +1167,13 @@ class StrategyEngine:
             df = df.filter(pl.col("symbol").is_in(allowed["symbol"].implode()))
 
         # Stage 3: 评分
-        df = self._apply_scoring(df, scoring, scoring_directions)
+        candidates = df
+        df = self._apply_scoring(candidates, scoring, scoring_directions)
+        financial_data_gaps = []
+        if df.is_empty() and context.local_financial_factors:
+            financial_data_gaps = _financial_score_gaps(
+                strategy_id, candidates, context.local_financial_factors & scoring_dependencies(scoring),
+            )
         entry_signal_hits = self._collect_signal_hits(df, entry_signals)
         if not entry_signals and (
             s.filter_history_fn or s.filter_fn or s.execution_backend == "minute_filter"
@@ -1186,6 +1211,7 @@ class StrategyEngine:
             total=len(rows),
             elapsed_ms=elapsed,
             scores=scores,
+            financial_data_gaps=financial_data_gaps,
             entry_signal_hits=entry_signal_hits,
             exit_signal_hits=exit_signal_hits,
         )
@@ -1446,6 +1472,27 @@ class StrategyEngine:
                 count=len(market.symbols),
             )
 
+        target_ids = [
+            time_id
+            for time_id, label in enumerate(market.timestamp_labels)
+            if label[:10] == str(as_of)
+        ]
+        if not target_ids:
+            return StrategyResult(as_of=as_of, strategy_id=strategy_id)
+        target_time = target_ids[-1]
+        financial_data_gaps = []
+        financial_inputs = context.local_financial_factors & scoring_dependencies(scoring) if context.local_financial_factors else set()
+
+        def check_candidates(entry):
+            mask = entry[target_time].astype(bool)
+            if mask.any():
+                candidates = pl.DataFrame({
+                    name: market.fields[name][target_time, mask] if name in market.fields
+                    else np.full(mask.sum(), np.nan)
+                    for name in financial_inputs
+                })
+                financial_data_gaps.extend(_financial_score_gaps(strategy_id, candidates, financial_inputs))
+
         signals = MatrixStrategyPipeline().run(
             strategy.matrix_strategy,
             market,
@@ -1457,17 +1504,10 @@ class StrategyEngine:
                 order_by=strategy.meta.get("order_by"),
                 descending=bool(strategy.meta.get("descending", True)),
                 asset_mask=asset_mask,
+                on_score_candidates=check_candidates if financial_inputs else None,
                 overlay_filter=overlay.resolve(overrides, strategy.execution_backend),
             ),
         )
-        target_ids = [
-            time_id
-            for time_id, label in enumerate(market.timestamp_labels)
-            if label[:10] == str(as_of)
-        ]
-        if not target_ids:
-            return StrategyResult(as_of=as_of, strategy_id=strategy_id)
-        target_time = target_ids[-1]
         entry_active = signals.entry[target_time]
         exit_active = signals.exit[target_time]
         if asset_mask is not None:
@@ -1488,6 +1528,7 @@ class StrategyEngine:
         selected_assets = np.flatnonzero(entry_active != 0)
         if selected_assets.size == 0:
             return StrategyResult(
+                financial_data_gaps=financial_data_gaps,
                 as_of=as_of,
                 strategy_id=strategy_id,
                 elapsed_ms=(time.perf_counter() - started_at) * 1000,
@@ -1634,6 +1675,7 @@ class StrategyEngine:
             total=len(rows),
             elapsed_ms=(time.perf_counter() - started_at) * 1000,
             scores=scores,
+            financial_data_gaps=[gap for child in ordered_results for gap in child.financial_data_gaps],
         )
 
     @staticmethod

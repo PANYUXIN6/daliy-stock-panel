@@ -413,11 +413,11 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onDeleted
             <div className="flex items-center gap-2.5">
               <Settings2 className="h-4 w-4 text-accent" />
               <span id="strategy-settings-title" className="text-sm font-semibold text-foreground">{detail?.name ?? strategyId}</span>
-              {detail && <span className="text-[10px] px-1.5 py-0.5 rounded bg-elevated text-muted">{{ builtin: '内置', custom: '自定义', ai: 'AI', composite: '叠加' }[detail.source] ?? detail.source}</span>}
+              {detail && <span className="text-[10px] px-1.5 py-0.5 rounded bg-elevated text-muted">{{ builtin: '内置', custom: '自定义', composite: '叠加' }[detail.source] ?? detail.source}</span>}
               <span className="text-[10px] text-muted/40 font-mono">{strategyId}</span>
             </div>
             <div className="flex items-center gap-2">
-              {detail && (detail.source === 'ai' || detail.source === 'custom') && (
+              {detail && (detail.source === 'custom') && (
                 <button
                   aria-label="下载策略"
                   title="下载策略"
@@ -462,11 +462,10 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onDeleted
 
                 {/* 叠加策略: 子策略列表 + 权重(替换三列参数, composite 专属) */}
                 {detail.source === 'composite' ? (() => {
-                  const SRC_LABEL: Record<string, string> = { builtin: '内置', custom: '自定义', ai: 'AI' }
+                  const SRC_LABEL: Record<string, string> = { builtin: '内置', custom: '自定义' }
                   const SRC_CLS: Record<string, string> = {
                     builtin: 'border-accent/25 bg-accent/10 text-accent',
                     custom: 'border-amber-400/25 bg-amber-400/10 text-amber-400',
-                    ai: 'border-purple-500/25 bg-purple-500/10 text-purple-400',
                   }
                   const selectedIds = new Set(compositeChildren.map(c => c.id))
                   const candidates = allStrategies.filter(s => !selectedIds.has(s.id))
@@ -695,7 +694,7 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onDeleted
                 className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-border bg-surface text-xs text-secondary hover:text-danger hover:border-danger/30 transition-colors cursor-pointer disabled:opacity-50">
                 <RotateCcw className="h-3.5 w-3.5" />{resetting ? '重置中…' : '重置默认'}
               </button>
-              {(detail?.source === 'ai' || detail?.source === 'custom' || detail?.source === 'composite') && (
+              {(detail?.source === 'custom' || detail?.source === 'composite') && (
                 <button onClick={() => { setDeleteError(''); setShowDeleteConfirm(true) }}
                   className="text-[10px] text-danger hover:text-danger/80 transition-colors">删除策略</button>
               )}

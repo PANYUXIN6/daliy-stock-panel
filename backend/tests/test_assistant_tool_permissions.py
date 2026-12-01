@@ -16,14 +16,14 @@ from app.services.auth import AuthError, AuthStore
 from app.services.user_context import UserContext, user_scope
 
 GUEST_TOOLS = frozenset({
-    'get_stock_quote', 'get_stock_daily', 'get_market_overview', 'get_indices',
+    'get_domain_skill', 'get_evening_report', 'search_securities', 'get_stock_quote', 'get_stock_daily', 'get_market_overview', 'get_indices',
     'get_sector_rotation', 'get_regime', 'get_abnormal', 'get_watchlist', 'add_to_watchlist',
 })
 PRO_TOOLS = GUEST_TOOLS | {
-    'get_stock_analysis', 'get_financials', 'list_strategies', 'run_strategy',
+    'inspect_stock_structure', 'explain_evening_stock', 'get_sector_review', 'get_stock_analysis', 'get_financials', 'list_strategies', 'run_strategy',
     'list_factors', 'get_factor_values',
 }
-LOCKED_TOOLS = {'run_backtest', 'list_signals', 'create_signal_strategy', 'get_lots'}
+LOCKED_TOOLS = {'run_backtest', 'get_lots'}
 
 
 @pytest.fixture
@@ -54,16 +54,16 @@ def config_path():
 
 
 def test_default_policy_metadata_matches_tools_and_expected_role_sets(actors):
-    from app.custom.assistant import actions, tools
-    from app.services import tool_catalog
+    from app.custom.assistant import actions
+    from app.custom.assistant.catalog import TOOLS
 
     _store, owners = actors
     with user_scope(owners['admin']):
         response = get_tool_permissions()
         admin_tools = allowed_tool_names()
-    raw_schemas = [*tool_catalog.build_tool_schemas(), *tools._local_tool_schemas()]
+    raw_schemas = [spec.schema() for spec in TOOLS.values()]
     assert admin_tools == {schema['function']['name'] for schema in raw_schemas}
-    assert response['counts'] == {'guest': 9, 'pro': 15, 'admin': 24}
+    assert response['counts'] == {'guest': 12, 'pro': 21, 'admin': 28}
     assert response['configuration_error'] is None
     assert {tool['name'] for tool in response['tools'] if tool['locked']} == LOCKED_TOOLS
     assert {tool['name'] for tool in response['tools'] if tool['requires_confirmation']} == actions.ACTION_TOOLS
@@ -101,7 +101,7 @@ def test_permission_changes_persist_and_recheck_without_stale_access(actors):
     permissions['run_strategy'] = 'admin'
     with user_scope(owners['admin']):
         set_tool_permissions(permissions)
-        assert len(allowed_tool_names()) == 24
+        assert len(allowed_tool_names()) == 28
     with user_scope(owners['guest']):
         assert 'run_strategy' not in allowed_tool_names()
         with pytest.raises(AuthError, match='此操作仅限管理员'):
@@ -136,10 +136,10 @@ def test_corrupt_configuration_fails_closed_and_admin_can_repair(actors, stored)
             with pytest.raises(AuthError, match='此操作仅限管理员'):
                 require_tool_access('get_stock_quote')
     with user_scope(owners['admin']):
-        assert len(allowed_tool_names()) == 24
+        assert len(allowed_tool_names()) == 28
         response = get_tool_permissions()
         assert response['configuration_error']
-        assert response['counts'] == {'guest': 0, 'pro': 0, 'admin': 24}
+        assert response['counts'] == {'guest': 0, 'pro': 0, 'admin': 28}
         assert set_tool_permissions(permissions)['configuration_error'] is None
     with user_scope(owners['guest']):
         assert allowed_tool_names() == GUEST_TOOLS
@@ -155,7 +155,7 @@ def test_stored_locked_permissions_cannot_be_relaxed(actors):
     with user_scope(owners['admin']):
         response = get_tool_permissions()
         assert all(tool['min_role'] == 'admin' for tool in response['tools'] if tool['locked'])
-        assert response['counts'] == {'guest': 9, 'pro': 15, 'admin': 24}
+        assert response['counts'] == {'guest': 12, 'pro': 21, 'admin': 28}
     with user_scope(owners['guest']):
         for name in LOCKED_TOOLS:
             with pytest.raises(AuthError, match='此操作仅限管理员'):
@@ -208,6 +208,14 @@ def test_management_api_enforces_admin_with_real_sessions(actors, monkeypatch, s
     with TestClient(app) as client:
         if role:
             client.cookies.set('tf_session', owners[role].session_token)
+        if role:
+            suggestions = client.get('/api/custom/assistant/suggests')
+            assert suggestions.status_code == 200
+            items = suggestions.json()['suggests']
+            ids = {item['id'] for item in items}
+            assert 'evening' in ids and ('structure' in ids) == (role != 'guest')
+            if role == 'guest':
+                assert all(set(item['required_tools']) <= GUEST_TOOLS for item in items)
         for method in ('GET', 'PUT'):
             response = client.request(method, '/api/custom/assistant/tool-permissions',
                                       json={'permissions': permissions} if method == 'PUT' else None)
@@ -217,10 +225,10 @@ def test_management_api_enforces_admin_with_real_sessions(actors, monkeypatch, s
                 continue
             assert response.status_code == 200, response.text
             assert response.json()['counts'] == {
-                'guest': 9, 'pro': 15 + (method == 'PUT'), 'admin': 24,
+                'guest': 12, 'pro': 21 + (method == 'PUT'), 'admin': 28,
             }
         if role == 'admin':
-            assert client.get('/api/custom/assistant/tool-permissions').json()['counts']['pro'] == 16
+            assert client.get('/api/custom/assistant/tool-permissions').json()['counts']['pro'] == 22
             invalid = {**permissions, 'unknown': 'guest'}
             rejected = client.put('/api/custom/assistant/tool-permissions', json={'permissions': invalid})
             assert rejected.status_code == 422
@@ -231,3 +239,15 @@ def test_unknown_tool_remains_explicitly_rejected(actors):
     _store, owners = actors
     with user_scope(owners['admin']), pytest.raises(AuthError, match='未知工具: sync_data'):
         require_tool_access('sync_data')
+
+
+def test_upgrade_merges_legacy_file_without_replacing_role_overrides(actors):
+    _, owners = actors
+    config_path().parent.mkdir(parents=True, exist_ok=True)
+    config_path().write_text(json.dumps({"permissions": {"list_signals": "admin",
+                              "run_strategy": "guest", "run_backtest": "guest"}}))
+    with user_scope(owners["admin"]):
+        config = get_tool_permissions()
+        assert config["configuration_error"] is None
+    with user_scope(owners["guest"]):
+        assert allowed_tool_names() == GUEST_TOOLS | {"run_strategy"}

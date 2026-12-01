@@ -18,6 +18,7 @@ import polars as pl
 
 from app.parquet import scan_enriched_parquet
 from app.services.snapshot_cache import SnapshotCache
+from app.tickflow.read_scope import cached_market_only
 from app.tickflow.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
@@ -135,6 +136,8 @@ class ScreenerService:
         if not target_parquet.exists():
             return pl.DataFrame()
 
+        if cached_market_only.get():
+            raise ValueError("全市场指标缓存尚未就绪，请稍后查询。")
         try:
             df = pl.read_parquet(target_parquet)
         except Exception as e:  # noqa: BLE001
@@ -305,6 +308,11 @@ class ScreenerService:
         generation_fn = getattr(self.repo, "get_matrix_data_generation", None)
         generation = generation_fn(self.asset_type) if callable(generation_fn) else None
         cache_key = (str(self.repo.store.data_dir.resolve()), self.asset_type, target_date, lookback_days, generation)
+        if cached_market_only.get():
+            history = _history_cache.get_cached(cache_key)
+            if history is None:
+                raise ValueError("全市场历史指标缓存尚未就绪，请稍后查询。")
+            return history
         return _history_cache.get_or_compute(
             cache_key, lambda: self._compute_history(target_date, lookback_days, cached, short_symbols),
             cache_if=lambda frame: not frame.is_empty() and frame is not cached,
@@ -489,6 +497,7 @@ class ScreenerService:
         market=None,
         cache_key: str | None = None,
         prepare_financials: bool = False,
+        fetch_missing_financials: bool = True,
         pool: list[str] | None = None,
     ):
         """按调用方要求装配标准策略数据上下文，不解释策略公式。"""
@@ -510,6 +519,7 @@ class ScreenerService:
                 params_map=params_map,
                 before_write=require_current_session,
                 price_snapshot=earnings_prices,
+                allow_fetch=fetch_missing_financials,
             )
         if timeframe == "1m":
             # 分钟策略数据源是本地当日分钟K分区 (单分区文件直读), 与日线
@@ -567,6 +577,7 @@ class ScreenerService:
             market=market,
             cache_key=cache_key,
             earnings_prices=earnings_prices,
+            local_financial_factors=frozenset(financial_names) if not fetch_missing_financials else frozenset(),
         )
 
     def _load_minute_history(self, as_of: date, current: pl.DataFrame | None) -> pl.DataFrame:

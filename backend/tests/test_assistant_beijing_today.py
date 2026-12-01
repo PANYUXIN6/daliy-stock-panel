@@ -17,6 +17,7 @@ import pytest
 
 from app.custom.assistant import prompt as assistant_prompt
 from app.custom.assistant import tools as assistant_tools
+from app.custom.assistant.catalog import market, structure
 
 pytestmark = pytest.mark.usefixtures("authenticated_actor")
 
@@ -61,11 +62,11 @@ class _DailyRepo:
 
 def _patch_clocks(monkeypatch: pytest.MonkeyPatch, module) -> None:
     monkeypatch.setattr(module, "cn_today", lambda: BJ, raising=False)
-    monkeypatch.setattr(module, "date", _FakeDate)
+    monkeypatch.setattr(module, "date", _FakeDate, raising=False)
 
 
 async def test_get_stock_daily_window_ends_on_beijing_today(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_clocks(monkeypatch, assistant_tools)
+    _patch_clocks(monkeypatch, market)
     repo = _DailyRepo()
     ctx = assistant_tools.ToolContext.build(repo=repo)
     payload = await assistant_tools.execute_assistant_tool(
@@ -79,7 +80,7 @@ async def test_get_stock_daily_window_ends_on_beijing_today(monkeypatch: pytest.
 
 
 async def test_get_stock_analysis_window_ends_on_beijing_today(monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_clocks(monkeypatch, assistant_tools)
+    _patch_clocks(monkeypatch, structure)
     repo = _DailyRepo()
     ctx = assistant_tools.ToolContext.build(repo=repo)
     payload = await assistant_tools.execute_assistant_tool(

@@ -13,20 +13,19 @@ import re
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from app.backtest.minute_trigger import MINUTE_EXIT_TRIGGER_SIGNALS
-from app.services.ndjson_heartbeat import with_heartbeat
 from app.services.user_runtime import runtime_for
+from app.strategy import code_validator
 from app.strategy import config as strategy_config
-from app.strategy.ai_generator import AIStrategyGenerator, find_meta_assignment
+from app.strategy.code_validator import find_meta_assignment
 from app.strategy.engine import StrategyDef, StrategyEngine
-from app.strategy.prompt_builder import build_step1, build_step2
 from app.strategy.scoring import (
     SCORING_DIRECTIONS,
     effective_scoring,
@@ -255,27 +254,6 @@ class SaveConfigRequest(BaseModel):
     overrides: dict
 
 
-class AIGenerateRequest(BaseModel):
-    prompt: str
-
-
-class AIIterateRequest(BaseModel):
-    """AI 迭代请求 — 与 BuildRequest step1 同构, 复用 build_step1 拼 prompt"""
-    name: str = ""
-    description: str = ""
-    direction: str = "long"
-    rules: str = ""
-    execution_backend: Literal["polars_expr", "matrix_native"] = "polars_expr"
-    max_rounds: int = Field(default=4, ge=1, le=10)
-
-
-class AISaveRequest(BaseModel):
-    code: str
-    strategy_id: str
-    name: str = ""
-    description: str = ""
-
-
 class StrategyCodeValidateRequest(BaseModel):
     code: str
     strategy_id: str = ""
@@ -286,7 +264,7 @@ class StrategyCodeValidateRequest(BaseModel):
 class StrategyCodeSaveRequest(BaseModel):
     code: str
     strategy_id: str
-    target_source: Literal["ai", "custom"] = "custom"
+    target_source: Literal["custom"] = "custom"
     mode: Literal["create", "update"] = "create"
     name: str = ""
     description: str = ""
@@ -563,25 +541,6 @@ def reset_config(strategy_id: str, request: Request):
     return {"ok": True}
 
 
-# ── AI 生成 ───────────────────────────────────────────────────────────
-
-class BuildRequest(BaseModel):
-    """两步策略构建请求"""
-    step: int  # 1 / 2
-    # step1 字段
-    name: str = ""
-    description: str = ""
-    direction: str = "long"
-    rules: str = ""
-    strategy_id: str = ""
-    execution_backend: Literal["polars_expr", "matrix_native"] = "polars_expr"
-    # 用户「默认基础参数」(策略页设置): 生成代码的 META.basic_filter 优先采用
-    basic_filter: dict[str, Any] | None = None
-    # step2 字段
-    current_code: str = ""
-    instruction: str = ""
-
-
 def _py_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
@@ -637,32 +596,6 @@ def _insert_meta_field(block: str, field: str, value_repr: str) -> str:
     return "".join(lines)
 
 
-def _set_meta_bool_field(code: str, field: str, value: bool) -> str:
-    """设置 META 里的布尔字段(纯文本改写, 不执行代码): 存在则替换, 不存在则追加。"""
-    found = find_meta_assignment(code)
-    if found is None:
-        raise ValueError("找不到 META 字典")
-    meta_node = found[1]
-    lines = code.splitlines(keepends=True)
-    start = meta_node.lineno - 1
-    end = meta_node.end_lineno or meta_node.lineno
-    block = "".join(lines[start:end])
-
-    value_repr = "True" if value else "False"
-    key_pattern = re.compile(
-        rf"(?m)^(\s*[\"']{re.escape(field)}[\"']\s*:\s*)(?:True|False|[\"'][^\"'\n]*[\"'])"
-    )
-    next_block, count = key_pattern.subn(
-        lambda m: f"{m.group(1)}{value_repr}",
-        block,
-        count=1,
-    )
-    if not count:
-        next_block = _insert_meta_field(block, field, value_repr)
-    lines[start:end] = next_block.splitlines(keepends=True)
-    return "".join(lines)
-
-
 def _normalize_strategy_meta(code: str, strategy_id: str,
                              name: str | None = None,
                              description: str | None = None) -> str:
@@ -700,22 +633,6 @@ def _normalize_strategy_meta(code: str, strategy_id: str,
     return "".join(lines)
 
 
-def _normalize_build_result(result: dict, strategy_id: str, name: str = "",
-                            description: str = "") -> dict:
-    if not result.get("valid") or not strategy_id:
-        return result
-    try:
-        code = _normalize_strategy_meta(
-            result.get("code", ""),
-            strategy_id,
-            name.strip() or None,
-            description.strip() or None,
-        )
-        return {**result, "code": code, "meta": AIStrategyGenerator._extract_meta(code)}
-    except Exception as e:  # noqa: BLE001 -- 动态策略规范化的任意异常均返回无效结果
-        return {**result, "valid": False, "error": f"规范化 META 失败: {e}"}
-
-
 def _validate_strategy_id(strategy_id: str) -> str:
     sid = (strategy_id or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
@@ -724,8 +641,8 @@ def _validate_strategy_id(strategy_id: str) -> str:
 
 
 def _target_dir(data_dir: Path, source: str) -> Path:
-    if source not in {"ai", "custom", "composite"}:
-        raise ValueError("target_source 必须是 ai、custom 或 composite")
+    if source not in {"custom", "composite"}:
+        raise ValueError("target_source 必须是 custom 或 composite")
     from app.services.user_context import user_data_dir
     return user_data_dir(data_dir) / "strategies" / source
 
@@ -734,7 +651,7 @@ def _prepare_strategy_code(req: StrategyCodeValidateRequest | StrategyCodeSaveRe
     sid = _validate_strategy_id(req.strategy_id) if req.strategy_id else ""
     code = req.code
     if sid:
-        current_meta = AIStrategyGenerator._extract_meta(code)
+        current_meta = code_validator.extract_meta(code)
         needs_normalize = (
             current_meta.get("id") != sid
             or bool(req.name.strip())
@@ -748,9 +665,9 @@ def _prepare_strategy_code(req: StrategyCodeValidateRequest | StrategyCodeSaveRe
                 req.description.strip() or None,
             )
     # 安全校验始终执行 (此前 strict 字段可被客户端设 false 绕过, 已移除)
-    AIStrategyGenerator._validate_safety(code)
-    meta = AIStrategyGenerator._extract_meta(code)
-    AIStrategyGenerator._validate_meta_semantics(code, meta)
+    code_validator.validate_safety(code)
+    meta = code_validator.extract_meta(code)
+    code_validator.validate_meta_semantics(code, meta)
     return {"code": code, "meta": meta}
 
 
@@ -761,10 +678,8 @@ def _restore_strategy_file(path: Path, previous_code: str | None) -> None:
         path.write_text(previous_code, encoding="utf-8")
 
 
-def _save_strategy_code(req: StrategyCodeSaveRequest, request: Request, *, legacy_ai_path: bool = False) -> dict:
+def _save_strategy_code(req: StrategyCodeSaveRequest, request: Request) -> dict:
     sid = _validate_strategy_id(req.strategy_id)
-    if legacy_ai_path and not (sid.startswith("ai_") or sid.startswith("custom_")):
-        raise ValueError("策略 ID 必须以 ai_ 或 custom_ 开头")
 
     engine = _get_engine(request)
     data_dir = _data_dir(request)
@@ -774,18 +689,9 @@ def _save_strategy_code(req: StrategyCodeSaveRequest, request: Request, *, legac
     except ValueError:
         existing = None
 
-    if not legacy_ai_path and req.mode == "create":
-        if req.target_source == "ai" and not sid.startswith("ai_"):
-            raise ValueError("AI 策略 ID 必须以 ai_ 开头")
-        if req.target_source == "custom" and not sid.startswith("custom_"):
-            raise ValueError("自定义策略 ID 必须以 custom_ 开头")
-
-    if legacy_ai_path:
-        out_dir = _target_dir(data_dir, "ai")
-        out_dir.mkdir(parents=True, exist_ok=True)
-        path = out_dir / f"{sid}.py"
-        expected_source = "ai"
-    elif req.mode == "update":
+    if req.mode == "create" and not sid.startswith("custom_"):
+        raise ValueError("自定义策略 ID 必须以 custom_ 开头")
+    if req.mode == "update":
         if existing is None:
             raise ValueError(f"策略 {sid} 不存在")
         if existing.source == "builtin":
@@ -795,23 +701,17 @@ def _save_strategy_code(req: StrategyCodeSaveRequest, request: Request, *, legac
     else:
         if existing is not None:
             raise ValueError(f"策略 {sid} 已存在，请改用修改模式或换一个策略 ID")
-        source_dir = "ai" if legacy_ai_path else req.target_source
+        source_dir = req.target_source
         out_dir = _target_dir(data_dir, source_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         path = out_dir / f"{sid}.py"
-        expected_source = "ai" if legacy_ai_path else req.target_source
+        expected_source = req.target_source
 
     if path is None:
         raise ValueError("策略源文件不存在")
     path.parent.mkdir(parents=True, exist_ok=True)
 
     prepared = _prepare_strategy_code(req)
-
-    # AI 新建策略默认草稿态(research_only=True): 不进公开列表、不可运行, 需显式 publish。
-    # 仅 create 注入; update 保留既有 research_only, 避免静默取消已发布状态。
-    if expected_source == "ai" and (legacy_ai_path or req.mode == "create"):
-        prepared["code"] = _set_meta_bool_field(prepared["code"], "research_only", True)
-        prepared["meta"] = AIStrategyGenerator._extract_meta(prepared["code"])
 
     previous_code = path.read_text(encoding="utf-8") if path.exists() else None
     path.write_text(prepared["code"], encoding="utf-8")
@@ -845,23 +745,6 @@ def _save_strategy_code(req: StrategyCodeSaveRequest, request: Request, *, legac
         "path": str(path),
         "meta": prepared["meta"],
         "research_only": prepared["meta"].get("research_only", False),
-    }
-
-
-@router.get("/ai/status")
-def ai_status(request: Request):
-    """Check whether the selected AI provider is configured."""
-    from app import secrets_store
-    from app.services.ai_provider import ai_configured, current_ai_model, current_ai_provider
-
-    has_key = bool(secrets_store.get_ai_key())
-    model = current_ai_model()
-    provider = current_ai_provider()
-    return {
-        "configured": ai_configured(provider) and bool(model or provider == "codex_cli"),
-        "has_key": has_key,
-        "has_model": bool(model),
-        "provider": provider,
     }
 
 
@@ -982,130 +865,6 @@ async def ai_test(request: Request):
         }
     finally:
         await finish_credit_task(credit_task, outcome)
-
-
-def _build_prompt(req: BuildRequest) -> str:
-    if req.step == 1:
-        return build_step1(
-            req.name,
-            req.description,
-            req.direction,
-            req.rules,
-            req.strategy_id,
-            req.execution_backend,
-            basic_filter=req.basic_filter,
-        )
-    if req.step == 2:
-        return build_step2(req.current_code, req.instruction)
-    raise ValueError(f"无效步骤: {req.step}")
-
-
-@router.post("/build")
-async def build_strategy(req: BuildRequest, request: Request):
-    """两步策略构建。
-    step1: name + description + direction + rules → 完整策略
-    step2: current_code + instruction → 修改任意部分
-    """
-    gen = AIStrategyGenerator()
-
-    try:
-        prompt = _build_prompt(req)
-        result = await gen.generate(prompt)
-    except RuntimeError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    if req.step == 1:
-        result = _normalize_build_result(result, req.strategy_id, req.name, req.description)
-    elif req.strategy_id:
-        result = _normalize_build_result(result, req.strategy_id)
-    return result
-
-
-@router.post("/build/stream")
-async def build_strategy_stream(req: BuildRequest, request: Request):
-    try:
-        prompt = _build_prompt(req)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-
-    async def event_generator():
-        gen = AIStrategyGenerator()
-        chunks: list[str] = []
-        yield json.dumps({"type": "meta", "strategy_id": req.strategy_id, "step": req.step}, ensure_ascii=False)
-        try:
-            async for chunk in gen.stream(prompt):
-                chunks.append(chunk)
-                yield json.dumps({"type": "delta", "content": chunk}, ensure_ascii=False)
-            result = gen.validate_code("".join(chunks))
-            if gen.needs_structural_repair(result):
-                result = await gen.repair_code(result["code"], result["error"])
-            if req.step == 1:
-                result = _normalize_build_result(result, req.strategy_id, req.name, req.description)
-            elif req.strategy_id:
-                result = _normalize_build_result(result, req.strategy_id)
-            yield json.dumps({"type": "result", **result}, ensure_ascii=False)
-        except RuntimeError as e:
-            yield json.dumps({"type": "error", "message": str(e)}, ensure_ascii=False)
-        except Exception as e:
-            logger.exception("strategy generation failed")
-            yield json.dumps({"type": "error", "message": f"AI生成失败: {e}"}, ensure_ascii=False)
-
-    # 与复盘/个股/财务/轮动的流式端点同口径: 事件行不带换行, 由外层统一补换行。
-    # with_heartbeat 插入的 ping 行本身不带换行, 事件行若自带换行, ping 会与下一行粘成一行。
-    async def stream_gen():
-        async for line in with_heartbeat(event_generator()):
-            yield line + "\n"
-
-    return StreamingResponse(
-        stream_gen(),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
-
-
-
-@router.post("/ai/generate")
-async def ai_generate(req: AIGenerateRequest, request: Request):
-    try:
-        gen = AIStrategyGenerator()
-        result = await gen.generate(req.prompt)
-    except RuntimeError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"AI生成失败: {e}") from e
-    return result
-
-
-@router.post("/ai/iterate")
-async def ai_iterate(req: AIIterateRequest, request: Request):
-    """生成→回测→诊断→修改 的有界闭环 (只读回测, 产物为 ai_ 草稿, 不自动上线)。"""
-    from app.services.ai_provider import is_codex_cli_provider
-    from app.strategy.ai_iterator import AIStrategyIterator
-
-    # Codex CLI 无 tools= 协议, 迭代能力边界在入口 fail-closed (不静默降级为纯文本)。
-    if is_codex_cli_provider():
-        raise HTTPException(
-            status_code=400,
-            detail="当前 AI 供应商不支持工具调用迭代, 请改用 OpenAI 兼容模型",
-        )
-
-    engine = _get_engine(request)
-    data_dir = _data_dir(request)
-    try:
-        prompt = build_step1(
-            req.name, req.description, req.direction, req.rules,
-            strategy_id="", execution_backend=req.execution_backend,
-        )
-        iterator = AIStrategyIterator(max_rounds=req.max_rounds)
-        result = await iterator.iterate(prompt, engine=engine, data_dir=str(data_dir))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    except Exception:
-        # 内部异常详情只进日志, 不透给客户端 (§8)
-        logger.exception("AI 迭代失败")
-        raise HTTPException(status_code=500, detail="AI 迭代失败, 请稍后重试") from None
-    return result
 
 
 @router.post("/code/validate")
@@ -1252,63 +1011,6 @@ def save_composite_strategy(req: StrategyCompositeSaveRequest, request: Request)
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
-@router.post("/ai/save")
-async def ai_save(req: AISaveRequest, request: Request):
-    try:
-        save_req = StrategyCodeSaveRequest(
-            code=req.code,
-            strategy_id=req.strategy_id,
-            target_source="ai",
-            mode="create",
-            name=req.name,
-            description=req.description,
-            strict=True,
-        )
-        result = _save_strategy_code(save_req, request, legacy_ai_path=True)
-        return {"ok": True, "path": result["path"]}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-
-
-@router.post("/{strategy_id}/publish")
-def publish_ai_strategy(strategy_id: str, request: Request):
-    """把 research_only 的 AI 草稿策略翻转为公开(research_only=False)。
-
-    门 = 人的显式动作: 只有 AI 来源且仍处于草稿态的策略才能被发布。
-    发布后即进入公开列表、可 run、可监控。
-    """
-    sid = _validate_strategy_id(strategy_id)
-    engine = _get_engine(request)
-    try:
-        s = engine.get(sid)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=f"策略 {sid} 不存在") from e
-
-    if s.source != "ai":
-        raise HTTPException(status_code=400, detail="仅 AI 策略可经发布端点上线")
-    if not s.meta.get("research_only"):
-        raise HTTPException(status_code=400, detail="该策略已是公开状态")
-
-    path = s.file_path
-    if path is None:
-        raise HTTPException(status_code=400, detail="策略源文件路径无效, 无法发布")
-    previous_code = path.read_text(encoding="utf-8")
-    path.write_text(_set_meta_bool_field(previous_code, "research_only", False), encoding="utf-8")
-
-    try:
-        engine.reload()
-        loaded = engine.get(sid)
-        if loaded.meta.get("research_only"):
-            raise ValueError("发布后策略仍为草稿态")
-    except Exception as e:
-        _restore_strategy_file(path, previous_code)
-        engine.reload()
-        raise HTTPException(status_code=500, detail=f"策略发布失败: {e}") from e
-
-    _invalidate_strategy_runtime(request)
-    return {"ok": True, "strategy_id": sid}
-
-
 @router.delete("/{strategy_id}")
 def delete_strategy(strategy_id: str, request: Request):
     """删除自定义策略 — 清除源文件、运行时注册和关联状态。内置策略不可删除。"""
@@ -1332,7 +1034,7 @@ def delete_strategy(strategy_id: str, request: Request):
 
     path = s.file_path
     data_dir = _data_dir(request)
-    if path is None or s.source not in {"custom", "ai", "composite"}:
+    if path is None or s.source not in {"custom", "composite"}:
         raise HTTPException(status_code=400, detail="策略源文件路径无效, 无法删除")
 
     try:

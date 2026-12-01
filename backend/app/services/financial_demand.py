@@ -401,10 +401,12 @@ def strategy_requirements(engine, strategy_ids, overrides_map=None, params_map=N
 
 def prepare_strategies(repo, engine, strategy_ids, frame, as_of: date, *,
                        overrides_map=None, params_map=None, cancel_event=None, before_write=None,
-                       price_snapshot=None) -> set[str]:
-    if repo.store.data_dir.resolve() not in _runtimes:
+                       price_snapshot=None, allow_fetch: bool = True) -> set[str]:
+    if allow_fetch and repo.store.data_dir.resolve() not in _runtimes:
         return set()
     names, events = strategy_requirements(engine, strategy_ids, overrides_map, params_map)
+    if not allow_fetch:
+        return names
     prepare_factors(repo.store.data_dir, frame, names, cancel_event=cancel_event, before_write=before_write)
     if events and not frame.is_empty():
         # 两种断层策略均要求历史价格出现缺口；先做独立于财务的必要条件筛选。

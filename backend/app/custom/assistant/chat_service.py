@@ -21,6 +21,7 @@ from typing import Any
 
 from app.custom.assistant import actions as assistant_actions
 from app.custom.assistant import tools as assistant_tools
+from app.custom.assistant.catalog import SKILLS, TOOLS
 from app.custom.assistant.permissions import require_tool_access
 from app.custom.assistant.prompt import build_system_prompt
 from app.custom.assistant.streaming import stream_openai_round
@@ -197,7 +198,15 @@ async def chat_stream(
         {"role": "system", "content": build_system_prompt(context, allowed_tools=())},
         *truncated,
     ]
+    if context and any(context.values()):
+        for message in reversed(req_messages):
+            if message["role"] == "user":
+                visible = {k: v for k, v in context.items() if v and k in ("page", "symbol", "name", "report_date")}
+                message["content"] = "页面上下文 " + json.dumps(visible, ensure_ascii=False) + "\n" + message["content"]
+                break
+    injected_skills: set[str] = set()
     tool_ctx = assistant_tools.ToolContext.build(
+        report_date=(context or {}).get("report_date"),
         repo=repo,
         quote_service=quote_service,
         depth_service=depth_service,
@@ -278,6 +287,12 @@ async def chat_stream(
             "elapsed_ms": elapsed_ms,
         }
         # 可绘图数据(分时/日K)随事件透传, 前端自动附图
+        spec = TOOLS[name]
+        if result.get("ok") and spec.skill_id and spec.skill_id not in injected_skills:
+            result["domain_skill"] = SKILLS[spec.skill_id].payload()
+            injected_skills.add(spec.skill_id)
+        if result.get("ok") and name == "get_domain_skill":
+            injected_skills.add(args["topic"])
         inner = result.get("result")
         charts = inner.get("charts") if isinstance(inner, dict) else None
         if charts:

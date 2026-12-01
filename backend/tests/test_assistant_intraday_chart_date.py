@@ -12,6 +12,7 @@ import polars as pl
 import pytest
 
 from app.custom.assistant import tools as assistant_tools
+from app.custom.assistant.catalog import market
 
 pytestmark = pytest.mark.usefixtures("authenticated_actor")
 
@@ -65,7 +66,7 @@ async def test_chart_uses_snapshot_trade_date() -> None:
 
 
 async def test_chart_falls_back_to_beijing_today_without_snapshot_date(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(assistant_tools, "cn_today", lambda: date(2026, 9, 21), raising=False)
+    monkeypatch.setattr(market, "cn_today", lambda: date(2026, 9, 21), raising=False)
     repo = _SnapshotRepo(None)
     ctx = assistant_tools.ToolContext.build(repo=repo, quote_service=_QuoteService())
     payload = await assistant_tools.execute_assistant_tool("get_stock_quote", {"symbols": ["600519.SH"]}, ctx)

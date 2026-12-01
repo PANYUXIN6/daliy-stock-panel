@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from app.custom.assistant import tools as assistant_tools
-from app.services import tool_catalog
+from app.custom.assistant.catalog import strategy_factor as tool_catalog
 
 pytestmark = pytest.mark.usefixtures("authenticated_actor")
 

@@ -1,6 +1,6 @@
 # 策略开发指南
 
-本文档是策略开发的完整参考。人类开发者参考它编写策略；AI 运行时使用同目录下的 `strategy-guide-compact.md` 精简指南生成策略代码。
+本文档是策略开发的完整参考。人类开发者参考它编写策略。
 
 ## 1. 策略文件格式
 
@@ -8,9 +8,7 @@
 
 - 内置策略: `backend/app/strategy/builtin/`
 - 自定义策略: `data/strategies/custom/`，建议文件名和 ID 使用 `custom_时间戳`
-- AI 生成策略: `data/strategies/ai/`，文件名和 ID 使用 `ai_时间戳`
 
-> ⚠️ **铁律**：AI/自定义生成的策略**只能**放入 `data/strategies/ai/` 或 `data/strategies/custom/`。严禁放入 `backend/app/strategy/builtin/`（内置策略目录，仅项目维护者可改），严禁借策略定制功能创建多个文件或修改任何项目源代码。
 
 ## 2. 文件结构模板
 

@@ -34,6 +34,7 @@ from app.market_time import CN_TZ, cn_today
 from app.parquet import scan_enriched_parquet
 from app.polars_guard import guarded_collect
 from app.services.minute_adjust import apply_minute_adjustment, minute_basis_is_raw
+from app.tickflow.read_scope import cached_market_only
 
 logger = logging.getLogger(__name__)
 
@@ -1201,7 +1202,7 @@ class KlineRepository:
         """
         self._assert_daily_usable(symbols=symbols, end=end)
         if self._enriched_cache is None:
-            if not refresh or self._enriched_warming:
+            if not refresh or self._enriched_warming or cached_market_only.get():
                 return pl.DataFrame(), None
             self._refresh_enriched()
         if self._enriched_cache is None:
@@ -1218,6 +1219,7 @@ class KlineRepository:
         flush 焐热, 未焐热(无 ETF 实时数据)时返回空表, 本轮跳过 ETF 评估即可。
         """
         self._assert_daily_usable(asset_type, end=end)
+        refresh = refresh and not cached_market_only.get()
         if asset_type == "stock":
             return self.get_enriched_latest(refresh=refresh, end=end)
         if asset_type == "etf":
@@ -1272,7 +1274,7 @@ class KlineRepository:
         """从预计算 enriched 历史缓存返回完整区间；缓存不覆盖时返回 None。"""
         self._assert_daily_usable(symbols=symbols, end=end)
         if self._enriched_history_cache is None:
-            if self._enriched_warming:
+            if self._enriched_warming or cached_market_only.get():
                 # 后台预热中: 返回 None (缓存不覆盖), 调用方各自走慢路径;
                 # 否则请求线程会与预热线程并发重复 300 天全量重算
                 # (同 get_enriched_latest 的守卫语义)。
@@ -1335,6 +1337,10 @@ class KlineRepository:
         date.today() 翻天时发生, 故先用 today 做廉价的 fast-path (μs 级),
         仅当 today 变化时才查磁盘确认 (DuckDB 扫 132 万行约 100ms+) 并按需重建。
         """
+        if cached_market_only.get():
+            if self._live_agg_cache is None or self._live_agg_check_date != cn_today():
+                return pl.DataFrame()
+            return self._live_agg_cache
         if self._live_agg_cache is None:
             if self._enriched_warming:
                 # 后台预热中: 返回空表, 不触发同步重算 (同 get_enriched_latest 守卫)

@@ -176,12 +176,3 @@ def test_review_external_delivery_requires_current_active_admin(actors, monkeypa
     with user_scope(first):
         _maybe_push_review('stale admin report', {})
     assert len(sent) == 1
-
-
-def test_ai_python_draft_cannot_be_saved_or_hot_loaded_by_any_role(actors):
-    from app.strategy.ai_iterator import AIStrategyIterator
-    _store, first, second = actors
-    for actor in (first, second):
-        with user_scope(actor), pytest.raises(PermissionError, match='Python'):
-            AIStrategyIterator._save_draft(SimpleNamespace(reload=lambda: pytest.fail('hot loaded')), str(actor.data_dir), 'ai_test', 'raise RuntimeError()', {})
-    assert not (first.data_dir / 'strategies' / 'ai' / 'ai_test.py').exists()

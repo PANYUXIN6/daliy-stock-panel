@@ -28,8 +28,9 @@
 
 | 插槽 | 位置 | 属性 |
 | --- | --- | --- |
-| `layout.navigation.extra` | 侧栏导航底部 | `collapsed`、`pathname` |
+| `layout.navigation.extra` | 侧栏导航底部 | `collapsed`、`pathname`、可选 `search` |
 | `stock-preview.footer` | 个股详情图表下方 | `symbol`、`name`、`view: 'daily' \| 'intraday'` |
+| `evening-report.stock-actions` | 晚报证券操作区 | `symbol: string`、`name: string`、`tradeDate: string`、`selected: boolean` |
 | `watchlist.toolbar` | 自选页工具栏末尾 | `symbols`、`viewMode`、`selectedGroup`、`refresh()` |
 
 `symbols` 是当前筛选、排序后视图的标的；扩展修改自选数据后可调用 `refresh()`。插槽属性不包含 `apiVersion`，版本声明位于扩展清单。
@@ -97,3 +98,7 @@ def setup(registrar):
 接线实现位于前端 `src/extensions/`、后端 `app/extensions/`；后端测试入口为 `backend/tests/test_extensions.py`。数据源字段、单位和失败语义分别见上述两份数据源文档。
 
 修改注册或插槽时验证版本、ID／路由冲突、默认行为与失败隔离；修改业务规则时断言实际结果。策略叠加条件已有 `test_strategy_overlay.py`、`backtest/test_strategy_backtest_correctness.py`、`test_ext_factors.py`、`ConditionEditor.test.tsx` 和 `StrategySettingsDialog.overlay.test.tsx` 可供定位。
+
+### 晚报与行情预览快捷提问
+
+`evening-report.stock-actions` 接收 `symbol`、`name`、`tradeDate` 和 `selected`。`stock-preview.footer` 提供当前证券。助手扩展通过这两个插槽打开抽屉、预填问题并聚焦输入框。用户提交后才发送聊天请求。页面和弹窗通过类型化插槽提供上下文，核心页面无需依赖助手模块。

@@ -389,6 +389,10 @@ class ExtConfigStore:
         return configs
 
     def load_all(self) -> list[ExtConfig]:
+        from app.tickflow.read_scope import cached_market_only
+
+        if cached_market_only.get():
+            return self.load_all_readonly()
         # 兼容旧版: 如果目录为空且旧配置文件存在则迁移
         sig = _ext_config_dir_signature(self._base)
         if sig is not None:

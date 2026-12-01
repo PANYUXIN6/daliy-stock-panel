@@ -21,7 +21,7 @@ LEGACY_PRIVATE_PATHS = (
     'user_data/ai_reports.json', 'user_data/ai_stock_reports.json',
     'user_data/ai_market_recaps.json', 'user_data/research_candidates.json',
     'paper', 'research', 'backtest_results', 'strategies/composite',
-    'strategies/custom', 'strategies/ai',
+    'strategies/custom',
 )
 
 

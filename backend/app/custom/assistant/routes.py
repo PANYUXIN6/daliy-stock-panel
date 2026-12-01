@@ -17,7 +17,11 @@ from pydantic import BaseModel, Field
 from app.custom.assistant import actions as assistant_actions
 from app.custom.assistant import tools as assistant_tools
 from app.custom.assistant.chat_service import chat_stream
-from app.custom.assistant.permissions import get_tool_permissions, set_tool_permissions
+from app.custom.assistant.permissions import (
+    allowed_tool_names,
+    get_tool_permissions,
+    set_tool_permissions,
+)
 from app.services.ai_provider import (
     ai_configured,
     current_ai_model,
@@ -36,6 +40,8 @@ class HistoryMessage(BaseModel):
 class AssistantContext(BaseModel):
     page: str = Field(default="", max_length=100)
     symbol: str = Field(default="", max_length=32)
+    name: str = Field(default="", max_length=100)
+    report_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
 
 
 class ChatRequest(BaseModel):
@@ -93,7 +99,8 @@ def build_router() -> APIRouter:
 
     @router.get("/suggests")
     def suggests() -> dict:
-        return {"suggests": assistant_tools.QUICK_SUGGESTS}
+        allowed = allowed_tool_names()
+        return {"suggests": [item for item in assistant_tools.QUICK_SUGGESTS if allowed.issuperset(item["required_tools"])]}
 
     @router.get("/tool-permissions")
     def tool_permissions() -> dict:

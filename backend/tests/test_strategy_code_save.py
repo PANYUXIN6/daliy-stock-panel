@@ -112,7 +112,7 @@ def test_web_code_save_rejected_for_every_role(code_client, tmp_path, source, mo
     assert not (tmp_path / 'users').exists()
 
 
-@pytest.mark.parametrize('path', ['/api/strategies/code/validate', '/api/strategies/ai/save'])
+@pytest.mark.parametrize('path', ['/api/strategies/code/validate', '/api/strategies/code/save'])
 def test_other_web_python_entrypoints_rejected(code_client, path):
     response = code_client.post(path, json={'strategy_id': 'custom_test', 'code': _code('custom_test')})
     assert response.status_code == 403

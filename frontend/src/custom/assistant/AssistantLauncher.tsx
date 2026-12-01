@@ -7,7 +7,8 @@ import { useCurrentUser } from '@/lib/auth'
  * 另负责全局快捷键 ⌘K/Ctrl+K 与 Esc、按当前路由上报页面上下文。
  */
 import { useEffect } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
+import type { EveningReportStatus } from '@/lib/api'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { FrontendSlotContextMap } from '@/extensions/types'
 import { QK } from '@/lib/queryKeys'
 import { closeAssistant, setPageContext, subscribeToolSuccess, toggleAssistant, useAssistantStore } from './store'
@@ -23,6 +24,14 @@ type AnySlotContext = FrontendSlotContextMap[keyof FrontendSlotContextMap]
 // 与核心侧栏导航文案保持一致的轻量映射(仅用于上下文提示, 展示不走这里)。
 const PAGE_LABELS: Record<string, string> = {
   '/': '看板',
+  '/evening-report': '每日晚报',
+  '/evening-report/history': '晚报历史',
+  '/evening-report/overview': '晚报反馈',
+  '/sector-review': '板块复盘',
+  '/etf-flow': 'ETF资金看板',
+  '/paper': '模拟盘',
+  '/branding': '品牌设置',
+  '/dev': '开发工具',
   '/watchlist': '自选',
   '/screener': '策略',
   '/factors': '因子',
@@ -44,9 +53,14 @@ const PAGE_LABELS: Record<string, string> = {
 }
 
 export function AssistantLauncher(props: AnySlotContext) {
-  const { pathname } = props as NavigationContext
+  const { pathname, search } = props as NavigationContext
   const { open } = useAssistantStore()
   const queryClient = useQueryClient()
+
+  const { data: latest } = useQuery<EveningReportStatus>({ queryKey: QK.eveningReportStatus(), enabled: false })
+  const reportDate = pathname === '/evening-report'
+    ? new URLSearchParams(search).get('date') || latest?.date || undefined
+    : undefined
 
   useEffect(() => subscribeToolSuccess(name => {
     if (name !== 'add_to_watchlist') return
@@ -55,8 +69,8 @@ export function AssistantLauncher(props: AnySlotContext) {
   }), [queryClient])
 
   useEffect(() => {
-    setPageContext({ page: PAGE_LABELS[pathname] ?? '' })
-  }, [pathname])
+    setPageContext({ page: PAGE_LABELS[pathname] ?? (pathname.startsWith('/analysis/') ? '扩展分析' : pathname), report_date: reportDate })
+  }, [pathname, reportDate])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

@@ -4,7 +4,7 @@
 策略通过白名单 import 本模块, 调用纯读函数; 禁止写操作或任意文件访问。
 
 设计要点:
-  - 模块自身是框架侧信任代码, 对策略的沙箱逃逸拦截(ai_generator._validate_safety)照旧生效。
+  - 模块自身是框架侧信任代码, 对策略的沙箱逃逸拦截(code_validator.validate_safety)照旧生效。
   - repo 线程安全懒加载(首次调用才构建); DataStore() 默认 settings.data_dir, 与 main.py 同源。
   - 未知 symbol / 数据缺失 → 返回空 DataFrame(不抛), 与 repo 语义一致。
 """

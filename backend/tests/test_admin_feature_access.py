@@ -105,7 +105,7 @@ def test_feature_routes_require_admin(tmp_path, monkeypatch, service_role, role)
         '/api/backtest/status', '/api/backtest/strategy/run',
         '/api/backtest/optimize/stream', '/api/backtest/walkforward/stream',
         '/api/monitor-rules', '/api/monitor-rules/rule-id',
-        '/api/custom-signals', '/api/custom-signals/ai/generate',
+        '/api/custom-signals',
         '/api/alerts', '/api/lots', '/api/lots/lot-id',
     }
     # 观察权限边界是否放行，避免执行真实回测、转发或写入用户数据。
@@ -212,7 +212,7 @@ def test_rotation_analysis_is_available_to_authenticated_users(
 
 
 @pytest.mark.parametrize('role', ['guest', 'pro'])
-@pytest.mark.parametrize('tool', ['run_backtest', 'list_signals', 'create_signal_strategy', 'get_lots'])
+@pytest.mark.parametrize('tool', ['run_backtest', 'get_lots'])
 async def test_assistant_cannot_bypass_feature_permissions(tmp_path, monkeypatch, tool, role):
     from app.config import settings
     from app.custom.assistant.tools import ToolContext, execute_assistant_tool
@@ -228,8 +228,8 @@ async def test_assistant_cannot_bypass_feature_permissions(tmp_path, monkeypatch
     with user_scope(UserContext(user['id'], role, tmp_path, session_token=token)):
         result = await execute_assistant_tool(tool, {}, ToolContext(data_dir=tmp_path))
         if tool == 'run_backtest':
+            from app.custom.assistant.catalog.strategy_factor import run_backtest
             from app.services.auth import AuthError
-            from app.services.tool_catalog import run_backtest
 
             with pytest.raises(AuthError, match='此操作仅限管理员'):
                 run_backtest(tmp_path, strategy_id='demo')
@@ -315,7 +315,6 @@ def test_strategy_overlay_metadata_remains_readable_without_opening_signals(
                 ('POST', '/api/custom-signals'),
                 ('POST', '/api/custom-signals/options'),
                 ('GET', '/api/custom-signals/options/private'),
-                ('POST', '/api/custom-signals/ai/generate'),
             ):
                 denied = client.request(method, path, json={})
                 assert denied.status_code == 403, (method, path, denied.text)

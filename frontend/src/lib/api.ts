@@ -276,6 +276,19 @@ export interface LevelSeries {
   atr?: { stop_loss: (number | null)[]; take_profit: (number | null)[] }
 }
 
+export interface StockAnnouncementSnapshot {
+  symbol: string
+  fetched_at: string | null
+  window: { start: string; end: string } | null
+  items: {
+    id: string
+    title: string
+    published_date: string
+    published_at: string | null
+    pdf_url: string | null
+  }[]
+}
+
 export interface StockLevels {
   levels: Record<LevelType, PriceLevel[]>
   close: number | null
@@ -3700,6 +3713,14 @@ export const api = {
   },
 
   // ===== 个股分析 =====
+  stockAnnouncements: (symbol: string, signal?: AbortSignal) =>
+    request<StockAnnouncementSnapshot>(`/api/stock-analysis/announcements?symbol=${encodeURIComponent(symbol)}`, { signal, quiet: true }),
+
+  stockAnnouncementsRefresh: (symbol: string) =>
+    request<StockAnnouncementSnapshot>('/api/stock-analysis/announcements/refresh', {
+      method: 'POST', body: JSON.stringify({ symbol }), quiet: true,
+    }),
+
   stockAnalysisLevels: (symbol: string, days = 120) =>
     request<StockLevels>(`/api/stock-analysis/levels?symbol=${encodeURIComponent(symbol)}&days=${days}`),
 

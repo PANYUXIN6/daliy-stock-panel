@@ -103,6 +103,7 @@ export const QK = {
   klineGaps:             (symbol: string, end: string) => ['kline-gaps', symbol, end] as const,
   klineBoxes:            (symbol: string, period: string, start: string, end: string) => ['kline-boxes', symbol, period, start, end] as const,
   klineLatest:          (symbol: string) => ['kline-latest', symbol] as const,
+  stockAnnouncements:   (symbol: string) => ['stock-announcements', symbol] as const,
   stockLevels:          (symbol: string, days?: number) => ['stock-levels', symbol, days ?? 120] as const,
   klineMinute:          (symbol: string, date: string) =>
                              ['kline-minute', symbol, date] as const,

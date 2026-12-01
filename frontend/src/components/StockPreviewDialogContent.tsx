@@ -11,6 +11,7 @@ import { useCustomSignalNames } from '@/lib/useCustomSignalNames'
 import { fmtPct, cnDateFromUtc, fmtAssetPrice } from '@/lib/format'
 import { StockPanel, getDefaultRange } from '@/components/StockPanel'
 import { NavPager, NavWrapToast } from '@/components/NavPager'
+import { StockAnnouncementsSection } from '@/components/StockAnnouncementsSection'
 import { WatchlistAddMenu } from '@/components/WatchlistAddMenu'
 import { StockMultiDayIntradayChart } from '@/components/StockMultiDayIntradayChart'
 import { DatePicker } from '@/components/DatePicker'
@@ -585,6 +586,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                 </div>
               )}
               </div>
+              <StockAnnouncementsSection symbol={symbol} assetType={assetType} />
             </div>
 
             {/* 扩展插槽: 对话框底部二开区 (无注册时不渲染) */}

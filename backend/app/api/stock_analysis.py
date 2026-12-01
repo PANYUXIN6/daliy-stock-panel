@@ -19,9 +19,11 @@ import polars as pl
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
+from app.data_providers.cninfo_announcements import AnnouncementSourceError
 from app.indicators.levels import compute_levels, summarize_levels
 from app.market_time import cn_today
-from app.services import stock_reports
+from app.services import stock_announcements, stock_reports
+from app.services.auth import AuthError, require_current_session
 from app.services.stock_analyzer import analyze_stock_stream
 
 logger = logging.getLogger(__name__)
@@ -219,3 +221,30 @@ def delete_report(request: Request, report_id: str):
     """删除一条报告。"""
     ok = stock_reports.delete_report(report_id)
     return {"ok": ok}
+
+
+class AnnouncementRequest(BaseModel):
+    symbol: str
+
+
+@router.get("/announcements")
+def get_announcements(request: Request, symbol: str):
+    try:
+        return stock_announcements.read_snapshot(request.app.state.repo.store.data_dir, symbol)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/announcements/refresh")
+def refresh_announcements(request: Request, req: AnnouncementRequest):
+    require_current_session()
+    try:
+        snapshot = stock_announcements.refresh(request.app.state.repo.store.data_dir, req.symbol, require_current_session)
+    except AuthError:
+        raise
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except AnnouncementSourceError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    require_current_session()
+    return snapshot

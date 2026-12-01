@@ -294,7 +294,6 @@ def test_actual_completed_task_records_scope_only_when_stable(local, monkeypatch
     monkeypatch.setattr(pipeline, "job_store", store)
     monkeypatch.setattr(pipeline_jobs, "job_store", store)
     local.refresh_cache = lambda: None
-    monkeypatch.setattr(pipeline.daily_pipeline, "run_weekly_mining_after_sync", lambda: None)
     scope = CollectionSyncRequest(kind="pipeline")
     initial_context = collection_context(scope.request_key(), local)
 

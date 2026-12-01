@@ -159,7 +159,7 @@ async def test_chat_stream_emits_tool_events_in_order(monkeypatch: pytest.Monkey
     assert "页面上下文" not in system["content"]
     assert "自选" in captured["messages"][0][-1]["content"]
     schema_names = {s["function"]["name"] for s in captured["schemas"]}
-    assert "run_backtest" in schema_names
+    assert "run_backtest" not in schema_names
     assert "get_market_overview" in schema_names
 
     # 第二轮请求包含 assistant(tool_calls) + role:tool 回填。
@@ -173,14 +173,14 @@ async def test_chat_stream_emits_tool_events_in_order(monkeypatch: pytest.Monkey
 async def test_chat_stream_rounds_checkpoint_prompts_and_stops(monkeypatch: pytest.MonkeyPatch) -> None:
     """轮次检查点(取代旧 6 轮硬限): 到点弹 rounds_confirm, 拒绝则优雅收尾。"""
     script = [
-        {"tool_calls": [{"id": f"c{i}", "name": "list_factors", "arguments": "{}"}]}
+        {"tool_calls": [{"id": f"c{i}", "name": "list_data_capabilities", "arguments": "{}"}]}
         for i in range(3)
     ]
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
     monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda provider=None: False)
     monkeypatch.setattr(chat_service, "stream_openai_round", _stream_script(script))
     monkeypatch.setattr(chat_service, "_round_checkpoint", lambda: 2)
-    # list_factors 走核心目录且无需引擎; 简化起见用本地工具拦截执行。
+    # 只测试连续工具轮次，用本地桩提供能力清单。
     monkeypatch.setattr(
         assistant_tools,
         "execute_assistant_tool",
@@ -386,39 +386,15 @@ async def test_execute_assistant_tool_falls_back_to_core_catalog() -> None:
 def test_local_tool_schemas_cover_page_capabilities() -> None:
     names = {s["function"]["name"] for s in assistant_tools.build_tool_schemas()}
     expected = {
-        "list_factors", "list_strategies", "list_data_capabilities", "run_backtest",
+        "list_strategies", "list_data_capabilities",
         "get_stock_quote", "get_stock_daily", "get_stock_analysis", "get_financials",
         "get_watchlist", "get_market_overview", "get_indices", "get_sector_rotation",
         "get_regime", "get_abnormal", "get_lots", "run_strategy",
-        "get_factor_values",
     }
     assert expected <= names
 
 
 def test_summarize_tool_result_whitelist() -> None:
-    backtest = {
-        "ok": True,
-        "result": {
-            "strategy_id": "s1",
-            "start": "2026-01-01",
-            "end": "2026-06-30",
-            "stats": {
-                "total_return": 0.23,
-                "annual_return": 0.48,
-                "max_drawdown": -0.12,
-                "sharpe": 1.4,
-                "equity_curve": [1, 2, 3],  # 非白名单键, 不应出现在摘要
-            },
-        },
-    }
-    summary = assistant_tools.summarize_tool_result("run_backtest", backtest)
-    assert "总收益 0.23" in summary
-    assert "夏普 1.4" in summary
-    assert "equity_curve" not in summary
-
-    failed = {"ok": False, "error": "策略 s1 不存在"}
-    assert "失败" in assistant_tools.summarize_tool_result("run_backtest", failed)
-
     quote_summary = assistant_tools.summarize_tool_result(
         "get_stock_quote", {"ok": True, "result": {"count": 3, "rows": [1, 2, 3]}},
     )

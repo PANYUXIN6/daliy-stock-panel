@@ -17,13 +17,6 @@ from app.services import api_gateway
 # 变更此表 = 契约变更, 请在 commit message 与 changelog 中明示。
 EXPECTED_OPEN_ENDPOINTS: set[str] = {
     "GET /api/alerts",
-    "GET /api/backtest/candidates",
-    "POST /api/backtest/factor/batch",
-    "GET /api/backtest/factor/columns",
-    "POST /api/backtest/factor/run",
-    "POST /api/backtest/run",
-    "GET /api/backtest/status",
-    "POST /api/backtest/strategy/run",
     "GET /api/events",
     "POST /api/events/ticket",
     "GET /api/ext-data",
@@ -80,6 +73,7 @@ EXPECTED_OPEN_ENDPOINTS: set[str] = {
     "POST /api/screener/run_all",
     "POST /api/screener/run_preset",
     "GET /api/screener/strategies",
+    "GET /api/screener/scoring-columns",
     "GET /api/strategies",
     "GET /api/strategies/{strategy_id}",
     "GET /api/strategies/{strategy_id}/source",

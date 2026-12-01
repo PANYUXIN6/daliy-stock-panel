@@ -4,7 +4,7 @@ import { useNavigate } from 'react-router-dom'
 import { Plus, Settings2, Zap } from 'lucide-react'
 import type { CustomSignal } from '@/lib/api'
 import { CustomSignalDialog } from './CustomSignalDialog'
-import { AddFactorSignalDialog } from '@/pages/backtest/AddFactorSignalDialog'
+import { AddFactorSignalDialog } from './AddFactorSignalDialog'
 
 interface Props {
   kind: 'entry' | 'exit'

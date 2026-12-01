@@ -357,7 +357,7 @@ def test_web_proxy_bills_only_collector_and_preserves_admin_restrictions(credit_
         assert collector.post(path, json=payload, headers=request_headers).status_code == 409
         assert collector.get("/api/ai/credits").json()["used_points"] == 3
         assert model["calls"] == 1
-        assert client.post("/api/backtest/strategy/run", json={}).status_code == 403
+        assert client.post("/api/pipeline/run", json={}).status_code == 403
         assert forwarded == [("POST", path), ("GET", "/api/ai/credits")]
 
 

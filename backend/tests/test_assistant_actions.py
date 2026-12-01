@@ -134,7 +134,7 @@ async def test_action_tool_denied_returns_error_without_execution(monkeypatch: p
 
     events = await _run_chat(
         monkeypatch,
-        [{"id": "c1", "name": "run_backtest", "arguments": '{"strategy_id": "demo"}'}],
+        [{"id": "c1", "name": "add_to_watchlist", "arguments": '{"symbol": "600519.SH"}'}],
         fake_execute,
         lambda ev: assistant_actions.registry.resolve(ev["call_id"], False),
     )
@@ -241,7 +241,7 @@ async def test_action_tool_timeout_is_not_reported_as_refusal(monkeypatch: pytes
     monkeypatch.setattr(assistant_tools, "summarize_tool_result", capture)
     await _run_chat(
         monkeypatch,
-        [{"id": "c1", "name": "run_backtest", "arguments": '{"strategy_id": "demo"}'}],
+        [{"id": "c1", "name": "add_to_watchlist", "arguments": '{"symbol": "600519.SH"}'}],
         fake_execute,
         no_answer,
     )
@@ -376,7 +376,7 @@ async def test_assistant_cannot_start_collection(monkeypatch, tmp_path):
     monkeypatch.setattr(financials, "trigger_financial_sync", forbidden)
     schemas = {schema["function"]["name"] for schema in assistant_tools.build_tool_schemas()}
     assert "sync_data" not in schemas
-    assert {"get_stock_quote", "get_financials", "get_sync_status", "run_backtest"} <= schemas
+    assert {"get_stock_quote", "get_financials", "get_sync_status", "get_lots"} <= schemas
     assert "sync_data" not in assistant_actions.ACTION_TOOLS
     assert "sync_data" not in build_system_prompt(None)
     ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)

@@ -38,8 +38,6 @@ const BUILTIN_PAGES: NavEntry[] = [
   { id: '/', label: '看板', type: 'builtin', visible: true },
   { id: '/watchlist', label: '自选', type: 'builtin', visible: true },
   { id: '/screener', label: '策略', type: 'builtin', visible: true },
-  { id: '/factors', label: '因子', type: 'builtin', visible: true },
-  { id: '/backtest', label: '回测', type: 'builtin', visible: true },
   { id: '/stock-analysis', label: '个股分析', type: 'builtin', visible: true },
   { id: '/limit-ladder', label: '连板梯队', type: 'builtin', visible: true },
   { id: '/concept-analysis', label: '概念分析', type: 'builtin', visible: true },
@@ -58,7 +56,7 @@ const BUILTIN_PAGES: NavEntry[] = [
 ]
 
 // ── 架构归属标注 (docs/secondary-development.md) ──
-// 核心 = 页面承载核心域能力 (数据底座/订阅锚点/策略回测/环境生产);
+// 核心 = 页面承载核心域能力 (数据底座/订阅锚点/环境生产);
 // 扩展 = 核心数据的消费页；扩展入口与替换边界见上述文档。
 // 与「类型」列的区别: 类型标注页面来源 (内置/自定义), 归属标注架构分层。
 type ArchKind = 'core' | 'ext'
@@ -67,10 +65,8 @@ const ARCH_CLASS: Record<string, { kind: ArchKind; reason: string }> = {
   '/':               { kind: 'core', reason: '总览页 — 聚合核心数据的多维视图' },
   '/watchlist':      { kind: 'core', reason: '订阅锚点 — 监控/提醒/看板的数据范围基准' },
   '/screener':       { kind: 'core', reason: '策略引擎 — 选股/评分/信号定义' },
-  '/factors':        { kind: 'core', reason: '因子平台 — 因子检验与回测联动' },
-  '/backtest':       { kind: 'core', reason: '回测引擎 — 矩阵回测与优化' },
   '/sector-review':   { kind: 'core', reason: '板块复盘 — 共用历史量价、成员与事件规则' },
-  '/regime':         { kind: 'core', reason: '环境数据生产 — 回测/挖掘/归因共用的市场状态口径' },
+  '/regime':         { kind: 'core', reason: '环境数据生产 — 晚报归因使用的市场状态口径' },
   '/indices':        { kind: 'core', reason: '行情数据底座 — 指数日K/分时出口' },
   '/data':           { kind: 'core', reason: '数据底座 — 同步管道与数据源路由' },
   '/stock-analysis': { kind: 'ext', reason: '个股分析视图 — 消费核心数据, 可由扩展页面替换' },
@@ -353,7 +349,7 @@ export function SettingsMenuSettingsPanel() {
           <span>架构归属 (悬停看原因):</span>
           <span className="inline-flex items-center gap-1">
             <span className="rounded bg-accent/10 px-1 py-px text-[9px] leading-4 text-accent">核心</span>
-            页面承载核心域能力 (数据底座 / 订阅锚点 / 策略回测 / 环境生产)
+            页面承载核心域能力 (数据底座 / 订阅锚点 / 环境生产)
           </span>
           <span className="inline-flex items-center gap-1">
             <span className="rounded border border-border px-1 py-px text-[9px] leading-4 text-muted">扩展</span>

@@ -1,6 +1,6 @@
 """策略 id 打错时的报错自纠提示: 错误文案附带可用策略 id 清单。
 
-模型用中文策略名/自造 id 调 run_strategy / run_backtest 时, 裸报「策略 xxx 不存在」
+模型用中文策略名/自造 id 调 run_strategy 时, 裸报「策略 xxx 不存在」
 需要再花一轮 list_strategies 才能修正; 附带可用 id 后一次即可自纠,
 足迹卡上的失败原因对用户也可读。
 """
@@ -35,17 +35,6 @@ async def test_run_strategy_unknown_id_lists_available() -> None:
     )
     assert payload["ok"] is False
     assert "策略 布林突破 不存在" in payload["error"]
-    assert "可用策略: boll_breakout, limit_up_momentum" in payload["error"]
-
-
-async def test_run_backtest_unknown_id_lists_available() -> None:
-    payload = await assistant_tools.execute_assistant_tool(
-        "run_backtest",
-        {"strategy_id": "nope"},
-        assistant_tools.ToolContext.build(engine=_StubEngine(), data_dir="."),
-    )
-    assert payload["ok"] is False
-    assert "策略 nope 不存在" in payload["error"]
     assert "可用策略: boll_breakout, limit_up_momentum" in payload["error"]
 
 

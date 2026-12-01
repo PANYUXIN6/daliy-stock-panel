@@ -1,7 +1,6 @@
 """AI 助手动作工具确认闸门 — 写操作/重计算先经用户点按确认再执行。
 
 动作工具(chat_service.execute 检测 ACTION_TOOLS 时挂闸门):
-- run_backtest:           spawn 回测子进程(重计算, 占共享限流槽)
 - add_to_watchlist:       修改用户自选列表
 
 实现: 进程内 PendingRegistry, call_id → PendingAction(asyncio.Event)。

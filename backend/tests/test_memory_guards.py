@@ -168,32 +168,6 @@ def test_effective_rss_limit_unlimited_and_default(monkeypatch, _isolated_prefs)
     assert worker._effective_rss_limit_bytes() == 6 * 1024**3
 
 
-def test_update_backtest_worker_rss_limit_endpoint(_isolated_prefs):
-    from app.api.settings import (
-        BacktestWorkerRssLimitIn,
-        get_preferences,
-        update_backtest_worker_rss_limit,
-    )
-    from app.services import preferences
-
-    result = update_backtest_worker_rss_limit(BacktestWorkerRssLimitIn(gib=8))
-    assert result == {"backtest_worker_rss_limit_gib": 8}
-    assert preferences.get_backtest_worker_rss_limit_gib() == 8
-    # GET /preferences 同步暴露该字段, 供设置页回显
-    assert get_preferences()["backtest_worker_rss_limit_gib"] == 8
-
-
-def test_backtest_worker_rss_limit_request_model_rejects_out_of_range():
-    from pydantic import ValidationError
-
-    from app.api.settings import BacktestWorkerRssLimitIn
-
-    with pytest.raises(ValidationError):
-        BacktestWorkerRssLimitIn(gib=-1)
-    with pytest.raises(ValidationError):
-        BacktestWorkerRssLimitIn(gib=65)
-
-
 def test_worker_checks_memory_configuration_before_spawning(monkeypatch, tmp_path):
     """偏好读取失败时不得遗留一个没有监管的 worker。"""
     from app.backtest import worker

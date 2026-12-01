@@ -34,8 +34,6 @@ const PAGE_LABELS: Record<string, string> = {
   '/dev': '开发工具',
   '/watchlist': '自选',
   '/screener': '策略',
-  '/factors': '因子',
-  '/backtest': '回测',
   '/stock-analysis': '个股分析',
   '/limit-ladder': '连板梯队',
   '/concept-analysis': '概念分析',

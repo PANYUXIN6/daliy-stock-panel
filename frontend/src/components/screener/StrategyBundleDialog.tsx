@@ -41,7 +41,7 @@ export function StrategyBundleDialog({ strategies, onClose, onImported }: {
     try {
       const result = await api.strategyApplyBundle(file)
       const prefixes = new Set<string>([QK.screenerStrategies()[0], QK.strategyDetail('')[0], QK.screenerCachedResult('')[0],
-        QK.factorLibrary('stock')[0], QK.factorColumns[0], QK.customSignals[0], QK.customSignalsOptions[0], QK.strategyLinkOptions()[0]])
+        QK.factorColumns[0], QK.customSignals[0], QK.customSignalsOptions[0], QK.strategyLinkOptions()[0]])
       await qc.invalidateQueries({ predicate: query => prefixes.has(String(query.queryKey[0])) })
       onImported(result.strategy_id); onClose()
     } catch (cause) { setError(cause instanceof Error ? cause.message : '导入失败，未保留新增资源') }

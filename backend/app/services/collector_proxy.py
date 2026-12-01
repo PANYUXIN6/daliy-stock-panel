@@ -12,19 +12,19 @@ _LOCAL_POSTS = {
 }
 # 执行/持有进程内状态的模块：其 GET 也必须由实际所有者回答。
 _OWNER_PREFIXES = (
-    '/api/pipeline', '/api/backtest', '/api/strategies', '/api/monitor-rules',
+    '/api/pipeline', '/api/strategies', '/api/monitor-rules',
     '/api/settings', '/api/capabilities', '/api/custom/assistant',
-    '/api/factors', '/api/custom-signals',
+    '/api/custom-signals',
     '/api/kline/minute/fetch',
     '/api/ai/credits',
     '/api/screener/run-status', '/api/screener/tasks', '/api/evening-report/status',
 )
 _OWNER_READS = {'/api/data/status', '/api/data/integrity', '/api/financials/execution-status', '/api/financials/collection-options', '/api/screener/cached',
-                '/api/screener/cached-summary', '/api/screener/strategies'}
+                '/api/screener/scoring-columns', '/api/screener/cached-summary', '/api/screener/strategies'}
 _WRITE_PREFIXES = (
     '/api/kline', '/api/index', '/api/etf-flow', '/api/intraday', '/api/data', '/api/watchlist',
     '/api/screener', '/api/ext-data', '/api/financials', '/api/stock-analysis',
-    '/api/evening-report', '/api/market-recap', '/api/factors', '/api/custom-signals', '/api/lots',
+    '/api/evening-report', '/api/market-recap', '/api/custom-signals', '/api/lots',
     '/api/alerts', '/api/paper', '/api/analysis-menus', '/api/regime', '/api/rps',
 )
 _HOP_HEADERS = {'host', 'connection', 'keep-alive', 'transfer-encoding', 'content-length',
@@ -96,7 +96,7 @@ async def proxy_middleware(request: Request, call_next):
             and response.status_code < 400
             and any(_under(request.url.path, prefix) for prefix in (
                 '/api/settings', '/api/capabilities', '/api/strategies',
-                '/api/monitor-rules', '/api/factors', '/api/watchlist',
+                '/api/monitor-rules', '/api/watchlist',
             ))):
         import asyncio
 

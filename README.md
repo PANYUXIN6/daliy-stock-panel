@@ -20,7 +20,7 @@
 
 - 登录与账号初始化：[账号与访问控制](docs/deploy-password.md)。共享行情、个人策略、自选及研究结果按各自归属保存。
 - 数据准备：在数据页配置和执行同步，在设置页核对数据源能力路由。交易日盘后自动同步的顺序、完整性及重试规则见 [盘后管道](docs/postmarket-pipeline.md)。
-- 日常操作：选股、回测、因子研究、挖掘、监控、模拟盘和 AI 助手见 [操作说明书](操作说明书.md)；模块说明见 [功能说明](docs/features.md)。
+- 日常操作：选股、晚报回测、监控、模拟盘和 AI 助手见 [操作说明书](操作说明书.md)；模块说明见 [功能说明](docs/features.md)。
 - 配置：数据源、AI、目录、端口和认证选项见 [配置详解](docs/configuration.md)。密钥由后端配置，配置变更后按说明重启服务。
 
 ## 开发与维护文档
@@ -33,7 +33,7 @@
 | [架构说明](docs/ARCHITECTURE.md) | 数据流、状态归属与进程边界 |
 | [策略指南](docs/strategy.md) | 声明式信号和受信任 Python 策略 |
 | [策略迭代](docs/strategy-iteration.md) | 研究假设、回测证据与候选判定 |
-| [挖掘说明](docs/mining.md) | 样本外验证、任务隔离与发布门槛 |
+| [晚报回测工作台](docs/evening-report-optimization-plan.md#晚报回测工作台) | 双指数波段、沙盒覆盖和 T+1～T+5 统计 |
 | [市场阶段](docs/market-phase.md) | 情绪周期和主线计算口径 |
 | [自定义数据源](docs/custom-data-source.md) | YAML 配置与数据集契约 |
 | [数据源插件](docs/plugin-development.md) | Provider 接口、单位和能力声明 |

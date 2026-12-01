@@ -96,6 +96,9 @@ def _schema(db):
 
 
 def _personal_schema(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS star_events(
+        episode_id TEXT NOT NULL, at TEXT NOT NULL, starred INTEGER NOT NULL, legacy INTEGER NOT NULL,
+        PRIMARY KEY(episode_id, at))""")
     db.execute('''CREATE TABLE IF NOT EXISTS feedback(
         episode_id TEXT PRIMARY KEY, starred INTEGER NOT NULL, outcome TEXT,
         revision INTEGER NOT NULL, updated_at TEXT NOT NULL)''')
@@ -566,6 +569,11 @@ def update_feedback(data_dir: Path, *, day: str, version: str, symbol: str,
     with _database(_personal_path(data_dir), write=True) as db:
         _personal_schema(db)
         now = cn_now().isoformat()
+        old = db.execute('SELECT updated_at,starred FROM feedback WHERE episode_id=?', (episode,)).fetchone()
+        if old and not db.execute('SELECT 1 FROM star_events WHERE episode_id=? LIMIT 1', (episode,)).fetchone():
+            db.execute('INSERT INTO star_events VALUES(?,?,?,1)', (episode, old['updated_at'], old['starred']))
+        if not old or bool(old['starred']) != starred:
+            db.execute('INSERT OR REPLACE INTO star_events VALUES(?,?,?,0)', (episode, now, int(starred)))
         # 既有数据库的 revision 列为必填，当前状态更新不依赖它。
         db.execute("""INSERT INTO feedback(episode_id,starred,outcome,revision,updated_at) VALUES(?,?,?,0,?)
                       ON CONFLICT(episode_id) DO UPDATE SET starred=excluded.starred,
@@ -652,3 +660,35 @@ def refresh_after_publication(data_dir: Path, day: str, cancel_check=None, reque
         with _database(_shared_path(data_dir), write=True) as db:
             db.execute('INSERT OR REPLACE INTO refresh_runs VALUES(?,?)', (request_key, cn_now().isoformat()))
     return {**result, 'evaluation_ready': warning is None, 'evaluation_warning': warning}
+
+
+def preopen_stars(data_dir: Path, start: str, end: str, next_days: dict) -> dict:
+    """Resolve recommendations against their own next opening in the current account."""
+    with _database(_shared_path(data_dir)) as shared:
+        if not shared:
+            return {}
+        recommendations = shared.execute('SELECT day,symbol,episode_id FROM recommendations WHERE day BETWEEN ? AND ?',
+                                         (start, end)).fetchall()
+    if not recommendations:
+        return {}
+    episodes = json.dumps(sorted({r['episode_id'] for r in recommendations}))
+    restriction = ' WHERE episode_id IN (SELECT value FROM json_each(?))'
+    histories = defaultdict(list)
+    with _database(_personal_path(data_dir)) as db:
+        if db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='star_events'").fetchone():
+                for episode, at, starred, legacy in db.execute(
+                        'SELECT episode_id,at,starred,legacy FROM star_events' + restriction + ' ORDER BY at', (episodes,)):
+                    histories[episode].append((at, bool(starred), bool(legacy)))
+            for episode, at, starred in db.execute('SELECT episode_id,updated_at,starred FROM feedback' + restriction, (episodes,)):
+                if episode not in histories:
+                    histories[episode].append((at, bool(starred), True))
+    states = {}
+    for day, symbol, episode in recommendations:
+        cutoff = next_days.get(day)
+        if not cutoff:
+            continue
+        history = histories.get(episode, [])
+        before = [star for at, star, _ in history if at < cutoff + 'T09:30:00']
+        states[day, symbol] = before[-1] if before else None if history and history[0][2] else False
+    return states

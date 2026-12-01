@@ -171,7 +171,7 @@ def _factor_events(data_dir, day, symbols=None):
     return validated_factor_events(guarded_collect(source), through=day)
 
 
-def _history(repo, day, calendar, check):
+def _history(repo, day, calendar, check, *, replay=False):
     reader = SectorReviewReader(repo.store.data_dir)
     start = date.fromisoformat(calendar[-WINDOW:][0])
     paths = reader.files('kline_daily_enriched', start, day)
@@ -188,9 +188,20 @@ def _history(repo, day, calendar, check):
     frame = raw.join(stored, on=['symbol', 'date'], how='left')
     # 历史连板来自相应交易日的正式指标，均线等优先使用共享缓存。
     indicators = ['ma5', 'ma10', 'ma20', 'bull_bear_line', 'atr_14', 'high_60d', 'change_pct', 'vol_ratio_5d']
-    span = repo.get_enriched_history_span()
-    cached = (repo.get_enriched_range(max(start, span[0]), day, columns=[*indicators, 'quote_ts'])
-              if span and span[0] <= day <= span[1] else None)
+    if replay:
+        from app.indicators.pipeline import compute_indicators
+        if not stored.filter((pl.col('date') == day) & (pl.col('close') > 0)).height:
+            raise DailyCoverageError(f'{day} 缺少正式复权日线，无法回放')
+        warm_start = date.fromisoformat(calendar[-(WINDOW + 90):][0])
+        paths = reader.files('kline_daily_enriched', warm_start, day)
+        historical = _deduplicate(guarded_collect(scan_enriched_parquet(paths, hive_partitioning=True)
+            .filter(pl.col('date').is_between(warm_start, day) & pl.col('quote_ts').is_null() & ~_raw_halt().fill_null(False))))
+        cached = compute_indicators(historical, needed=set(indicators)).filter(pl.col('date') >= start)
+        cached = cached.select('symbol', 'date', *indicators)
+    else:
+        span = repo.get_enriched_history_span()
+        cached = (repo.get_enriched_range(max(start, span[0]), day, columns=[*indicators, 'quote_ts'])
+                  if span and span[0] <= day <= span[1] else None)
     if cached is None or cached.is_empty():
         raise DailyCoverageError('当日共享指标缓存尚未就绪，待预热完成后重试')
     cached = _deduplicate(cached)
@@ -222,7 +233,7 @@ def _history(repo, day, calendar, check):
     return frame.sort('symbol', 'date'), halts
 
 
-def load_inputs(repo, day: date, evidence: dict, cancel_check=None):
+def load_inputs(repo, day: date, evidence: dict, cancel_check=None, *, replay=False):
     from app.services.evening_report_engine import EveningInputs
 
     check = cancel_check or (lambda: None)
@@ -231,7 +242,7 @@ def load_inputs(repo, day: date, evidence: dict, cancel_check=None):
     today = day.isoformat()
     calendar = [d for d in sessions if d <= today]
     window = calendar[-WINDOW:]
-    prices, raw_halts = _history(repo, day, calendar, check)
+    prices, raw_halts = _history(repo, day, calendar, check, replay=replay)
     suspensions = {(r['symbol'], str(r['date'])): {**r, 'source': 'formal_daily_history', 'confirmed': True}
                    for r in raw_halts}
     data_dir = repo.store.data_dir

@@ -67,9 +67,9 @@ def test_required_scope_mapping():
     assert f("GET", "/api/events/ticket") == "*"                    # 票据签发: 任意有效 Token
     assert f("POST", "/api/events/ticket") == "*"
     assert f("GET", "/api/events") == "*"                           # SSE 流本体 (票据认证)
-    assert f("GET", "/api/backtest/candidates") == "read:analysis"
-    assert f("POST", "/api/backtest/run") == "run:backtest"
-    assert f("POST", "/api/backtest/strategy/run") == "run:backtest"
+    assert f("GET", "/api/screener/scoring-columns") == "read:analysis"
+    assert f("POST", "/api/backtest/run") is None
+    assert f("POST", "/api/backtest/strategy/run") is None
     assert f("GET", "/api/paper/overview") == "paper:trade"
     assert f("POST", "/api/paper/orders") == "paper:trade"
     assert f("GET", "/api/settings/api-tokens") is None          # Token 管理本身不开放

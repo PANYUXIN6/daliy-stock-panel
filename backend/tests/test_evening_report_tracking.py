@@ -435,3 +435,22 @@ def test_completed_endpoints_retry_only_the_missing_path(history):
         assert after[window]['path']['missing_count'] == 0
         assert after[window]['path']['max_adverse_return'] == pytest.approx(-.10)
     assert tracking.refresh_tracking(history.root, inputs)['evaluated_recommendations'] == 0
+
+
+def test_preopen_stars_ignore_later_feedback_and_other_accounts(history, monkeypatch):
+    first, second = history.publish(0), history.publish(1)
+    tracking.refresh_tracking(history.root, history.inputs)
+    days = history.days
+    next_days = {days[0]: days[1], days[1]: days[2]}
+    def clock(day, time):
+        monkeypatch.setattr(tracking, 'cn_now', lambda: datetime.fromisoformat(day + 'T' + time + '+08:00'))
+    clock(days[0], '20:00')
+    mark(history, first)
+    clock(days[1], '09:30')
+    mark(history, second, starred=False)
+    clock(days[2], '14:00')
+    mark(history, second)
+    assert tracking.preopen_stars(history.root, days[0], days[1], next_days) == {
+        (days[0], SYMBOL): True, (days[1], SYMBOL): False}
+    with user_scope(UserContext('b' * 32, 'guest', history.root)):
+        assert not any(tracking.preopen_stars(history.root, days[0], days[1], next_days).values())

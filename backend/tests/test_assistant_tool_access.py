@@ -22,11 +22,10 @@ _GUEST_TOOLS = {
 }
 _PRO_TOOLS = _GUEST_TOOLS | {
     "inspect_stock_structure", "explain_evening_stock", "get_sector_review", "get_stock_analysis", "get_financials", "list_strategies", "run_strategy",
-    "list_factors", "get_factor_values",
 }
 _ADMIN_TOOLS = _PRO_TOOLS | {
     "list_data_capabilities", "check_data_coverage", "list_ext_tables", "query_ext_table",
-    "get_sync_status", "run_backtest", "get_lots",
+    "get_sync_status", "get_lots",
 }
 
 
@@ -61,7 +60,7 @@ def test_model_only_sees_current_roles_tools(actors, role, expected):
     assert len(schemas) == len(expected)
 
 
-@pytest.mark.parametrize("name", ["get_financials", "list_factors"])
+@pytest.mark.parametrize("name", ["get_financials", "list_strategies"])
 async def test_unauthorized_local_and_core_tools_do_not_reach_handlers(
     actors, monkeypatch, name,
 ):
@@ -263,7 +262,7 @@ def test_individually_granted_tools_do_not_advertise_unavailable_directory_tools
     from app.custom.assistant.prompt import build_system_prompt
 
     _, owners = actors
-    granted = {"run_strategy", "get_factor_values", "query_ext_table"}
+    granted = {"run_strategy", "query_ext_table"}
     permissions = dict.fromkeys(_ADMIN_TOOLS, "admin")
     permissions.update(dict.fromkeys(granted, "guest"))
     with user_scope(owners["admin"]):

@@ -7,7 +7,7 @@ import { AuthContext } from './lib/auth'
 import type { User } from './lib/api'
 
 vi.mock('./components/Layout', () => ({ Layout: () => <Suspense fallback="加载"><Outlet /></Suspense> }))
-vi.mock('./pages/Backtest', () => ({ Backtest: () => <div>回测内容</div> }))
+vi.mock('./pages/EveningReport', () => ({ EveningReport: () => <div>晚报内容</div> }))
 vi.mock('./pages/Monitor', () => ({ Monitor: () => <div>监控内容</div> }))
 vi.mock('./pages/Signals', () => ({ Signals: () => <div>信号内容</div> }))
 vi.mock('./pages/Lots', () => ({ Lots: () => <div>持仓提醒内容</div> }))
@@ -20,7 +20,15 @@ it.each(['guest', 'pro', 'admin'] as const)('checks direct feature URLs for %s',
   const root = createRoot(host)
   const user = { id: 'test', role } as User
   try {
-    for (const [path, content] of [['/backtest', '回测内容'], ['/monitor', '监控内容'], ['/signals', '信号内容'], ['/lots', '持仓提醒内容']]) {
+    for (const path of ['/backtest', '/mining', '/factors']) {
+      await act(async () => {
+        await router.navigate(path + '?tab=old')
+        root.render(<AuthContext.Provider value={user}><RouterProvider router={router} /></AuthContext.Provider>)
+      })
+      expect(router.state.location.pathname).toBe('/evening-report')
+      expect(host.textContent).toContain('晚报内容')
+    }
+    for (const [path, content] of [['/monitor', '监控内容'], ['/signals', '信号内容'], ['/lots', '持仓提醒内容']]) {
       await act(async () => {
         await router.navigate(path)
         root.render(<AuthContext.Provider value={user}><RouterProvider router={router} /></AuthContext.Provider>)

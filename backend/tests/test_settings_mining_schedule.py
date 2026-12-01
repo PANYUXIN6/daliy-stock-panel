@@ -1,71 +1,30 @@
-from __future__ import annotations
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-import pytest
-from pydantic import ValidationError
-
-from app.api import settings
+from app.api.settings import router
+from app.services import preferences
 
 
-def test_mining_schedule_model_is_strict_and_forbids_extra_fields():
-    valid = settings.MiningSchedulePrefs(
-        mining_schedule_enabled=True,
-        mining_schedule_weekday=4,
-        mining_budget_profile="strict",
-    )
-    assert valid.model_dump() == {
-        "mining_schedule_enabled": True,
+def test_retired_mining_schedule_is_absent_and_cannot_be_enabled(private_owner):
+    legacy = {
+        "mining_schedule_enabled": False,
         "mining_schedule_weekday": 4,
         "mining_budget_profile": "strict",
+        "mining_schedule_owner_id": private_owner.id,
     }
-
-    invalid_payloads = [
-        {
-            "mining_schedule_enabled": "true",
-            "mining_schedule_weekday": 4,
+    preferences.save(legacy)
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        response = client.put("/api/settings/preferences/mining-schedule", json={
+            "mining_schedule_enabled": True, "mining_schedule_weekday": 1,
             "mining_budget_profile": "balanced",
-        },
-        {
-            "mining_schedule_enabled": True,
-            "mining_schedule_weekday": 5,
-            "mining_budget_profile": "balanced",
-        },
-        {
-            "mining_schedule_enabled": True,
-            "mining_schedule_weekday": 4,
-            "mining_budget_profile": "exploratory",
-        },
-        {
-            "mining_schedule_enabled": True,
-            "mining_schedule_weekday": 4,
-            "mining_budget_profile": "balanced",
-            "unknown": True,
-        },
-    ]
-    for payload in invalid_payloads:
-        with pytest.raises(ValidationError):
-            settings.MiningSchedulePrefs.model_validate(payload)
-
-
-def test_update_mining_schedule_calls_group_setter_once(monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        "app.services.preferences.set_mining_schedule",
-        lambda enabled, weekday, profile: (
-            calls.append((enabled, weekday, profile))
-            or {
-                "mining_schedule_enabled": enabled,
-                "mining_schedule_weekday": weekday,
-                "mining_budget_profile": profile,
-            }
-        ),
-    )
-    request = settings.MiningSchedulePrefs(
-        mining_schedule_enabled=True,
-        mining_schedule_weekday=1,
-        mining_budget_profile="strict",
-    )
-
-    result = settings.update_mining_schedule(request)
-
-    assert calls == [(True, 1, "strict")]
-    assert result["mining_budget_profile"] == "strict"
+        })
+        assert response.status_code == 404
+        assert preferences.get_mining_schedule() == legacy
+        # Existing enabled preferences must also stay out of the public response.
+        preferences.save({"mining_schedule_enabled": True})
+        result = client.get("/api/settings/preferences")
+        assert result.status_code == 200
+        assert legacy.keys().isdisjoint(result.json())
+        assert "/api/settings/preferences/mining-schedule" not in app.openapi()["paths"]

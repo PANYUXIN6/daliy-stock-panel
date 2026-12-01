@@ -29,6 +29,15 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/screener", tags=["screener"])
 
 
+@router.get("/scoring-columns")
+def scoring_columns():
+    from app.factors.registry import all_factors
+
+    return {"columns": [spec.column_view() for spec in all_factors()]}
+
+
+
+
 class CustomRequest(BaseModel):
     conditions: list[str]
     order_by: str | None = None

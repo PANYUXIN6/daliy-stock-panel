@@ -4,6 +4,7 @@ import { QK } from '@/lib/queryKeys'
 import { eveningPerformanceQueryOptions } from '@/lib/useSharedQueries'
 import { useCurrentUser } from '@/lib/auth'
 import { fmtPct, priceColorClass } from '@/lib/format'
+import { EveningBacktestWorkbench } from '@/components/evening-report/EveningBacktestWorkbench'
 import { PageHeader } from '@/components/PageHeader'
 import { EveningPersonalNav } from '@/components/evening-report/EveningPersonalNav'
 import { eveningControl } from '@/components/evening-report/EveningFilters'
@@ -14,8 +15,10 @@ export function EveningFeedbackOverview() {
     queryFn: ({ signal }) => api.eveningFeedbackOverview(signal), enabled: !!user })
   const data = query.data?.user_id === user?.id ? query.data : undefined
   return <div className="mx-auto min-w-0 max-w-[1600px] space-y-5 p-4 pb-8 sm:p-6 sm:pb-10 lg:p-8">
-    <PageHeader className="px-0 pt-0 pb-4" title="反馈概览" right={<button className={eveningControl} onClick={() => void query.refetch()}>刷新概览</button>} />
+    <PageHeader className="px-0 pt-0 pb-4" title="晚报回测与反馈" right={<button className={eveningControl} onClick={() => void query.refetch()}>刷新概览</button>} />
     <EveningPersonalNav />
+    <EveningBacktestWorkbench />
+    <h2 className="font-semibold">反馈概览</h2>
     <p className="max-w-3xl text-sm leading-6 text-secondary">这里分别统计审美星标、自报盈亏和推荐后价格表现。同一跟踪过程只计一次当前反馈，取消后从已标记数量移除；这些记录不改变名单与排序。</p>
     {query.isLoading && <p role="status" className="py-8 text-center text-secondary">正在读取反馈概览…</p>}
     {query.isError && <p role="alert" className="rounded-lg border border-border p-4 text-danger">概览读取失败：{query.error.message}<button className={`${eveningControl} ml-3`} onClick={() => void query.refetch()}>重试读取</button></p>}

@@ -91,25 +91,11 @@ QUICK_SUGGESTS = [
         "prompt": "我目前有哪些策略？分别简述每个策略是做什么的、适用什么资产。",
     },
     {
-        "required_tools": ("list_strategies", "run_backtest"),
-        "id": "strategy-compare",
-        "group": "策略与信号",
-        "label": "对比两个策略",
-        "prompt": "列出我的策略, 挑两个有代表性的各回测最近一年(每次执行前请在确认卡上点「确认」), 然后横向对比收益、回撤、夏普、胜率, 给出各自适合的市场场景。",
-    },
-    {
         "required_tools": ("list_strategies", "run_strategy"),
         "id": "run-strategy-today",
         "group": "策略与信号",
         "label": "跑一个选股策略",
         "prompt": "执行我的第一个选股策略, 看看按最新数据选出哪些标的, 并简要点评排在前面的几只。",
-    },
-    {
-        "required_tools": ("list_strategies", "run_backtest"),
-        "id": "backtest-pick",
-        "group": "策略与信号",
-        "label": "回测我的策略",
-        "prompt": "先用工具看看我有哪些策略, 然后挑一个回测最近半年(执行前请在确认卡上点「确认」), 给出收益、回撤、夏普和胜率的解读。",
     },
     # — 数据与扩展 —
     {

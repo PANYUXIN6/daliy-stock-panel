@@ -270,41 +270,31 @@ def test_manual_pipeline_holds_capacity_through_refresh_off_event_loop(capacity,
     assert limiter.in_use == 0
 
 
-@pytest.mark.parametrize("request_key,fail,expected", [("pipeline", False, True), ("pipeline", True, False), ("adj_factor", False, False), ("postmarket:2026-10-16", False, True)])
-def test_weekly_mining_follows_only_successful_manual_pipeline(capacity, monkeypatch, tmp_path, request_key, fail, expected):
+@pytest.mark.parametrize("request_key,fail", [("pipeline", False), ("pipeline", True), ("postmarket:2026-10-16", False)])
+def test_sync_does_not_schedule_weekly_mining(capacity, monkeypatch, tmp_path, request_key, fail):
     from app.api import pipeline
 
-    store, limiter = capacity
+    store, _ = capacity
     monkeypatch.setattr(pipeline, "job_store", store)
     refreshed = threading.Event()
     mined = threading.Event()
-    main_thread = threading.get_ident()
-    job_ids = []
 
     def compute():
         if fail:
             raise ValueError("partial pipeline failure")
         return {"rows": 3}
 
-    def mine():
-        assert refreshed.is_set()
-        assert store.get(job_ids[0])["status"] == "succeeded"
-        assert pipeline_jobs._run_slot_owner is None
-        assert limiter.in_use == 0
-        assert threading.get_ident() != main_thread
-        mined.set()
-
-    monkeypatch.setattr(pipeline.daily_pipeline, "run_weekly_mining_after_sync", mine, raising=False)
+    monkeypatch.setattr("app.services.mining_schedule.run_weekly_mining", lambda *args: mined.set())
     repo = SimpleNamespace(refresh_cache=refreshed.set, store=SimpleNamespace(data_dir=tmp_path), earliest_daily_date=lambda: None)
 
     async def run():
         response = await pipeline._submit_job(repo, None, lambda progress: compute, request_key=request_key)
-        job_ids.append(response["job_id"])
         await asyncio.gather(*pipeline._tasks)
+        return response["job_id"]
 
-    asyncio.run(run())
-    assert mined.is_set() is expected
-    assert store.get(job_ids[0])["status"] == ("failed" if fail else "succeeded")
+    job_id = asyncio.run(run())
+    assert refreshed.is_set() and not mined.is_set()
+    assert store.get(job_id)["status"] == ("failed" if fail else "succeeded")
 
 
 def test_scheduled_pipeline_shares_capacity(capacity, monkeypatch):

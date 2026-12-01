@@ -67,6 +67,15 @@ class Strategy:
         return make_signal_matrix(market.shape, entry=np.ones(market.shape), score=score)
 MATRIX_STRATEGY = Strategy()
 '''.replace("SCORE", "np.broadcast_to(market.close[-1], market.shape)" if leak else "market.close")
+        elif backend == "python_history_legacy":
+            source = '''
+import polars as pl
+META = {"id": "audit_test", "name": "audit", "scoring": {}, "params": []}
+EXECUTION_BACKEND = "python_history_legacy"
+REQUIRED_FEATURES = {"close"}
+def filter_history(df, params):
+    return df.filter(EXPR)
+'''.replace("EXPR", 'pl.col("close") > pl.col("close").mean().over("symbol")' if leak else 'pl.col("close") > 0')
         else:
             source = '''
 import polars as pl
@@ -74,7 +83,7 @@ META = {"id": "audit_test", "name": "audit", "scoring": {}, "params": []}
 EXECUTION_BACKEND = "polars_expr"
 def filter(df, params):
     return EXPR
-'''.replace("EXPR", 'pl.col("close") > pl.col("close").mean().over("symbol")' if leak else 'pl.col("close") > 0')
+'''.replace("EXPR", 'pl.col("close") >= pl.col("close").mean().over("symbol")' if leak else 'pl.col("close") > 0')
         (strategies / "audit_test.py").write_text(source, encoding="utf-8")
         return StrategyBacktestService(BacktestEngine(repo), StrategyEngine(strategy_dirs=[strategies]))
 
@@ -204,13 +213,14 @@ def test_manifest_persists_and_rejects_unsafe_ids_and_overwrites(tmp_path):
         load_evidence(tmp_path, "0000000000")
 
 
-@pytest.mark.parametrize("backend", ["matrix_native", "polars_expr"])
+@pytest.mark.parametrize("backend", ["matrix_native", "polars_expr", "python_history_legacy"])
 @pytest.mark.parametrize("leak", [False, True])
 def test_real_service_checks_and_persists_exact_result_inputs(service_factory, tmp_path, backend, leak):
     service = service_factory(backend, leak)
     result = service.run_with_evidence(_config())
     assert result.error is None
-    assert result.evidence["lookahead"]["status"] == ("failed" if leak else "passed")
+    # 单日 filter 的均值仅含当日数据，只有能访问历史面板的后端可构造跨日泄漏。
+    assert result.evidence["lookahead"]["status"] == ("failed" if leak and backend != "polars_expr" else "passed")
     assert result.evidence["persistence"]["status"] == "saved"
     assert load_evidence(tmp_path, result.run_id) == result.evidence
     assert result.evidence["data"]["datasets"]

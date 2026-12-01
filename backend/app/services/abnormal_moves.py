@@ -23,6 +23,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 import polars as pl
@@ -292,9 +293,14 @@ _INTRADAY_COLS = ("symbol", "name", "close", "change_pct", "amplitude",
                   "vol_ratio_5d", "turnover_rate", "consecutive_limit_ups")
 
 
-def build_intraday(repo: Any, limit: int = 500) -> dict[str, Any]:
-    """enriched 最新快照 → 当日异动信号命中行 (含各类型计数)。"""
-    df, cache_date = repo.get_enriched_latest()
+def build_intraday(repo: Any, limit: int = 500, as_of: date | None = None) -> dict[str, Any]:
+    """返回所选日异动信号；实时入口优先读盘中快照。"""
+    if as_of is None:
+        df, cache_date = repo.get_enriched_latest()
+    else:
+        from app.services.screener import ScreenerService
+        df = ScreenerService(repo)._load_enriched_for_date(as_of)
+        cache_date = as_of if not df.is_empty() else None
     empty = {"cache_date": cache_date.isoformat() if cache_date else None,
              "counts": {}, "rows": []}
     if df.is_empty() or "symbol" not in df.columns:

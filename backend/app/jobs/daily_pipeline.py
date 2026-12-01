@@ -1661,7 +1661,14 @@ def start_scheduler(repo: KlineRepository) -> AsyncIOScheduler:
     inst_sched = preferences.get_instruments_schedule()
 
     scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
-    from app.services import evening_report_jobs
+    from app.services import auction_board, evening_report_jobs
+
+    scheduler.add_job(
+        auction_board.run_scheduled, args=[repo, scheduler],
+        trigger=CronTrigger(day_of_week="mon-fri", hour=9, minute=25, second=20, timezone="Asia/Shanghai"),
+        id=auction_board.JOB_ID, replace_existing=True, coalesce=True, max_instances=1,
+        misfire_grace_time=200,
+    )
 
     scheduler.add_job(
         evening_report_jobs.run_retention, args=[repo],

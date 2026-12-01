@@ -31,6 +31,12 @@ def minute_frame(symbol=SYMBOL, day=DAY, hour=10):
     })
 
 
+def current_morning():
+    row = minute_frame()
+    return pl.concat([row.with_columns(pl.lit(stamp).alias("datetime"))
+                      for stamp in (datetime(2026, 10, 19, 9, 31), NOW.replace(tzinfo=None))])
+
+
 @pytest.fixture
 def market(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "data_dir", tmp_path)
@@ -100,7 +106,7 @@ async def test_concurrent_clients_share_one_fetch_and_late_click_reuses_disk(mar
     def fetch(symbols, **kwargs):
         entered.set()
         assert release.wait(5)
-        return minute_frame()
+        return current_morning()
 
     provider = Mock(side_effect=fetch)
     monkeypatch.setattr(ordinary_minute.kline_sync, "sync_minute_batch", provider)
@@ -124,8 +130,8 @@ async def test_concurrent_clients_share_one_fetch_and_late_click_reuses_disk(mar
         release.set()
         await settle_jobs()
         assert jobs.get(job_id)["status"] == "succeeded"
-        assert jobs.get(job_id)["result"] == {**BODY, "rows": 1, "reused": False}
-        assert repo.get_minute(SYMBOL, DAY).height == 1
+        assert jobs.get(job_id)["result"] == {**BODY, "rows": 2, "reused": False}
+        assert repo.get_minute(SYMBOL, DAY).height == 2
         provider.assert_called_once()
         writes.assert_called_once()
         refresh_daily.assert_not_called()
@@ -134,7 +140,7 @@ async def test_concurrent_clients_share_one_fetch_and_late_click_reuses_disk(mar
 
         late = await clients[1].post("/api/kline/minute/fetch", json=BODY)
         await settle_jobs()
-        assert jobs.get(late.json()["job_id"])["result"] == {**BODY, "rows": 1, "reused": True}
+        assert jobs.get(late.json()["job_id"])["result"] == {**BODY, "rows": 2, "reused": True}
         provider.assert_called_once()
         writes.assert_called_once()
         status = await clients[2].get(f"/api/kline/minute/fetch/{job_id}")
@@ -175,7 +181,7 @@ def test_collection_lock_rechecks_after_another_request_persists(market, monkeyp
     def fetch(*args, **kwargs):
         entered.set()
         assert release.wait(5)
-        return minute_frame()
+        return current_morning()
 
     provider = Mock(side_effect=fetch)
     monkeypatch.setattr(ordinary_minute.kline_sync, "sync_minute_batch", provider)
@@ -190,6 +196,19 @@ def test_collection_lock_rechecks_after_another_request_persists(market, monkeyp
         assert second.result(timeout=5)["reused"] is True
     provider.assert_called_once()
     assert provider.call_args.kwargs["end_time"] == NOW
+
+
+def test_partial_morning_fetches_missing_beginning(market, monkeypatch):
+    _app, repo, capset, _jobs = market
+    kline_sync = ordinary_minute.kline_sync
+    kline_sync._write_minute_partition(minute_frame(), repo.store.data_dir / "kline_minute")
+    provider = Mock(return_value=current_morning())
+    monkeypatch.setattr(kline_sync, "sync_minute_batch", provider)
+    result = ordinary_minute.fetch_missing_symbol_minutes(repo, capset, SYMBOL, DAY)
+    assert result["reused"] is False
+    assert result["rows"] == 3
+    assert ordinary_minute.fetch_missing_symbol_minutes(repo, capset, SYMBOL, DAY)["reused"] is True
+    provider.assert_called_once()
 
 
 @pytest.mark.parametrize("initial", ["failure", "empty"])

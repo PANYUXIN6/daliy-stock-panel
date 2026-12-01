@@ -45,25 +45,21 @@ def apply_historical_float_shares(
         or not required <= set(rows.columns)
         or shares is None
         or shares.is_empty()
-        or not {"symbol", "period_end", "float_shares"} <= set(shares.columns)
+        or not {"symbol", "period_end", "announce_date", "float_shares"} <= set(shares.columns)
     ):
         return rows
 
-    def as_date_expr(column: str) -> pl.Expr:
-        dtype = shares.schema[column]
-        if dtype == pl.Utf8:
-            return pl.col(column).str.to_date(strict=False)
-        return pl.col(column).cast(pl.Date, strict=False)
-
-    available_date = as_date_expr("period_end")
-    if "announce_date" in shares.columns:
-        available_date = as_date_expr("announce_date").fill_null(available_date)
-
+    announced = pl.col("announce_date")
+    available = (
+        announced.str.to_date("%Y-%m-%d", strict=False)
+        if shares.schema["announce_date"] == pl.String
+        else announced.cast(pl.Date, strict=False)
+    )
     history = (
         shares
         .select(
             pl.col("symbol").cast(pl.Utf8),
-            available_date.alias("_share_available_date"),
+            available.alias("_share_available_date"),
             pl.col("period_end").cast(pl.Utf8).alias("_share_period_end"),
             pl.col("float_shares").cast(pl.Float64, strict=False).alias("_historical_float_shares"),
         )

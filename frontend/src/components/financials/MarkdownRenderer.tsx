@@ -27,7 +27,7 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
   // 涨跌语义 token: 带符号百分比/涨跌停词/方向词/金额数字。词表有意收窄 —
   // 只染有明确方向或语义的片段, 避免整段文字变成圣诞树; 无符号百分比
   // (换手率等)数值本身无方向, 不着色。语义色对齐 A 股口径(红涨绿跌)。
-  const re = /(\*\*([^*]+)\*\*)|(`([^`]+)`)|([+-]\d+(?:\.\d+)?%)|(涨停|跌停)|(上涨|下跌|高开|低开|走强|走弱)|(\d[\d,]*(?:\.\d+)?)(?=[元亿万])/g
+  const re = /(\*\*([^*]+)\*\*)|(`([^`]+)`)|([+-]\d+(?:\.\d+)?%)|(涨停|跌停)|(上涨|下跌|高开|低开|走强|走弱)|(\d[\d,]*(?:\.\d+)?)(?=[元亿万])|\[([^\]\n]+)\]\((https?:\/\/[^\s()<>]+)\)/gi
   let last = 0
   let m: RegExpExecArray | null
   let i = 0
@@ -70,6 +70,9 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
           {m[7]}
         </span>,
       )
+    } else if (m[9]) {
+      nodes.push(<a key={`${keyBase}-a-${i}`} href={m[10]} target="_blank" rel="noopener noreferrer"
+        className="text-accent underline">{m[9]}</a>)
     } else {
       // 金额数字: 等宽(设计语言: 数字等宽); 单位留在 span 外
       nodes.push(
@@ -88,23 +91,21 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
 // ===== 表格解析 =====
 
 function parseTable(lines: string[], start: number): { rows: string[][]; consumed: number } | null {
-  // 找到连续的表格行(以 | 开头)
-  const tableLines: string[] = []
-  let idx = start
-  while (idx < lines.length && lines[idx].trim().startsWith('|')) {
-    tableLines.push(lines[idx].trim())
-    idx++
+  const parseRow = (line: string) => line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '')
+    .split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, '|'))
+  const divider = lines[start + 1]?.trim()
+  if (!divider || !divider.includes('|')) return null
+  const header = parseRow(lines[start])
+  const separators = parseRow(divider)
+  if (header.length !== separators.length || !separators.every(cell => /^:?-+:?$/.test(cell))) return null
+  const rows = [header]
+  let index = start + 2
+  while (index < lines.length && lines[index].includes('|')) {
+    const cells = parseRow(lines[index])
+    rows.push(header.map((_, i) => cells[i] ?? ''))
+    index++
   }
-  if (tableLines.length < 2) return null
-  // 第二行必须是分隔行 |---|---|
-  if (!/^|[\s-:|]+$/.test(tableLines[1]) && !tableLines[1].split('|').every(c => /^[\s-:]*$/.test(c))) {
-    return null
-  }
-  const parseRow = (line: string) =>
-    line.replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim())
-  const header = parseRow(tableLines[0])
-  const body = tableLines.slice(2).map(parseRow)
-  return { rows: [header, ...body], consumed: tableLines.length }
+  return { rows, consumed: index - start }
 }
 
 // ===== 主渲染 =====
@@ -164,7 +165,7 @@ export function MarkdownRenderer({ content }: { content: string }) {
     }
 
     // 表格
-    if (trimmed.startsWith('|')) {
+    if (trimmed.includes('|')) {
       const table = parseTable(lines, i)
       if (table) {
         const [header, ...body] = table.rows

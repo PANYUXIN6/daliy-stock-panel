@@ -442,6 +442,7 @@ def get_preferences() -> dict:
         "enriched_batch_size": preferences.get_enriched_batch_size(),
         "index_daily_batch_size": preferences.get_index_daily_batch_size(),
         "watchlist_columns": preferences.get_watchlist_columns(),
+        "stock_info_bar_fields": preferences.load().get("stock_info_bar_fields"),
         "screener_result_columns": preferences.get_screener_result_columns(),
         "sse_refresh_pages": preferences.get_sse_refresh_pages(),
         "strategy_monitor_enabled": preferences.get_strategy_monitor_enabled(),
@@ -781,6 +782,29 @@ def get_watchlist_columns() -> dict:
     from app.services import preferences
     cols = preferences.get_watchlist_columns()
     return {"columns": cols}
+
+
+class StockInfoField(BaseModel):
+    id: str
+    source: dict[str, str]
+    label: str
+    visible: bool
+    align: Literal["left", "center", "right"] = "left"
+    standalone: bool = False
+    ext_display: dict | None = Field(None, alias="extDisplay")
+
+
+class StockInfoFieldsIn(BaseModel):
+    fields: list[StockInfoField]
+
+
+@router.put("/preferences/stock-info-bar-fields")
+def update_stock_info_fields(req: StockInfoFieldsIn) -> dict:
+    from app.services import preferences
+
+    fields = [field.model_dump(exclude_none=True, by_alias=True) for field in req.fields]
+    preferences.save({"stock_info_bar_fields": fields})
+    return {"stock_info_bar_fields": fields}
 
 
 class NavOrderIn(BaseModel):

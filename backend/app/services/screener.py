@@ -29,6 +29,31 @@ logger = logging.getLogger(__name__)
 MIN_INDICATOR_WARMUP_DAYS = 30
 
 
+def _join_instruments(frame: pl.DataFrame, instruments: pl.DataFrame) -> pl.DataFrame:
+    """保留行情已有名称与股本，仅用维表补足缺列和空名。"""
+    if instruments.is_empty():
+        return frame
+    fields = [c for c in ("name", "total_shares", "float_shares")
+              if c in instruments.columns and c not in frame.columns]
+    fill_names = "name" in frame.columns and "name" in instruments.columns
+    if fill_names:
+        name = pl.col("name").cast(pl.String).str.strip_chars()
+        missing = name.is_null() | name.is_in(["", "UNKNOWN", "N/A", "NONE"]) | (name == pl.col("symbol")) | name.str.contains(r"^\d+$")
+        fill_names = frame.select(missing.any()).item()
+    if not fields and not fill_names:
+        return frame
+    selection = [pl.col("symbol"), *(pl.col(c) for c in fields)]
+    if fill_names:
+        selection.append(pl.col("name").alias("_instrument_name"))
+    joined = frame.join(instruments.select(selection), on="symbol", how="left")
+    if fill_names:
+        joined = joined.with_columns(
+            pl.when(missing & pl.col("_instrument_name").is_not_null()).then(pl.col("_instrument_name"))
+            .otherwise(pl.col("name")).alias("name")
+        ).drop("_instrument_name")
+    return joined
+
+
 def enriched_history_days(data_dir, asset_type: str = "stock", as_of: date | None = None) -> int:
     """本地 enriched 在 as_of 及之前覆盖的交易日数 (#303)。
 
@@ -99,13 +124,7 @@ class ScreenerService:
         cache, cache_date = self.repo.get_enriched_latest_asset(self.asset_type, end=target_date)
         if cache is not None and not cache.is_empty() and cache_date == target_date:
             df = cache
-            # JOIN instruments
-            df_i = self.repo.get_instruments_asset(self.asset_type)
-            if not df_i.is_empty():
-                inst_cols = [c for c in ["symbol", "name", "total_shares", "float_shares"] if c in df_i.columns]
-                if "name" not in df.columns:
-                    df = df.join(df_i.select(inst_cols), on="symbol", how="left")
-            return df
+            return _join_instruments(df, self.repo.get_instruments_asset(self.asset_type))
 
         if required_bars is not None:
             if required_bars < 1:
@@ -120,13 +139,7 @@ class ScreenerService:
                 df = cached_hist.filter(pl.col("date") == target_date)
                 if not df.is_empty():
                     logger.debug("_load_enriched_for_date: repo history cache for %s", target_date)
-                    # JOIN instruments
-                    df_i = self.repo.get_instruments_asset(self.asset_type)
-                    if not df_i.is_empty():
-                        inst_cols = [c for c in ["symbol", "name", "total_shares", "float_shares"] if c in df_i.columns]
-                        if "name" not in df.columns:
-                            df = df.join(df_i.select(inst_cols), on="symbol", how="left")
-                    return df
+                    return _join_instruments(df, self.repo.get_instruments_asset(self.asset_type))
 
         # 历史日期: 从 parquet 读取 14 列, 即时计算指标 (慢路径)
         enriched_dir = self.repo.store.data_dir / self._enriched_dirname
@@ -267,13 +280,7 @@ class ScreenerService:
         # 只保留目标日期
         df_result = df_full.filter(pl.col("date") == target_date)
 
-        # JOIN instruments (name, total_shares, float_shares)
-        if not instruments.is_empty():
-            inst_cols = [c for c in ["symbol", "name", "total_shares", "float_shares"] if c in instruments.columns]
-            if "name" not in df_result.columns:
-                df_result = df_result.join(instruments.select(inst_cols), on="symbol", how="left")
-
-        return df_result
+        return _join_instruments(df_result, instruments)
 
     def _load_enriched_history(self, target_date: date, lookback_days: int) -> pl.DataFrame:
         """读取目标日期之前的基础行情数据, 供历史窗口策略使用。

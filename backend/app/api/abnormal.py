@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import datetime
+
 from fastapi import APIRouter, Query, Request
 
 from app.services.abnormal_moves import build_intraday, build_overview
@@ -16,10 +18,11 @@ router = APIRouter(prefix="/api/abnormal", tags=["abnormal"])
 def abnormal_intraday(
     request: Request,
     limit: int = Query(500, ge=1, le=2000),
+    date: datetime.date | None = None,
 ):
     """盘中异动: 涨停/炸板/跌停翘板/跌停/新高/新低/放量 信号命中行。"""
     repo = request.app.state.repo
-    return build_intraday(repo, limit=limit)
+    return build_intraday(repo, limit=limit, as_of=date)
 
 
 @router.get("/overview")

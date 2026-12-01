@@ -36,6 +36,7 @@ def _single_symbol_panel(n_days: int = 70) -> pl.DataFrame:
             "high": close * 1.02,
             "low": close * 0.97,
             "close": close,
+            "raw_close": 2 * close,
             "volume": volume,
             "amount": volume * 100.0 * close,
             "turnover_rate": 1.0 + (offset % 7) * 0.3,
@@ -100,7 +101,7 @@ def test_vwap_bias_and_vol_trend():
 
     last = panel.tail(1).to_dicts()[0]
     vwap = last["amount"] / (last["volume"] * 100.0)
-    assert math.isclose(_tail_value(frame, "vwap_bias"), last["close"] / vwap - 1, rel_tol=1e-9)
+    assert math.isclose(_tail_value(frame, "vwap_bias"), last["raw_close"] / vwap - 1, rel_tol=1e-9)
 
     volumes = panel["volume"].to_list()
     fast = sum(volumes[-5:]) / 5

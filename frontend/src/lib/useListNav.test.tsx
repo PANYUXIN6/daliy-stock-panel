@@ -21,6 +21,7 @@ function Harness({
   const nav = useListNav<NavItem>({
     items,
     keyOf: navItemKey,
+    verticalKeys: true,
     currentKey: current,
     onNavigate: item => { onNavigate?.(item); setCurrent(item.symbol) },
     wrapHints: { head: '已到榜首', tail: '已到末尾' },
@@ -106,6 +107,10 @@ it('左右方向键切项', async () => {
   await press('ArrowRight')
   expect(cur()).toBe('000001')
   await press('ArrowLeft')
+  expect(cur()).toBe('600000')
+  await press('ArrowDown')
+  expect(cur()).toBe('000001')
+  await press('ArrowUp')
   expect(cur()).toBe('600000')
   // 非方向键不触发切项
   await press('a')

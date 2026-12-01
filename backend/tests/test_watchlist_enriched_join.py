@@ -148,6 +148,7 @@ def test_partial_coverage_preserves_count(monkeypatch):
     repo = _FakeRepo(
         enriched_df=_enriched_df([
             ("600519", 1800.0, 1.2, 1e9),
+            ("600519", 1799.0, 1.1, 1e9),
             ("000001", 15.0, 0.3, 2e9),
         ]),
         enriched_date="2026-07-08",

@@ -44,7 +44,7 @@ export function useFinancialStatus() {
 export function financialMetricsQueryOptions(symbol?: string) {
   return {
     queryKey: FINANCIAL_QK.metrics(symbol),
-    queryFn: () => api.financialMetrics(symbol),
+    queryFn: ({ signal }: { signal: AbortSignal }) => api.financialMetrics(symbol, signal),
     staleTime: 300_000,
   }
 }

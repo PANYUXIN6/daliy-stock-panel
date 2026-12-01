@@ -156,7 +156,7 @@ it('缺口区域默认显示且无开关，回补、切股和出错时清除旧�
     gaps: [{ date: '2025-12-01', direction: 'up', lower: 10, upper: 11, original_lower: 10, original_upper: 12 }] }
   mocks.gaps.mockResolvedValue(report)
   await render()
-  expect(mocks.gaps).toHaveBeenCalledWith('600000.SH', range.end)
+  expect(mocks.gaps).toHaveBeenCalledWith('600000.SH', range.end, expect.any(AbortSignal))
   expect([...host.querySelectorAll('button')].some(button => button.textContent === '缺口区域')).toBe(false)
   expect(host.querySelector('[data-gaps]')?.textContent).toContain('"upper":11')
   expect(host.textContent).toContain('未回补 1 个')
@@ -195,7 +195,7 @@ it('日周月独立读取，保留历史截止且不把日线标记、缺口和�
   expect(host.querySelector('[data-chart]')?.getAttribute('data-ranges')).toBe('1')
   await clickPill('周K')
   expect(host.querySelector('[data-chart]')).toBeNull()
-  expect(mocks.boxes).toHaveBeenCalledWith('600000.SH', 'weekly', { start: '2021-01-31', end: range.end })
+  expect(mocks.boxes).toHaveBeenCalledWith('600000.SH', 'weekly', { start: '2021-01-31', end: range.end }, expect.any(AbortSignal))
   const unfinishedRule = '未完成的日／周／月 K 线仅供展示，不参与触点、箱体或突破确认。'
   const calendarNote = '本地交易日历未覆盖全部历史，按已存有效交易记录计数，不补齐缺失 K 线。'
   await act(async () => resolveWeekly({ symbol: '600000.SH', period: 'weekly', status: 'ready', boxes: [], diagnostics: [calendarNote, unfinishedRule],
@@ -219,7 +219,7 @@ it('日周月独立读取，保留历史截止且不把日线标记、缺口和�
   await act(async () => help.focus())
   expect(document.querySelector('[role="tooltip"]')?.textContent).toContain(calendarNote)
   await clickPill('月K')
-  expect(mocks.boxes).toHaveBeenCalledWith('600000.SH', 'monthly', { start: '2011-01-31', end: range.end })
+  expect(mocks.boxes).toHaveBeenCalledWith('600000.SH', 'monthly', { start: '2011-01-31', end: range.end }, expect.any(AbortSignal))
   expect(host.textContent).toContain('暂无本地月K数据')
   await clickPill('日K')
   expect(host.querySelector('[data-markers]')?.textContent).toContain('买')
@@ -240,7 +240,7 @@ it('收盘同时在多个已形成箱体内时只画较窄的箱体，详情选�
       { ...base, id: 'small', level: 'short', parent_id: 'large', lower_zone: [9.6, 10.4], upper_zone: [11.6, 12.4] }] })
   await render()
   expect([...host.querySelectorAll('button')].find(button => button.textContent === '箱体')?.getAttribute('aria-pressed')).toBe('true')
-  expect(mocks.boxes).toHaveBeenCalledWith('600000.SH', 'daily', range)
+  expect(mocks.boxes).toHaveBeenCalledWith('600000.SH', 'daily', range, expect.any(AbortSignal))
   expect(host.querySelector('[data-boxes]')?.textContent).toBe('small')
   expect(host.textContent).toContain('活跃箱体 · 小箱体')
   await clickPill('箱体详情（2）')

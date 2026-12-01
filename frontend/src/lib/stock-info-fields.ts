@@ -2,7 +2,7 @@
  * 个股日K信息条（StockInfoBar Row 2）的指标自定义配置。
  *
  * 与自选列表列配置同源：复用 list-columns 的通用列模型与合并/序列化底座，
- * 仅做纯 localStorage 同步持久化（无后端双写）。个股预览弹窗与回测成交K线
+ * 当前账号偏好优先，兼容同账号浏览器已保存的旧配置。个股预览弹窗与回测成交K线
  * Modal 共用同一份配置。
  */
 
@@ -21,12 +21,16 @@ export type { ColumnConfig, ColumnGroup }
 
 export const BUILTIN_INFO_FIELDS: ColumnConfig[] = [
   // 规模
-  { id: 'builtin:market_cap', source: { type: 'builtin', key: 'market_cap' }, label: '市值', visible: true, align: 'left' },
+  { id: 'builtin:market_cap', source: { type: 'builtin', key: 'market_cap' }, label: '市值', visible: false, align: 'left' },
   { id: 'builtin:float_market_cap', source: { type: 'builtin', key: 'float_market_cap' }, label: '流通值', visible: true, align: 'left' },
   // 成交
   { id: 'builtin:turnover', source: { type: 'builtin', key: 'turnover' }, label: '换手', visible: true, align: 'left' },
   { id: 'builtin:volume', source: { type: 'builtin', key: 'volume' }, label: '成交量', visible: false, align: 'left' },
   { id: 'builtin:amplitude', source: { type: 'builtin', key: 'amplitude' }, label: '振幅', visible: false, align: 'left' },
+  { id: 'builtin:amount', source: { type: 'builtin', key: 'amount' }, label: '成交额', visible: true, align: 'left' },
+  { id: 'builtin:vol_ratio_5d', source: { type: 'builtin', key: 'vol_ratio_5d' }, label: '量比', visible: true, align: 'left' },
+  { id: 'builtin:consecutive_limit_ups', source: { type: 'builtin', key: 'consecutive_limit_ups' }, label: '连板数', visible: false, align: 'left' },
+  { id: 'builtin:vwap_bias', source: { type: 'builtin', key: 'vwap_bias' }, label: 'VWAP 乖离', visible: false, align: 'left' },
   // 行情
   { id: 'builtin:open', source: { type: 'builtin', key: 'open' }, label: '开盘', visible: false, align: 'left' },
   { id: 'builtin:high', source: { type: 'builtin', key: 'high' }, label: '最高', visible: false, align: 'left' },
@@ -46,16 +50,16 @@ export const BUILTIN_INFO_FIELDS: ColumnConfig[] = [
 
 export const INFO_GROUPS: ColumnGroup[] = [
   { id: 'scale', label: '规模', icon: '🏦', keys: ['market_cap', 'float_market_cap'] },
-  { id: 'volume', label: '成交', icon: '📊', keys: ['turnover', 'volume', 'amplitude'] },
-  { id: 'quote', label: '行情', icon: '📈', keys: ['open', 'high', 'low'] },
+  { id: 'volume', label: '成交', icon: '📊', keys: ['turnover', 'volume', 'amplitude', 'amount', 'vol_ratio_5d', 'vwap_bias'] },
+  { id: 'quote', label: '行情', icon: '📈', keys: ['open', 'high', 'low', 'consecutive_limit_ups'] },
   { id: 'finance', label: '财务', icon: '📋', keys: ['eps', 'bps', 'roe', 'pe_ttm', 'pb', 'gross_margin', 'net_margin', 'debt_ratio', 'revenue_yoy', 'net_income_yoy'] },
 ]
 
 // ===== localStorage 持久化 =====
 
 /** 加载信息条指标配置：localStorage → 默认值，自动补齐新增默认项。 */
-export function loadInfoFields(): ColumnConfig[] {
-  const saved = storage.stockInfoBarFields.get([]) as ColumnConfig[]
+export function loadInfoFields(personal?: ColumnConfig[] | null): ColumnConfig[] {
+  const saved = personal ?? storage.stockInfoBarFields.get([]) as ColumnConfig[]
   if (saved.length === 0) return [...BUILTIN_INFO_FIELDS]
   return mergeFields(saved, BUILTIN_INFO_FIELDS)
 }

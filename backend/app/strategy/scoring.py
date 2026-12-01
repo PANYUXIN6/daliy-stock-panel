@@ -214,7 +214,7 @@ def scoring_value_expr(columns: Collection[str], name: str) -> pl.Expr | None:
         )
     if name == "vwap_bias":
         vwap = _ratio(pl.col("amount"), pl.col("volume") * 100.0)
-        return _relative(pl.col("close"), vwap)
+        return _relative(pl.col("raw_close"), vwap)
     if name == "vol_trend_5_60":
         fast = pl.col("volume").rolling_mean(5)
         slow = pl.col("volume").rolling_mean(60)
@@ -228,7 +228,7 @@ def scoring_value_expr(columns: Collection[str], name: str) -> pl.Expr | None:
         # 换手率 = 成交量/流通股本 → 股本 = volume/turnover_rate, 市值 = close x 股本
         return (
             pl.when((pl.col("turnover_rate") > 0) & (pl.col("volume") > 0))
-            .then((pl.col("close") * pl.col("volume") / pl.col("turnover_rate")).log())
+            .then((pl.col("raw_close") * pl.col("volume") / pl.col("turnover_rate")).log())
             .otherwise(None)
         )
     if name == "momentum_120d":

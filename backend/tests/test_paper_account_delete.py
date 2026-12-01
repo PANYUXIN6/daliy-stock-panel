@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -125,7 +126,7 @@ def test_compare_without_quote_service_uses_settled(client: TestClient):
     assert rows[0]["live_total"] is None and rows[0]["estimating"] is False
 
 
-def test_compare_with_live_snapshot(client: TestClient, tmp_path: Path):
+def test_compare_with_live_snapshot(client: TestClient, tmp_path: Path, monkeypatch):
     """当日快照就绪 → live_total 按快照价估算 (盘中口径), 定版字段并存。"""
     _mk_account(client, "cmp_a")
     fills = private_path(tmp_path, "paper") / "accounts" / "cmp_a" / "fills.jsonl"
@@ -137,6 +138,7 @@ def test_compare_with_live_snapshot(client: TestClient, tmp_path: Path):
     }, ensure_ascii=False) + "\n", encoding="utf-8")
     client.post("/api/paper/rebuild?account=cmp_a")
 
+    monkeypatch.setattr("app.api.paper.in_continuous_session", lambda: True)
     # mock quote_service: 当日 enriched 快照, 现价 120 → 估算总资产 = 现金 + 100*120
     enriched = pl.DataFrame({"symbol": ["600519.SH"], "raw_close": [120.0]})
     client.app.state.quote_service = SimpleNamespace(get_enriched_today=lambda: (enriched, cn_today()))
@@ -148,6 +150,19 @@ def test_compare_with_live_snapshot(client: TestClient, tmp_path: Path):
     # 现金 1000000 - 10005 = 989995; 市值 100*120 = 12000 → live_total 1001995
     assert row["live_total"] == pytest.approx(1001995.0, abs=0.01)
     assert row["live_pnl_pct"] == pytest.approx(0.1995, abs=0.001)
+
+    # 收盘后仍可能持有同日快照。三个入口应共同采用最近有行情日的原始收盘价。
+    monkeypatch.setattr("app.api.paper.in_continuous_session", lambda: False)
+    day = cn_today() - timedelta(days=2)
+    part = tmp_path / "kline_daily" / f"date={day}"
+    part.mkdir(parents=True)
+    pl.DataFrame({"symbol": ["600519.SH"], "date": [day], "close": [105.]}).write_parquet(part / "data.parquet")
+    for path in ("overview", "positions"):
+        holdings = client.get(f"/api/paper/{path}?account=cmp_a").json()["holdings"]
+        assert holdings[0]["last_price"] == 105.
+    settled = client.get("/api/paper/compare").json()["accounts"][0]
+    assert settled["market_value"] == 10500.
+    assert settled["estimating"] is False
 
 
 def test_new_endpoints_preserve_user_ownership(client, tmp_path):

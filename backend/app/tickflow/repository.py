@@ -16,7 +16,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
 
@@ -31,7 +31,7 @@ from app.enriched_generation import (
     get_enriched_generation,
 )
 from app.market_time import CN_TZ, cn_today
-from app.parquet import scan_enriched_parquet
+from app.parquet import ENRICHED_STORAGE_SCHEMA, scan_enriched_parquet, scan_parquet_compat
 from app.polars_guard import guarded_collect
 from app.services.minute_adjust import apply_minute_adjustment, minute_basis_is_raw
 from app.tickflow.read_scope import cached_market_only
@@ -43,6 +43,38 @@ logger = logging.getLogger(__name__)
 # 为空, K 线接口逐请求现算指标。仅 warmup 线程用, 同步/懒加载路径单次。
 _ENRICHED_WARMUP_MAX_ATTEMPTS = 3
 _ENRICHED_WARMUP_PUBLISH_WAIT_SECONDS = 5.0
+
+
+def _partition_files_in_range(
+    root: Path, start: date, end: date, *, symbols: list[str] | None = None, dates: list[date] | None = None,
+) -> list[Path]:
+    """按目录名裁剪日期分区，保留无法从文件名判断日期的旧平铺和标的归档。"""
+    first, last = f"date={start}", f"date={end}"
+    selected_dates = {f"date={day}" for day in dates} if dates is not None else None
+    selected_symbols = {f"symbol={symbol}" for symbol in symbols or []}
+    legacy, dated = [], []
+    for entry in root.glob("*"):
+        if entry.suffix == ".parquet":
+            legacy.append(entry)
+        elif entry.name in selected_symbols:
+            legacy.extend(entry.glob("*.parquet"))
+        elif first <= entry.name <= last and (selected_dates is None or entry.name in selected_dates):
+            dated.extend(entry.glob("*.parquet"))
+    return sorted(legacy) + sorted(dated)
+
+
+def _scan_kline_files(parts: list[Path], predicate: pl.Expr, *, time_column: str) -> pl.LazyFrame:
+    """同一根 K 线若已迁至日期分区，优先使用该分区内的数据。"""
+    scan = scan_enriched_parquet if time_column == "date" else scan_parquet_compat
+    legacy = [path for path in parts if not path.parent.name.startswith("date=")]
+    if not legacy:
+        return scan(parts, hive_partitioning=False).filter(predicate)
+    legacy_rows = scan(legacy, hive_partitioning=False).filter(predicate)
+    dated = [path for path in parts if path.parent.name.startswith("date=")]
+    if dated:
+        current_rows = scan(dated, hive_partitioning=False).filter(predicate)
+        legacy_rows = pl.concat([legacy_rows, current_rows], how="diagonal_relaxed")
+    return legacy_rows.unique(["symbol", time_column], keep="last")
 
 
 def replace_with_retry(src: Path, dst: Path, *, attempts: int = 10, delay_s: float = 0.5) -> None:
@@ -326,6 +358,7 @@ class KlineRepository:
         # 完整 enriched 历史 (含所有指标, 供 filter_history 策略使用)
         self._enriched_history_cache: pl.DataFrame | None = None  # ~100万行
         self._enriched_history_start: date | None = None
+        self._enriched_history_read_start: date | None = None
         self._enriched_history_generation: str | None = None
         self._index_instruments_cache: pl.DataFrame | None = None
         self._etf_enriched_cache: pl.DataFrame | None = None
@@ -514,6 +547,7 @@ class KlineRepository:
         self._enriched_cache_date = None
         self._enriched_history_cache = None
         self._enriched_history_start = None
+        self._enriched_history_read_start = None
         self._enriched_history_generation = None
         self._live_agg_cache = None
         self._live_agg_cache_date = None
@@ -623,10 +657,9 @@ class KlineRepository:
                 # Preserve provenance from older partitions even when the latest
                 # partition has no quote_ts; cached rows must not become formal history.
                 read_cols.append("quote_ts")
-                lf = (
-                    scan_enriched_parquet(self._enriched_glob)
-                    .filter(pl.col("date") >= start_full)
-                    .sort(["symbol", "date"])
+                parts = _partition_files_in_range(enriched_dir, start_full, latest)
+                lf = _scan_kline_files(parts, pl.col("date").is_between(start_full, latest), time_column="date").sort(
+                    ["symbol", "date"],
                 )
 
                 step = time.perf_counter()
@@ -661,6 +694,7 @@ class KlineRepository:
                         )
                     self._enriched_history_cache = df_full
                     self._enriched_history_start = df_full["date"].min()
+                    self._enriched_history_read_start = start_full
                     self._enriched_history_generation = refresh_generation
                     logger.info("enriched 历史缓存: %d rows, %s ~ %s",
                                 len(df_full), self._enriched_history_start, latest)
@@ -1270,11 +1304,12 @@ class KlineRepository:
         end: date,
         symbols: list[str] | None = None,
         columns: list[str] | None = None,
+        *, refresh: bool = True,
     ) -> pl.DataFrame | None:
         """从预计算 enriched 历史缓存返回完整区间；缓存不覆盖时返回 None。"""
         self._assert_daily_usable(symbols=symbols, end=end)
         if self._enriched_history_cache is None:
-            if self._enriched_warming or cached_market_only.get():
+            if not refresh or self._enriched_warming or cached_market_only.get():
                 # 后台预热中: 返回 None (缓存不覆盖), 调用方各自走慢路径;
                 # 否则请求线程会与预热线程并发重复 300 天全量重算
                 # (同 get_enriched_latest 的守卫语义)。
@@ -1493,72 +1528,49 @@ class KlineRepository:
         columns: list[str] | None = None,
     ) -> pl.DataFrame:
         """单股日K查询 — 从14列parquet读取后即时计算指标。"""
-        self._assert_daily_usable(symbols=[symbol], end=end)
-        from datetime import timedelta
-
-        # 快路径: 请求的列全是 parquet 直接存储的列 (如迷你蜡烛图只要 OHLCV) →
-        # scan + 列下推直接返回, 跳过 warmup(150天) 与 _compute_enriched_range 全套指标计算。
-        # 仍用 enriched_latest 缓存覆盖最新日 (盘中更准), 只保留请求列。
-        # 试探 scan 仅读请求的列; 缺列时回退到下方完整计算路径 (代价仅一次轻量 scan)。
-        if columns:
-            df = self._scan_daily_symbol(symbol, start, end, columns)
-            if not df.is_empty() and all(c in df.columns for c in columns):
-                cached, cache_date = self.get_enriched_latest(symbols=[symbol], end=end)
-                if (
-                    cached is not None and not cached.is_empty() and cache_date
-                    and start <= cache_date <= end
+        cached, cache_date = self.get_enriched_latest(refresh=False, symbols=[symbol], end=end)
+        latest = None
+        if cached is not None and not cached.is_empty() and cache_date and start <= cache_date <= end:
+            latest = cached.filter(pl.col("symbol") == symbol)
+        hist = self.get_enriched_range(start, end, [symbol], columns, refresh=False)
+        if hist is None and latest is not None and not latest.is_empty() and cache_date == end:
+            history = self._enriched_history_cache
+            last_history_day = history["date"].max() if history is not None and not history.is_empty() else None
+            if last_history_day is not None and start <= last_history_day < end:
+                first_missing = last_history_day + timedelta(days=1)
+                if first_missing == end or not _partition_files_in_range(
+                    self.store.data_dir / "kline_daily_enriched", first_missing, end - timedelta(days=1),
                 ):
-                    cached_part = self._filter_cached(cached, symbol, columns)
-                    if not cached_part.is_empty():
-                        df = df.filter(pl.col("date") != cache_date)
-                        common_cols = [c for c in df.columns if c in cached_part.columns]
-                        df = pl.concat([df.select(common_cols), cached_part.select(common_cols)])
-                return df
-
-        # 扩展范围用于指标预热 (MA60 需要 ~60 交易日 ≈ 120 日历日)
+                    hist = self.get_enriched_range(start, last_history_day, [symbol], columns, refresh=False)
         warmup_start = start - timedelta(days=150)
-
-        # 优先复用预计算 enriched 历史缓存 (300 天全指标, 与回测引擎同源):
-        # 个股对话框打开时本接口每个行情 tick 被调一次, 逐请求 150 天扫描 + 全套
-        # 指标重算是热路径上最大的重复计算。缓存最新日可能不含当日实时行,
-        # 由下方 get_enriched_latest 覆盖逻辑补齐; 覆盖不足时回退单股计算路径。
-        df = pl.DataFrame()
-        hist = self._enriched_history_cache
-        if hist is not None and not hist.is_empty() and "date" in hist.columns:
-            hist_min = self._enriched_history_start
-            hist_max = hist["date"].max()
-            if hist_min is not None and hist_min <= start and hist_max >= start:
-                df = hist.filter(
-                    (pl.col("symbol") == symbol)
-                    & (pl.col("date") >= start)
-                    & (pl.col("date") <= end)
-                )
-        if df.is_empty():
-            # 扫描14列 parquet
+        # 已读取完整预热范围时，上市不足 60 日等合法空均线不需要再查磁盘。
+        needs_earlier_rows = self._enriched_history_read_start is None or self._enriched_history_read_start > warmup_start
+        if needs_earlier_rows and hist is not None and not hist.is_empty() and any(
+            hist[column][0] is None for column in ("ma5", "ma10", "ma20", "ma30", "ma60")
+            if column in hist.columns
+        ):
+            hist = None
+        if hist is not None and not hist.is_empty() and (not columns or set(columns).issubset(hist.columns)):
+            df = hist
+        elif columns and set(columns).issubset(ENRICHED_STORAGE_SCHEMA):
+            # 即使调用者不取日期，实时覆盖仍要用日期对齐。
+            df = self._scan_daily_symbol(symbol, start, end, list(dict.fromkeys(["date", *columns])))
+        else:
             df = self._scan_daily_symbol(symbol, warmup_start, end, None)
             if not df.is_empty():
-                df = self._compute_enriched_range(df)
+                df = self._compute_enriched_range(df).filter(pl.col("date").is_between(start, end))
 
-        # 尝试用缓存数据覆盖最新日 (盘中更准确)
-        cached, cache_date = self.get_enriched_latest(symbols=[symbol], end=end)
-        if (
-            not df.is_empty() and cached is not None and not cached.is_empty() and cache_date
-            and start <= cache_date <= end
-        ):
-            cached_part = self._filter_cached(cached, symbol, None)
-            if not cached_part.is_empty():
-                df = df.filter(pl.col("date") != cache_date)
-                common_cols = [c for c in df.columns if c in cached_part.columns]
-                df = pl.concat([df.select(common_cols), cached_part.select(common_cols)])
-
-        # 裁剪到请求范围
-        if not df.is_empty():
-            df = df.filter((pl.col("date") >= start) & (pl.col("date") <= end))
-
+        # 图表只消费已发布的实时快照；web 未预热时，避免单股请求触发全市场重算。
+        if latest is not None and not latest.is_empty():
+            if df.is_empty():
+                df = latest
+            else:
+                # 历史和实时帧的可选指标列可能不同；保留历史列，最新行缺值为 null。
+                latest = latest.select([c for c in df.columns if c in latest.columns])
+                df = pl.concat([df.filter(pl.col("date") != cache_date), latest], how="diagonal_relaxed")
+                df = df.sort("date")
         if columns and not df.is_empty():
-            existing = [c for c in columns if c in df.columns]
-            df = df.select(existing)
-
+            return df.select([c for c in columns if c in df.columns])
         return df
 
     def get_daily_batch(
@@ -1570,7 +1582,7 @@ class KlineRepository:
     ) -> pl.DataFrame:
         """批量日K查询。"""
         self._assert_daily_usable(symbols=symbols, end=end)
-        cached, cache_date = self.get_enriched_latest(symbols=symbols, end=end)
+        cached, cache_date = self.get_enriched_latest(refresh=False, symbols=symbols, end=end)
         if (
             cached is not None and not cached.is_empty() and cache_date
             and start >= cache_date
@@ -1709,11 +1721,11 @@ class KlineRepository:
             logger.warning("分钟复权投影失败, 按原始数据返回: %s", e, exc_info=True)
             return df
 
-    def _minute_partition_path(self, asset_type: str, trade_date: date) -> str | None:
-        """单日分钟K分区文件路径; 不存在 (含存量未迁移的旧 symbol= 分区) 返回 None。"""
-        base = self._minute_glob_for(asset_type).rsplit("/", 2)[0]
-        p = f"{base}/date={trade_date.isoformat()}/part.parquet"
-        return p if Path(p).exists() else None
+    def _minute_partition_files(
+        self, asset_type: str, symbols: list[str], start: date, end: date, *, dates: list[date] | None = None,
+    ) -> list[Path]:
+        root = Path(self._minute_glob_for(asset_type)).parent.parent
+        return _partition_files_in_range(root, start, end, symbols=symbols, dates=dates)
 
     def get_minute(
         self,
@@ -1721,18 +1733,19 @@ class KlineRepository:
         trade_date: date,
         asset_type: str = "stock",
     ) -> pl.DataFrame:
-        """分钟K查询 — 优先直读当日分区文件 (免全树 footer IO), 分区缺失回退全树扫描。
+        """分钟K查询 — 优先直读当日分区文件 (免全树 footer IO), 兼容旧版标的分区。
 
         该查询在自选分时热路径上被每 tick、每客户端调用, 全树 glob 扫描成本随
         本地分钟历史线性增长; 单日数据按约定完整落在 date= 分区内, 谓词不变。
         """
         try:
-            part = self._minute_partition_path(asset_type, trade_date)
-            source = part if part is not None else self._minute_glob_for(asset_type)
+            parts = self._minute_partition_files(asset_type, [symbol], trade_date, trade_date)
+            if not parts:
+                return pl.DataFrame()
             df = guarded_collect(
-                pl.scan_parquet(source).filter(
-                    (pl.col("symbol") == symbol)
-                    & (pl.col("datetime").dt.date() == trade_date)
+                _scan_kline_files(
+                    parts, (pl.col("symbol") == symbol) & (pl.col("datetime").dt.date() == trade_date),
+                    time_column="datetime",
                 ).sort("datetime")
             )
             return self._maybe_adjust_minute(df, asset_type)
@@ -1756,12 +1769,13 @@ class KlineRepository:
         if not symbols:
             return pl.DataFrame()
         try:
-            part = self._minute_partition_path(asset_type, trade_date)
-            source = part if part is not None else self._minute_glob_for(asset_type)
+            parts = self._minute_partition_files(asset_type, symbols, trade_date, trade_date)
+            if not parts:
+                return pl.DataFrame()
             df = guarded_collect(
-                pl.scan_parquet(source).filter(
-                    pl.col("symbol").is_in(symbols)
-                    & (pl.col("datetime").dt.date() == trade_date)
+                _scan_kline_files(
+                    parts, pl.col("symbol").is_in(symbols) & (pl.col("datetime").dt.date() == trade_date),
+                    time_column="datetime",
                 ).sort(["symbol", "datetime"])
             )
             # 成交额统计读取存储事实值；复权投影中的amount只用于同口径VWAP。
@@ -1785,17 +1799,17 @@ class KlineRepository:
         if not symbols:
             return pl.DataFrame()
         try:
-            lf = pl.scan_parquet(self._minute_glob_for(asset_type))
+            parts = self._minute_partition_files(asset_type, symbols, start, end)
+            if not parts:
+                return pl.DataFrame()
+            lf = _scan_kline_files(
+                parts, pl.col("symbol").is_in(symbols) & pl.col("datetime").dt.date().is_between(start, end),
+                time_column="datetime",
+            )
             available = set(lf.collect_schema().names())
             select_cols = [c for c in ["symbol", "datetime", "open", "high", "low", "close", "volume", "amount"] if c in available]
             df = guarded_collect(
-                lf.select(select_cols)
-                .filter(
-                    pl.col("symbol").is_in(symbols)
-                    & (pl.col("datetime").dt.date() >= start)
-                    & (pl.col("datetime").dt.date() <= end)
-                )
-                .sort(["symbol", "datetime"]),
+                lf.select(select_cols).sort(["symbol", "datetime"]),
                 streaming=True,
             )
             return self._maybe_adjust_minute(df, asset_type)
@@ -1811,33 +1825,23 @@ class KlineRepository:
     ) -> pl.DataFrame:
         """按日期列表精确读取分钟K分区文件 (分钟K精确回测用)。
 
-        与 get_minute_range 的区别: 后者扫描 [start, end] 区间全部日期的 parquet
-        (触发日稀疏时会读大量无关日期 → 爆内存); 本方法只读 dates 里列出的日期
-        对应的分区文件 (date=YYYY-MM-DD/part.parquet), 内存与回测区间长度解耦,
-        只随触发日数量增长。
-
-        缺失的日期分区直接跳过 (该日无分钟K数据)。
+        只打开指定日期的分区文件。尚未迁移的平铺和标的归档按交易日谓词过滤。
         返回列: symbol, datetime, open, high, low, close, volume, amount。
         """
         if not symbols or not dates:
             return pl.DataFrame()
-        base = self._minute_glob_for(asset_type).rsplit("/", 2)[0]
-        # 收集存在的分区文件路径, 避免对不存在的文件 scan 报错
-        parts: list[str] = []
-        for d in dates:
-            p = f"{base}/date={d.isoformat()}/part.parquet"
-            if Path(p).exists():
-                parts.append(p)
-        if not parts:
-            return pl.DataFrame()
         try:
-            lf = pl.scan_parquet(parts)
+            parts = self._minute_partition_files(asset_type, symbols, min(dates), max(dates), dates=dates)
+            if not parts:
+                return pl.DataFrame()
+            lf = _scan_kline_files(
+                parts, pl.col("symbol").is_in(symbols) & pl.col("datetime").dt.date().is_in(dates),
+                time_column="datetime",
+            )
             available = set(lf.collect_schema().names())
             select_cols = [c for c in ["symbol", "datetime", "open", "high", "low", "close", "volume", "amount"] if c in available]
             df = guarded_collect(
-                lf.select(select_cols)
-                .filter(pl.col("symbol").is_in(symbols))
-                .sort(["symbol", "datetime"]),
+                lf.select(select_cols).sort(["symbol", "datetime"]),
                 streaming=True,
             )
             return self._maybe_adjust_minute(df, asset_type)
@@ -1904,11 +1908,14 @@ class KlineRepository:
 
     def _scan_daily_symbol(self, symbol: str, start: date, end: date, columns: list[str] | None) -> pl.DataFrame:
         try:
-            lf = scan_enriched_parquet(self._enriched_glob,
-                                 cast_options=pl.ScanCastOptions(integer_cast="allow-float")).filter(
-                (pl.col("symbol") == symbol)
+            parts = _partition_files_in_range(self.store.data_dir / "kline_daily_enriched", start, end)
+            if not parts:
+                return pl.DataFrame()
+            lf = _scan_kline_files(
+                parts, (pl.col("symbol") == symbol)
                 & (pl.col("date") >= start)
-                & (pl.col("date") <= end)
+                & (pl.col("date") <= end),
+                time_column="date",
             ).sort("date")
             if columns:
                 schema_names = lf.collect_schema().names()
@@ -1921,11 +1928,14 @@ class KlineRepository:
 
     def _scan_daily_batch(self, symbols: list[str], start: date, end: date, columns: list[str] | None) -> pl.DataFrame:
         try:
-            lf = scan_enriched_parquet(self._enriched_glob,
-                                 cast_options=pl.ScanCastOptions(integer_cast="allow-float")).filter(
-                (pl.col("symbol").is_in(symbols))
+            parts = _partition_files_in_range(self.store.data_dir / "kline_daily_enriched", start, end)
+            if not parts:
+                return pl.DataFrame()
+            lf = _scan_kline_files(
+                parts, (pl.col("symbol").is_in(symbols))
                 & (pl.col("date") >= start)
-                & (pl.col("date") <= end)
+                & (pl.col("date") <= end),
+                time_column="date",
             ).sort(["symbol", "date"])
             if columns:
                 schema_names = lf.collect_schema().names()
@@ -1938,11 +1948,14 @@ class KlineRepository:
 
     def _scan_index_daily_symbol(self, symbol: str, start: date, end: date, columns: list[str] | None) -> pl.DataFrame:
         try:
-            lf = scan_enriched_parquet(self._index_enriched_glob,
-                                 cast_options=pl.ScanCastOptions(integer_cast="allow-float")).filter(
-                (pl.col("symbol") == symbol)
+            parts = _partition_files_in_range(self.store.data_dir / "kline_index_enriched", start, end)
+            if not parts:
+                return pl.DataFrame()
+            lf = _scan_kline_files(
+                parts, (pl.col("symbol") == symbol)
                 & (pl.col("date") >= start)
-                & (pl.col("date") <= end)
+                & (pl.col("date") <= end),
+                time_column="date",
             ).sort("date")
             if columns:
                 schema_names = lf.collect_schema().names()
@@ -1955,11 +1968,14 @@ class KlineRepository:
 
     def _scan_etf_daily_symbol(self, symbol: str, start: date, end: date, columns: list[str] | None) -> pl.DataFrame:
         try:
-            lf = scan_enriched_parquet(self._etf_enriched_glob,
-                                 cast_options=pl.ScanCastOptions(integer_cast="allow-float")).filter(
-                (pl.col("symbol") == symbol)
+            parts = _partition_files_in_range(self.store.data_dir / "kline_etf_enriched", start, end)
+            if not parts:
+                return pl.DataFrame()
+            lf = _scan_kline_files(
+                parts, (pl.col("symbol") == symbol)
                 & (pl.col("date") >= start)
-                & (pl.col("date") <= end)
+                & (pl.col("date") <= end),
+                time_column="date",
             ).sort("date")
             if columns:
                 schema_names = lf.collect_schema().names()
@@ -2372,7 +2388,7 @@ class KlineRepository:
         """只失效本次资产的运行时快照; 下次读取按新版本懒加载。"""
         if asset_type == "stock":
             for name in ("_enriched_cache", "_enriched_cache_date", "_enriched_history_cache",
-                         "_enriched_history_start", "_enriched_history_generation", "_enriched_history_snapshot", "_live_agg_cache",
+                         "_enriched_history_start", "_enriched_history_read_start", "_enriched_history_generation", "_enriched_history_snapshot", "_live_agg_cache",
                          "_live_agg_cache_date", "_live_agg_check_date"):
                 setattr(self, name, None)
         elif asset_type in {"etf", "index"}:

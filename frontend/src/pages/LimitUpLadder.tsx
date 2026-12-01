@@ -1,3 +1,4 @@
+import { useSearchParams } from 'react-router-dom'
 import { useCurrentUser } from '@/lib/auth'
 import React, { useState, useCallback, useMemo, useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
@@ -1461,7 +1462,14 @@ function ExtConfigDialog({ fields, onSave, onClose }: {
 
 export function LimitUpLadder() {
   const [mode, setMode] = useState<'limit' | 'strength'>('limit')
-  const [asOf, setAsOf] = useState('')
+  const [params, setParams] = useSearchParams()
+  const asOf = params.get('date') ?? ''
+  const setAsOf = (value: string) => setParams(prev => {
+    const next = new URLSearchParams(prev)
+    if (value) next.set('date', value)
+    else next.delete('date')
+    return next
+  }, { replace: true })
   return <div className="flex h-full min-h-0 flex-col">
     <nav aria-label="梯队类型" className="flex shrink-0 gap-1 border-b border-border px-4 py-2">
       {([{ id: 'limit', label: '连板 / 连跌' }, { id: 'strength', label: '趋势强度' }] as const).map(tab => (
@@ -1477,9 +1485,12 @@ export function LimitUpLadder() {
 
 function LimitBoardLadder({ asOf, setAsOf }: { asOf: string; setAsOf: (value: string) => void }) {
   const isAdmin = useCurrentUser()?.role === 'admin'
-  const [direction, setDirection] = useState<Direction>(() => storage.limitLadderDirection.get('up'))
+  const [params] = useSearchParams()
+  const linkedDirection = params.get('direction') === 'up' ? 'up' : null
+  const [direction, setDirection] = useState<Direction>(() => linkedDirection ?? storage.limitLadderDirection.get('up'))
   const [sealMode, setSealMode] = useState<'vol' | 'amount'>(() => storage.limitLadderSealMode.get('vol'))
-  const [filterKeys, setFilterKeys] = useState<Set<FilterKey>>(loadFilterKeys)
+  const [filterKeys, setFilterKeys] = useState<Set<FilterKey>>(() =>
+    linkedDirection ? new Set(['limit_up', 'main', 'chinext', 'star', 'bj']) : loadFilterKeys())
   const [extFields, setExtFields] = useState<ExtFieldConfig>(loadExtFields)
   const [showExtConfig, setShowExtConfig] = useState(false)
   const [showConcept, setShowConcept] = useState(() => storage.limitLadderShowExt.get({ concept: true, industry: true }).concept)

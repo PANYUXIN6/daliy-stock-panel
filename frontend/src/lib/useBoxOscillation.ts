@@ -60,7 +60,7 @@ export function useBoxOscillation(symbol: string, range: KlineDateRange, startOv
     : requestRange.start > requestRange.end ? '起始日期不能晚于截止日期' : null
   const query = useQuery({
     queryKey: QK.klineBoxes(symbol, period, requestRange.start, requestRange.end),
-    queryFn: () => api.klineBoxes(symbol, period, requestRange),
+    queryFn: ({ signal }) => api.klineBoxes(symbol, period, requestRange, signal),
     enabled: !!symbol && !rangeError && (enabled || period !== 'daily'),
     staleTime: 30_000,
     refetchInterval: requestRange.end >= getKlineDefaultRange().end ? 30_000 : false,

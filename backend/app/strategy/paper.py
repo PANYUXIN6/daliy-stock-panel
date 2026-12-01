@@ -1095,6 +1095,39 @@ def load_nav(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]
     return out
 
 
+def _last_daily_closes(data_dir: Path, positions: dict, as_of: str) -> dict[str, float]:
+    """从最近的原始日 K 分区按资产批读，停牌标的继续向前找。"""
+    prices: dict[str, float] = {}
+    for asset_type in ("stock", "etf"):
+        missing = {
+            symbol for symbol, pos in positions.items()
+            if pos["qty"] > 0 and pos.get("asset_type", "stock") == asset_type
+        }
+        if not missing:
+            continue
+        base = _daily_path(data_dir, asset_type)
+        partitions = sorted((p for p in base.glob("date=*") if p.name <= f"date={as_of}"), reverse=True)
+        for part in partitions:
+            files = list(part.glob("*.parquet"))
+            if not files:
+                continue
+            try:
+                rows = (
+                    scan_daily_parquet(files)
+                    .filter(pl.col("symbol").is_in(list(missing)) & pl.col("close").is_finite() & (pl.col("close") > 0))
+                    .select("symbol", "close")
+                    .collect()
+                )
+            except (OSError, pl.exceptions.PolarsError):
+                logger.warning("paper daily valuation read failed: %s", part.name, exc_info=True)
+                continue
+            prices.update(rows.iter_rows())
+            missing.difference_update(prices)
+            if not missing:
+                break
+    return prices
+
+
 def overview(data_dir: Path, price_map: dict[str, float] | None = None, account_id: str = DEFAULT_ACCOUNT_ID) -> dict:
     """总览 (盘中实时估算): 现金 + 持仓市值 + 估算净值。"""
     acc = get_account(data_dir, account_id)
@@ -1102,12 +1135,15 @@ def overview(data_dir: Path, price_map: dict[str, float] | None = None, account_
         return {"initialized": False}
     positions = load_positions(data_dir, account_id)
     today = cn_today().isoformat()
+    prices = dict(price_map or {})
+    unpriced = {s: p for s, p in positions.items() if prices.get(s) is None}
+    prices.update(_last_daily_closes(data_dir, unpriced, today))
     holdings = []
     mv = 0.0
     for symbol, pos in sorted(positions.items()):
         if pos["qty"] <= 0:
             continue
-        price = (price_map or {}).get(symbol)
+        price = prices.get(symbol)
         last = price if price is not None else pos["avg_cost"]
         mv += pos["qty"] * last
         holdings.append({

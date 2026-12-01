@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
+import { QueryClient, QueryObserver } from '@tanstack/react-query'
+import { klineDailyQueryOptions, klineMinuteQueryOptions, klineMinuteRangeQueryOptions } from './kline'
 import { api } from './api'
 import { sessionFetch } from './sessionRuntime'
 
@@ -74,4 +76,23 @@ it('查询取消信号与每块超时同时生效，取消不会误报为超时'
   await cancelled
   expect(sessionFetch).toHaveBeenCalledTimes(2)
   expect(vi.getTimerCount()).toBe(0)
+})
+
+it('切股时日 K、单日分时和多日分时都中止上一只股票的请求', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+  const requests: AbortSignal[] = []
+  vi.mocked(sessionFetch).mockImplementation((_url, init) => new Promise((_resolve, reject) => {
+    const signal = init!.signal!
+    requests.push(signal)
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+  }))
+  const symbol = '600000.SH'
+  const daily = new QueryObserver(client, klineDailyQueryOptions(symbol, { start: '2026-10-01', end: '2026-10-31' }))
+  const minute = new QueryObserver(client, klineMinuteQueryOptions(symbol))
+  const history = new QueryObserver(client, klineMinuteRangeQueryOptions(symbol, 5))
+  const unsubscribe = [daily.subscribe(() => {}), minute.subscribe(() => {}), history.subscribe(() => {})]
+  expect(requests).toHaveLength(3)
+  unsubscribe.forEach(stop => stop())
+  expect(requests.map(signal => signal.aborted)).toEqual([true, true, true])
+  client.clear()
 })

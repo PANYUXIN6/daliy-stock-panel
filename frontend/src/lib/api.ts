@@ -1,3 +1,4 @@
+import type { ColumnConfig } from './list-columns'
 import { sessionFetch } from '@/lib/sessionRuntime'
 import { fetchAiCredits, runAiGeneration } from './aiGeneration'
 export type { AiCredits, AiFeature } from './aiGeneration'
@@ -59,11 +60,7 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
   Object.assign(headers, fetchInit.headers as Record<string, string> | undefined)
   // 自带 signal 时默认沿用调用方控制；显式指定 timeoutMs 则同时保留超时。
   const ctl = timeoutMs == null || (fetchInit.signal && init?.timeoutMs === undefined) ? undefined : new AbortController()
-  const forwardAbort = () => ctl?.abort(fetchInit.signal?.reason)
-  if (ctl && fetchInit.signal) {
-    if (fetchInit.signal.aborted) forwardAbort()
-    else fetchInit.signal.addEventListener('abort', forwardAbort, { once: true })
-  }
+  const signal = ctl && fetchInit.signal ? AbortSignal.any([ctl.signal, fetchInit.signal]) : ctl?.signal ?? fetchInit.signal
   const timeoutSeconds = Math.round((timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) / 1000)
   let timer: number | undefined
   if (ctl && timeoutMs != null) timer = window.setTimeout(() => ctl.abort(), timeoutMs)
@@ -72,7 +69,7 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
     res = await sessionFetch(`${BASE}${path}`, {
       ...fetchInit,
       headers,
-      ...(ctl ? { signal: ctl.signal } : {}),
+      signal,
     })
   } catch (err) {
     if (ctl && !fetchInit.signal?.aborted && err instanceof DOMException && err.name === 'AbortError') {
@@ -83,7 +80,6 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
     throw err
   } finally {
     if (timer !== undefined) window.clearTimeout(timer)
-    fetchInit.signal?.removeEventListener('abort', forwardAbort)
   }
   if (!res.ok) {
     let detail = ''
@@ -274,6 +270,19 @@ export interface LevelSeries {
   keltner_m?: { upper: (number | null)[]; lower: (number | null)[] }
   keltner_l?: { upper: (number | null)[]; lower: (number | null)[] }
   atr?: { stop_loss: (number | null)[]; take_profit: (number | null)[] }
+}
+
+export interface StockAnnouncementSnapshot {
+  symbol: string
+  fetched_at: string | null
+  window: { start: string; end: string } | null
+  items: {
+    id: string
+    title: string
+    published_date: string
+    published_at: string | null
+    pdf_url: string | null
+  }[]
 }
 
 export interface StockLevels {
@@ -1079,6 +1088,49 @@ export interface DragonTigerPayload {
 }
 
 // ===== 盘前风向标 (fuyao 专有, 复盘页) =====
+export interface AuctionRow {
+  symbol: string
+  name: string
+  trade_date: string
+  prev_close: number
+  auction_price: number
+  open_gap_pct: number
+  auction_volume: number
+  auction_amount: number
+  vol_ma5_prev: number | null
+  auction_vol_ratio: number | null
+  quote_ts: number | null
+  collected_at: string
+  day0_oc_pct: number | null
+  day0_pct: number | null
+  watchlisted: boolean
+  group_ids: string[]
+  evening_selected: boolean
+  theme_name: string | null
+  wave_phase: NonNullable<EveningObservation['wave']>['pullback_phase_at_time']
+  dip_status: EveningDipStatus | null
+}
+
+export interface AuctionOverview {
+  date: string
+  previous_trade_date: string | null
+  report_available: boolean
+  groups: WatchlistGroup[]
+  items: AuctionRow[]
+}
+
+export interface AuctionStatus {
+  date: string
+  enabled: boolean
+  provider: string
+  usable: boolean
+  window: 'waiting' | 'open' | 'closed' | 'non_trading' | 'calendar_unknown'
+  last_collected_at: string | null
+  last_trade_date: string | null
+  last_count: number
+  last_error: string | null
+}
+
 export interface AuctionBenchmarkItem {
   thscode: string
   ticker?: string | null
@@ -1974,6 +2026,7 @@ export interface EtfFlowBoard {
 }
 
 export interface Preferences {
+  stock_info_bar_fields?: ColumnConfig[] | null
   realtime_quotes_enabled: boolean
   ordinary_minute_enabled: boolean
   watchlist_groups_in_nav: boolean
@@ -2890,6 +2943,11 @@ export const api = {
       body: JSON.stringify({ size }),
     }),
 
+  updateStockInfoFields: (fields: ColumnConfig[]) =>
+    request<{ stock_info_bar_fields: ColumnConfig[] }>('/api/settings/preferences/stock-info-bar-fields', {
+      method: 'PUT', body: JSON.stringify({ fields }),
+    }),
+
   // 自选列表列配置
   watchlistColumns: () =>
     request<{ columns: any[] | null }>('/api/settings/preferences/watchlist-columns'),
@@ -2913,22 +2971,24 @@ export const api = {
   redetectCapabilities: () =>
     request<CapabilitiesResponse>('/api/capabilities/redetect', { method: 'POST' }),
 
-  klineDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }, extColumns?: string) =>
+  klineDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }, extColumns?: string, signal?: AbortSignal) =>
     request<KlineDailyResponse>(
       (dateRange
         ? `/api/kline/daily?symbol=${encodeURIComponent(symbol)}&start_date=${dateRange.start}&end_date=${dateRange.end}`
         : `/api/kline/daily?symbol=${encodeURIComponent(symbol)}&days=${days}`)
       + (extColumns ? `&ext_columns=${encodeURIComponent(extColumns)}` : ''),
+      { signal, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS },
     ),
-  klineEarningsBreakout: (symbol: string, range: { start: string; end: string }) =>
-    request<EarningsBreakoutResponse>(`/api/kline/earnings-breakout?symbol=${encodeURIComponent(symbol)}&start_date=${range.start}&end_date=${range.end}`),
-  klineGaps: (symbol: string, end: string) =>
-    request<PriceGapsResponse>(`/api/kline/gaps?symbol=${encodeURIComponent(symbol)}&end_date=${end}`),
-  klineBoxes: (symbol: string, period: KlinePeriod, range: { start: string; end: string }) =>
-    request<BoxOscillationResponse>(`/api/kline/boxes?symbol=${encodeURIComponent(symbol)}&period=${period}&start_date=${range.start}&end_date=${range.end}`),
-  klineDailyLatest: (symbol: string) =>
+  klineEarningsBreakout: (symbol: string, range: { start: string; end: string }, signal?: AbortSignal) =>
+    request<EarningsBreakoutResponse>(`/api/kline/earnings-breakout?symbol=${encodeURIComponent(symbol)}&start_date=${range.start}&end_date=${range.end}`, { signal, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS }),
+  klineGaps: (symbol: string, end: string, signal?: AbortSignal) =>
+    request<PriceGapsResponse>(`/api/kline/gaps?symbol=${encodeURIComponent(symbol)}&end_date=${end}`, { signal, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS }),
+  klineBoxes: (symbol: string, period: KlinePeriod, range: { start: string; end: string }, signal?: AbortSignal) =>
+    request<BoxOscillationResponse>(`/api/kline/boxes?symbol=${encodeURIComponent(symbol)}&period=${period}&start_date=${range.start}&end_date=${range.end}`, { signal, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS }),
+  klineDailyLatest: (symbol: string, signal?: AbortSignal) =>
     request<KlineDailyLatestResponse>(
       `/api/kline/daily/latest?symbol=${encodeURIComponent(symbol)}`,
+      { signal, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS },
     ),
   klineDailyBatch: (symbols: string[], days = 12, signal?: AbortSignal) =>
     requestKlineBatch<KlineRow>('/api/kline/daily-batch', symbols, { days }, signal),
@@ -2946,7 +3006,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(symbols),
     }),
-  klineMinute: (symbol: string, date?: string, live?: boolean) =>
+  klineMinute: (symbol: string, date?: string, live?: boolean, signal?: AbortSignal) =>
     request<{
       symbol: string
       name?: string
@@ -2959,6 +3019,7 @@ export const api = {
       prev_close?: number | null
     }>(
       `/api/kline/minute?symbol=${encodeURIComponent(symbol)}${date ? `&date=${date}` : ''}${live ? '&live=1' : ''}`,
+      { signal, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS },
     ),
   minuteFetch: (symbol: string, date: string) =>
     request<{ status: 'started'; symbol: string; date: string; job_id: string; reused: boolean }>('/api/kline/minute/fetch', {
@@ -2967,7 +3028,7 @@ export const api = {
     }),
   minuteFetchJob: (id: string) => request<PipelineJob>(`/api/kline/minute/fetch/${encodeURIComponent(id)}`),
   /** 最多返回最近 days 个已落库交易日的分时；只读本地 */
-  klineMinuteRange: (symbol: string, days = 10) =>
+  klineMinuteRange: (symbol: string, days = 10, signal?: AbortSignal) =>
     request<{
       symbol: string
       name?: string
@@ -2977,6 +3038,7 @@ export const api = {
       source: 'local' | 'none'
     }>(
       `/api/kline/minute-range?symbol=${encodeURIComponent(symbol)}&days=${days}`,
+      { signal, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS },
     ),
   indexDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }) =>
     request<{
@@ -3092,6 +3154,10 @@ export const api = {
       `/api/watchlist/${encodeURIComponent(symbol)}/group`,
       { method: 'PUT', body: JSON.stringify({ group_id: groupId }) },
     ),
+  watchlistGroupTransfer: (symbols: string[], source_group_id: string | null, target_group_id: string, action: 'copy' | 'move') =>
+    request<{ symbols: WatchlistEntry[] }>('/api/watchlist/groups/transfer', {
+      method: 'POST', body: JSON.stringify({ symbols, source_group_id, target_group_id, action }),
+    }),
   watchlistGroupAddMember: (groupId: string, symbol: string) =>
     request<{ symbols: WatchlistEntry[] }>(
       `/api/watchlist/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(symbol)}`,
@@ -3591,9 +3657,10 @@ export const api = {
       method: 'POST', body: JSON.stringify({ symbol, table, before }), timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS,
     }),
 
-  financialMetrics: (symbol?: string) =>
+  financialMetrics: (symbol?: string, signal?: AbortSignal) =>
     request<FinancialTableData<FinancialMetricRecord>>(
       `/api/financials/metrics${symbol ? `?symbol=${encodeURIComponent(symbol)}` : ''}`,
+      { signal, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS },
     ),
 
   financialIncome: (symbol?: string) =>
@@ -3700,6 +3767,14 @@ export const api = {
   },
 
   // ===== 个股分析 =====
+  stockAnnouncements: (symbol: string, signal?: AbortSignal) =>
+    request<StockAnnouncementSnapshot>(`/api/stock-analysis/announcements?symbol=${encodeURIComponent(symbol)}`, { signal, quiet: true }),
+
+  stockAnnouncementsRefresh: (symbol: string) =>
+    request<StockAnnouncementSnapshot>('/api/stock-analysis/announcements/refresh', {
+      method: 'POST', body: JSON.stringify({ symbol }), quiet: true,
+    }),
+
   stockAnalysisLevels: (symbol: string, days = 120) =>
     request<StockLevels>(`/api/stock-analysis/levels?symbol=${encodeURIComponent(symbol)}&days=${days}`),
 
@@ -3792,6 +3867,14 @@ export const api = {
     ),
 
   /** 盘前风向标 (fuyao 专有; 同花顺竞价筛选名单, 含当日/次日真实收益) */
+  auctionDates: () => request<{ dates: string[] }>('/api/auction-board/dates'),
+  auctionStatus: () => request<AuctionStatus>('/api/auction-board/status'),
+  auctionOverview: (date: string, signal?: AbortSignal) =>
+    request<AuctionOverview>(`/api/auction-board/overview?date=${encodeURIComponent(date)}`, { signal }),
+  auctionCollect: () => request<AuctionStatus>('/api/auction-board/collect', { method: 'POST' }),
+  auctionSchedule: (enabled: boolean) => request<AuctionStatus>('/api/auction-board/schedule', {
+    method: 'PUT', body: JSON.stringify({ enabled }),
+  }),
   auctionBenchmark: (date?: string) =>
     request<AuctionBenchmarkPayload>(
       `/api/market-recap/auction-benchmark${date ? `?date=${encodeURIComponent(date)}` : ''}`,
@@ -3989,8 +4072,8 @@ export const api = {
     ),
 
   /** 盘中异动: enriched 当日信号命中行 (涨停/炸板/翘板/跌停/新高/新低/放量) */
-  abnormalIntraday: (limit = 500) =>
-    request<AbnormalIntradayPayload>(`/api/abnormal/intraday?limit=${limit}`),
+  abnormalIntraday: (limit = 500, date?: string) =>
+    request<AbnormalIntradayPayload>(`/api/abnormal/intraday?limit=${limit}${date ? `&date=${encodeURIComponent(date)}` : ''}`),
 
   // ===== Monitor Rules (监控规则) =====
   monitorRulesList: () =>

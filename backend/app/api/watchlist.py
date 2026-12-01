@@ -5,12 +5,12 @@ import logging
 import time
 from collections.abc import Callable
 from datetime import UTC, date, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 import anyio
 import polars as pl
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.db_safe import is_valid_ext_ident, quote_ident
 from app.market_time import CN_TZ
@@ -81,6 +81,13 @@ class BatchAddRequest(BaseModel):
     note: str = ""
     group_id: str | None = None
     group_ids: list[str] | None = None
+
+
+class GroupTransferRequest(BaseModel):
+    symbols: list[str] = Field(min_length=1)
+    source_group_id: str | None = None
+    target_group_id: str
+    action: Literal["move", "copy"]
 
 
 class GroupNameRequest(BaseModel):
@@ -154,6 +161,15 @@ def create_group(req: GroupNameRequest):
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     return {"groups": groups, "group": group}
+
+
+@router.post("/groups/transfer")
+def transfer_groups(req: GroupTransferRequest, request: Request):
+    try:
+        rows = watchlist.transfer_groups(req.symbols, req.source_group_id, req.target_group_id, req.action)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"symbols": _with_names(rows, request)}
 
 
 @router.put("/groups/reorder")
@@ -492,34 +508,23 @@ def watchlist_enriched(
     # 不在 enriched 缓存里的标的 (新股/冷门股/新用户未同步) 指标为 null, 前端渲染为 "—".
     # 旧实现是 df_e.filter(is_in(stock_symbols)), 方向反了 (以 enriched 为主),
     # 会把不在缓存 universe 里的自选股静默丢弃.
-    if stock_symbols:
-        watchlist_df = pl.DataFrame({"symbol": stock_symbols})
-        df = watchlist_df if df_e.is_empty() else watchlist_df.join(df_e, on="symbol", how="left")
-    else:
-        df = pl.DataFrame()
+    def joined_quotes(selected: list[str], snapshot: pl.DataFrame) -> pl.DataFrame:
+        pool = pl.DataFrame({"symbol": selected})
+        if snapshot.is_empty():
+            return pool
+        quotes = snapshot.filter(pl.col("symbol").is_in(selected)).unique(
+            subset="symbol", keep="first", maintain_order=True,
+        )
+        return pool.join(quotes, on="symbol", how="left")
 
-    # ETF 行合并; 缺失列 (换手率/涨跌停信号等) 为 null
-    etf_date = None
+    df = joined_quotes(stock_symbols, df_e) if stock_symbols else pl.DataFrame()
+    etf_date = index_date = None
     if etf_symbols:
-        df_etf_all, etf_date = repo.get_enriched_latest_asset("etf")
-        etf_watchlist_df = pl.DataFrame({"symbol": etf_symbols})
-        if not df_etf_all.is_empty():
-            # ETF 同样以自选为主表 LEFT JOIN, 缺失标的指标为 null
-            df_etf = etf_watchlist_df.join(df_etf_all, on="symbol", how="left")
-        else:
-            df_etf = etf_watchlist_df
-        df = df_etf if df.is_empty() else pl.concat([df, df_etf], how="diagonal_relaxed")
-
-    # 指数行合并 (镜像 ETF 分支); 缺失列 (换手率/涨跌停信号等) 为 null
-    index_date = None
+        etf_rows, etf_date = repo.get_enriched_latest_asset("etf")
+        df = pl.concat([df, joined_quotes(etf_symbols, etf_rows)], how="diagonal_relaxed")
     if index_symbols:
-        df_idx_all, index_date = repo.get_enriched_latest_asset("index")
-        idx_watchlist_df = pl.DataFrame({"symbol": index_symbols})
-        if not df_idx_all.is_empty():
-            df_idx = idx_watchlist_df.join(df_idx_all, on="symbol", how="left")
-        else:
-            df_idx = idx_watchlist_df
-        df = df_idx if df.is_empty() else pl.concat([df, df_idx], how="diagonal_relaxed")
+        index_rows, index_date = repo.get_enriched_latest_asset("index")
+        df = pl.concat([df, joined_quotes(index_symbols, index_rows)], how="diagonal_relaxed")
 
     # as_of 取三类缓存中较旧者
     dates = [d for d in (cache_date if stock_symbols else None, etf_date, index_date) if d is not None]

@@ -231,6 +231,16 @@ def test_ordinary_user_cannot_read_secrets_or_change_shared_monitor_config(tmp_p
         assert "wecom_bot_secret" not in response.json()
         assert "email_smtp_config" not in response.json()
         assert "watchlist_columns" in response.json()
+        assert response.json()["stock_info_bar_fields"] is None
+        fields = [{"id": "builtin:amount", "source": {"type": "builtin", "key": "amount"},
+                   "label": "成交额", "visible": True, "align": "left", "standalone": True}]
+        saved = client.put("/api/settings/preferences/stock-info-bar-fields", json={"fields": fields})
+        assert saved.status_code == 200
+        assert client.get("/api/settings/preferences").json()["stock_info_bar_fields"] == fields
+        admin_token, _ = store.login("admin", "initial-secret", "ip", "")
+        client.cookies.set("tf_session", admin_token)
+        assert client.get("/api/settings/preferences").json()["stock_info_bar_fields"] is None
+        client.cookies.set("tf_session", token)
         assert client.get("/api/settings/data-sources/source").status_code == 403
         assert client.get("/api/ext-data/source/api-key").status_code == 403
         assert (

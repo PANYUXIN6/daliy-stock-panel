@@ -209,6 +209,24 @@ def test_realtime_enriched_keeps_rows_without_history_and_limits_technical_field
     assert "_has_history_state" not in result.columns
 
 
+def test_live_limit_uses_only_current_reference_and_dated_exchange_price():
+    today = date(2026, 7, 30)
+    symbols = ["600001.SH", "000820.SZ", "001000.SZ", "600002.SH"]
+    quotes = pl.DataFrame({
+        "symbol": symbols, "date": [today] * 4,
+        "open": [11.] * 4, "close": [11.] * 4, "low": [11.] * 4, "high": [11.] * 4,
+        "volume": [1000.] * 4, "amount": [1100000.] * 4,
+        "prev_close": [10., None, float("inf"), 0.],
+    })
+    instruments = pl.DataFrame({
+        "symbol": symbols, "as_of": [None, today, None, None],
+        "limit_up": [11.] * 4, "limit_down": [9.] * 4,
+    })
+    result = compute_enriched_today(_live_state(), _previous_enriched(), quotes, instruments)
+    assert result["signal_limit_up"].to_list() == [True, True, None, None]
+    assert result["consecutive_limit_ups"].to_list()[2:] == [0, 0]
+
+
 def test_realtime_enriched_missing_quote_extra_fields_fall_back_to_recompute():
     """quote_extra 未提供换手/振幅 (fuyao 等源) 时, 当日值必须从 float_shares/价格回退计算。
 

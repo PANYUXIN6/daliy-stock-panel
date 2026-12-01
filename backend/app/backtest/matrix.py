@@ -51,7 +51,7 @@ except ImportError:
 
     prange = range
 
-_MATRIX_CACHE_VERSION = 1
+_MATRIX_CACHE_VERSION = 2
 _DIRECT_MATRIX_LOADER_VERSION = 7  # 历史涨跌停与除权参考价改变，失效旧矩阵。
 _VOLUME_TIME_FACTOR = "_volume_time_factor"
 _MATRIX_AXIS_INDEX_VERSION = 1
@@ -3806,8 +3806,9 @@ def _build_basic_filter_mask_uncached(market: MarketDataMatrix, config: dict) ->
     if config.get("price_max") is not None:
         mask &= close <= float(config["price_max"])
 
-    _apply_bound(mask, close * _optional_field(market, "total_shares"), config, "market_cap")
-    _apply_bound(mask, close * _optional_field(market, "float_shares"), config, "float_cap")
+    raw_close = market.fields.get("raw_close", close)
+    _apply_bound(mask, raw_close * _optional_field(market, "total_shares"), config, "market_cap")
+    _apply_bound(mask, raw_close * _optional_field(market, "float_shares"), config, "float_cap")
     _apply_bound(mask, _required_field_for_bound(market, config, "amount"), config, "amount")
     _apply_bound(mask, _optional_field(market, "turnover_rate"), config, "turnover")
 
@@ -3901,6 +3902,8 @@ def build_matrix_score(
                     scratch[finite] = np.float32(1.0) - scratch[finite]
                 scratch *= normalized_weight
                 score[:, start:stop] += scratch
+        if not descending:
+            score = np.float32(1.0) - score
         score *= np.float32(100.0)
         score[~universe | ~all_finite] = 0.0
         score[missing] = np.nan
@@ -3923,7 +3926,7 @@ def build_matrix_score(
         result[universe & ~np.isfinite(values)] = np.nan
         return result
     result = np.zeros(market.shape, dtype=np.float32)
-    np.copyto(result, fallback, where=universe)
+    np.multiply(fallback, np.float32(1.0 if descending else -1.0), out=result, where=universe)
     return result
 
 
@@ -4186,7 +4189,7 @@ def _compute_matrix_feature(market: MarketDataMatrix, name: str) -> np.ndarray:
         valid = close_valid & np.isfinite(amount) & (market.volume > 0) & (amount > 0)
         vwap = np.full(market.shape, np.nan, dtype=np.float32)
         np.divide(amount, shares, out=vwap, where=valid)
-        return _matrix_relative(market.close, vwap)
+        return _matrix_relative(market.field("raw_close"), vwap)
     if name == "vol_trend_5_60":
         volume_valid = close_valid & np.isfinite(market.volume)
         fast = valid_rolling_mean(market.volume, volume_valid, 5)
@@ -4203,7 +4206,7 @@ def _compute_matrix_feature(market: MarketDataMatrix, name: str) -> np.ndarray:
         turnover = market.field("turnover_rate")
         valid = close_valid & np.isfinite(turnover) & (turnover > 0) & (market.volume > 0)
         out = np.full(market.shape, np.nan, dtype=np.float32)
-        np.multiply(market.close, market.volume, out=out, where=valid)
+        np.multiply(market.field("raw_close"), market.volume, out=out, where=valid)
         np.divide(out, turnover, out=out, where=valid)
         np.log(out, out=out, where=valid)
         return out

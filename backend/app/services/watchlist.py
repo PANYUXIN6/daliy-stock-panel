@@ -18,6 +18,7 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 import polars as pl
 
@@ -60,15 +61,11 @@ _ENTRY_SCHEMA = {
 
 
 def _path() -> Path:
-    p = private_path(settings.data_dir, "user_data", "watchlist.parquet")
-    p.parent.mkdir(parents=True, exist_ok=True)
-    return p
+    return private_path(settings.data_dir, "user_data", "watchlist.parquet")
 
 
 def _groups_path() -> Path:
-    p = private_path(settings.data_dir, "user_data", "watchlist_groups.json")
-    p.parent.mkdir(parents=True, exist_ok=True)
-    return p
+    return private_path(settings.data_dir, "user_data", "watchlist_groups.json")
 
 
 def _empty_entries() -> pl.DataFrame:
@@ -98,6 +95,7 @@ def _read_entries() -> pl.DataFrame:
 def _write_entries(df: pl.DataFrame) -> None:
     global _REVISION
     p = _path()
+    p.parent.mkdir(parents=True, exist_ok=True)
     # 首次从旧 schema 迁移到 group_ids 前, 备份原文件(一次性)
     if p.exists():
         try:
@@ -137,6 +135,7 @@ def _read_groups() -> list[dict]:
 def _write_groups(groups: list[dict]) -> None:
     global _REVISION
     p = _groups_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(p.suffix + ".tmp")
     tmp.write_text(json.dumps(groups, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, p)
@@ -216,6 +215,39 @@ def add_batch(
         out = pl.DataFrame(rows, schema=_ENTRY_SCHEMA) if rows else _empty_entries()
         _write_entries(out)
         return out.to_dicts(), added
+
+
+def transfer_groups(
+    symbols: list[str], source_group_id: str | None, target_group_id: str, action: Literal["move", "copy"],
+) -> list[dict]:
+    """一次写入整批成员关系，保留实体顺序、加入时间与备注。"""
+    with _LOCK:
+        groups = _read_groups()
+        _validate_group_id(target_group_id, groups)
+        _validate_group_id(source_group_id, groups)
+        selected = set(symbols)
+        rows = _read_entries().to_dicts()
+        if selected.difference(row["symbol"] for row in rows):
+            raise ValueError("部分标的已移出自选，请刷新列表")
+        changed = False
+        for row in rows:
+            if row["symbol"] not in selected:
+                continue
+            current = row["group_ids"] or []
+            if action == "copy" or source_group_id == target_group_id:
+                remaining = current.copy()
+            elif source_group_id is None:
+                remaining = []
+            else:
+                remaining = [g for g in current if g != source_group_id]
+            if target_group_id not in remaining:
+                remaining.append(target_group_id)
+            if current != remaining:
+                row["group_ids"] = remaining
+                changed = True
+        if changed:
+            _write_entries(pl.DataFrame(rows, schema=_ENTRY_SCHEMA))
+        return rows
 
 
 def remove(symbol: str) -> list[dict]:

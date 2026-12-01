@@ -8,7 +8,7 @@
   - 实例化时扫描磁盘,把上个进程遗留的 pending/running 孤儿记录补标为
     failed(中断);finished_at 取文件 mtime(最后已知存活时刻),不用下次
     开机时间虚增时长
-  - 列表查询 = 内存中的活跃 job + 磁盘文件扫描,按时间排序
+  - collector 列表读取活跃任务与启动时恢复的终态摘要；web 只读实例按需读取共享目录
   - 单个查询 = 内存优先,没有则读磁盘
   - 创建新 job 前检查文件数量,>= max_jobs 时删除最老的文件
 """
@@ -143,6 +143,7 @@ class JobStore:
         self._active_id: str | None = None
         self._stage_started_at: dict[str, str] = {}
         self._lock = threading.Lock()
+        self._history: dict[str, tuple[tuple[datetime, int], dict]] | None = None
         self._store_dir.mkdir(parents=True, exist_ok=True)
         if recover:
             self.recover_interrupted()
@@ -190,6 +191,8 @@ class JobStore:
             oldest = files.pop(0)
             try:
                 oldest.unlink()
+                if self._history is not None:
+                    self._history.pop(oldest.stem, None)
             except OSError:
                 logger.warning("failed to delete old job file %s", oldest, exc_info=True)
 
@@ -249,6 +252,13 @@ class JobStore:
                 orig_status,
             )
             self._write_file(j)
+
+        # 只有负责恢复的采集进程持有内存索引；只读进程仍能看到跨进程的新归档。
+        with self._lock:
+            self._history = {
+                job["id"]: (_job_sort_key(job), _summary(job))
+                for job in self._job_files_sorted()
+            }
 
     # ===== lifecycle =====
 
@@ -349,8 +359,9 @@ class JobStore:
             j["duration_s"] = _duration_s(j)
             if self._active_id == job_id:
                 self._active_id = None
-            self._delete_oldest()
             self._write_file(j)
+            if self._history is not None:
+                self._history[job_id] = (_job_sort_key(j), _summary(j))
 
     def fail(self, job_id: str, error: str) -> None:
         with self._lock:
@@ -366,8 +377,9 @@ class JobStore:
             j["duration_s"] = _duration_s(j)
             if self._active_id == job_id:
                 self._active_id = None
-            self._delete_oldest()
             self._write_file(j)
+            if self._history is not None:
+                self._history[job_id] = (_job_sort_key(j), _summary(j))
 
     # ===== progress =====
 
@@ -505,22 +517,16 @@ class JobStore:
             return self._read_file(job_id)
 
     def list_recent(self, limit: int = 20) -> list[dict[str, Any]]:
-        # 合并: 内存中的活跃 job + 磁盘文件
         with self._lock:
-            all_jobs = [self._snapshot(job) for job in self._active_jobs.values()]
-            all_jobs.extend(self._job_files_sorted())
-        # 同秒按持久化创建时间排序；相同id的排序键一致，保留前面的内存快照。
-        seen: set[str] = set()
-        result: list[dict[str, Any]] = []
-        for j in sorted(all_jobs, key=_job_sort_key, reverse=True):
-            jid = j["id"]
-            if jid in seen:
-                continue
-            seen.add(jid)
-            result.append(_summary(j))
-            if len(result) >= limit:
-                break
-        return result
+            history = self._history
+            if history is None:
+                history = {job["id"]: (_job_sort_key(job), _summary(job))
+                           for job in self._job_files_sorted()}
+            rows = dict(history)
+            for jid, job in self._active_jobs.items():
+                rows[jid] = (_job_sort_key(job), _summary(self._snapshot(job)))
+            ordered = sorted(rows.values(), key=lambda row: row[0], reverse=True)
+            return [deepcopy(summary) for _, summary in ordered[:limit]]
 
     def active_id(self) -> str | None:
         with self._lock:
@@ -618,6 +624,8 @@ class JobStore:
         """清空所有任务（内存 + 磁盘文件 + 取消标志）。"""
         with self._lock:
             self._active_jobs.clear()
+            if self._history is not None:
+                self._history.clear()
             self._stage_started_at.clear()
             self._active_id = None
             for f in self._store_dir.glob("*.json"):

@@ -10,7 +10,7 @@ import { SettingsMenuSettingsPanel } from './MenuSettings'
 
 vi.mock('@/lib/api', () => ({ api: { analysisMenus: async () => ({ items: [] }) } }))
 vi.mock('@/lib/useSharedQueries', () => ({
-  usePreferences: () => ({ data: { nav_order: ['/backtest', '/monitor', '/signals', '/lots', '/watchlist'], nav_hidden: [] } }),
+  usePreferences: () => ({ data: { nav_order: ['/backtest', '/monitor', '/lots', '/signals', '/watchlist'], nav_hidden: [] } }),
 }))
 
 it.each(['guest', 'pro', 'admin'] as const)('saved menu order respects %s permissions', async role => {
@@ -27,11 +27,16 @@ it.each(['guest', 'pro', 'admin'] as const)('saved menu order respects %s permis
     ))
     const links = [...host.querySelectorAll('a')].map(a => a.getAttribute('href'))
     for (const retired of ['/backtest', '/factors', '/mining']) expect(links).not.toContain(retired)
-    for (const path of ['/monitor', '/signals', '/lots']) expect(links.includes(path)).toBe(role === 'admin')
+    for (const path of ['/monitor', '/lots', '/signals']) expect(links.includes(path)).toBe(role === 'admin')
     expect(links).toContain('/watchlist')
     expect(links[0]).toBe('/evening-report')
     expect(host.textContent).toContain('每日晚报')
-    if (role === 'admin') expect(links.indexOf('/monitor')).toBeLessThan(links.indexOf('/watchlist'))
+    expect(links).toContain('/auction')
+    expect(links).toContain('/etf-flow')
+    if (role === 'admin') {
+      expect(links.indexOf('/watchlist')).toBeLessThan(links.indexOf('/monitor'))
+      expect(links.indexOf('/lots')).toBeLessThan(links.indexOf('/signals'))
+    }
   } finally {
     await act(async () => root.unmount())
     client.clear()

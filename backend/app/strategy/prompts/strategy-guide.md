@@ -235,7 +235,7 @@ REQUIRED_FEATURES = {"ma20", "momentum_20d", "vol_ratio_5d"}
 | total_shares | 总股本 |
 | float_shares | 流通股本 |
 
-（`total_shares` 和 `float_shares` 用于 `basic_filter` 中计算市值：`close * total_shares`）
+基础过滤用不复权收盘价计算市值。总市值为 `raw_close * total_shares`，流通市值为 `raw_close * float_shares`，单位均为元。
 
 ## 4. 常用信号列（参考）
 

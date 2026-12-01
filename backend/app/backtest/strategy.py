@@ -491,9 +491,9 @@ def _basic_filter_dependencies(config: dict) -> set[str]:
     if any(config.get(key) is not None for key in ("turnover_min", "turnover_max")):
         dependencies.add("turnover_rate")
     if any(config.get(key) is not None for key in ("market_cap_min", "market_cap_max")):
-        dependencies.add("total_shares")
+        dependencies.update({"raw_close", "total_shares"})
     if any(config.get(key) is not None for key in ("float_cap_min", "float_cap_max")):
-        dependencies.add("float_shares")
+        dependencies.update({"raw_close", "float_shares"})
     if config.get("exclude_st"):
         dependencies.add("name")
     return dependencies
@@ -2408,19 +2408,38 @@ class StrategyBacktestService:
         *, factor_snapshot=None, scoring_columns=None,
     ):
         """生产信号与抽样重算共用同一候选、评分和叠加条件契约。"""
-        basic_mask = pl.Series("_basic", [True] * len(panel), dtype=pl.Boolean)
-        if basic_filter and basic_filter.get("enabled", True):
-            expr = StrategyEngine._basic_filter_expr(panel, basic_filter)
-            if expr is not None:
-                basic_mask = panel.select(expr.alias("_basic"))["_basic"].fill_null(False).cast(pl.Boolean)
-        candidate = basic_mask & self._build_candidate_filter_mask(panel, strategy, params)
-        candidate = candidate & overlay.mask(panel, overlay.resolve(overrides, strategy.execution_backend))
-        panel = self._apply_score(
-            panel, strategy, overrides, universe_mask=candidate, factor_snapshot=factor_snapshot,
-            materialized_columns=scoring_columns,
-        )
-        if "score" in panel.columns:
-            candidate = candidate & panel["score"].is_finite().fill_null(False)
+        # 先在完整的有序历史上物化窗口因子；普通筛选和截面评分只看该日入围者。
+        scoring = effective_scoring(strategy.meta.get("scoring"), overrides)
+        panel = (panel.with_columns(scoring_columns) if scoring_columns is not None
+                 else materialize_scoring_columns(panel, scoring.keys()))
+        candidates = panel
+        if strategy.filter_history_fn:
+            candidates = strategy.filter_history_fn(panel.sort(["symbol", "date"]), params)
+        if not candidates.is_empty() and basic_filter and basic_filter.get("enabled", True):
+            candidates = StrategyEngine._apply_basic_filter(candidates, basic_filter)
+        if not candidates.is_empty() and strategy.filter_fn:
+            # filter_fn 可依据传入 DataFrame 计算横截面阈值，与实盘逐日调用一致。
+            candidates = pl.concat([
+                day.filter(strategy.filter_fn(day, params))
+                for day in candidates.partition_by("date")
+            ])
+
+        keys = ["symbol", "date"]
+        conditions = overlay.resolve(overrides, strategy.execution_backend)
+        if conditions and not candidates.is_empty():
+            allowed = panel.filter(overlay.mask(panel, conditions)).select(keys)
+            candidates = candidates.join(allowed, on=keys, how="semi")
+        if candidates.is_empty():
+            panel = panel.with_columns(pl.lit(None, dtype=pl.Float64).alias("score"))
+        else:
+            # 评分只使用 filter_history / filter 产出的候选及派生列。
+            scored = self._apply_score(
+                candidates, strategy, overrides, factor_snapshot=factor_snapshot, materialized_columns=(),
+            )
+            panel = panel.drop("score", strict=False).join(
+                scored.select(*keys, "score").unique(keys), on=keys, how="left", maintain_order="left",
+            )
+        candidate = panel["score"].is_finite().fill_null(False)
         entry = self._build_entry_mask_from_candidate(panel, candidate, strategy, entry_signals)
         exits = self._build_signal_mask(panel, exit_signals, "_exit")
         return panel, candidate, entry, exits
@@ -2434,57 +2453,6 @@ class StrategyBacktestService:
         return panel.select(names).with_columns(
             candidate.rename("_audit_candidate"), entry.rename("_audit_entry"), exits.rename("_audit_exit"),
         )
-
-    def _build_candidate_filter_mask(
-        self,
-        panel: pl.DataFrame,
-        s: StrategyDef,
-        params: dict,
-    ) -> pl.Series:
-        """生成策略候选层 mask。filter_history/filter 决定候选池, 不包含 entry_signals。"""
-        false_mask = pl.Series("_candidate_filter", [False] * len(panel), dtype=pl.Boolean)
-        true_mask = pl.Series("_candidate_filter", [True] * len(panel), dtype=pl.Boolean)
-
-        history_failed = False
-        # 优先: filter_history_fn 策略 (涨停/反包等多日形态, 与选股路径共用同一逻辑)
-        if s.filter_history_fn:
-            try:
-                hit_df = s.filter_history_fn(panel, params)
-                if hit_df is None or hit_df.is_empty():
-                    return false_mask
-                # 命中行 (symbol,date) → 转 panel 等长布尔 mask
-                hits = hit_df.select(["symbol", "date"]).unique()
-                marked = (
-                    panel.select(["symbol", "date"])
-                    .join(
-                        hits.with_columns(pl.lit(True).alias("_hit")),
-                        on=["symbol", "date"],
-                        how="left",
-                    )
-                )
-                return marked["_hit"].fill_null(False).cast(pl.Boolean)
-            except Exception as e:  # noqa: BLE001 - 可替换历史过滤函数失败时保留既有过滤流程。
-                history_failed = True
-                logger.warning("strategy filter_history_fn failed: %s", e, exc_info=True)
-                # 失败则回退到 filter_fn (若存在)
-
-        # 策略 filter_fn: 候选层 (filter_history 不可用或失败时)
-        if s.filter_fn:
-            try:
-                expr = s.filter_fn(panel, params)
-                if expr is not None:
-                    result = panel.select(expr.alias("_candidate_filter"))
-                    if not result.is_empty():
-                        return result["_candidate_filter"].fill_null(False).cast(pl.Boolean)
-            except Exception as e:  # noqa: BLE001 - 自定义策略过滤失败按现有规则隔离并保留失败掩码。
-                logger.warning("strategy filter_fn failed: %s", e, exc_info=True)
-                return false_mask
-
-        if history_failed:
-            return false_mask
-
-        # 没有策略候选层时, 由 entry_signals 直接决定买点。
-        return true_mask
 
     def _build_entry_mask_from_candidate(
         self,
@@ -2785,13 +2753,20 @@ class StrategyBacktestService:
                     for part in score_parts[1:]:
                         score_expr = score_expr + part
                     return _finish(work.with_columns(
-                        pl.when(pl.col("_score_valid")).then(score_expr * 100).otherwise(None).alias("score")
+                        pl.when(pl.col("_score_valid")).then(
+                            (score_expr if s.meta.get("descending", True) else 1.0 - score_expr) * 100
+                        ).otherwise(None).alias("score")
                     ))
 
         order_by = s.meta.get("order_by")
-        if order_by and order_by != "score" and order_by in work.columns:
+        if "score" in work.columns:
+            order_by = "score"
+        if order_by and order_by in work.columns:
             direction = 1 if s.meta.get("descending", True) else -1
-            score_expr = pl.when(pl.col(order_by).is_finite()).then(pl.col(order_by) * direction).otherwise(None)
+            value = pl.col(order_by)
+            if not work.schema[order_by].is_numeric():
+                value = value.rank("dense").over("date").cast(pl.Float64)
+            score_expr = pl.when(value.is_finite()).then(value * direction).otherwise(None)
             if has_universe:
                 score_expr = pl.when(pl.col("_score_universe")).then(score_expr).otherwise(0.0)
             return _finish(work.with_columns(score_expr.alias("score")))

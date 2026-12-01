@@ -342,6 +342,28 @@ def test_selection_stats_explain_entry_trigger_filtering():
     }
 
 
+def test_daily_scoring_uses_sorted_history_and_filtered_cross_section():
+    first = date(2024, 1, 2)
+    symbols = ["A", "B", "C", "D"]
+    panel = pl.DataFrame({
+        "symbol": symbols * 2, "date": [first + timedelta(days=1)] * 4 + [first] * 4,
+        "close": [12., 14., 16., 1000.] + [10.] * 4, "amount": [100., 100., 100., 1.] * 2,
+    })
+    strategy = _strategy(
+        filter_history_fn=lambda frame, params: frame.with_columns(
+            (pl.col("close") - pl.col("close").shift(1).over("symbol")).alias("gain")
+        ).drop_nulls("gain"),
+        filter_fn=None,
+    )
+    strategy.meta["scoring"] = {"gain": 1}
+    service = StrategyBacktestService(_EngineStub(panel), _StrategyEngineStub(strategy))
+    rows, candidate, _, _ = service._evaluate_panel_decisions(
+        panel, strategy, {}, {}, strategy.basic_filter, [], [],
+    )
+    assert rows.filter(candidate).select("symbol", "score").rows() == [("A", 0.), ("B", 50.), ("C", 100.)]
+    assert rows["close"].to_list() == panel["close"].to_list()
+
+
 def test_score_normalizes_inside_strategy_candidate_universe():
     panel = pl.DataFrame({
         "symbol": ["A", "B", "C"],

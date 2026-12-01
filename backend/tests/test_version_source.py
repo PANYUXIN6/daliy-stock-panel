@@ -1,6 +1,7 @@
 """服务器版本从 frontend/package.json 加载，缺失时保留启动兜底。"""
 
 import json
+import tomllib
 from pathlib import Path
 
 import app as app_pkg
@@ -12,7 +13,12 @@ PKG_JSON = REPO_ROOT / "frontend" / "package.json"
 
 def test_dev_version_matches_package_json():
     """dev 模式: __version__ 与 frontend/package.json 完全一致。"""
-    assert __version__ == json.loads(PKG_JSON.read_text(encoding="utf-8"))["version"]
+    expected = json.loads(PKG_JSON.read_text(encoding="utf-8"))["version"]
+    project = tomllib.loads((REPO_ROOT / "backend" / "pyproject.toml").read_text())["project"]
+    lock = tomllib.loads((REPO_ROOT / "backend" / "uv.lock").read_text())
+    package = next(p for p in lock["package"] if p["name"] == project["name"])
+    assert __version__ == app_pkg._FALLBACK_VERSION == project["version"] == package["version"] == expected
+    assert (REPO_ROOT / "VERSION").read_text().strip() == f"v{expected}"
 
 
 def test_missing_version_metadata_falls_back(monkeypatch, tmp_path):

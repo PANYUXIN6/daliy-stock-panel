@@ -1,14 +1,15 @@
 import type { ChartRenderer } from '@/lib/chart-types'
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { X } from 'lucide-react'
-import { type KlineRow, type FinancialMetricRecord } from '@/lib/api'
+import { api, type Preferences, type KlineRow, type FinancialMetricRecord } from '@/lib/api'
 import { klineDailyQueryOptions, klineMinuteQueryOptions, klineMinuteRangeQueryOptions, DEFAULT_INTRADAY_DAYS } from '@/lib/kline'
 import { StockInfoBar } from '@/components/StockInfoBar'
 import { StockDailyKChart, getDefaultRange, toOHLC } from '@/components/StockDailyKChart'
 import { StockIntradayChart } from '@/components/StockIntradayChart'
 import { financialMetricsQueryOptions, useFinancialMetrics } from '@/lib/useFinancials'
-import { useCapabilities } from '@/lib/useSharedQueries'
+import { QK } from '@/lib/queryKeys'
+import { useCapabilities, usePreferences } from '@/lib/useSharedQueries'
 import { scheduleNeighborPrefetch } from '@/lib/neighborPrefetch'
 import type { ChartMarker, ChartPriceLine, ChartRange } from '@/components/EChartsCandlestick'
 import {
@@ -90,13 +91,20 @@ export function StockPanel({
   const [selectedDate, setSelectedDate] = useState<string | null>(null)
   const [intradayDismissed, setIntradayDismissed] = useState(false)
   // 信息条指标配置提升到此层：同时供 StockInfoBar 渲染与 StockDailyKChart 请求 ext 数据
-  const [fields, setFields] = useState<ColumnConfig[]>(loadInfoFields)
+  const qc = useQueryClient()
+  const preferences = usePreferences()
+  const fieldSave = useMutation({
+    scope: { id: 'stock-info-bar-fields' },
+    mutationFn: (fields: ColumnConfig[]) => api.updateStockInfoFields(fields),
+    onSuccess: ({ stock_info_bar_fields }) => {
+      saveInfoFields(stock_info_bar_fields)
+      qc.setQueryData<Preferences>(QK.preferences, old => old && { ...old, stock_info_bar_fields })
+    },
+  })
+  const saved = preferences.data?.stock_info_bar_fields
+  const persistedFields = useMemo(() => loadInfoFields(saved), [saved, fieldSave.data])
+  const fields = fieldSave.isPending ? fieldSave.variables : persistedFields
   const extColumns = useMemo(() => buildInfoExtColumnsParam(fields), [fields])
-
-  const handleFieldsChange = useCallback((next: ColumnConfig[]) => {
-    setFields(next)
-    saveInfoFields(next)
-  }, [])
 
   // 财务指标：仅当信息条配置含可见的财务字段且用户具备财务数据能力 (financial) 时才请求
   // 无能力时跳过请求, 避免后端抛 CapabilityDenied (403) 导致 free/starter 档弹错误提示
@@ -134,7 +142,6 @@ export function StockPanel({
   // 日K/分时预取 staleTime 30s 防来回切换重复请求; 成为当前股后 useQuery(staleTime=0) 立即后台刷新,
   // SSE 也只按焦点股精准失效, 实时性不受影响。财务指标与正式查询同 staleTime, 5min 内不重复拉取。
   // prefetchKey 按内容 join: 自选页 navList 随行情 tick 重建但邻股集合通常不变, 避免 effect 每次 tick 重跑。
-  const qc = useQueryClient()
   const prefetchKey = prefetchSymbols?.join(',') ?? ''
   useEffect(() => {
     if (!symbol || !prefetchKey || !kline.isSuccess || kline.isPlaceholderData) return
@@ -215,7 +222,7 @@ export function StockPanel({
         assetType={kline.data?.asset_type}
         rows={rawRows}
         fields={fields}
-        onFieldsChange={handleFieldsChange}
+        onFieldsChange={fieldSave.mutate}
         financialMetrics={financialMetrics}
         onMonitor={onMonitor}
         inWatchlist={inWatchlist}

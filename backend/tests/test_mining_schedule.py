@@ -9,7 +9,6 @@ from zoneinfo import ZoneInfo
 import polars as pl
 import pytest
 
-from app.jobs import daily_pipeline
 from app.services import mining_schedule, preferences
 from app.services.mining_jobs import MiningRunStore
 
@@ -444,15 +443,6 @@ def test_insufficient_data_records_visible_skipped_prerequisite(tmp_path, monkey
     assert manifest["status"] == "skipped_prerequisite"
     assert "insufficient" in manifest["error"]
     assert manager.calls == []
-
-
-def test_enqueue_failure_does_not_escape_successful_pipeline(monkeypatch):
-    def fail_enqueue(_state):
-        raise RuntimeError("queue unavailable")
-
-    monkeypatch.setattr("app.services.mining_schedule.run_weekly_mining", fail_enqueue)
-
-    daily_pipeline.run_weekly_mining_after_sync()
 
 
 @pytest.mark.parametrize('existing_guest', [False, True])

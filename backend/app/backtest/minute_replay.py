@@ -14,7 +14,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import polars as pl
 
@@ -67,20 +67,21 @@ def minute_panel_start(start: date, daily_bars: int) -> date:
 
 
 def _trigger_hhmm(value) -> str:
-    """从 last_datetime 提取北京时间 "HH:MM" 触发分钟。
-
-    分区 datetime 为 UTC 存储 (tz-aware 或 naive-UTC), 统一折算到北京时区。
-    """
+    """分钟 K 使用北京墙钟，旧分区的凌晨 UTC 时间兼容转换。"""
     from app.market_time import CN_TZ
 
-    if hasattr(value, "astimezone"):
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=UTC)
-        return value.astimezone(CN_TZ).strftime("%H:%M")
-    text = str(value or "")
-    if len(text) >= 16 and text[13] == ":":
-        return text[11:16]
-    return text[-5:] if text else ""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return value[-5:]
+    if not isinstance(value, datetime):
+        return ""
+    if value.tzinfo is None:
+        if value.hour >= 8:
+            return value.strftime("%H:%M")
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(CN_TZ).strftime("%H:%M")
 
 
 def _scalar_limit_up_price(prev_close: float, limit_pct: float) -> float:

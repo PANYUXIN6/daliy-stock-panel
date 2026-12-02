@@ -11,7 +11,7 @@ from typing import Literal
 
 from apscheduler.jobstores.base import JobLookupError
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 from app import secrets_store
 from app.data_providers.custom.config import MAX_TIMEOUT
@@ -402,14 +402,6 @@ class CustomSourceTestIn(BaseModel):
     config: CustomSourceIn | None = None
 
 
-class MiningSchedulePrefs(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    mining_schedule_enabled: bool
-    mining_schedule_weekday: int = Field(ge=0, le=4)
-    mining_budget_profile: Literal["balanced", "strict"]
-
-
 @router.get("/preferences")
 def get_preferences() -> dict:
     """返回用户偏好设置。"""
@@ -420,7 +412,6 @@ def get_preferences() -> dict:
         "watchlist_groups_in_nav": preferences.get_watchlist_groups_in_nav(),
         "minute_sync_enabled": preferences.get_minute_sync_enabled(),
         "ordinary_minute_enabled": preferences.get_ordinary_minute_enabled(),
-        "backtest_worker_rss_limit_gib": preferences.get_backtest_worker_rss_limit_gib(),
         "minute_sync_days": preferences.get_minute_sync_days(),
         "minute_sync_segment_days": preferences.get_minute_sync_segment_days(),
         "minute_refresh_enabled": preferences.get_minute_refresh_enabled(),
@@ -451,6 +442,7 @@ def get_preferences() -> dict:
         "enriched_batch_size": preferences.get_enriched_batch_size(),
         "index_daily_batch_size": preferences.get_index_daily_batch_size(),
         "watchlist_columns": preferences.get_watchlist_columns(),
+        "stock_info_bar_fields": preferences.load().get("stock_info_bar_fields"),
         "screener_result_columns": preferences.get_screener_result_columns(),
         "sse_refresh_pages": preferences.get_sse_refresh_pages(),
         "strategy_monitor_enabled": preferences.get_strategy_monitor_enabled(),
@@ -480,7 +472,6 @@ def get_preferences() -> dict:
         "review_schedule": preferences.get_review_schedule(),
         "review_push_channels": preferences.get_review_push_channels(),
         "review_push_mode": preferences.get_review_push_mode(),
-        **preferences.get_mining_schedule(),
     }
 
     from app.services.user_context import current_user
@@ -785,24 +776,35 @@ def update_daily_batch_compress(req: DailyBatchCompressPrefs) -> dict:
     return {"daily_batch_compress": preferences.get_daily_batch_compress()}
 
 
-@router.put("/preferences/mining-schedule")
-def update_mining_schedule(req: MiningSchedulePrefs) -> dict:
-    """一次更新周度自动 mining 配置。"""
-    from app.services import preferences
-
-    return preferences.set_mining_schedule(
-        req.mining_schedule_enabled,
-        req.mining_schedule_weekday,
-        req.mining_budget_profile,
-    )
-
-
 @router.get("/preferences/watchlist-columns")
 def get_watchlist_columns() -> dict:
     """返回自选列表列配置。"""
     from app.services import preferences
     cols = preferences.get_watchlist_columns()
     return {"columns": cols}
+
+
+class StockInfoField(BaseModel):
+    id: str
+    source: dict[str, str]
+    label: str
+    visible: bool
+    align: Literal["left", "center", "right"] = "left"
+    standalone: bool = False
+    ext_display: dict | None = Field(None, alias="extDisplay")
+
+
+class StockInfoFieldsIn(BaseModel):
+    fields: list[StockInfoField]
+
+
+@router.put("/preferences/stock-info-bar-fields")
+def update_stock_info_fields(req: StockInfoFieldsIn) -> dict:
+    from app.services import preferences
+
+    fields = [field.model_dump(exclude_none=True, by_alias=True) for field in req.fields]
+    preferences.save({"stock_info_bar_fields": fields})
+    return {"stock_info_bar_fields": fields}
 
 
 class NavOrderIn(BaseModel):
@@ -1905,13 +1907,3 @@ def api_tokens_revoke(token_id: str, request: Request) -> dict:
     if not svc.revoke_token(request.app.state.repo.store.data_dir, token_id):
         raise HTTPException(status_code=404, detail=f"Token '{token_id}' 不存在")
     return {"status": "revoked", "id": token_id}
-
-
-class BacktestWorkerRssLimitIn(BaseModel):
-    gib: int = Field(ge=0, le=64, strict=True)
-
-
-@router.put("/preferences/backtest-worker-rss-limit")
-def update_backtest_worker_rss_limit(req: BacktestWorkerRssLimitIn) -> dict:
-    from app.services import preferences
-    return {"backtest_worker_rss_limit_gib": preferences.set_backtest_worker_rss_limit_gib(req.gib)}

@@ -167,10 +167,6 @@ async def _submit_job(repo, quote_service, make_run, *, request_key=None, datase
                 except Exception:
                     logger.exception("每日晚报任务收尾／派生失败，保留后续检查重试")
 
-        # 周度研究沿用原全量同步后触发的语义, 不依赖已停用的盘后采集定时器。
-        if (request_key == "pipeline" or (request_key or "").startswith("postmarket:")) and job_store.get(job_id)["status"] == "succeeded":
-            await asyncio.to_thread(daily_pipeline.run_weekly_mining_after_sync)
-
     running = asyncio.create_task(task())
     _tasks.add(running)
     running.add_done_callback(_tasks.discard)

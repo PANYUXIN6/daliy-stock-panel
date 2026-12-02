@@ -36,7 +36,7 @@ def _validate(permissions: object, *, loading: bool = False) -> dict[str, str]:
             raise ValueError("最低角色必须是 guest、pro 或 admin")
         if tool.locked:
             if role != "admin" and not loading:
-                raise ValueError("回测与持仓提醒只能由管理员使用")
+                raise ValueError("持仓提醒只能由管理员使用")
             role = "admin"
         result[name] = role
     return result

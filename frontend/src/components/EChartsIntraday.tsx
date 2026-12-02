@@ -396,8 +396,8 @@ export function EChartsIntraday({
   onPriceDoubleClick,
   currentPrice,
   priceLines,
-  showLimitLines = true,
-  showAvgLine = true,
+  showLimitLines = assetType !== 'index',
+  showAvgLine = assetType !== 'index',
 }: Props) {
   const digits = pricePrecision(assetType)
   const containerRef = useRef<HTMLDivElement>(null)

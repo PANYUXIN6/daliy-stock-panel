@@ -85,6 +85,8 @@ function ReportContent({ report }: { report: Report }) {
   const personal = useQuery({ ...eveningPerformanceQueryOptions, queryKey: personalKey,
     queryFn: ({ signal }) => api.eveningPersonal(report.date, report.version, signal), enabled: !!user,
     refetchInterval: query => query.state.data?.ready === false ? 5_000 : false })
+  const waves = useQuery({ queryKey: QK.indexWaves(report.date, report.date),
+    queryFn: ({ signal }) => api.indexWaves(report.date, report.date, signal) })
   const feedback = useEveningFeedback(user?.id ?? '')
   const records = personal.data && personal.data.user_id === user?.id ? personal.data.records : []
   const personalReady = !!personal.data?.ready && personal.data.user_id === user?.id
@@ -116,7 +118,12 @@ function ReportContent({ report }: { report: Report }) {
   </div>
   return <>
     {personal.isError ? <p role="alert" className="text-sm text-danger">个人记录读取失败：{personal.error.message}<button className={`${control} ml-2`} onClick={() => void personal.refetch()}>重试个人记录</button></p> : !personalReady && <p role="status" className="text-xs text-secondary">{personal.isLoading ? '正在读取个人记录…' : '个人观察记录准备中，完成后可设置星标与盈亏。'}</p>}
-    <EveningReportContent report={report} renderActions={actions} onOpenStock={open} personalRecords={records}
+    <EveningReportContent waveBadges={<div className="flex flex-wrap gap-2 text-xs" aria-label="当日实时指数浪态">
+      {(['000001.SH', '399006.SZ'] as const).map(code => {
+        const state = waves.data?.[code]?.[0]?.causal
+        return <span key={code} className="rounded-md border border-border bg-surface px-2 py-1">{code === '000001.SH' ? '上证' : '创业板'} · {state ? state.regime + ' ' + state.wave + '浪' : waves.isLoading ? '加载中' : waves.isError ? '读取失败' : '待确认'}</span>
+      })}
+    </div>} report={report} renderActions={actions} onOpenStock={open} personalRecords={records}
       onOpenDetails={user ? () => void refreshEveningPerformance(qc, personalKey) : undefined} renderFeedback={row => {
       const record = bySymbol.get(row.symbol)
       return <EveningFeedbackButtons name={row.name} record={record} state={record ? feedback.states[record.episode_id] : undefined} disabled={!personalReady || personal.isError} onChange={feedback.change} onRetry={() => record && feedback.retry(record.episode_id)} />

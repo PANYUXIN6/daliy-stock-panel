@@ -1347,17 +1347,6 @@ def _run_tracked(fn, job_label: str) -> bool:
     return succeeded
 
 
-def run_weekly_mining_after_sync() -> None:
-    """全量同步成功并释放执行槽后, 沿用已有开关与日期门控触发研究。"""
-    try:
-        from app.services.mining_schedule import run_weekly_mining
-
-        result = run_weekly_mining(_get_app_state())
-        logger.info("scheduled mining result: %s", result)
-    except Exception:
-        logger.exception("scheduled mining enqueue failed; daily pipeline remains succeeded")
-
-
 # ================================================================
 # 定时复盘 (AI 大盘复盘报告)
 # ================================================================
@@ -1672,7 +1661,14 @@ def start_scheduler(repo: KlineRepository) -> AsyncIOScheduler:
     inst_sched = preferences.get_instruments_schedule()
 
     scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
-    from app.services import evening_report_jobs
+    from app.services import auction_board, evening_report_jobs
+
+    scheduler.add_job(
+        auction_board.run_scheduled, args=[repo, scheduler],
+        trigger=CronTrigger(day_of_week="mon-fri", hour=9, minute=25, second=20, timezone="Asia/Shanghai"),
+        id=auction_board.JOB_ID, replace_existing=True, coalesce=True, max_instances=1,
+        misfire_grace_time=200,
+    )
 
     scheduler.add_job(
         evening_report_jobs.run_retention, args=[repo],

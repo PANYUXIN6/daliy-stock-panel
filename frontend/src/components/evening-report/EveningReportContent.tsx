@@ -80,8 +80,9 @@ function sortValue(row: EveningRecord, column: ColumnConfig) {
 function riskNotes(row: EveningRecord) { return uniqueReasons(row.observation.risks ?? []) }
 
 /** 浏览筛选和排序仅处理归档中的最终名单；个人状态由外层批量加载。 */
-export function EveningReportContent({ report, renderActions, reportNotes, onOpenStock, onOpenDetails, personalRecords = [], renderFeedback }: {
+export function EveningReportContent({ report, waveBadges, renderActions, reportNotes, onOpenStock, onOpenDetails, personalRecords = [], renderFeedback }: {
   report: EveningReport
+  waveBadges?: ReactNode
   reportNotes?: string[]
   renderActions?: (row: EveningRecord, selected: EveningRecord[], closeDetails: () => void) => ReactNode
   onOpenStock?: (row: EveningRecord, selected: EveningRecord[]) => void
@@ -98,6 +99,7 @@ export function EveningReportContent({ report, renderActions, reportNotes, onOpe
   // 首版定稿只有当时的入选身份与说明，没有观察变量或低吸明细。
   if (report.records.some(row => !row.observation)) {
     return <section aria-label="历史晚报" className="space-y-3">
+      {waveBadges}
       <h2 className="font-semibold">{report.trade_date}</h2><p>{report.summary}</p>
       <ol className="space-y-2">{selected.map(row => <li key={row.symbol}>
         <button className="text-accent" onClick={() => onOpenStock?.(row, selected)}>{row.name} · {row.symbol}</button>
@@ -150,6 +152,7 @@ export function EveningReportContent({ report, renderActions, reportNotes, onOpe
     return <td className={`${className} whitespace-nowrap text-right font-mono text-xs ${percent ? priceColorClass(value) : 'text-foreground'}`} title={value === null ? '必要数据缺失，不能补零' : undefined}>{value === null ? '—' : percent ? fmtPct(value) : column.id === 'amount_day' ? fmtVolume(value) : column.id === 'raw_close' ? fmtPrice(value) : value.toFixed(0)}</td>
   }
   return <section className="space-y-4" aria-label="后续观察名单">
+    {waveBadges}
     <header className="space-y-1">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <h2 className="text-lg font-semibold text-foreground">{report.trade_date}</h2>

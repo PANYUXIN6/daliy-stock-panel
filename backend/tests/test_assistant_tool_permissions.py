@@ -21,9 +21,8 @@ GUEST_TOOLS = frozenset({
 })
 PRO_TOOLS = GUEST_TOOLS | {
     'inspect_stock_structure', 'explain_evening_stock', 'get_sector_review', 'get_stock_analysis', 'get_financials', 'list_strategies', 'run_strategy',
-    'list_factors', 'get_factor_values',
 }
-LOCKED_TOOLS = {'run_backtest', 'get_lots'}
+LOCKED_TOOLS = {'get_lots'}
 
 
 @pytest.fixture
@@ -63,7 +62,7 @@ def test_default_policy_metadata_matches_tools_and_expected_role_sets(actors):
         admin_tools = allowed_tool_names()
     raw_schemas = [spec.schema() for spec in TOOLS.values()]
     assert admin_tools == {schema['function']['name'] for schema in raw_schemas}
-    assert response['counts'] == {'guest': 12, 'pro': 21, 'admin': 28}
+    assert response['counts'] == {'guest': 12, 'pro': 19, 'admin': 25}
     assert response['configuration_error'] is None
     assert {tool['name'] for tool in response['tools'] if tool['locked']} == LOCKED_TOOLS
     assert {tool['name'] for tool in response['tools'] if tool['requires_confirmation']} == actions.ACTION_TOOLS
@@ -101,7 +100,7 @@ def test_permission_changes_persist_and_recheck_without_stale_access(actors):
     permissions['run_strategy'] = 'admin'
     with user_scope(owners['admin']):
         set_tool_permissions(permissions)
-        assert len(allowed_tool_names()) == 28
+        assert len(allowed_tool_names()) == 25
     with user_scope(owners['guest']):
         assert 'run_strategy' not in allowed_tool_names()
         with pytest.raises(AuthError, match='此操作仅限管理员'):
@@ -136,10 +135,10 @@ def test_corrupt_configuration_fails_closed_and_admin_can_repair(actors, stored)
             with pytest.raises(AuthError, match='此操作仅限管理员'):
                 require_tool_access('get_stock_quote')
     with user_scope(owners['admin']):
-        assert len(allowed_tool_names()) == 28
+        assert len(allowed_tool_names()) == 25
         response = get_tool_permissions()
         assert response['configuration_error']
-        assert response['counts'] == {'guest': 0, 'pro': 0, 'admin': 28}
+        assert response['counts'] == {'guest': 0, 'pro': 0, 'admin': 25}
         assert set_tool_permissions(permissions)['configuration_error'] is None
     with user_scope(owners['guest']):
         assert allowed_tool_names() == GUEST_TOOLS
@@ -155,7 +154,7 @@ def test_stored_locked_permissions_cannot_be_relaxed(actors):
     with user_scope(owners['admin']):
         response = get_tool_permissions()
         assert all(tool['min_role'] == 'admin' for tool in response['tools'] if tool['locked'])
-        assert response['counts'] == {'guest': 12, 'pro': 21, 'admin': 28}
+        assert response['counts'] == {'guest': 12, 'pro': 19, 'admin': 25}
     with user_scope(owners['guest']):
         for name in LOCKED_TOOLS:
             with pytest.raises(AuthError, match='此操作仅限管理员'):
@@ -176,7 +175,7 @@ def test_invalid_changes_do_not_replace_saved_configuration(actors, invalid):
         elif invalid == 'role':
             permissions['get_stock_quote'] = 'owner'
         else:
-            permissions['run_backtest'] = 'pro'
+            permissions['get_lots'] = 'pro'
         with pytest.raises(AuthError) as rejected:
             set_tool_permissions(permissions)
         assert rejected.value.status == 422
@@ -225,10 +224,10 @@ def test_management_api_enforces_admin_with_real_sessions(actors, monkeypatch, s
                 continue
             assert response.status_code == 200, response.text
             assert response.json()['counts'] == {
-                'guest': 12, 'pro': 21 + (method == 'PUT'), 'admin': 28,
+                'guest': 12, 'pro': 19 + (method == 'PUT'), 'admin': 25,
             }
         if role == 'admin':
-            assert client.get('/api/custom/assistant/tool-permissions').json()['counts']['pro'] == 22
+            assert client.get('/api/custom/assistant/tool-permissions').json()['counts']['pro'] == 20
             invalid = {**permissions, 'unknown': 'guest'}
             rejected = client.put('/api/custom/assistant/tool-permissions', json={'permissions': invalid})
             assert rejected.status_code == 422

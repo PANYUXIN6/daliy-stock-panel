@@ -96,6 +96,7 @@ def test_research_factor_catalog_matches_matrix_features():
                 "high": close + 0.35 + asset_id * 0.03,
                 "low": close - 0.3,
                 "close": close,
+                "raw_close": close * 1.8,
                 "volume": volume,
                 "amount": volume * close,
                 "turnover_rate": 1.0 + asset_id * 0.2 + (offset % 7) * 0.05,
@@ -122,7 +123,7 @@ def test_research_factor_catalog_matches_matrix_features():
         ])
     market = build_market_data_matrix(
         panel,
-        field_columns={"amount", "turnover_rate", "consecutive_limit_ups"},
+        field_columns={"raw_close", "amount", "turnover_rate", "consecutive_limit_ups"},
     )
     market = attach_matrix_fundamental_fields(market, None, fundamental_names)
 
@@ -1080,6 +1081,15 @@ def test_strategy_engine_runs_matrix_strategy_without_legacy_filter():
 
     assert [row["symbol"] for row in result.rows] == ["600000.SH"]
     assert result.total == 1
+    strategy.meta.update({"order_by": "close", "descending": False, "limit": 1})
+    ascending = engine.run(
+        "macd_golden", StrategyDataContext(asset_type="stock", timeframe="1d", as_of=target,
+                                           current=history.filter(pl.col("date") == target), history=history),
+        params={"require_macd_golden": False, "use_volume_filter": False},
+        overrides={"basic_filter": {"enabled": False}, "scoring_replace": True},
+    )
+    assert [row["symbol"] for row in ascending.rows] == ["000001.SZ"]
+
 
 
 def test_strategy_engine_run_all_builds_one_shared_matrix():

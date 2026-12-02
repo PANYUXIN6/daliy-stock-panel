@@ -34,6 +34,12 @@ from app.tickflow.repository import KlineRepository
 logger = logging.getLogger(__name__)
 
 
+def _closing_entry(matrix: MarketMatrix, config: MatcherConfig, time_id: int, asset_id: int) -> bool:
+    return config.entry_fill == "close_t" and (
+        matrix.entry_price is None or not np.isfinite(matrix.entry_price[time_id, asset_id])
+    )
+
+
 def _matrix_entry_score(matrix: MarketMatrix, time_id: int, asset_id: int) -> float:
     source_time = int(matrix.entry_signal_time[time_id, asset_id])
     if source_time < 0:
@@ -494,6 +500,7 @@ class BacktestEngine:
             compute_signals,
         )
 
+        df = df.sort(["symbol", "date"])
         fundamental_names = sorted(getattr(feature_plan, "fundamental_columns", ()) or ())
         if fundamental_names:
             df = attach_fundamental_factors(df, financials, fundamental_names)
@@ -800,7 +807,7 @@ class BacktestEngine:
         }
 
         minute_cache: dict = {}
-        if config.minute_fill:
+        if config.minute_fill and (config.entry_fill != "close_t" or config.exit_fill != "close_t"):
             trigger_times, trigger_assets = np.nonzero(matrix.entry | matrix.exit)
             dates = {matrix.timestamp_labels[int(t)][:10] for t in trigger_times}
             symbols = {matrix.symbols[int(a)] for a in trigger_assets}
@@ -826,18 +833,6 @@ class BacktestEngine:
         def _signal_date(signal_time: int, fallback: str) -> str:
             return matrix.timestamp_labels[signal_time][:10] if signal_time >= 0 else fallback
 
-        def _refill(time_id: int, asset_id: int, side: str, daily_price: float) -> float:
-            if not config.minute_fill or not minute_cache:
-                return daily_price
-            rows = minute_cache.get((matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10]))
-            if rows is None:
-                return daily_price
-            reference = float(matrix.reference_price[time_id, asset_id])
-            precise = self._resolve_minute_fill(
-                rows, reference if _valid_price(reference) else None, side,
-            )
-            return precise if precise is not None else daily_price
-
         def _minute_trigger_price(time_id: int, asset_id: int) -> float | None:
             if not config.minute_fill or not minute_cache:
                 return None
@@ -862,12 +857,6 @@ class BacktestEngine:
             same = max(prices) - min(prices) <= max(abs(prices[3]) * 1e-4, 0.01)
             flags = matrix.limit_up_locked if direction == "up" else matrix.limit_down_locked
             return bool(flags[time_id, asset_id]) and same
-
-        def _intraday_entry(time_id: int, asset_id: int) -> bool:
-            if matrix.entry_price is not None and np.isfinite(matrix.entry_price[time_id, asset_id]):
-                return True
-            key = (matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10])
-            return config.minute_fill and key in minute_cache
 
         def _can_buy(time_id: int, asset_id: int) -> tuple[bool, str]:
             if not matrix.tradable[time_id, asset_id]:
@@ -984,8 +973,8 @@ class BacktestEngine:
                 pos["blocked_exit_days"] += 1
                 _count(blocked)
                 return False
-            exit_price = float(override) if override is not None else _refill(
-                time_id, asset_id, "sell", float(exit_prices[time_id, asset_id])
+            exit_price = float(override) if override is not None else self._fill_after_signal(
+                matrix, config, minute_cache, time_id, asset_id, "sell", float(exit_prices[time_id, asset_id])
             )
             shares = 100.0
             entry_value = shares * pos["entry_price"] * (1 + buy_cost_pct)
@@ -1048,7 +1037,9 @@ class BacktestEngine:
             if not future_times:
                 _count("sell_no_future")
                 continue
-            entry_price = _refill(time_id, asset_id, "buy", float(entry_prices[time_id, asset_id]))
+            entry_price = self._fill_after_signal(
+                matrix, config, minute_cache, time_id, asset_id, "buy", float(entry_prices[time_id, asset_id])
+            )
             entry_date = matrix.timestamp_labels[time_id][:10]
             pos = {
                 "entry_time": time_id,
@@ -1063,7 +1054,7 @@ class BacktestEngine:
                 "entry_score": score,
                 "hold_days": 0,
                 "max_high": (
-                    entry_price if config.entry_fill == "close_t" and not _intraday_entry(time_id, asset_id)
+                    entry_price if _closing_entry(matrix, config, time_id, asset_id)
                     else max(entry_price, float(matrix.high[time_id, asset_id]))
                 ),
                 "pending_exit_reason": None,
@@ -1134,6 +1125,24 @@ class BacktestEngine:
         )
 
     # ── 分钟K精确成交 ──────────────────────────────────
+
+    @classmethod
+    def _fill_after_signal(
+        cls, matrix: MarketMatrix, config: MatcherConfig, minute_cache: dict,
+        time_id: int, asset_id: int, side: str, daily_price: float,
+    ) -> float:
+        # 当日收盘确认的日线信号不可回到盘中撮合。分钟策略给定的成交价亦不能被覆盖。
+        fill = config.entry_fill if side == "buy" else config.exit_fill
+        if not config.minute_fill or fill != "open_t+1":
+            return daily_price
+        if side == "buy" and matrix.entry_price is not None and np.isfinite(matrix.entry_price[time_id, asset_id]):
+            return daily_price
+        rows = minute_cache.get((matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10]))
+        if rows is None:
+            return daily_price
+        reference = float(matrix.reference_price[time_id, asset_id])
+        precise = cls._resolve_minute_fill(rows, reference, side)
+        return precise if precise is not None else daily_price
 
     @staticmethod
     def _resolve_minute_fill(
@@ -1362,7 +1371,7 @@ class BacktestEngine:
         }
 
         minute_cache: dict = {}
-        if config.minute_fill:
+        if config.minute_fill and (config.entry_fill != "close_t" or config.exit_fill != "close_t"):
             trigger_times, trigger_assets = np.nonzero(matrix.entry | matrix.exit)
             trigger_dates = {matrix.timestamp_labels[int(t)][:10] for t in trigger_times}
             trigger_symbols = {matrix.symbols[int(a)] for a in trigger_assets}
@@ -1394,21 +1403,6 @@ class BacktestEngine:
                 total += pos["shares"] * mark
             return total
 
-        def _refill_price(time_id: int, asset_id: int, side: str, daily_price: float) -> float:
-            if not config.minute_fill or not minute_cache:
-                return daily_price
-            key = (matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10])
-            minute_rows = minute_cache.get(key)
-            if minute_rows is None:
-                return daily_price
-            reference = float(matrix.reference_price[time_id, asset_id])
-            precise = self._resolve_minute_fill(
-                minute_rows,
-                reference if _valid_price(reference) else None,
-                side,
-            )
-            return precise if precise is not None else daily_price
-
         def _minute_trigger_price(time_id: int, asset_id: int) -> float | None:
             if not config.minute_fill or not minute_cache:
                 return None
@@ -1436,12 +1430,6 @@ class BacktestEngine:
             same_price = max(prices) - min(prices) <= max(abs(prices[3]) * 1e-4, 0.01)
             flag = matrix.limit_up_locked if direction == "up" else matrix.limit_down_locked
             return bool(flag[time_id, asset_id]) and same_price
-
-        def _intraday_entry(time_id: int, asset_id: int) -> bool:
-            if matrix.entry_price is not None and np.isfinite(matrix.entry_price[time_id, asset_id]):
-                return True
-            key = (matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10])
-            return config.minute_fill and key in minute_cache
 
         def _can_buy(time_id: int, asset_id: int) -> tuple[bool, str]:
             if not matrix.tradable[time_id, asset_id]:
@@ -1499,8 +1487,8 @@ class BacktestEngine:
         ) -> None:
             nonlocal cash
             pos = positions.pop(asset_id)
-            exit_price = float(override) if override is not None else _refill_price(
-                time_id, asset_id, "sell", float(exit_prices[time_id, asset_id])
+            exit_price = float(override) if override is not None else self._fill_after_signal(
+                matrix, config, minute_cache, time_id, asset_id, "sell", float(exit_prices[time_id, asset_id])
             )
             exit_value = pos["shares"] * exit_price * (1 - sell_cost_pct)
             cash += exit_value
@@ -1701,8 +1689,8 @@ class BacktestEngine:
                             if allocation <= 0:
                                 _count("buy_exposure")
                                 continue
-                            entry_price = _refill_price(
-                                time_id, asset_id, "buy", float(entry_prices[time_id, asset_id])
+                            entry_price = self._fill_after_signal(
+                                matrix, config, minute_cache, time_id, asset_id, "buy", float(entry_prices[time_id, asset_id])
                             )
                             shares = np.floor(allocation / (entry_price * (1 + buy_cost_pct)) / 100) * 100
                             entry_value = shares * entry_price * (1 + buy_cost_pct)
@@ -1741,10 +1729,7 @@ class BacktestEngine:
 
             for asset_id, pos in positions.items():
                 # 收盘建仓前的日内最高价不可用于持仓后的移动止损。
-                if (
-                    pos["entry_date"] == date_text and config.entry_fill == "close_t"
-                    and not _intraday_entry(time_id, asset_id)
-                ):
+                if pos["entry_date"] == date_text and _closing_entry(matrix, config, time_id, asset_id):
                     continue
                 high_price = float(matrix.high[time_id, asset_id])
                 if _valid_price(high_price):

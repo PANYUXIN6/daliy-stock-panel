@@ -112,7 +112,7 @@ def fetch_missing_symbol_minutes(repo, capset, symbol: str, trade_date: date, on
     asset_type = repo.resolve_asset_type(symbol)
     with MINUTE_COLLECTION_LOCK:
         existing = repo.get_minute(symbol, trade_date, asset_type=asset_type)
-        if not existing.is_empty():
+        if kline_sync.minute_session_covered(existing, symbol, trade_date, now):
             rows = existing.height
             reused = True
         else:

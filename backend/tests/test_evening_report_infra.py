@@ -238,6 +238,11 @@ def test_browser_read_is_available_to_guest_but_shared_write_is_admin_only(tmp_p
         assert client.get('/api/evening-report?date=2026-10-16').json()['date'] == '2026-10-16'
         assert client.post('/api/evening-report/rebuild', json={'date': '2026-10-16'},
                            headers={'Origin': 'http://testserver'}).status_code == 403
+        params = {'start': '2026-11-13', 'end': '2026-11-13'}
+        assert client.get('/api/evening-report/index-waves', params=params).json() == {'000001.SH': [], '399006.SZ': []}
+        assert client.get('/api/evening-report/backtest', params=params).json()['groups'] == []
+        for method, path in [('post', 'backtest/replay'), ('put', 'index-waves/adjustment')]:
+            assert client.request(method, '/api/evening-report/' + path, json=params, headers={'Origin': 'http://testserver'}).status_code == 403
         trigger.assert_not_awaited()
     assert collector_owns('POST', '/api/evening-report/rebuild')
     assert collector_owns('GET', '/api/evening-report/status')
@@ -253,7 +258,6 @@ def task_runtime(accepted, monkeypatch):
     monkeypatch.setattr(pipeline_jobs, '_run_slot_owner', None)
     monkeypatch.setattr(pipeline_jobs, '_CANCEL_FLAGS', {})
     monkeypatch.setattr(daily_pipeline, '_get_app_state', lambda: SimpleNamespace(quote_service=None, capabilities=object()))
-    monkeypatch.setattr(daily_pipeline, 'run_weekly_mining_after_sync', lambda: None)
     monkeypatch.setattr(shared_runtime, 'publish_data_update', lambda *_: None)
     return accepted, registry
 
@@ -763,3 +767,91 @@ def test_evaluation_constraints_use_each_endpoint_facts(tmp_path):
     result = inputs.load_evaluation_inputs(tmp_path, second, days=set(days), symbols={symbol}, include_constraints=True)
     assert result.prices.sort('date').select('signal_limit_up', 'signal_limit_down', 'is_st').rows() == [
         (False, False, None), (True, False, False)]
+
+
+def test_sandbox_replays_engine_after_cache_window_without_publishing(accepted):
+    from app.services.evening_report_sandbox import replay, sandbox_path
+    from app.services.evening_report_store import read_json
+
+    state = accepted
+    day = str(state.day)
+    jobs.generate(state.repo, state.day, progress=lambda *a, **k: None)
+    live = EveningReportStore(state.root)
+    original = live.get(day)
+    snapshot = state.root / 'ext_data/ext_gn_ths/current.parquet'
+    snapshot.parent.mkdir(parents=True)
+    pl.DataFrame({'symbol': state.symbols, '所属概念': ['沙盒概念'] * len(state.symbols)}).write_parquet(snapshot)
+    repo = SimpleNamespace(store=state.repo.store)
+    result = replay(repo, state.calendar[-2], state.day, lambda *a, **k: None)
+    assert result['days'] == 2 and '当前概念快照' in result['notice']
+    assert read_json(sandbox_path(state.root, day))['mode'] == 'sandbox'
+    assert read_json(sandbox_path(state.root, str(state.calendar[-2]))) is not None
+    assert [e['date'] for e in live.dates()] == [day]
+    assert live.get(day) == original
+
+    # Incomplete inputs cannot stand in for a genuine empty selection.
+    for file in (state.root / 'kline_daily_enriched' / f'date={day}').glob('*.parquet'):
+        frame = pl.read_parquet(file).head(1)
+        frame.write_parquet(file)
+    failed = replay(repo, state.day, state.day, lambda *a, **k: None)
+    assert failed['days'] == 0 and '23 / 24' in failed['unavailable'][day]
+    assert read_json(sandbox_path(state.root, day))['status'] == 'unavailable'
+    for file in (state.root / 'kline_daily' / f'date={day}').glob('*.parquet'):
+        frame = pl.read_parquet(file).head(1)
+        frame.write_parquet(file)
+    failed = replay(repo, state.day, state.day, lambda *a, **k: None)
+    assert failed['days'] == 0 and '正式日线覆盖不足' in failed['unavailable'][day]
+    assert live.get(day) == original
+
+    first_dates = state.calendar[:8]
+    partition = state.root / 'kline_daily_enriched' / f'date={first_dates[5]}'
+    backup = state.root / 'repair-source'
+    partition.rename(backup)
+    result = replay(repo, first_dates[0], first_dates[7], lambda *a, **k: None)
+    assert set(result['unavailable']) == {str(d) for d in [*first_dates[:4], first_dates[5]]}
+    assert result['days'] == 3
+    valid = read_json(sandbox_path(state.root, str(first_dates[7])))
+    assert str(first_dates[5]) in valid['history_gaps']
+    assert str(first_dates[5]) in valid['price_gaps']
+    assert replay(repo, first_dates[7], first_dates[7], lambda *a, **k: None)['days'] == 1
+
+    later = state.calendar[11]  # 缺口日在五个预热日之前，只重跑目标日。
+    assert replay(repo, later, later, lambda *a, **k: None)['days'] == 1
+    later_report = read_json(sandbox_path(state.root, str(later)))
+    assert str(first_dates[5]) in later_report['price_gaps']
+    assert str(first_dates[5]) not in later_report['history_gaps']
+    backup.rename(partition)
+    assert replay(repo, later, later, lambda *a, **k: None)['days'] == 1
+    assert str(first_dates[5]) not in read_json(sandbox_path(state.root, str(later)))['price_gaps']
+    assert read_json(sandbox_path(state.root, str(first_dates[5])))['status'] == 'unavailable'
+
+
+def test_wave_adjustment_requires_a_formal_bar_of_the_selected_index(tmp_path):
+    days = ['2026-05-20', '2026-05-22', '2026-05-25', '2026-05-26']
+    atomic_json(tmp_path / 'calendar/trading_days.json', {'days': days})
+    write(tmp_path, 'kline_index_daily', pl.DataFrame([
+        {'date': date.fromisoformat(day), 'symbol': '000001.SH',
+         'open': 100., 'high': 101., 'low': 99., 'close': 100., 'quote_ts': None}
+        for day in days
+    ]))
+    app = FastAPI()
+    app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    app.include_router(evening_report.router)
+    path = '/api/evening-report/index-waves'
+    base = {'symbol': '000001.SH', 'start': days[0], 'end': days[1], 'pattern': '箱体', 'wave': 'B'}
+    weekend = {**base, 'start': '2026-05-23', 'end': '2026-05-24'}
+    origin = [base['start'], base['end']]
+    with TestClient(app) as client:
+        def put(body):
+            return client.put(path + '/adjustment', json=body).status_code
+
+        assert put(base) == 200
+        assert put({**base, 'symbol': '399006.SZ'}) == 422
+        assert put(weekend) == 422
+        assert put({**weekend, 'previous_range': origin}) == 422
+        rows = client.get(path, params={'start': days[0], 'end': days[-1]}).json()['000001.SH']
+        assert [r['date'] for r in rows if (r['retrospective'] or {}).get('manual')] == days[:2]
+        assert put({**base, 'end': days[-1], 'previous_range': origin}) == 200
+        rows = client.get(path, params={'start': days[0], 'end': days[-1]}).json()['000001.SH']
+        assert len(rows) == 4
+        assert all(r['retrospective']['manual'] and r['retrospective']['wave'] == 'B' for r in rows)

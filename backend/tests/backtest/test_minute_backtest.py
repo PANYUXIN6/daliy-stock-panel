@@ -112,14 +112,21 @@ def _daily_panel(days: list[date], symbols: list[str]) -> pl.DataFrame:
     )
 
 
+def test_legacy_utc_trigger_displays_beijing_time():
+    from app.backtest.minute_replay import _trigger_hhmm
+
+    assert _trigger_hhmm(datetime(2026, 7, 1, 1, 35)) == "09:35"
+    assert _trigger_hhmm("2026-07-01T01:35:00+00:00") == "09:35"
+
+
 def _minute_frame(day: date, bars: list[tuple[str, str, float]]) -> pl.DataFrame:
-    """bars: (symbol, "HH:MM"(北京), close)。分区 datetime 为 naive-UTC 存储 (北京 - 8h)。"""
+    """bars: (symbol, "HH:MM"(北京), close)。分区 datetime 使用北京时间墙钟。"""
     rows = []
     for sym, hm, close in bars:
         local = datetime(day.year, day.month, day.day, int(hm[:2]), int(hm[3:]))
         rows.append({
             "symbol": sym,
-            "datetime": local - timedelta(hours=8),
+            "datetime": local,
             "open": close - 0.01,
             "high": close + 0.01,
             "low": close - 0.02,

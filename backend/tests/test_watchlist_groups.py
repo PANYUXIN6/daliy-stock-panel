@@ -282,3 +282,31 @@ def test_legacy_single_group_id_migration(monkeypatch, tmp_path):
     assert (user_data_dir(tmp_path) / "user_data" / "watchlist.parquet.bak").exists()
     df = pl.read_parquet(path)
     assert "group_ids" in df.columns and "group_id" not in df.columns
+
+
+def test_batch_transfer_preserves_membership_metadata_and_is_atomic(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    source, target, other = [watchlist.create_group(n)[1]["id"] for n in ("观察", "低吸", "中线")]
+    watchlist.add_batch(["600000.SH", "000001.SZ"], note="关注成交额", group_ids=[source, other])
+    before = watchlist.list_symbols()
+    symbols = [row["symbol"] for row in before]
+    request = _request()
+
+    def transfer(action, source_id, syms):
+        payload = watchlist_api.GroupTransferRequest(
+            symbols=syms, source_group_id=source_id, target_group_id=target, action=action,
+        )
+        return watchlist_api.transfer_groups(payload, request)["symbols"]
+
+    revision = watchlist.revision()
+    copied = transfer("copy", source, symbols)
+    assert watchlist.revision() == revision + 1
+    assert [r["group_ids"] for r in copied] == [[source, other, target]] * 2
+    assert transfer("copy", source, symbols) == copied
+    with pytest.raises(HTTPException):
+        transfer("move", None, [symbols[0], "removed"])
+    assert watchlist.list_symbols() == copied
+
+    moved = transfer("move", source, symbols)
+    assert [r["group_ids"] for r in moved] == [[other, target]] * 2
+    assert transfer("move", None, symbols) == [{**r, "group_ids": [target]} for r in before]

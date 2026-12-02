@@ -34,6 +34,7 @@ export interface StockDataTableProps {
   extraSortableKeys?: ReadonlySet<string>
   /** 指定本实例可排序的列；省略时沿用共享列的默认能力。 */
   sortableColumnIds?: ReadonlySet<string>
+  selection?: { header: ReactNode; cell: (r: any) => ReactNode }
   /** 追加在每行末尾的额外单元格（如自选页的操作列） */
   renderExtraCol?: (r: any) => ReactNode
   /** 追加的表头单元格（对应 renderExtraCol） */
@@ -62,6 +63,7 @@ export function StockDataTable({
   extraSortableKeys,
   sortableColumnIds,
   renderExtraCol,
+  selection,
   extraHeader,
   renderHeaderContent,
   className = 'rounded-card border border-border overflow-x-auto',
@@ -87,7 +89,7 @@ export function StockDataTable({
   const bottomPadding = lastVirtualRow
     ? totalSize - (lastVirtualRow.end - scrollMargin)
     : totalSize
-  const columnCount = visibleColumns.length + (renderExtraCol || extraHeader ? 1 : 0)
+  const columnCount = visibleColumns.length + (selection ? 1 : 0) + (renderExtraCol || extraHeader ? 1 : 0)
 
   const isColSortable = (col: ColumnConfig): boolean => {
     // 排序能力由调用方是否提供 onSortToggle 决定；sort 是否为 null 只影响当前指示器
@@ -108,6 +110,7 @@ export function StockDataTable({
       data-index={virtualRow?.index}
       className={`transition-colors duration-150 ease-smooth group ${rowClassName(r)}`}
     >
+      {selection && <td className="w-8 px-2 text-center">{selection.cell(r)}</td>}
       {visibleColumns.map(col => {
         // renderCell 返回的 <td> 无 key, 这里补上避免 React key 警告
         const cell = renderCell(r, col)
@@ -124,6 +127,7 @@ export function StockDataTable({
       <table className="w-full text-sm" style={{ minWidth: computedMinWidth }}>
         <thead className={theadClass}>
           <tr className="text-left text-secondary">
+            {selection && <th className="w-8 px-2 text-center">{selection.header}</th>}
             {visibleColumns.map(col => {
               const sortable = isColSortable(col)
               const isSorted = sort?.key === col.id

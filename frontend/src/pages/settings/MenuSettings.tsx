@@ -1,6 +1,6 @@
 import { accountStorage } from '@/lib/sessionRuntime'
 import { canAccessPage, useCurrentUser } from '@/lib/auth'
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   DndContext,
@@ -22,6 +22,7 @@ import { CSS } from '@dnd-kit/utilities'
 import { Eye, EyeOff, ExternalLink, GripVertical, Settings, Bell } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { api } from '@/lib/api'
+import { BUILTIN_NAV, WORKFLOW_GROUPS, orderedNavigation, type WorkflowGroup } from '@/lib/navigation'
 import { QK } from '@/lib/queryKeys'
 import { usePreferences } from '@/lib/useSharedQueries'
 
@@ -29,65 +30,10 @@ interface NavEntry {
   id: string
   label: string
   type: 'builtin' | 'analysis'
-  visible: boolean
+  workflowGroup: WorkflowGroup
+  archClass: 'core' | 'ext'
+  reason: string
 }
-
-// 与 Layout 侧边栏默认顺序保持一致 (nav_order 未保存时的默认展示顺序)
-const BUILTIN_PAGES: NavEntry[] = [
-  { id: '/evening-report', label: '每日晚报', type: 'builtin', visible: true },
-  { id: '/', label: '看板', type: 'builtin', visible: true },
-  { id: '/watchlist', label: '自选', type: 'builtin', visible: true },
-  { id: '/screener', label: '策略', type: 'builtin', visible: true },
-  { id: '/factors', label: '因子', type: 'builtin', visible: true },
-  { id: '/backtest', label: '回测', type: 'builtin', visible: true },
-  { id: '/stock-analysis', label: '个股分析', type: 'builtin', visible: true },
-  { id: '/limit-ladder', label: '连板梯队', type: 'builtin', visible: true },
-  { id: '/concept-analysis', label: '概念分析', type: 'builtin', visible: true },
-  { id: '/industry-analysis', label: '行业分析', type: 'builtin', visible: true },
-  { id: '/financials', label: '财务分析', type: 'builtin', visible: true },
-  { id: '/monitor', label: '监控中心', type: 'builtin', visible: true },
-  { id: '/regime', label: '市场环境', type: 'builtin', visible: true },
-  { id: '/abnormal', label: '异动监控', type: 'builtin', visible: true },
-  { id: '/lots', label: '持仓提醒', type: 'builtin', visible: true },
-  { id: '/paper', label: '模拟盘', type: 'builtin', visible: true },
-  { id: '/signals', label: '信号库', type: 'builtin', visible: true },
-  { id: '/sector-review', label: '板块复盘', type: 'builtin', visible: true },
-  { id: '/review', label: '复盘', type: 'builtin', visible: true },
-  { id: '/indices', label: '指数', type: 'builtin', visible: true },
-  { id: '/data', label: '数据', type: 'builtin', visible: true },
-]
-
-// ── 架构归属标注 (docs/secondary-development.md) ──
-// 核心 = 页面承载核心域能力 (数据底座/订阅锚点/策略回测/环境生产);
-// 扩展 = 核心数据的消费页；扩展入口与替换边界见上述文档。
-// 与「类型」列的区别: 类型标注页面来源 (内置/自定义), 归属标注架构分层。
-type ArchKind = 'core' | 'ext'
-const ARCH_CLASS: Record<string, { kind: ArchKind; reason: string }> = {
-  '/evening-report': { kind: 'ext', reason: '每日晚报 — 消费共享选股结果与历史证据' },
-  '/':               { kind: 'core', reason: '总览页 — 聚合核心数据的多维视图' },
-  '/watchlist':      { kind: 'core', reason: '订阅锚点 — 监控/提醒/看板的数据范围基准' },
-  '/screener':       { kind: 'core', reason: '策略引擎 — 选股/评分/信号定义' },
-  '/factors':        { kind: 'core', reason: '因子平台 — 因子检验与回测联动' },
-  '/backtest':       { kind: 'core', reason: '回测引擎 — 矩阵回测与优化' },
-  '/sector-review':   { kind: 'core', reason: '板块复盘 — 共用历史量价、成员与事件规则' },
-  '/regime':         { kind: 'core', reason: '环境数据生产 — 回测/挖掘/归因共用的市场状态口径' },
-  '/indices':        { kind: 'core', reason: '行情数据底座 — 指数日K/分时出口' },
-  '/data':           { kind: 'core', reason: '数据底座 — 同步管道与数据源路由' },
-  '/stock-analysis': { kind: 'ext', reason: '个股分析视图 — 消费核心数据, 可由扩展页面替换' },
-  '/limit-ladder':   { kind: 'ext', reason: '连板梯队视图 — 消费核心数据, 可由扩展页面替换' },
-  '/concept-analysis': { kind: 'ext', reason: '概念分析视图 — 消费核心数据, 可由扩展页面替换' },
-  '/industry-analysis': { kind: 'ext', reason: '行业分析视图 — 消费核心数据, 可由扩展页面替换' },
-  '/financials':     { kind: 'ext', reason: '财务分析视图 — 消费核心数据, 可由扩展页面替换' },
-  '/monitor':        { kind: 'ext', reason: '监控消费页 (规则引擎与推送管道属核心), 页面可替换' },
-  '/abnormal':       { kind: 'ext', reason: '异动监控视图 — 消费核心数据, 可由扩展页面替换' },
-  '/lots':           { kind: 'ext', reason: '持仓提醒视图 — 消费核心数据, 可由扩展页面替换' },
-  '/paper':          { kind: 'ext', reason: '模拟盘 — 官方插件化拆分候选 (V3)' },
-  '/signals':        { kind: 'ext', reason: '信号库视图 — 消费核心数据, 可由扩展页面替换' },
-  '/review':         { kind: 'ext', reason: '大盘复盘视图 — 消费核心数据, 可由扩展页面替换' },
-}
-/** 自定义分析页天然属于扩展域 */
-const archOf = (entry: NavEntry): { kind: ArchKind; reason: string } =>
-  ARCH_CLASS[entry.id] ?? { kind: 'ext', reason: '自定义分析页 — 扩展域' }
 
 // ── Sortable row ──
 
@@ -134,17 +80,17 @@ function SortableItem({ entry, hidden, onToggleHidden, badgeEnabled, onToggleBad
           {entry.label}
         </span>
         {(() => {
-          const arch = archOf(entry)
+          const arch = entry
           return (
             <span
               title={arch.reason}
               className={`shrink-0 cursor-help rounded px-1 py-px text-[9px] leading-4 ${
-                arch.kind === 'core'
+                arch.archClass === 'core'
                   ? 'bg-accent/10 text-accent'
                   : 'border border-border text-muted'
               }`}
             >
-              {arch.kind === 'core' ? '核心' : '扩展'}
+              {arch.archClass === 'core' ? '核心' : '扩展'}
             </span>
           )
         })()}
@@ -224,74 +170,13 @@ export function SettingsMenuSettingsPanel() {
     id: m.id,
     label: m.label,
     type: 'analysis' as const,
-    visible: m.visible,
+    workflowGroup: '看盘与结构', archClass: 'ext', reason: '自定义分析页',
   }))
 
-  const allEntries = useMemo(() => {
-    const saved = prefs?.nav_order ?? []
-    const entryMap = new Map<string, NavEntry>()
-    for (const e of BUILTIN_PAGES) entryMap.set(e.id, e)
-    for (const e of analysisEntries) entryMap.set(e.id, e)
-
-    if (saved.length === 0) return [...BUILTIN_PAGES, ...analysisEntries]
-
-    const ordered: NavEntry[] = []
-    const seen = new Set<string>()
-    for (const id of saved) {
-      const entry = entryMap.get(id)
-      if (entry) {
-        ordered.push(entry)
-        seen.add(id)
-      }
-    }
-    for (const e of [...BUILTIN_PAGES, ...analysisEntries]) {
-      if (seen.has(e.id)) continue
-      // 未保存过排序的新条目: 内置页插回默认位置, 分析菜单追加到末尾
-      const defaultIndex = BUILTIN_PAGES.findIndex(p => p.id === e.id)
-      let anchor = -1
-      if (defaultIndex > 0) {
-        for (let i = defaultIndex - 1; i >= 0 && anchor < 0; i -= 1) {
-          anchor = ordered.findIndex(o => o.id === BUILTIN_PAGES[i].id)
-        }
-      }
-      if (anchor >= 0) ordered.splice(anchor + 1, 0, e)
-      else if (defaultIndex >= 0) ordered.unshift(e)
-      else ordered.push(e)
-    }
-    return ordered
-  }, [prefs?.nav_order, analysisEntries])
-
-  const hiddenSet = useMemo(() => new Set(prefs?.nav_hidden ?? []), [prefs?.nav_hidden])
-
-  // Local order state for optimistic drag updates
+  const entries: NavEntry[] = [...BUILTIN_NAV.map(entry => ({ ...entry, type: 'builtin' as const })), ...analysisEntries]
+  const hiddenSet = new Set(prefs?.nav_hidden ?? [])
   const [localOrder, setLocalOrder] = useState<string[] | null>(null)
-  const orderedEntries = useMemo(() => {
-    const order = localOrder ?? prefs?.nav_order ?? []
-    const allowedEntries = allEntries.filter(e => canAccessPage(user, e.id))
-    if (!order.length) return allowedEntries
-    const byId = new Map(allowedEntries.map(e => [e.id, e]))
-    const result: NavEntry[] = []
-    const seen = new Set<string>()
-    for (const id of order) {
-      const e = byId.get(id)
-      if (e) { result.push(e); seen.add(id) }
-    }
-    for (const e of allowedEntries) {
-      if (seen.has(e.id)) continue
-      // 与 allEntries 同一语义: 未保存的新内置页插回默认位置而非追加到末尾
-      const defaultIndex = BUILTIN_PAGES.findIndex(p => p.id === e.id)
-      let anchor = -1
-      if (defaultIndex > 0) {
-        for (let i = defaultIndex - 1; i >= 0 && anchor < 0; i -= 1) {
-          anchor = result.findIndex(o => o.id === BUILTIN_PAGES[i].id)
-        }
-      }
-      if (anchor >= 0) result.splice(anchor + 1, 0, e)
-      else if (defaultIndex >= 0) result.unshift(e)
-      else result.push(e)
-    }
-    return result
-  }, [localOrder, prefs?.nav_order, allEntries, user])
+  const orderedEntries = orderedNavigation(entries.filter(entry => canAccessPage(user, entry.id)), localOrder ?? prefs?.nav_order ?? [])
 
   const saveNavOrder = useMutation({
     mutationFn: (order: string[]) => api.saveNavOrder(order),
@@ -318,6 +203,7 @@ export function SettingsMenuSettingsPanel() {
     const ids = orderedEntries.map(e => e.id)
     const oldIdx = ids.indexOf(active.id as string)
     const newIdx = ids.indexOf(over.id as string)
+    if (orderedEntries[oldIdx]?.workflowGroup !== orderedEntries[newIdx]?.workflowGroup) return
     const reordered = arrayMove(ids, oldIdx, newIdx)
     setLocalOrder(reordered)
     saveNavOrder.mutate(reordered)
@@ -347,13 +233,13 @@ export function SettingsMenuSettingsPanel() {
         <div className="text-[11px] uppercase tracking-[0.2em] text-accent/80">菜单设置</div>
         <h2 className="mt-2 text-2xl font-semibold tracking-tight text-foreground">调整左侧菜单顺序</h2>
         <p className="mt-2 max-w-3xl text-sm leading-6 text-secondary">
-          拖动左侧手柄调整菜单排列顺序，点击眼睛图标控制菜单在侧边栏中的显示或隐藏。
+          拖动左侧手柄调整组内菜单顺序，点击眼睛图标控制菜单在侧边栏中的显示或隐藏。
         </p>
         <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted">
           <span>架构归属 (悬停看原因):</span>
           <span className="inline-flex items-center gap-1">
             <span className="rounded bg-accent/10 px-1 py-px text-[9px] leading-4 text-accent">核心</span>
-            页面承载核心域能力 (数据底座 / 订阅锚点 / 策略回测 / 环境生产)
+            页面承载核心域能力 (数据底座 / 订阅锚点 / 环境生产)
           </span>
           <span className="inline-flex items-center gap-1">
             <span className="rounded border border-border px-1 py-px text-[9px] leading-4 text-muted">扩展</span>
@@ -377,21 +263,27 @@ export function SettingsMenuSettingsPanel() {
           collisionDetection={closestCenter}
           onDragEnd={handleDragEnd}
         >
-          <SortableContext
-            items={orderedEntries.map(e => e.id)}
-            strategy={verticalListSortingStrategy}
-          >
-            {orderedEntries.map((entry) => (
-              <SortableItem
-                key={entry.id}
-                entry={entry}
-                hidden={hiddenSet.has(entry.id)}
-                onToggleHidden={toggleHidden}
-                badgeEnabled={entry.id === '/monitor' ? badgeEnabled : undefined}
-                onToggleBadge={entry.id === '/monitor' ? toggleBadge : undefined}
-              />
-            ))}
-          </SortableContext>
+          {WORKFLOW_GROUPS.map(group => {
+            const groupEntries = orderedEntries.filter(entry => entry.workflowGroup === group)
+            if (!groupEntries.length) return null
+            return (
+              <section key={group}>
+                <h3 className="border-b border-border bg-elevated px-4 py-2 text-xs font-medium">{group}</h3>
+                <SortableContext items={groupEntries.map(e => e.id)} strategy={verticalListSortingStrategy}>
+                  {groupEntries.map(entry => (
+                    <SortableItem
+                      key={entry.id}
+                      entry={entry}
+                      hidden={hiddenSet.has(entry.id)}
+                      onToggleHidden={toggleHidden}
+                      badgeEnabled={entry.id === '/monitor' ? badgeEnabled : undefined}
+                      onToggleBadge={entry.id === '/monitor' ? toggleBadge : undefined}
+                    />
+                  ))}
+                </SortableContext>
+              </section>
+            )
+          })}
         </DndContext>
 
         {menus.isLoading && (

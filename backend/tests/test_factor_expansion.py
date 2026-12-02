@@ -45,6 +45,7 @@ def _panel() -> pl.DataFrame:
         "high": np.maximum(OPEN, CLOSE) * 1.01,
         "low": np.minimum(OPEN, CLOSE) * 0.99,
         "close": CLOSE,
+        "raw_close": 2 * CLOSE,
         "prev_close": PREV_CLOSE,
         "volume": VOLUME,
         "amount": VOLUME * CLOSE * 100.0,
@@ -128,7 +129,7 @@ def test_obv_trend_bounded_and_golden() -> None:
 def test_log_float_mv_golden_and_fail_closed() -> None:
     frame = _materialize(["log_float_mv"])
     got = _col(frame, "log_float_mv")
-    golden = np.log(CLOSE * VOLUME / TURNOVER)
+    golden = np.log(2 * CLOSE * VOLUME / TURNOVER)
     assert np.allclose(got, golden, atol=1e-10)  # = ln(流通市值), 股本=2亿
     # 换手率为 0 → None (fail-closed, 不产生 inf)
     broken = _panel().with_columns(pl.lit(0.0).alias("turnover_rate"))

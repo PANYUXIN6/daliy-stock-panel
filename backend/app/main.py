@@ -15,19 +15,16 @@ from app.api import (
     abnormal,
     alerts,
     analysis,
-    backtest,
     data,
     etf_flow,
     events,
     ext_data,
-    factors,
     financials,
     indices,
     intraday,
     kline,
     lots,
     market_recap,
-    mining,
     monitor_rules,
     overview,
     paper,
@@ -53,7 +50,6 @@ from app.extensions.loader import (
     start_backend_extensions,
 )
 from app.jobs import daily_pipeline
-from app.services.matrix_prewarm_owner import MatrixCachePrewarmOwner
 from app.services.mining_process_lock import MiningProcessLock
 from app.services.quote_service import QuoteService
 from app.tickflow import client as tf_client
@@ -115,7 +111,7 @@ async def _application_lifespan(app: FastAPI):
     from app.services.user_runtime import UserRuntimeRegistry
     app.state.user_runtimes = UserRuntimeRegistry(app.state)
     app.state.user_runtimes.recover_interrupted()
-    # 在接受回测请求前固定 managed generation，避免首批并发 worker 各自创建版本。
+    # 保留已有股票指标代次的初始化入口，正式晚报也依赖该版本标记。
     if settings.backtest_matrix_disk_cache_enabled:
         try:
             repo.get_matrix_data_generation("stock")
@@ -235,51 +231,6 @@ async def _application_lifespan(app: FastAPI):
     app.state.strategy_engine = strategy_engine
     logger.info("strategy engine loaded: %d strategies", len(strategy_engine.list_strategies()))
 
-    matrix_prewarm_owner = MatrixCachePrewarmOwner()
-
-    def _schedule_matrix_cache_prewarm() -> None:
-        if (
-            not settings.backtest_matrix_disk_cache_enabled
-            or not settings.backtest_matrix_cache_prewarm
-        ):
-            return
-
-        def _prewarm() -> None:
-            from app.backtest.engine import BacktestEngine
-            from app.backtest.matrix import MatrixPrewarmCancelledError
-            from app.backtest.strategy import prewarm_matrix_cache
-            from app.services.heavy_job_limiter import (
-                HeavyJobCancelledError,
-                shared_heavy_job_limiter,
-            )
-
-            try:
-                latest = repo.latest_enriched_date("stock")
-                if latest is None:
-                    logger.info("matrix cache prewarm skipped: no stock enriched data")
-                    return
-
-                with shared_heavy_job_limiter.slot(
-                    "exclusive",
-                    cancel_event=matrix_prewarm_owner.cancel_event,
-                ):
-                    result = prewarm_matrix_cache(
-                        BacktestEngine(repo),
-                        strategy_engine,
-                        asset_type="stock",
-                        latest_date=latest,
-                        years=settings.backtest_matrix_cache_prewarm_years,
-                        cancel_event=matrix_prewarm_owner.cancel_event,
-                    )
-                logger.info("matrix cache prewarm done: %s", result)
-            except (HeavyJobCancelledError, MatrixPrewarmCancelledError):
-                logger.info("matrix cache prewarm cancelled")
-            except Exception:
-                logger.exception("matrix cache prewarm failed")
-
-        if not matrix_prewarm_owner.schedule(_prewarm):
-            logger.info("matrix cache prewarm already running or shutting down, skip")
-
     def _refresh_done():
         from app.services.shared_runtime import publish_data_update, publish_quotes
         app.state.user_runtimes.invalidate_shared_strategy_state()
@@ -287,13 +238,8 @@ async def _application_lifespan(app: FastAPI):
         repo.get_enriched_latest_asset('index')
         publish_quotes(qs)
         publish_data_update(store.data_dir, ['enriched'])
-        _schedule_matrix_cache_prewarm()
 
     repo._on_refresh_done = _refresh_done
-    if repo.enriched_ready:
-        _schedule_matrix_cache_prewarm()
-
-
     import asyncio
 
     from app.services import trading_day
@@ -336,8 +282,6 @@ async def _application_lifespan(app: FastAPI):
         wd = getattr(app.state, "watchdog", None)
         if wd:
             await wd.stop()
-        if not matrix_prewarm_owner.shutdown(timeout=5.0):
-            logger.warning("matrix cache prewarm did not stop within 5 seconds")
         app.state.user_runtimes.shutdown()
         if app.state.scheduler:
             app.state.scheduler.shutdown(wait=False)
@@ -491,14 +435,13 @@ def create_app(role: str | None = None) -> FastAPI:
     app.include_router(kline.router)
     app.include_router(watchlist.router)
     app.include_router(screener.router)
-    app.include_router(backtest.router)
-    app.include_router(factors.router)
-    app.include_router(mining.router)
     app.include_router(intraday.router)
     app.include_router(indices.router)
     app.include_router(etf_flow.router)
     app.include_router(overview.router)
     app.include_router(paper.router)
+    from app.api.auction_board import router as auction_board_router
+    app.include_router(auction_board_router)
     app.include_router(abnormal.router)
     app.include_router(regime.router)
     app.include_router(analysis.router)
@@ -607,6 +550,8 @@ def create_app(role: str | None = None) -> FastAPI:
             index.html 禁止缓存 (Cache-Control: no-store), 确保浏览器每次拿到
             最新版本引用的 JS/CSS 文件名 (assets 带 hash, 可长缓存)。
             """
+            if full_path.startswith("api/"):
+                return JSONResponse(status_code=404, content={"detail": "Not Found"})
             index = _static / "index.html"
             if index.exists():
                 return FileResponse(

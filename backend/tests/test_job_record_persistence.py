@@ -191,3 +191,22 @@ def test_legacy_recovery_keeps_original_same_second_order(tmp_path, monkeypatch)
     assert revived.get(old)["status"] == "failed"
     assert revived.get(old)["created_at_ns"] == original_mtimes[0]
     assert JobStore(store_dir=directory).list_recent(limit=1)[0]["id"] == new
+
+
+def test_owner_polling_keeps_job_summaries_without_reading_history_again(tmp_path, monkeypatch):
+    store = JobStore(store_dir=tmp_path / "jobs", max_jobs=2)
+    first, _ = store.create(timeout_s=60)
+    store.succeed(first, {"count": 3})
+    second, _ = store.create(timeout_s=60)
+    store.fail(second, "failed")
+    third, _ = store.create(timeout_s=60)
+    store.start(third)
+    store.progress(third, "download", 50, "下载中")
+    def unexpected_disk_read():
+        raise AssertionError("collector 轮询不应扫描任务归档")
+    monkeypatch.setattr(store, "_job_files_sorted", unexpected_disk_read)
+    assert [(j["id"], j["progress"]) for j in store.list_recent()] == [(third, 50), (second, 0)]
+    store.succeed(third, {"count": 1})
+    assert store.list_recent()[0]["result"] == {"count": 1}
+    store.clear()
+    assert store.list_recent() == []

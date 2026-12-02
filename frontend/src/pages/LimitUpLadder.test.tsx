@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { MemoryRouter } from 'react-router-dom'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -32,12 +33,12 @@ beforeEach(() => {
 })
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup() })
 async function settle() { for (let i = 0; i < 5; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
-async function mount(element: React.ReactNode) {
+async function mount(element: React.ReactNode, location = '/') {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const host = document.createElement('div'); document.body.append(host)
   const root = createRoot(host)
   cleanups.push(async () => { await act(async () => root.unmount()); client.clear(); host.remove() })
-  await act(async () => root.render(<QueryClientProvider client={client}>{element}</QueryClientProvider>))
+  await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[location]}>{element}</MemoryRouter></QueryClientProvider>))
   await settle()
   return { host, client, root }
 }
@@ -99,4 +100,9 @@ it('shares the ladder refresh preference and daily publication invalidation with
   expect(SSE_INVALIDATE_PREFIXES).toContain(QK.strengthLadder()[0])
   expect(dataUpdateQueryPrefixes(['daily'])).toContain(QK.strengthLadder()[0])
   expect(QK.strengthLadder('2026-10-21')).not.toEqual(QK.limitLadder('2026-10-21'))
+})
+
+it('opens the trading date and direction linked from the dashboard', async () => {
+  await mount(<LimitUpLadder />, '/limit-ladder?date=2026-10-21&direction=up')
+  expect(mocks.limit).toHaveBeenCalledWith('2026-10-21', undefined, 'up')
 })

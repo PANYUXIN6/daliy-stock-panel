@@ -2,7 +2,7 @@ import { createContext, useContext } from 'react'
 import type { User } from './api'
 export const AuthContext = createContext<User | null>(null)
 export function useCurrentUser() { return useContext(AuthContext) }
-const ADMIN_PAGES = new Set(['/data', '/dev', '/backtest', '/monitor', '/signals', '/lots'])
+const ADMIN_PAGES = new Set(['/data', '/dev', '/monitor', '/signals', '/lots'])
 export function canAccessPage(user: User | null, path: string) {
   return user?.role === 'admin' || !ADMIN_PAGES.has(path)
 }

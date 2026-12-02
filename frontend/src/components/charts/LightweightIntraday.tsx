@@ -28,7 +28,7 @@ interface Props {
   onPriceDoubleClick?: (price: number, currentPrice: number) => void
 }
 export function LightweightIntraday({ symbol, assetType, data, sessions: supplied, date, prevClose, dailySummary, height = 420,
-  showLimitLines = true, showAvgLine = true, priceLimit, currentPrice, priceLines, onPriceHover, onPriceDoubleClick }: Props) {
+  showLimitLines = assetType !== 'index', showAvgLine = assetType !== 'index', priceLimit, currentPrice, priceLines, onPriceHover, onPriceDoubleClick }: Props) {
   const [yMode, setYMode] = useState<'adaptive' | 'limit'>('adaptive')
   const precision = pricePrecision(assetType)
   const fmt = (v: number | null | undefined) => v != null && Number.isFinite(v) ? v.toFixed(precision) : '—'
@@ -46,7 +46,7 @@ export function LightweightIntraday({ symbol, assetType, data, sessions: supplie
   const change = point?.prevClose && shown ? shown.close / point.prevClose - 1 : null
   const reference = sessions.length === 1 && sessions[0].prev_close != null && Number.isFinite(sessions[0].prev_close) && sessions[0].prev_close > 0
     ? sessions[0].prev_close : undefined
-  const limits = useMemo(() => reference && priceLimit && !priceLimit.no_limit
+  const limits = useMemo(() => assetType !== 'index' && reference && priceLimit && !priceLimit.no_limit
     ? getLimitPrices(reference, priceLimit, assetType) : undefined, [reference, priceLimit, assetType])
   const mode = limits && showLimitLines ? yMode : 'adaptive'
   const scale = useMemo(() => {

@@ -141,7 +141,7 @@ def test_historical_turnover_uses_only_available_share_capital(monkeypatch):
         historical_shares=shares,
     )
 
-    assert result["turnover_rate"].to_list() == pytest.approx([0.5, 0.5, 1.0, 2.0, 0.5])
+    assert result["turnover_rate"].to_list() == pytest.approx([0.5, 0.5, 1.0, 1.0, 0.5])
 
 
 def test_turnover_without_share_history_keeps_existing_behavior(monkeypatch):

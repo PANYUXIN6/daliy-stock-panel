@@ -231,6 +231,16 @@ def test_ordinary_user_cannot_read_secrets_or_change_shared_monitor_config(tmp_p
         assert "wecom_bot_secret" not in response.json()
         assert "email_smtp_config" not in response.json()
         assert "watchlist_columns" in response.json()
+        assert response.json()["stock_info_bar_fields"] is None
+        fields = [{"id": "builtin:amount", "source": {"type": "builtin", "key": "amount"},
+                   "label": "成交额", "visible": True, "align": "left", "standalone": True}]
+        saved = client.put("/api/settings/preferences/stock-info-bar-fields", json={"fields": fields})
+        assert saved.status_code == 200
+        assert client.get("/api/settings/preferences").json()["stock_info_bar_fields"] == fields
+        admin_token, _ = store.login("admin", "initial-secret", "ip", "")
+        client.cookies.set("tf_session", admin_token)
+        assert client.get("/api/settings/preferences").json()["stock_info_bar_fields"] is None
+        client.cookies.set("tf_session", token)
         assert client.get("/api/settings/data-sources/source").status_code == 403
         assert client.get("/api/ext-data/source/api-key").status_code == 403
         assert (
@@ -500,15 +510,9 @@ def test_temporary_password_owner_can_change_password_and_logout(tmp_path):
         assert client.post('/api/auth/logout', headers=headers).status_code == 200
 
 
-def test_weekly_mining_schedule_write_requires_admin():
-    from app.services.auth_access import admin_required
-    assert admin_required('/api/backtest/mining/config', 'PATCH')
-    assert not admin_required('/api/backtest/mining/config', 'GET')
-
-
 @pytest.mark.parametrize('service_role', ['web', 'collector'])
-@pytest.mark.parametrize('role', ['guest', 'pro'])
-def test_real_mining_schedule_route_denies_non_admin_without_writing(tmp_path, monkeypatch, service_role, role):
+@pytest.mark.parametrize('role', ['guest', 'pro', 'admin'])
+def test_retired_quant_routes_do_not_execute_or_modify_settings(tmp_path, monkeypatch, service_role, role):
     from contextlib import asynccontextmanager
 
     from app.config import settings
@@ -522,9 +526,12 @@ def test_real_mining_schedule_route_denies_non_admin_without_writing(tmp_path, m
     before = path.read_bytes()
     store = AuthStore(tmp_path)
     store.bootstrap('admin', 'initial-secret')
-    store.create_user(role, 'temporary-secret', role, '2099-12-31' if role == 'pro' else None)
-    token, _ = store.login(role, 'temporary-secret', 'test', '')
-    token, _ = store.change_password(token, 'temporary-secret', 'changed-secret')
+    if role == 'admin':
+        token, _ = store.login(role, 'initial-secret', 'test', '')
+    else:
+        store.create_user(role, 'temporary-secret', role, '2099-12-31' if role == 'pro' else None)
+        token, _ = store.login(role, 'temporary-secret', 'test', '')
+        token, _ = store.change_password(token, 'temporary-secret', 'changed-secret')
 
     @asynccontextmanager
     async def lifespan(app):
@@ -539,5 +546,8 @@ def test_real_mining_schedule_route_denies_non_admin_without_writing(tmp_path, m
             'mining_schedule_enabled': True, 'mining_schedule_weekday': 2,
             'mining_budget_profile': 'strict',
         })
-    assert response.status_code == 403
+        assert response.status_code in (404, 405)
+        for retired in ('/api/backtest/strategy/run', '/api/backtest/mining/runs', '/api/factors/trial'):
+            assert client.post(retired, json={}).status_code in (404, 405)
+        assert client.get('/api/backtest/candidates').status_code == 404
     assert path.read_bytes() == before

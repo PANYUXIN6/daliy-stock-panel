@@ -224,7 +224,7 @@ async def test_cold_factor_tool_does_not_warm_global_indicators(tmp_path, monkey
     result = await execute_assistant_tool(
         "get_factor_values", {"factor": "change_pct"}, ToolContext(repo=repo)
     )
-    assert not result["ok"] and "本地暂无行情" in result["error"]
+    assert not result["ok"] and "未知工具" in result["error"]
     refresh.assert_not_called()
     repo.get_enriched_latest()
     refresh.assert_called_once()

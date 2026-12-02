@@ -10,7 +10,7 @@ vi.mock('@/lib/api', () => ({ api: {
   klineDaily: mocks.daily, klineBoxes: mocks.boxes,
   klineGaps: async (symbol: string) => ({ symbol, status: 'ready', gaps: [] }),
 } }))
-vi.mock('@/lib/useSharedQueries', () => ({ useCapabilities: () => ({ data: {} }) }))
+vi.mock('@/lib/useSharedQueries', () => ({ useCapabilities: () => ({ data: {} }), usePreferences: () => ({ data: {} }) }))
 vi.mock('@/lib/useFinancials', () => ({ useFinancialMetrics: () => ({ data: undefined }), financialMetricsQueryOptions: vi.fn() }))
 vi.mock('@/components/StockInfoBar', () => ({ StockInfoBar: () => null }))
 vi.mock('@/components/StockIntradayChart', () => ({ StockIntradayChart: ({ date, prevClose, dailySummary }: any) =>
@@ -57,7 +57,7 @@ it('周K点击旧日期时按需取该日实际前收，加载期间不套用当
   await click('2023-01-06')
   expect(host.querySelector('[data-intraday]')?.getAttribute('data-date')).toBe('2023-01-06')
   expect(host.querySelector('[data-intraday]')?.getAttribute('data-base')).toBeNull()
-  expect(mocks.daily).toHaveBeenCalledWith('600000.SH', undefined, { start: '2022-01-06', end: '2023-01-06' }, undefined)
+  expect(mocks.daily).toHaveBeenCalledWith('600000.SH', undefined, { start: '2022-01-06', end: '2023-01-06' }, undefined, expect.any(AbortSignal))
   await act(async () => resolveHistory({ symbol: '600000.SH', rows: [row('2023-01-05', 8), row('2023-01-06', 10)] }))
   await settle()
   expect(host.querySelector('[data-intraday]')?.getAttribute('data-base')).toBe('8')

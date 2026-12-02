@@ -2060,11 +2060,12 @@ def compute_enriched_today(
     if "prev_close" not in df.columns:
         prev_close = pl.col("close_right") if "close_right" in df.columns else pl.col("close")
         df = df.with_columns(prev_close.alias("prev_close"))
-    elif "_adj_factor" in df.columns:
+    else:
         # 保存 API 原始前收盘价 (用于涨跌停价计算)
         df = df.with_columns(pl.col("prev_close").alias("_prev_close_raw"))
         # API 返回的 prev_close 是原始价, 乘复权因子对齐复权价 (用于 change_pct)
-        df = df.with_columns((pl.col("prev_close") * pl.col("_adj_factor").fill_null(1.0)).alias("prev_close"))
+        if "_adj_factor" in df.columns:
+            df = df.with_columns((pl.col("prev_close") * pl.col("_adj_factor").fill_null(1.0)).alias("prev_close"))
 
     # change_pct / change_amount / amplitude: 有则直接用, 无则计算
     if "change_pct" not in df.columns:
@@ -2291,7 +2292,7 @@ def compute_enriched_today(
 
         df = df.drop([
             c for c in df.columns
-            if c.startswith("_prev_") and c not in {"_prev_consec_up", "_prev_consec_down"}
+            if c.startswith("_prev_") and c not in {"_prev_consec_up", "_prev_consec_down", "_prev_close_raw"}
         ])
 
     # N日新高/新低 + 放量
@@ -2391,16 +2392,11 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
         )
 
     # 涨跌停 (用 raw_close / raw_high 和前一日原始收盘价)
-    # 优先用 API 原始前收盘价, 回退到 close_right, 最后回退到 raw_close
-    if "_prev_close_raw" in df.columns:
-        if "close_right" in df.columns:
-            prev_raw = pl.when(pl.col("_prev_close_raw").is_not_null()).then(pl.col("_prev_close_raw")).otherwise(pl.col("close_right"))
-        else:
-            prev_raw = pl.col("_prev_close_raw")
-    elif "close_right" in df.columns:
-        prev_raw = pl.col("close_right")
-    else:
-        prev_raw = pl.col("raw_close")
+    # 昨日递推状态中的 close 已经复权，当日现价也不能充当昨收。
+    quoted_previous = (
+        pl.col("_prev_close_raw") if "_prev_close_raw" in df.columns else pl.lit(None, dtype=pl.Float64)
+    )
+    prev_raw = pl.when(quoted_previous.is_finite() & (quoted_previous > 0)).then(quoted_previous)
     is_risk_warning = pl.col("_is_st") if "_is_st" in df.columns else pl.lit(False)
     trade_date = pl.col("date") if "date" in df.columns else pl.lit(cn_today())
     limit_pct = polars_price_limit_pct(
@@ -2413,12 +2409,12 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
     limit_down_price = polars_limit_price(prev_raw, limit_pct, up=False)
 
     # 生效涨跌停价: 维表日期与行情日期一致时优先使用交易所权威值;
-    # 维表过期或价格缺失时回退自算理论价。旧版无 as_of 维表保持兼容。
+    # 维表缺日期、过期或价格缺失时仅使用当日报价中的原始昨收。
     # 哨兵阈值 10000 用于识别 "新股无涨跌停限制" 的占位值 (实际涨停价不可能上万)。
     authoritative_date = (
         pl.col("_instrument_as_of") == trade_date.cast(pl.Date, strict=False)
         if "_instrument_as_of" in df.columns
-        else pl.lit(True)
+        else pl.lit(False)
     )
     has_authoritative_up = pl.lit(False)
     has_authoritative_down = pl.lit(False)
@@ -2432,7 +2428,7 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
         )
         no_price_limit = (
             authoritative_date
-            & pl.col("limit_up").is_not_null()
+            & pl.col("limit_up").is_finite()
             & (pl.col("limit_up") >= NO_PRICE_LIMIT_SENTINEL)
         )
         effective_limit_up = pl.when(

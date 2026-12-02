@@ -29,6 +29,15 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/screener", tags=["screener"])
 
 
+@router.get("/scoring-columns")
+def scoring_columns():
+    from app.factors.registry import all_factors
+
+    return {"columns": [spec.column_view() for spec in all_factors()]}
+
+
+
+
 class CustomRequest(BaseModel):
     conditions: list[str]
     order_by: str | None = None
@@ -692,10 +701,12 @@ def market_snapshot(request: Request):
     if df.is_empty():
         return {"as_of": str(as_of), "rows": []}
 
-    if "close" in df.columns and "total_shares" in df.columns and "market_cap" not in df.columns:
-        df = df.with_columns((pl.col("close") * pl.col("total_shares")).alias("market_cap"))
-    if "close" in df.columns and "float_shares" in df.columns and "float_market_cap" not in df.columns:
-        df = df.with_columns((pl.col("close") * pl.col("float_shares")).alias("float_market_cap"))
+    if "raw_close" in df.columns:
+        for shares, cap in (("total_shares", "market_cap"), ("float_shares", "float_market_cap")):
+            if shares in df.columns:
+                derived = pl.col("raw_close") * pl.col(shares)
+                value = pl.coalesce(cap, derived) if cap in df.columns else derived
+                df = df.with_columns(value.alias(cap))
 
     cols = [
         "symbol", "name", "close", "change_pct", "amount", "volume",

@@ -27,33 +27,6 @@ def _stub_module(monkeypatch, fullname: str, **attrs) -> types.ModuleType:
     return mod
 
 
-class _FakeFactorSpec:
-    def __init__(self, fid):
-        self.id = fid
-        self.label = "因子"
-        self.group = "g"
-        self.formula_text = "f"
-        self.kind = "k"
-        self.unit = "none"
-        self.dependencies = {"close"}
-        self.asset_types = {"stock"}
-        self.stability = "stable"
-        self.pit = False
-
-
-def test_execute_list_factors(monkeypatch):
-    _stub_module(
-        monkeypatch,
-        "app.factors.registry",
-        all_factors=lambda asset_type=None, stable_only=False: [
-            _FakeFactorSpec("f1"), _FakeFactorSpec("f2"),
-        ],
-    )
-    result = asyncio.run(tools.execute_assistant_tool("list_factors", {}, tools.ToolContext()))
-    assert result["ok"] is True
-    assert [f["id"] for f in result["result"]["factors"]] == ["f1", "f2"]
-
-
 def test_execute_list_data_capabilities(monkeypatch):
     _stub_module(
         monkeypatch,

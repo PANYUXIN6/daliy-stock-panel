@@ -570,7 +570,6 @@ def test_api_job_publishes_after_cache_refresh_even_on_partial_failure(tmp_path,
             raise RuntimeError("上游未齐")
         return {"daily_days": 1}
     monkeypatch.setattr(daily_pipeline, "run_now", compute)
-    monkeypatch.setattr(daily_pipeline, "run_weekly_mining_after_sync", Mock())
     monkeypatch.setattr(shared_runtime, "publish_data_update", lambda root, datasets: steps.append("publish"))
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), refresh_cache=lambda: steps.append("cache"))
 

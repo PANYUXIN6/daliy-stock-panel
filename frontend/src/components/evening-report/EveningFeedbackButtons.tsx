@@ -21,6 +21,7 @@ export function useEveningFeedback(userId: string) {
         ...previous, records: previous.records.map(record => record.episode_id === episodeId ? { ...record, feedback } : record),
       } : previous)
       setStates(previous => ({ ...previous, [episodeId]: { pending: false } }))
+      void client.invalidateQueries({ queryKey: QK.userEveningBacktests(userId) })
       void client.invalidateQueries({ queryKey: QK.eveningPersonalRoot(userId) })
     } catch (error) {
       setStates(previous => ({ ...previous, [episodeId]: { pending: false,

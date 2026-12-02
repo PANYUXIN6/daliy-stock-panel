@@ -102,8 +102,6 @@ def test_feature_routes_require_admin(tmp_path, monkeypatch, service_role, role)
     app = create_app(service_role)
     app.router.lifespan_context = lifespan
     paths = {
-        '/api/backtest/status', '/api/backtest/strategy/run',
-        '/api/backtest/optimize/stream', '/api/backtest/walkforward/stream',
         '/api/monitor-rules', '/api/monitor-rules/rule-id',
         '/api/custom-signals',
         '/api/alerts', '/api/lots', '/api/lots/lot-id',
@@ -227,24 +225,20 @@ async def test_assistant_cannot_bypass_feature_permissions(tmp_path, monkeypatch
     token, _ = store.change_password(token, 'initial-secret', 'changed-secret')
     with user_scope(UserContext(user['id'], role, tmp_path, session_token=token)):
         result = await execute_assistant_tool(tool, {}, ToolContext(data_dir=tmp_path))
-        if tool == 'run_backtest':
-            from app.custom.assistant.catalog.strategy_factor import run_backtest
-            from app.services.auth import AuthError
-
-            with pytest.raises(AuthError, match='此操作仅限管理员'):
-                run_backtest(tmp_path, strategy_id='demo')
-    assert result == {'ok': False, 'error': '此操作仅限管理员'}
+    assert result == {'ok': False, 'error': '未知工具: run_backtest' if tool == 'run_backtest' else '此操作仅限管理员'}
 
 
-@pytest.mark.parametrize('path', [
-    '/api/backtest/factor/columns', '/api/backtest/factor/run',
-    '/api/backtest/mining/runs', '/api/backtest/candidates', '/api/paper',
-])
-def test_other_features_keep_their_permissions(path):
-    from app.services.auth_access import admin_required
+@pytest.mark.parametrize('service_role', ['web', 'collector'])
+def test_only_screener_metadata_is_registered(service_role):
+    from app.main import create_app
+    from app.services.collector_proxy import collector_owns
 
-    for method in ('GET', 'POST'):
-        assert not admin_required(path, method)
+    paths = create_app(service_role).openapi()['paths']
+    assert not any(p.startswith(('/api/backtest', '/api/factors', '/api/mining')) for p in paths)
+    assert '/api/settings/preferences/backtest-worker-rss-limit' not in paths
+    assert 'get' in paths['/api/screener/scoring-columns']
+    assert collector_owns('GET', '/api/screener/scoring-columns')
+    assert not collector_owns('POST', '/api/backtest/mining/runs')
 
 
 @pytest.mark.parametrize('service_role', ['web', 'collector'])
@@ -294,6 +288,8 @@ def test_strategy_overlay_metadata_remains_readable_without_opening_signals(
             assert response.status_code == 401
             return
         assert response.status_code == 200
+        columns = client.get('/api/screener/scoring-columns')
+        assert columns.status_code == 200 and columns.json()['columns']
         options = response.json()
         assert {'close', 'volume'} <= {field['key'] for field in options['fields']}
         assert '>' in options['operators']

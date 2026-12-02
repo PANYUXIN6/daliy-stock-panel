@@ -1,6 +1,6 @@
 import { AdminOnly } from './lib/auth'
 import { lazy } from 'react'
-import { createBrowserRouter, Navigate, useSearchParams } from 'react-router-dom'
+import { createBrowserRouter, Navigate } from 'react-router-dom'
 import { Layout } from './components/Layout'
 import { ExtensionBoundary } from './extensions/ExtensionBoundary'
 import {
@@ -17,8 +17,6 @@ const EveningHistory = lazy(() => import('./pages/EveningHistory').then(m => ({ 
 const EveningFeedbackOverview = lazy(() => import('./pages/EveningFeedbackOverview').then(m => ({ default: m.EveningFeedbackOverview })))
 const Watchlist = lazy(() => import('./pages/Watchlist').then(m => ({ default: m.Watchlist })))
 const Screener = lazy(() => import('./pages/Screener').then(m => ({ default: m.Screener })))
-const Backtest = lazy(() => import('./pages/Backtest').then(m => ({ default: m.Backtest })))
-const Factors = lazy(() => import('./pages/Factors').then(m => ({ default: m.Factors })))
 const Financials = lazy(() => import('./pages/Financials').then(m => ({ default: m.Financials })))
 const Data = lazy(() => import('./pages/Data').then(m => ({ default: m.Data })))
 const Monitor = lazy(() => import('./pages/Monitor').then(m => ({ default: m.Monitor })))
@@ -38,6 +36,7 @@ const EtfFlow = lazy(() => import('./pages/EtfFlow').then(m => ({ default: m.Etf
 const Branding = lazy(() => import('./pages/Branding').then(m => ({ default: m.Branding })))
 const Settings = lazy(() => import('./pages/Settings').then(m => ({ default: m.Settings })))
 const Regime = lazy(() => import('./pages/Regime').then(m => ({ default: m.Regime })))
+const AuctionBoard = lazy(() => import('./pages/AuctionBoard').then(m => ({ default: m.AuctionBoard })))
 const AbnormalMoves = lazy(() => import('./pages/AbnormalMoves').then(m => ({ default: m.AbnormalMoves })))
 const Dev = lazy(() => import('./pages/Dev').then(m => ({ default: m.Dev })))
 // Auth 只在登录页用到, 按需加载。
@@ -71,6 +70,7 @@ const CORE_ROUTE_PATHS = new Set([
   '/etf-flow',
   '/regime',
   '/abnormal',
+  '/auction',
   '/branding',
   '/settings',
   '/dev',
@@ -84,13 +84,6 @@ const frontendExtensionRoutes = getFrontendExtensionRoutes()
 const frontendExtensionErrors = getFrontendExtensionLoadErrors()
 if (frontendExtensionErrors.length > 0) {
   console.error('部分前端扩展加载失败', frontendExtensionErrors)
-}
-
-// 旧链接兼容: 挖掘已并入因子页 (/factors?tab=mining), 保留 run/candidate 等参数重定向
-function MiningRedirect() {
-  const [searchParams] = useSearchParams()
-  const search = searchParams.toString()
-  return <Navigate to={`/factors?tab=mining${search ? `&${search}` : ''}`} replace />
 }
 
 export const router = createBrowserRouter([
@@ -113,9 +106,9 @@ export const router = createBrowserRouter([
       { path: 'sector-review', element: <SectorReview /> },
       { path: 'watchlist', element: <Watchlist /> },
       { path: 'screener', element: <Screener /> },
-      { path: 'backtest', element: <AdminOnly><Backtest /></AdminOnly> },
-      { path: 'factors', element: <Factors /> },
-      { path: 'mining', element: <MiningRedirect /> },
+      { path: 'backtest', element: <Navigate to="/evening-report" replace /> },
+      { path: 'factors', element: <Navigate to="/evening-report" replace /> },
+      { path: 'mining', element: <Navigate to="/evening-report" replace /> },
       { path: 'financials', element: <Financials /> },
       { path: 'data', element: <AdminOnly><Data /></AdminOnly> },
       { path: 'monitor', element: <AdminOnly><Monitor /></AdminOnly> },
@@ -126,6 +119,7 @@ export const router = createBrowserRouter([
       { path: 'indices', element: <Indices /> },
       { path: 'etf-flow', element: <EtfFlow /> },
     { path: 'regime', element: <Regime /> },
+      { path: 'auction', element: <AuctionBoard /> },
       { path: 'abnormal', element: <AbnormalMoves /> },
       { path: 'branding', element: <Branding /> },
       { path: 'settings', element: <Settings /> },

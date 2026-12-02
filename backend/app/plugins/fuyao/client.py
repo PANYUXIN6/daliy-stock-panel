@@ -1,6 +1,6 @@
 """扶摇(同花顺金融数据 API) HTTP 客户端。
 
-职责: 认证、统一信封解包、快照分页、单标的日K、市场 dump 下载。不知道 provider / services 层。
+职责: 认证、统一信封解包、快照分页、单标的与批量日K、市场 dump 下载。不知道 provider / services 层。
 文档: https://fuyao.aicubes.cn/docs — REST + X-api-key, 响应信封 {code, message, data}。
 
 时间字段口径: 所有 *ms 字段(含 start/end 入参与 date_ms/ex_date_ms 出参)均为
@@ -23,6 +23,7 @@ from app.data_providers.base import ProviderRateLimitError
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://fuyao.aicubes.cn"
+HISTORICAL_BATCH_LIMIT = 10
 CLASSIFICATIONS_PATH = "/api/a-share-index/constituents/ths-index-list-by-stock"
 
 # 单页 6000 覆盖全市场(实测 ~5600 含北交所, 2026-08 服务端不截断 limit=6000),
@@ -74,6 +75,14 @@ def _wait_financial_request_slot(cancel_event: threading.Event | None = None) ->
 
 class FuyaoError(Exception):
     """扶摇接口错误(配置缺失 / 网络失败 / 信封 code != 0)。"""
+
+
+class FuyaoUnknownSymbolError(FuyaoError):
+    """历史日线接口明确拒绝的标的。"""
+
+    def __init__(self, symbol: str):
+        super().__init__(f"扶摇接口错误 code=1002: Unknown thscode: {symbol}")
+        self.symbol = symbol
 
 
 class FuyaoRateLimitError(FuyaoError, ProviderRateLimitError):
@@ -170,6 +179,9 @@ class FuyaoClient:
             raise FuyaoRateLimitError(f"扶摇限流 code={code}: {path}")
         if code in (5003, "5003") and payload.get("message") == "Data source unavailable":
             raise FuyaoDataUnavailableError(f"扶摇接口错误 code={code}: Data source unavailable ({path})")
+        message = str(payload.get("message") or "").strip()
+        if code in (1002, "1002") and message.startswith("Unknown thscode:"):
+            raise FuyaoUnknownSymbolError(message.partition(":")[2].strip())
         if code not in (0, "0", None):
             raise FuyaoError(f"扶摇接口错误 code={code}: {payload.get('message', '')} ({path})")
         return payload.get("data") or {}
@@ -270,6 +282,32 @@ class FuyaoClient:
         )
         rows = data.get("item")
         return rows if isinstance(rows, list) else []
+
+    def historical_kline_batch(self, symbols: list[str], start_ms: int, end_ms: int) -> dict[str, list[dict]]:
+        """请求最多十只股票的原始日K；缺失分组与有分组但无成交分别处理。"""
+        if not 1 <= len(symbols) <= HISTORICAL_BATCH_LIMIT:
+            raise ValueError("扶摇批量日K须提供 1–10 只股票")
+        data = self._get("/api/a-share/prices/historical-batch", {
+            "thscodes": ",".join(symbols), "interval": "1d", "adjust": "none",
+            "start": start_ms, "end": end_ms,
+        })
+        if (not isinstance(data, dict) or data.get("interval") != "1d"
+                or data.get("adjust") != "none" or not isinstance(data.get("item"), list)):
+            raise FuyaoError("批量历史日K未确认原始日线及分组口径")
+        groups = {}
+        fields = {"date_ms", "open_price", "high_price", "low_price", "close_price", "volume", "turnover"}
+        for group in data["item"]:
+            if not isinstance(group, dict):
+                raise FuyaoError("批量历史日K分组无效")
+            symbol, bars = group.get("thscode"), group.get("item")
+            if symbol not in symbols or symbol in groups or not isinstance(bars, list):
+                raise FuyaoError("批量历史日K分组无效")
+            for bar in bars:
+                if (not isinstance(bar, dict) or not fields.issubset(bar)
+                        or type(bar["date_ms"]) is not int or not start_ms <= bar["date_ms"] <= end_ms):
+                    raise FuyaoError(f"批量历史日K记录无效: {symbol}")
+            groups[symbol] = bars
+        return groups
 
     # ---- 财务 ----
     # 端点均单标的(thscode 不接受逗号)。取数模式二选一: limit=最近N期 或 start/end 区间,

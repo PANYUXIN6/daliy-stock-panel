@@ -1043,6 +1043,7 @@ class StrategyEngine:
             context.current,
             context.history,
             scoring,
+            sort_history=bool(s.filter_history_fn),
         )
 
         signal_df = current if current is not None else history
@@ -1187,11 +1188,11 @@ class StrategyEngine:
         limit = self._result_limit(s, overrides)
         order_desc = s.meta.get("descending", True)
         if "score" in df.columns:
-            df = df.sort("score", descending=order_desc)
+            df = df.sort("score", descending=order_desc, nulls_last=True)
         elif s.meta.get("order_by") and s.meta["order_by"] != "score":
             ob = s.meta["order_by"]
             if ob in df.columns:
-                df = df.sort(ob, descending=order_desc)
+                df = df.sort(ob, descending=order_desc, nulls_last=True)
         if limit is not None:
             df = df.head(limit)
 
@@ -1411,6 +1412,8 @@ class StrategyEngine:
                 or basic_filter.get(f"{prefix}_max") is not None
             ):
                 fields.add(field_name)
+                if prefix in {"market_cap", "float_cap"}:
+                    fields.add("raw_close")
         scoring = effective_scoring(strategy.meta.get("scoring"), overrides)
         fields.update(scoring_dependencies(scoring))
         fields.update(overlay.dependencies(overlay.resolve(overrides, "matrix_native")))
@@ -1549,10 +1552,8 @@ class StrategyEngine:
                 continue
             score = float(signals.score[target_time, int(asset_id)])
             ranked.append((score, {**row, "score": score}))
-        ranked.sort(
-            key=lambda item: item[0],
-            reverse=bool(strategy.meta.get("descending", True)),
-        )
+        # 矩阵输出已统一成分数越高越优先，和回测撮合排序共享口径。
+        ranked.sort(key=lambda item: item[0], reverse=True)
         limit = self._result_limit(strategy, overrides)
         selected_rows = ranked if limit is None else ranked[:limit]
         rows = _sanitize([row for _, row in selected_rows])
@@ -1714,26 +1715,27 @@ class StrategyEngine:
     def _basic_filter_expr(df: pl.DataFrame, bf: dict) -> pl.Expr | None:
         """构建基础过滤表达式。回测可复用为买入候选 mask，不删除行情行。"""
         exprs: list[pl.Expr] = []
+        cap_price = pl.col("raw_close" if "raw_close" in df.columns else "close")
         if bf.get("price_min") is not None:
             exprs.append(pl.col("close") >= bf["price_min"])
         if bf.get("price_max") is not None:
             exprs.append(pl.col("close") <= bf["price_max"])
         if bf.get("market_cap_min") is not None and "total_shares" in df.columns:
             exprs.append(
-                pl.col("close") * pl.col("total_shares") >= bf["market_cap_min"]
+                cap_price * pl.col("total_shares") >= bf["market_cap_min"]
             )
         if bf.get("market_cap_max") is not None and "total_shares" in df.columns:
             exprs.append(
-                pl.col("close") * pl.col("total_shares") <= bf["market_cap_max"]
+                cap_price * pl.col("total_shares") <= bf["market_cap_max"]
             )
         # 流通市值
         if bf.get("float_cap_min") is not None and "float_shares" in df.columns:
             exprs.append(
-                pl.col("close") * pl.col("float_shares") >= bf["float_cap_min"]
+                cap_price * pl.col("float_shares") >= bf["float_cap_min"]
             )
         if bf.get("float_cap_max") is not None and "float_shares" in df.columns:
             exprs.append(
-                pl.col("close") * pl.col("float_shares") <= bf["float_cap_max"]
+                cap_price * pl.col("float_shares") <= bf["float_cap_max"]
             )
         if bf.get("amount_min") is not None:
             exprs.append(pl.col("amount") >= bf["amount_min"])
@@ -1896,7 +1898,15 @@ class StrategyEngine:
         current: pl.DataFrame | None,
         history: pl.DataFrame | None,
         scoring: Mapping[str, Any],
+        *,
+        sort_history: bool = False,
     ) -> tuple[pl.DataFrame | None, pl.DataFrame | None]:
+        if (
+            history is not None
+            and {"symbol", "date"} <= set(history.columns)
+            and (sort_history or scoring_warmup_bars(scoring) > 1)
+        ):
+            history = history.sort(["symbol", "date"])
         names = [str(name) for name, weight in scoring.items() if weight]
         if not names:
             return current, history

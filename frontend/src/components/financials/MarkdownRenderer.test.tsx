@@ -73,3 +73,17 @@ it('narrow tables (<=4 cols) keep fixed layout with breakable cells', async () =
   expect(html).toContain('break-words')
   expect(html).not.toContain('overflow-x-auto')
 })
+
+it('keeps prose containing pipes and mismatched delimiters as text', async () => {
+  const html = await renderToHtml('| 增长 | 放缓 |\n| 仍需观察 |\n\n指标 | 备注\n:--|--:|--')
+  expect(html).not.toContain('<table')
+  expect(html).toContain('仍需观察')
+})
+
+it('accepts aligned delimiters and links only HTTP(S) sources', async () => {
+  const html = await renderToHtml('标的 | 引用\n:---|---:\n甲 | [原文](https://example.org/r)\n\n[错误](javascript:alert)')
+  expect(html).toContain('<table')
+  expect(html).toContain('href="https://example.org/r"')
+  expect(html).toContain('noopener noreferrer')
+  expect(html).not.toContain('href="javascript:')
+})

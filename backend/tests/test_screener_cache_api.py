@@ -28,6 +28,19 @@ def _request(tmp_path, monitor_results=None):
     return SimpleNamespace(app=SimpleNamespace(state=state))
 
 
+def test_sector_market_snapshot_values_shares_at_raw_close(monkeypatch, tmp_path):
+    rows = pl.DataFrame({
+        "symbol": ["600000.SH", "000001.SZ"], "close": [5., 6.], "raw_close": [10., 12.],
+        "total_shares": [300., 400.], "float_shares": [200., 100.],
+        "market_cap": [2999., None],
+    })
+    service = SimpleNamespace(latest_date=lambda: date(2026, 7, 20), _load_enriched_for_date=lambda day: rows)
+    monkeypatch.setattr(screener_api, "ScreenerService", lambda repo: service)
+    result = screener_api.market_snapshot(_request(tmp_path))["rows"]
+    assert [r["market_cap"] for r in result] == [2999., 4800.]
+    assert [r["float_market_cap"] for r in result] == [2000., 1200.]
+
+
 def test_cached_summary_omits_rows_and_counts_realtime_expirations(monkeypatch, tmp_path):
     cached = {
         "as_of": "2026-07-20",

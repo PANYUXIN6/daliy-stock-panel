@@ -23,6 +23,7 @@ _PERSONAL_PREFERENCES = frozenset(
         "nav-hidden",
         "dashboard-layout",
         "watchlist-columns",
+        "stock-info-bar-fields",
         "screener-result-columns",
         "watchlist-groups-in-nav",
         "realtime-monitor",
@@ -39,12 +40,6 @@ def admin_required(path: str, method: str) -> bool:
     if any(path == p or path.startswith(p + '/') for p in (
         '/api/monitor-rules', '/api/custom-signals', '/api/alerts', '/api/lots',
     )):
-        return True
-    # 因子检验、挖掘及候选管理与回测页共用 URL 前缀，保留各自业务权限。
-    if ((path == '/api/backtest' or path.startswith('/api/backtest/'))
-            and not any(path == p or path.startswith(p + '/') for p in (
-            '/api/backtest/factor', '/api/backtest/mining', '/api/backtest/candidates',
-        ))):
         return True
     if path == "/api/users" or path.startswith("/api/users/"):
         return True
@@ -68,8 +63,6 @@ def admin_required(path: str, method: str) -> bool:
                 "/api/settings/preferences/quote-interval",
             }
         return path.startswith("/api/ext-data/") and path.endswith(("/api-key", "/config/export"))
-    if path == "/api/backtest/mining/config":
-        return True
     # 详情空态只允许显式补采单标的、单日期；批量维护仍限管理员。
     if path == "/api/kline/minute/fetch" and method == "POST":
         return False

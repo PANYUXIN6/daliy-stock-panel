@@ -245,6 +245,6 @@ vectorbt → numba 体积较大,作为可选 extras(`uv sync --extra backtest`)�
 
 ## 回测内存保护
 
-设置 → 系统设置 → 性能与内存允许管理员设置回测/优化 worker 的实际 RSS 上限，默认 6 GiB，0 表示不限制，下一个任务生效。部署环境变量 `TICK_WORKER_RSS_LIMIT_BYTES` 优先于页面设置；超限会停止该任务并释放 worker，保留原有公平排队与取消行为。
+旧策略回测和优化 worker 仅供离线运行。默认 RSS 上限为 6 GiB，已有持久化偏好继续适用。离线环境可用 `TICK_WORKER_RSS_LIMIT_BYTES` 覆盖，设为 0 表示不限制。
 
 重任务默认要求至少 1 GiB 可用内存才启动，可通过 `TICK_HEAVY_MIN_AVAILABLE_BYTES` 调整（0 关闭此门槛）。Linux 使用 cgroup v1/v2 和祖先限制计算实际预算；预算不足时等待，取消和超时仍有效。健康检查同时报告主机与有效预算，指标批次也使用有效预算。此机制不能保证避免所有瞬时内存峰值，管理员应按服务器总资源设置并发与上限。

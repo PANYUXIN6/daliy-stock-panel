@@ -12,6 +12,7 @@ import { AuthContext } from '@/lib/auth'
 import { QK } from '@/lib/queryKeys'
 const mocks = vi.hoisted(() => ({ get: vi.fn(), status: vi.fn(), add: vi.fn(), rebuild: vi.fn(), personal: vi.fn(), feedback: vi.fn(), watched: [] as {symbol: string}[] }))
 vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), api: {
+  indexWaves: async () => ({ '000001.SH': [{ causal: { regime: '上升', wave: '3' } }], '399006.SZ': [] }),
   eveningReport: mocks.get,
   eveningReportStatus: mocks.status,
   watchlistList: async () => ({ symbols: mocks.watched }),
@@ -470,7 +471,7 @@ it('星标与盈亏独立、盈亏互斥且均可取消；反馈不触发行情�
   expect(saved.get('000000.SZ')).toMatchObject({ starred: false, outcome: null })
   expect(document.querySelector('[role="dialog"]')).toBeNull()
   expect(mocks.add).not.toHaveBeenCalled()
-  expect(invalidate.mock.calls.every(([options]) => options?.queryKey?.[0] === 'evening-personal' && options.queryKey[1] === 'test')).toBe(true)
+  expect(invalidate.mock.calls.every(([options]) => ['evening-personal', 'evening-backtest'].includes(String(options?.queryKey?.[0])) && options?.queryKey?.[1] === 'test')).toBe(true)
 })
 
 it('详情按钮打开独立弹窗，关闭后恢复焦点，切股与切报告不残留旧详情', async () => {

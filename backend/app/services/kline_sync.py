@@ -15,7 +15,8 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from datetime import time as clock_time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1553,6 +1554,30 @@ def _as_beijing(d: datetime) -> datetime:
     return d if d.tzinfo is not None else d.replace(tzinfo=CN_TZ)
 
 
+def minute_session_covered(frame: pl.DataFrame, symbol: str, day: date, until: datetime) -> bool:
+    """单股当日已结束或正在进行的时段必须覆盖首尾，兼容分钟起点和终点时间戳。"""
+    if frame.is_empty():
+        return False
+    minutes = frame.filter(
+        (pl.col("symbol") == symbol) & (pl.col("datetime").dt.date() == day)
+    )["datetime"].dt.time()
+    cutoff = until.time() if until.date() == day else clock_time(15)
+    for start, end in ((clock_time(9, 30), clock_time(11, 30)), (clock_time(13), clock_time(15))):
+        if cutoff <= start:
+            break
+        stop = min(end, cutoff)
+        segment = minutes.filter(minutes.is_between(start, stop))
+        first, last = segment.min(), segment.max()
+        if first is None or last is None:
+            return False
+        if first > clock_time(start.hour, start.minute + 1):
+            return False
+        latest_expected = datetime.combine(day, stop).replace(second=0, microsecond=0) - timedelta(minutes=1)
+        if last < latest_expected.time():
+            return False
+    return cutoff > clock_time(9, 30)
+
+
 def _latest_minute_datetime(repo: KlineRepository) -> datetime | None:
     """本地分钟 K 数据的最新时间 (北京时区)。"""
     try:
@@ -1725,6 +1750,9 @@ def sync_and_persist_minute(
         else:
             start_time = now - timedelta(days=days)
         end_time = now
+
+    # 历史窗口首日从开盘前开始，不能继承手动点击或上次落盘的盘中时刻。
+    start_time = start_time.replace(hour=0, minute=0, second=0, microsecond=0)
 
     limit = resolve_limit(
         capset,

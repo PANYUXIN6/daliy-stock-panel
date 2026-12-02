@@ -10,8 +10,8 @@ import { QK } from '@/lib/queryKeys'
 import { EveningHistory } from './EveningHistory'
 import { EveningFeedbackOverview } from './EveningFeedbackOverview'
 
-const mocks = vi.hoisted(() => ({ history: vi.fn(), overview: vi.fn(), feedback: vi.fn() }))
-vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), api: { eveningHistory: mocks.history, eveningFeedbackOverview: mocks.overview, eveningFeedback: mocks.feedback } }))
+const mocks = vi.hoisted(() => ({ history: vi.fn(), overview: vi.fn(), feedback: vi.fn(), backtest: vi.fn() }))
+vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), api: { indexWaves: async () => ({ '000001.SH': [], '399006.SZ': [] }), eveningBacktest: mocks.backtest, eveningHistory: mocks.history, eveningFeedbackOverview: mocks.overview, eveningFeedback: mocks.feedback } }))
 let root: Root, host: HTMLDivElement, client: QueryClient
 let history: EveningPersonalHistory
 const record = (day: string, version: string): EveningPersonalRecord => ({ id: `${version}:000001.SZ`, day, version, report_kind: 'original', month: '2026-11', symbol: '000001.SZ', name: '历史股票', episode_id: 'episode-one', observation: null,
@@ -26,6 +26,7 @@ beforeEach(() => {
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, staleTime: Infinity } } })
   history = { user_id: 'a', records: [record('2026-11-03', 'v2'), record('2026-11-02', 'v1')] }
+  mocks.backtest.mockReset().mockResolvedValue({ pool: 'live', reports: 1, sessions: 2, samples: [], groups: [] })
   mocks.history.mockReset().mockImplementation(async () => history)
   mocks.feedback.mockReset().mockImplementation(async request => {
     const feedback = { starred: request.starred, outcome: request.outcome, updated_at: null }
@@ -198,4 +199,31 @@ it('切换账号读取独立查询，准备期间不显示前账号历史', asyn
   expect(host.textContent).toContain('本月暂无观察记录')
   expect(client.getQueryData(QK.eveningHistory('a', firstMonth))).toBeTruthy()
   expect(client.getQueryData(QK.eveningHistory('b', firstMonth))).toEqual({ user_id: 'b', records: [] })
+})
+
+it('工作台切换沙盒和买入支撑，重置实盘星标维度', async () => {
+  await render('overview')
+  async function select(label: string, value: string) {
+    const input = [...host.querySelectorAll('label')].find(el => el.textContent?.startsWith(label))?.querySelector('select')
+    expect(input).toBeTruthy()
+    await act(async () => { input!.value = value; input!.dispatchEvent(new Event('change', { bubbles: true })) })
+    await settle()
+  }
+  await select('切分维度', 'star')
+  await select('样本池', 'sandbox')
+  expect(host.textContent).toContain('采用当前概念快照回看')
+  expect(host.textContent).not.toContain('事前星标')
+  expect(host.textContent).not.toContain('回放所选区间')
+  await select('买入基准', 'support_touch')
+  await select('D 日支撑', 'bull_bear_line')
+  expect(mocks.backtest.mock.calls.at(-1)?.[0]).toMatchObject({ pool: 'sandbox', basis: 'support_touch', support: 'bull_bear_line', dimension: 'wave' })
+})
+
+
+it('覆盖不足日期单列于工作台，报告数和样本数保持为零', async () => {
+  mocks.backtest.mockResolvedValue({ pool: 'sandbox', reports: 0, sessions: 1, samples: [], groups: [],
+    diagnostics: [{ day: '2026-11-03', reason: '正式日线覆盖不足：应核对 4425 只，有行情或停牌证据 1 只' }] })
+  await render('overview')
+  expect(host.textContent).toContain('0 / 1 个交易日有报告 · 0 笔样本')
+  expect(host.textContent).toContain('2026-11-03 · 正式日线覆盖不足')
 })

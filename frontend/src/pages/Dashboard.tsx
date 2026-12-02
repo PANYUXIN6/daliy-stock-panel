@@ -102,6 +102,7 @@ export function Dashboard() {
   // 网格组件渲染上下文: 数据切片 + 交互回调统一由页面层供给
   const widgetCtx: WidgetCtx = {
     data,
+    historicalDate: selectedDate && selectedDate !== latestDate ? selectedDate : undefined,
     score,
     hasDepth,
     sealedReady,

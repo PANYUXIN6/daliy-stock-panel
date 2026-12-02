@@ -1351,6 +1351,7 @@ class MonitorRuleEngine:
         float_cap_min/max (流通市值), amount_min (当日累计成交额), exclude_st (名称含 ST)。
         """
         masks: list[pl.Expr] = []
+        cap_price = pl.col("raw_close" if "raw_close" in df.columns else "close")
         if bf.get("price_min") is not None:
             masks.append(pl.col("close") >= float(bf["price_min"]))
         if bf.get("price_max") is not None:
@@ -1358,11 +1359,11 @@ class MonitorRuleEngine:
         if bf.get("amount_min") is not None and "amount" in df.columns:
             masks.append(pl.col("amount") >= float(bf["amount_min"]))
         if bf.get("market_cap_min") is not None and "total_shares" in df.columns:
-            masks.append((pl.col("close") * pl.col("total_shares")) >= float(bf["market_cap_min"]))
+            masks.append((cap_price * pl.col("total_shares")) >= float(bf["market_cap_min"]))
         if bf.get("float_cap_min") is not None and "float_shares" in df.columns:
-            masks.append((pl.col("close") * pl.col("float_shares")) >= float(bf["float_cap_min"]))
+            masks.append((cap_price * pl.col("float_shares")) >= float(bf["float_cap_min"]))
         if bf.get("float_cap_max") is not None and "float_shares" in df.columns:
-            masks.append((pl.col("close") * pl.col("float_shares")) <= float(bf["float_cap_max"]))
+            masks.append((cap_price * pl.col("float_shares")) <= float(bf["float_cap_max"]))
         if bf.get("exclude_st") and name_map:
             st_symbols = [
                 sym for sym, name in name_map.items()

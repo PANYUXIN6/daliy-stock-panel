@@ -7,9 +7,8 @@ import { accountStorage } from '@/lib/sessionRuntime'
 import { useState, useCallback, useEffect } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Settings2, Trash2, RefreshCw, Bell, Volume2, Info, ExternalLink, ZoomIn, Minus, Plus } from 'lucide-react'
-import { usePreferences, useVersion } from '@/lib/useSharedQueries'
+import { useVersion } from '@/lib/useSharedQueries'
 import { PageHeader } from '@/components/PageHeader'
-import { BacktestMemorySettings } from '@/components/settings/BacktestMemorySettings'
 import { refreshAlertToastConfig } from '@/components/AlertToast'
 import { SOUND_OPTIONS, previewSound } from '@/lib/notificationSound'
 import {
@@ -20,8 +19,6 @@ import { ZOOM_MIN, ZOOM_MAX, ZOOM_STEP, getPageZoom, setPageZoom } from '@/lib/p
 
 export function SettingsSystemPanel() {
   const qc = useQueryClient()
-  const prefsQuery = usePreferences()
-  const prefs = prefsQuery.data
   const { data: versionData } = useVersion()
 
   const [extTpl, setExtTpl] = useState(() => loadStockExternalTemplate())
@@ -110,14 +107,6 @@ export function SettingsSystemPanel() {
 
         <p className="text-sm text-secondary">策略由手动点击更新。每天 16:00 后检查正式盘后数据；已有有效结果直接复用，页面加载不会自动计算。</p>
       </section>
-
-      {prefs ? <BacktestMemorySettings value={prefs.backtest_worker_rss_limit_gib} /> : (
-        <div className="rounded-card border border-border bg-surface p-5 mt-6 text-sm text-muted">
-          {prefsQuery.isError ? <div role="alert">内存设置读取失败。
-            <button onClick={() => void prefsQuery.refetch()} className="ml-2 text-accent">重试</button>
-          </div> : <p role="status">正在读取内存设置…</p>}
-        </div>
-      )}
 
       <section className="rounded-card border border-border bg-surface p-5 mt-6">
         <div className="flex items-center gap-2 mb-4">

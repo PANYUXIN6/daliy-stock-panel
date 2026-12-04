@@ -11,7 +11,14 @@ from app.data_providers import custom
 from app.data_providers.base import ProviderRateLimitError
 from app.data_providers.etf_public import EtfPublicSource
 from app.market_time import CN_TZ, cn_now
-from app.services import etf_flow, index_sync, ordinary_minute, preferences, trading_day
+from app.services import (
+    etf_flow,
+    index_sync,
+    ordinary_minute,
+    preferences,
+    szse_etf_shares,
+    trading_day,
+)
 from app.services.etf_flow_universe import FOCUS_FUNDS, FOCUS_SYMBOLS
 from app.services.fs_utils import atomic_write_text
 from app.services.pipeline_jobs import JobCancelledError
@@ -172,30 +179,53 @@ def sync_board(repo, capset, *, days: int = 22, full_history: bool = False, prog
 
         shares = [r for r in shares if r["date"] >= sessions[0]]
         share_keys = {(r["symbol"], r["date"]) for r in shares}
-        sh_symbols = tuple(r["symbol"] for r in funds if r["symbol"].endswith(".SH"))
-        sh_days = [day for day in published if day >= requested[0] and ((not full_history and day in published[-2:]) or any(
-            (row["symbol"], day) not in share_keys for row in funds
-            if row["symbol"].endswith(".SH") and row["list_date"] <= day))]
-        sz_funds = [row for row in funds if row["symbol"].endswith(".SZ")]
-        work_count = max(1, len(sh_days) + len(sz_funds))
+        window = [day for day in published if day >= requested[0]]
+        refresh_days = set() if full_history else set(published[-2:])
+        sh_funds = [fund for fund in funds if fund["symbol"].endswith(".SH")]
+        sh_symbols = tuple(fund["symbol"] for fund in sh_funds)
+        sh_days = [day for day in window if day in refresh_days or any(
+            fund["list_date"] <= day and (fund["symbol"], day) not in share_keys for fund in sh_funds)]
         for index, day in enumerate(sh_days):
-            report(15 + int(30 * index / work_count), f"同步沪市份额 {day}…")
-            rows = attempt(f"沪市份额 {day}", lambda day=day: source.sse_shares(
-                date.fromisoformat(day), sh_symbols, require_complete=False), [])
+            label = f"沪市份额 {day}"
+            report(15 + int(15 * index / len(sh_days)), f"同步{label}…")
+            rows = attempt(label, lambda d=day: source.sse_shares(date.fromisoformat(d), sh_symbols,
+                                                                  require_complete=False), [])
             shares = _merge(shares, rows, sessions[0])
             if index % 20 == 0:
                 checkpoint()
         checkpoint()
-        for index, fund in enumerate(sz_funds):
-            report(15 + int(30 * (len(sh_days) + index) / work_count), f"同步深市份额 {index + 1}/{len(sz_funds)}…")
-            missing = [day for day in published if day >= requested[0] and fund["list_date"] <= day
-                       and ((fund["symbol"], day) not in share_keys or (not full_history and day in published[-2:]))]
-            if not missing:
+
+        sz_funds = [fund for fund in funds if fund["symbol"].endswith(".SZ")]
+        sz_symbols = tuple(fund["symbol"] for fund in sz_funds)
+        sz_days = []
+        cached_rows = []
+        for day in window:
+            check()
+            archive = szse_etf_shares.partition_path(data_dir, day)
+            if day in refresh_days or not archive.exists():
+                sz_days.append(day)
                 continue
-            rows = attempt(f"深市份额 {fund['symbol']}", lambda missing=missing, fund=fund: source.szse_shares(
-                date.fromisoformat(missing[0]), date.fromisoformat(missing[-1]), fund["symbol"]), [])
-            shares = _merge(shares, rows, sessions[0])
+            missing = tuple(fund["symbol"] for fund in sz_funds if fund["list_date"] <= day
+                            and (fund["symbol"], day) not in share_keys)
+            if missing:
+                rows = szse_etf_shares.read_shares(data_dir, day, missing)
+                cached_rows.extend(rows)
+                if len(rows) < len(missing):
+                    sz_days.append(day)
+        shares = _merge(shares, cached_rows, sessions[0])
+        for start_day, end_day in szse_etf_shares.report_windows(sz_days):
+            label = f"深市份额 {start_day} 至 {end_day}"
+            report(30, f"同步{label}…")
+            attempt(label, lambda a=start_day, b=end_day: szse_etf_shares.import_report(
+                data_dir, source, a, b, check), None)
+            selected = []
+            for day in window:
+                if start_day.isoformat() <= day <= end_day.isoformat():
+                    selected.extend(szse_etf_shares.read_shares(data_dir, day, sz_symbols))
+            shares = _merge(shares, selected, sessions[0])
             checkpoint()
+        if published[-1] in window and not szse_etf_shares.partition_path(data_dir, published[-1]).exists():
+            errors.append("目标交易日的深交所ETF份额报表尚未入库")
 
         nav_keys = {(r["symbol"], r["date"]) for r in nav}
         nav_name = preferences.get_fund_nav_provider()

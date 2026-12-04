@@ -1,6 +1,6 @@
 """沪深交易所公开统计适配：场内份额及沪深300流通市值（非自由流通市值）。
 
-SSE TOT_VOL、SZSE current_size 均为万份，入口转换为份。
+沪市份额由万份转换为份；深市 Excel 的基金规模已经是份。
 SSE 月报 CPT_NGT 为亿元，入口转换为元；月报未发布的日期保持缺失。
 """
 from __future__ import annotations
@@ -11,10 +11,10 @@ from collections.abc import Callable
 from datetime import date, timedelta
 
 import httpx
+import polars as pl
 
 FUNDS = ("510300.SH", "510330.SH", "159919.SZ", "510310.SH")
 SSE_URL = "https://query.sse.com.cn/commonQuery.do"
-SZSE_URL = "https://www.szse.cn/api/report/ShowReport/data"
 
 
 def positive_number(value) -> float:
@@ -38,7 +38,7 @@ class Csi300ReferenceSource:
     def close(self) -> None:
         self.client.close()
 
-    def _get(self, url: str, params: dict):
+    def _request(self, url: str, params: dict) -> httpx.Response:
         self.check()
         delay = 0.5 - (time.monotonic() - self._last_request)
         if delay > 0:
@@ -47,13 +47,15 @@ class Csi300ReferenceSource:
         self._last_request = time.monotonic()
         referer = ("https://fund.szse.cn/marketdata/fundslist/index.html"
                    if url.startswith("https://fund.szse.cn/") else "https://www.szse.cn/market/fund/volume/etf/index.html"
-                   if url == SZSE_URL else "https://www.csindex.com.cn/"
+                   if url.startswith("https://www.szse.cn/") else "https://www.csindex.com.cn/"
                    if "csindex.com.cn" in url else "https://www.sse.com.cn/")
         response = self.client.get(url, params=params, headers={"Referer": referer})
         response.raise_for_status()
-        payload = response.json()
         self.check()
-        return payload
+        return response
+
+    def _get(self, url: str, params: dict):
+        return self._request(url, params).json()
 
     def trading_days(self, start: date, end: date) -> list[date]:
         # 走势图接口会在非交易日的查询起点补一个同日锚点（复制下一交易日行情）。
@@ -125,40 +127,23 @@ class Csi300ReferenceSource:
             raise ValueError("上交所未完整返回目标ETF份额")
         return rows
 
-    def szse_shares(self, start: date, end: date, symbol: str = "159919.SZ") -> list[dict]:
-        rows = []
-        while start <= end:
-            stop = min(start + timedelta(days=169), end)
-            page, counts = 1, None
-            batch = []
-            while True:
-                payload = self._get(SZSE_URL, {
-                    "SHOWTYPE": "JSON", "CATALOGID": "scsj_fund_jjgm", "TABKEY": "tab1",
-                    "jjlb": "ETF", "txtStart": start.isoformat(), "txtEnd": stop.isoformat(),
-                    "txtDm": symbol[:6], "PAGENO": str(page),
-                })
-                if not isinstance(payload, list) or not payload or payload[0].get("error"):
-                    raise ValueError("深交所ETF份额查询失败")
-                report = payload[0]
-                meta = report["metadata"]
-                actual = (int(meta["pagecount"]), int(meta["recordcount"]))
-                if counts is None:
-                    counts = actual
-                if actual != counts or actual[0] > 10:
-                    raise ValueError("深交所ETF份额分页发生变化")
-                for item in report["data"]:
-                    day = date.fromisoformat(item["size_date"])
-                    if item["fund_code"] != symbol[:6] or not start <= day <= stop:
-                        raise ValueError("深交所ETF份额代码或日期不匹配")
-                    batch.append({"symbol": symbol, "date": day.isoformat(),
-                                  "shares": positive_number(item["current_size"]) * 1e4})
-                if page >= counts[0]:
-                    break
-                page += 1
-            if len(batch) != counts[1]:
-                raise ValueError("深交所ETF份额分页不完整")
-            rows.extend(batch)
-            start = stop + timedelta(days=1)
-        if len({r["date"] for r in rows}) != len(rows):
-            raise ValueError("深交所ETF份额日期重复")
-        return rows
+    def szse_share_report(self, start: date, end: date) -> pl.DataFrame:
+        """下载区间内的全市场 ETF 报表，直接从响应字节解析。"""
+        response = self._request("https://www.szse.cn/api/report/ShowReport", {
+            "SHOWTYPE": "xlsx", "CATALOGID": "scsj_fund_jjgm", "TABKEY": "tab1",
+            "jjlb": "ETF", "txtStart": start.isoformat(), "txtEnd": end.isoformat(),
+        })
+        frame = pl.read_excel(response.content).select(
+            pl.col("日期").cast(pl.String).str.to_date("%Y-%m-%d").alias("date"),
+            (pl.col("基金代码").cast(pl.String) + ".SZ").alias("symbol"),
+            pl.col("基金简称").cast(pl.String).alias("name"),
+            pl.col("基金规模(份)").cast(pl.String).str.replace_all(",", "").cast(pl.Float64).alias("shares"),
+        )
+        valid = (pl.col("date").is_between(start, end) & pl.col("symbol").str.contains(r"^\d{6}\.SZ$")
+                 & pl.col("name").str.strip_chars().ne("") & pl.col("shares").is_finite()
+                 & (pl.col("shares") >= 0))
+        if not frame.select(valid.fill_null(False).all()).item():
+            raise ValueError("深交所ETF报表日期、代码、简称或份额无效")
+        if frame.select("symbol", "date").is_duplicated().any():
+            raise ValueError("深交所ETF报表同日代码重复")
+        return frame

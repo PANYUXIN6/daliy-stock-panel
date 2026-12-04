@@ -81,20 +81,6 @@ def test_official_units_and_sse_page_completeness(public_source):
         public_source.sse_shares(DAY)
 
 
-def test_szse_units_and_page_validation(public_source):
-    payload = [{"metadata": {"pagecount": 1, "recordcount": 1}, "data": [
-        {"fund_code": "159919", "size_date": DAY.isoformat(), "current_size": "987.65"},
-    ]}]
-    mock_http(public_source, payload)
-    assert public_source.szse_shares(DAY, DAY) == [
-        {"symbol": "159919.SZ", "date": DAY.isoformat(), "shares": 9876500.0},
-    ]
-    payload[0]["metadata"]["recordcount"] = 2
-    mock_http(public_source, payload)
-    with pytest.raises(ValueError, match="分页不完整"):
-        public_source.szse_shares(DAY, DAY)
-
-
 @pytest.mark.parametrize(("start", "query_start", "returned", "expected"), [
     ("2025-11-01", "20251031", ["20251031", "20251103", "20251104"], ["2025-11-03", "2025-11-04"]),
     ("2025-11-02", "20251101", ["20251101", "20251103", "20251104"], ["2025-11-03", "2025-11-04"]),
@@ -149,10 +135,11 @@ class FakeSource:
         return [{k: v for k, v in r.items() if k != "unit_nav"}
                 for r in inputs((day,)) if r["symbol"].endswith(".SH")]
 
-    def szse_shares(self, start, end):
+    def szse_share_report(self, start, end):
         self.sz_calls.append((start, end))
-        return [{k: v for k, v in r.items() if k != "unit_nav"}
-                for r in inputs(self.days) if r["symbol"].endswith(".SZ") and start.isoformat() <= r["date"] <= end.isoformat()]
+        return (pl.DataFrame(inputs(self.days)).filter(pl.col("symbol").str.ends_with(".SZ"))
+                .select(pl.col("date").str.to_date(), "symbol", pl.col("symbol").alias("name"), "shares")
+                .filter(pl.col("date").is_between(start, end)))
 
 
 @pytest.fixture
@@ -220,7 +207,7 @@ def test_failed_update_and_cancellation_keep_previous_snapshot(tmp_path, runtime
     ("trading_days", "沪深300交易日期"),
     ("get_fund_nav", "四只ETF单位净值"),
     ("sse_shares", "上交所ETF历史份额"),
-    ("szse_shares", "深交所ETF历史份额"),
+    ("szse_share_report", "深交所ETF历史份额"),
 ])
 def test_first_collection_failure_reports_safe_stage(tmp_path, runtime, monkeypatch, failed_method, stage):
     source, provider, events = runtime
@@ -237,6 +224,15 @@ def test_first_collection_failure_reports_safe_stage(tmp_path, runtime, monkeypa
     assert result["failure_stage"] == stage
     assert "private credentials" not in ref._path(tmp_path).with_name("last_check.json").read_text()
     assert len(events) == 1
+
+
+def test_reference_reuses_market_report_written_by_board(tmp_path, runtime):
+    source, provider, _ = runtime
+    ref.szse_etf_shares.import_report(tmp_path, source, DAY, DAY, lambda: None)
+    assert source.sz_calls == [(DAY, DAY)]
+    ref.sync_reference(tmp_path, source=source, nav_provider=provider)
+    assert source.sz_calls == [(DAY, DAY)]
+    assert ref.read_reference(tmp_path)["as_of"] == DAY.isoformat()
 
 
 def test_query_is_local_and_respects_selected_date(tmp_path, runtime, monkeypatch):

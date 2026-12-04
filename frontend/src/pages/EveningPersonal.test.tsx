@@ -91,7 +91,7 @@ it('观察历史按归档决定展示题材内名次和名额，名次随对应�
   current.observation = {
     role: 'fallback_leader', role_status: 'review_pending', role_by_history_tracking: 'true_leader', board: 'main',
     primary_theme: { id: 'theme', name: '示例题材', strength: 50 }, related_themes: [], values: {}, variables: {},
-    dip: { status: 'none', reasons: [], gates: {}, e1: {}, e2: {} }, reason: '辨识度32分达标',
+    dip: { status: 'none', reasons: [], gates: {} }, reason: '辨识度32分达标',
     decision: {
       steps: [], first_blocking_step: null, blocking_reason_code: null, all_reason_codes: [],
       selected: true, comparison_eligible: true, comparison_group: [], competed_quota_type: 'leader',

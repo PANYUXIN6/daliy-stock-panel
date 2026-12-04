@@ -1296,32 +1296,47 @@ export interface SectorMonitorTarget {
 }
 
 export interface AbnormalWindowInfo {
-  /** 实时偏离值 (小数) */
   value: number
-  /** 该窗口阈值 (小数) — 后端已按偏离方向取对应侧 (严重异动负向更严) */
   threshold: number
-  /** 接近度 |value|/threshold */
   closeness: number
+  span?: number
+  ratio?: number
+  total?: number
+  up?: number
+  down?: number
 }
 
-export type AbnormalStatus = 'triggered' | 'edge' | 'watch'
+export type AbnormalStatus = 'ordinary_triggered' | 'severe_triggered' | 'intraday_triggered' | 'edge' | 'watch' | 'normal' | 'pending_benchmark' | 'data_gap'
 
-export interface AbnormalRow {
+export interface AbnormalMoveSummary {
+  status: AbnormalStatus
+  rule_version: string
+  benchmark: string
+  as_of: string
+  windows: Record<string, AbnormalWindowInfo>
+  is_intraday_estimate: boolean
+  max_closeness: number
+  price_gap?: 'pending_benchmark' | 'data_gap' | null
+  history_complete?: boolean
+  turnover_status: 'available' | 'data_gap' | 'not_applicable'
+  key_monitoring: { active: boolean; triggered_on: string; monitoring_start: string; day_count: number; total_days: number } | null
+  recent_events: { date: string; level: 'ordinary' | 'severe'; reasons: string[]; direction?: 'up' | 'down' | null }[]
+}
+
+export interface AbnormalRow extends AbnormalMoveSummary {
   symbol: string
   name: string | null
   board: string
   st: boolean
   close: number | null
   rt_pct: number | null
-  windows: Record<string, AbnormalWindowInfo>
-  max_closeness: number
-  status: AbnormalStatus
 }
 
 export interface AbnormalOverview {
   asof: number
   cache_date: string | null
-  bench_rt_pct: number
+  is_intraday_estimate: boolean
+  rule_version: string
   includes_today: boolean
   rules: Array<{
     board: string
@@ -1330,7 +1345,7 @@ export interface AbnormalOverview {
     thresholds: Record<string, { up: number; down: number }>
     note: string
   }>
-  counts: { triggered: number; edge: number; watch: number }
+  counts: Partial<Record<AbnormalStatus | 'triggered', number>>
   rows: AbnormalRow[]
 }
 
@@ -1373,7 +1388,7 @@ export interface MonitorRule {
   threshold_pct?: number
   window_minutes?: 1 | 3 | 5 | 10 | 15
   /** abnormal 专属: 关注窗口 (any=全部) */
-  abnormal_window?: 'any' | '3d' | '10d' | '30d'
+  abnormal_window?: 'any' | '3d' | '10d' | '30d' | 'turnover_3d' | 'same_dir_10d'
   strategy_id?: string | null
   direction: 'entry' | 'exit' | 'both' | 'up' | 'down'
   notify_events?: StrategyNotifyEvent[]
@@ -2367,12 +2382,6 @@ export interface EveningVariable {
   rule_version?: string
   missing_reason?: string | null
 }
-interface EveningEventPath {
-  [key: string]: unknown
-  checks?: EveningDipCheck[]
-  event_applicable?: boolean | null
-  event?: { source?: string; title?: string; disclosed_on?: string; count?: number; threshold?: number; disclosure_days?: string[] }
-}
 export interface EveningObservation {
   role: EveningRole | null
   role_status: 'qualified' | 'review_pending'
@@ -2403,10 +2412,9 @@ export interface EveningObservation {
   dip: { status: EveningDipStatus; reasons: string[]; rule_version?: string; primary_reason?: string | null; primary_reason_code?: string | null
     checks?: EveningDipCheck[]
     gates: Record<string, unknown>
-    e1: EveningEventPath
-    e2: EveningEventPath
   }
   wave?: {
+    wave_quality?: { required_checks: Record<string, boolean | null> }
     data_status: 'known' | 'warming_up' | 'data_gap' | 'rebuilding'
     missing_from: string | null
     pullback_volume?: { start_exclusive: string; end: string; sessions: number; mean: number | null } | null
@@ -2421,7 +2429,7 @@ export interface EveningObservation {
   rank?: number | null
   risks?: string[]
   price_gaps?: { status: 'known' | 'unknown'; as_of: string; intervals: { date: string; direction: string; lower: number; upper: number }[]; reason?: string }
-  abnormal_move?: { status: 'approximate' | 'unknown'; benchmark?: string; windows?: Record<string, { value: number | null; threshold: number | null; closeness: number | null }>; as_of: string; limitation: string }
+  abnormal_move?: AbnormalMoveSummary
 }
 export interface EveningFeedback {
   starred: boolean

@@ -25,8 +25,9 @@ from apscheduler.triggers.interval import IntervalTrigger
 from app.config import settings
 from app.indicators.pipeline import filter_halt_days, run_pipeline
 from app.market_time import CN_TZ, cn_now, cn_today
-from app.services import index_sync, instrument_sync, kline_sync
+from app.services import data_integrity, index_sync, instrument_sync, kline_sync
 from app.services import preferences as _prefs
+from app.services.index_const import CORE_INDEX_SYMBOLS, PIPELINE_INDEX_SYMBOLS
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.pools import DEMO_SYMBOLS, get_pool
 from app.tickflow.repository import KlineRepository
@@ -180,9 +181,10 @@ def _index_window_start(data_dir: Path, today: _date, override: _date | None,
                         stale: _date | None) -> _date:
     from datetime import timedelta
 
-    dates = sorted(p.name[5:] for p in (data_dir / "kline_index_enriched").glob("date=*")
-                   if p.is_dir())
-    start = override or (_date.fromisoformat(dates[-1]) if dates else today - timedelta(days=365))
+    if override:
+        return override
+    latest = data_integrity.latest_index_closes(data_dir, today, CORE_INDEX_SYMBOLS)
+    start = min(latest.get(symbol, today - timedelta(days=365)) for symbol in CORE_INDEX_SYMBOLS)
     return min(start, stale) if stale is not None else start
 
 
@@ -193,9 +195,8 @@ def _prepare_postmarket_inputs(prefetch, repo, capset, today: _date,
     from datetime import datetime
 
     from app.services import auction_benchmark, dragon_tiger, ext_presets
-    from app.services.index_const import CORE_INDEX_SYMBOLS
 
-    if 0 <= (today - index_start).days <= 14:
+    if 0 <= (today - index_start).days <= index_sync.INDEX_PREFETCH_MAX_DAYS:
         prefetch.submit("prefetch_index", "预取核心指数", lambda: index_sync.prepare_index_daily(
             capset, list(CORE_INDEX_SYMBOLS),
             datetime.combine(index_start, datetime.min.time(), tzinfo=CN_TZ),
@@ -387,14 +388,15 @@ def _run_now(
     index_stale_day: _date | None = None
     if override_start_date is None:
         try:
-            from app.services import data_integrity
             integrity_issues = data_integrity.scan_recent_integrity(
                 repo.store.data_dir, today=today,
             )
             if integrity_issues:
                 stale_day = data_integrity.earliest_issue_day(integrity_issues, ("kline_daily",))
                 etf_stale_day = data_integrity.earliest_issue_day(integrity_issues, ("kline_etf_daily",))
-                index_stale_day = data_integrity.earliest_issue_day(integrity_issues, ("kline_index_daily",))
+                index_stale_day = data_integrity.earliest_issue_day(
+                    integrity_issues, ("kline_index_daily",), symbols=CORE_INDEX_SYMBOLS,
+                )
                 logger.warning(
                     "integrity: 检测到 %d 个不完整分区(%s), 本次管道改走范围拉取修复",
                     len(integrity_issues), data_integrity.describe_issues(integrity_issues),
@@ -727,8 +729,7 @@ def _run_now(
                     emit("sync_index", 88, f"指数日K批次 {cur}/{tot}",
                          stage_pct=int(100 * cur / tot) if tot else 100, skip_log=cur < tot)
 
-                from app.services.index_const import CORE_INDEX_SYMBOLS
-
+                index_end = _dt.combine(today, _dt.min.time(), tzinfo=boundary_tz)
                 if prefetch.has("prefetch_index"):
                     written_index_daily = index_sync.commit_prepared_index_daily(
                         prefetch.result("prefetch_index"), repo,
@@ -736,14 +737,29 @@ def _run_now(
                     )
                 else:
                     written_index_daily = index_sync.sync_and_persist_index_daily(
-                        repo,
-                        capset,
+                        repo, capset, symbols_override=list(CORE_INDEX_SYMBOLS), coverage=index_coverage,
                         start_date=_dt.combine(index_start, _dt.min.time(), tzinfo=boundary_tz),
-                        end_date=_dt.combine(today, _dt.min.time(), tzinfo=boundary_tz),
-                        on_chunk_done=_index_chunk,
-                        **({"symbols_override": list(CORE_INDEX_SYMBOLS), "coverage": index_coverage}
-                           if postmarket or with_analysis else {}),
+                        end_date=index_end, on_chunk_done=_index_chunk,
                     )
+                written_index_daily += index_sync.sync_abnormal_benchmarks(
+                    repo, capset, end_date=index_end, override_start=override_start_date,
+                    issues=integrity_issues, on_chunk_done=_index_chunk,
+                )
+                if not (postmarket or with_analysis):
+                    instruments = repo.get_index_instruments()
+                    if "asset_type" in instruments.columns:
+                        instruments = instruments.filter(pl.col("asset_type") != "etf")
+                    others = sorted(set(instruments["symbol"]) - set(PIPELINE_INDEX_SYMBOLS)) if instruments.height else []
+                    if others:
+                        other_stale = data_integrity.earliest_issue_day(
+                            integrity_issues, ("kline_index_daily",), symbols=others,
+                        )
+                        written_index_daily += index_sync.sync_and_persist_index_daily(
+                            repo, capset, symbols_override=others,
+                            start_date=_dt.combine(min(index_start, other_stale or index_start),
+                                                   _dt.min.time(), tzinfo=boundary_tz),
+                            end_date=index_end, on_chunk_done=_index_chunk,
+                        )
                 emit("sync_index", 88, f"指数日K完成,{written_index_daily} 行")
                 _invalidate("index_instruments")
                 _invalidate("index_daily")
@@ -822,8 +838,6 @@ def _run_now(
         emit.task("sync_index", "同步指数与ETF", "skipped", message="未启用或能力不可用")
 
     if coverage is not None:
-        from app.services.index_const import CORE_INDEX_SYMBOLS
-
         emit("verify_postmarket", 89, "核验当日正式行情与指标覆盖…")
         if stage_errors:
             raise PipelineStageError(stage_errors)
@@ -831,7 +845,7 @@ def _run_now(
         if not set(CORE_INDEX_SYMBOLS).issubset(index_coverage.active):
             raise DailyCoverageError("核心指数当日有效行情未齐，不能按股票停牌豁免")
         readiness["index_enriched"] = postmarket_service.require_enriched(
-            repo.store.data_dir, index_coverage, asset_type="index",
+            repo.store.data_dir, DailyCoverage(today, active=set(CORE_INDEX_SYMBOLS)), asset_type="index",
         )
         readiness["enriched"] = postmarket_service.require_enriched(repo.store.data_dir, coverage)
         if cn_today() != today:

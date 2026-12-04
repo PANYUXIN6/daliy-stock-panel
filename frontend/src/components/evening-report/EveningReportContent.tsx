@@ -1,3 +1,4 @@
+import { AbnormalBadge } from '@/components/AbnormalMove'
 import { useId, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { EveningRecord, EveningReport, EveningPersonalRecord, MarketSentimentClassification } from '@/lib/api'
@@ -69,6 +70,7 @@ const columns: ColumnConfig[] = [
   { id: 'theme', source: { type: 'computed', key: 'theme' }, label: '题材 / 角色', visible: true },
   ...numericColumns.map(([id, label]): ColumnConfig => ({ id, label, source: { type: 'computed', key: id }, visible: true, align: 'right' })),
   { id: 'reason', source: { type: 'computed', key: 'reason' }, label: '观察依据 / 低吸', visible: true },
+  { id: 'abnormal', source: { type: 'computed', key: 'abnormal_move' }, label: '异动状态', visible: true },
   { id: 'risk', source: { type: 'computed', key: 'risk' }, label: '风险与待核验', visible: true },
   { id: 'feedback', source: { type: 'computed', key: 'feedback' }, label: '我的记录', visible: true },
 ]
@@ -144,6 +146,7 @@ export function EveningReportContent({ report, waveBadges, renderActions, report
     </td>
     if (column.id === 'theme') return <td className={`${className} min-w-36`}><div className="max-w-44 break-words font-medium">{row.observation.primary_theme?.name ?? '题材未记录'}</div><div className="mt-1 text-xs text-secondary">{roleLabels[observation.role ?? ''] ?? '角色待核验'}</div>{observation.role_status === 'review_pending' && <span className="text-xs text-warning">跟踪待复核</span>}</td>
     if (column.id === 'feedback') return <td className={`${className} sticky right-0 z-[1] min-w-[156px] bg-surface shadow-[-1px_0_0_0_hsl(var(--border))]`}>{renderFeedback?.(row) ?? <span className="text-xs text-muted">个人记录未加载</span>}</td>
+    if (column.id === 'abnormal') return <td className={`${className} min-w-36 text-xs`}><AbnormalBadge move={observation.abnormal_move} /></td>
     if (column.id === 'reason') return <td className={`${className} min-w-60 max-w-72`}><p className="text-xs leading-5">{observation.reason}</p><p className="mt-1 text-xs text-secondary">低吸：{dipLabel(observation.dip)}{dipReason && ` · ${dipReason}`}</p>
       <EveningAllocationRank observation={observation} /><button className="mt-1 min-h-8 text-xs font-medium text-accent underline-offset-4 hover:underline" aria-haspopup="dialog" onClick={() => openDetails(row.symbol)}>查看详情</button></td>
     if (column.id === 'risk') { const notes = riskNotes(row); return <td className={`${className} min-w-56 max-w-72`}><p className="text-xs leading-5 text-warning">{notes.slice(0, 2).join('；') || '无新增价格风险提示'}</p>{notes.length > 2 && <button className="min-h-8 text-xs text-accent" aria-haspopup="dialog" onClick={() => openDetails(row.symbol)}>另有 {notes.length - 2} 项，查看详情</button>}</td> }

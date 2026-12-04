@@ -19,8 +19,7 @@ SKILLS = (
         "每题材最多两名龙头和一名创业板情绪股。真龙需20日收益≥50%、辨识度≥45、高点接近度≥85%；兜底龙需20日收益≥30%或辨识度≥30。"
         "近五日真龙可列历史待复核。情绪股需5日收益≥12%、加速比≥0.45、20日收益<55%。同档领先分按20日与5日相对收益百分位、高点接近度取50/30/20权重。"
         "比较组不足六只或同档证据不可比，整档回退到20日收益排名。真龙、兜底龙和历史待复核共用两个龙头名额，归因时按归档核对实际占位者。名额与低吸分别判定。五道门核对环境、地位、成交承接、市场连板及首波回调。"
-        "首波高点确认后核验回撤、缩量及支撑；新成立第二段以当日突破与量能证据为准。E1要求即将严重异动、3日涨幅≤15%、2/10日量比≤0.65、距MA10为−2%至+6%、振幅比≤1.2；"
-        "E2要求已发生严重异动、2/10日量比≤0.55、今日低点不低于上一交易日、距多空线绝对值≤5%。缺少正式事件证据须标待核验，按归档主因解释。",
+        "五道门全过且五项首波质量全过为完全符合。共同门全过且量价证据、回撤、缩量、支撑部分成立为部分符合。异动状态独立展示。",
     ),
 )
 
@@ -35,6 +34,9 @@ def _report(args, ctx):
         day = next((entry["date"] for entry in dates if entry["date"] <= today), today)
     day = date.fromisoformat(day).isoformat()
     report = store.get(day)
+    if report:
+        from app.services.abnormal_moves import refresh_report_moves
+        refresh_report_moves(ctx.data_dir, day, report.get("records", []))
     status = current if day == today else evening_report_jobs.status(ctx.data_dir, day)
     meta = {
         "requested_date": day,
@@ -70,7 +72,8 @@ def _candidate(row):
                 "reason",
             ),
         ),
-        "dip": _pick(obs.get("dip", {}), ("status", "primary_reason", "grade")),
+        "dip": _pick(obs.get("dip", {}), ("status", "primary_reason", "grade", "rule_version", "gates")),
+        "abnormal_move": obs.get("abnormal_move"),
         "values": _pick(
             obs.get("values", {}),
             (

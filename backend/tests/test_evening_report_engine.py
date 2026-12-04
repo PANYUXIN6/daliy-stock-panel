@@ -73,9 +73,6 @@ def test_published_candidate_uses_event_day_and_open_pullback_for_dip_labels():
                    signal_limit_up=0 <= j < 4, consecutive_limit_ups=j+1 if 0 <= j < 4 else 0,
                    amount=1e9, volume=50. if i == len(target)-2 else 60. if i == len(target)-1 else 100.)
     inputs.prices = pl.concat([inputs.prices.filter(pl.col("symbol") != symbol), pl.DataFrame(target)])
-    table = {"trade_date": inputs.trade_date, "status": "complete", "events": {symbol: {"e2": {"source": "test"}}}}
-    inputs.provenance["severe_events"] = table
-
     def snapshot():
         report = build_report(inputs)
         assert symbol in report["selected"]
@@ -86,16 +83,12 @@ def test_published_candidate_uses_event_day_and_open_pullback_for_dip_labels():
     assert obs["values"]["retrace_pct"] == pytest.approx(.4)
     assert obs["values"]["pullback_volume_mean"] == 55
     assert obs["values"]["first_wave_pullback"] == pytest.approx(1-11.3/12.)
-    assert obs["values"]["severe_event"] is True and obs["dip"]["status"] == "full"
-    assert obs["dip"]["e2"]["event"] == table["events"][symbol]["e2"]
+    assert obs["dip"]["status"] == "full"
+    assert obs["dip"]["rule_version"] == "dip-rule-v4"
+    assert obs["abnormal_move"]["status"] == "pending_benchmark"
+    assert "e2" not in obs["dip"]
 
     inputs.prices = inputs.prices.with_columns(
         pl.when((pl.col("symbol") == symbol) & (pl.col("date") == inputs.trade_date))
         .then(11.19).otherwise("low").alias("low"))
     assert snapshot()["dip"]["status"] == "partial"
-    inputs.provenance["severe_events"] = {**table, "events": {}}
-    absent = snapshot()["dip"]
-    assert absent["status"] == "none" and absent["e2"]["event_applicable"] is False
-    del inputs.provenance["severe_events"]
-    unknown = snapshot()["dip"]
-    assert unknown["status"] == "none" and unknown["e2"]["event_applicable"] is None

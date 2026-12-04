@@ -1,5 +1,5 @@
 """指数/ETF走所选日线源，保留各自存储与盘后覆盖证据。"""
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import polars as pl
@@ -123,5 +123,82 @@ def test_partial_stream_failure_never_publishes_a_half_batch(tmp_path, route, mo
             func(repo, CapabilitySet({}), symbols_override=[symbol])
         assert not list(tmp_path.glob(f"kline_{asset}_*/**/*.parquet"))
         assert not list(tmp_path.glob(".asset-daily-*"))
+    finally:
+        store.db.close()
+
+
+def test_missing_optional_benchmarks_do_not_change_core_requests_or_other_ranges(tmp_path, route, monkeypatch, caplog):
+    from app.jobs.daily_pipeline import _index_window_start
+    from app.services.index_const import CORE_INDEX_SYMBOLS
+
+    _, provider = route
+    calls = []
+    previous = DAY - timedelta(days=1)
+    stale = DAY - timedelta(days=12)
+    missing, failing, active = "000002.SH", "399107.SZ", "399102.SZ"
+
+    def fetch(symbols, *, start_time, end_time, **_):
+        calls.append((set(symbols), start_time.date()))
+        if missing in symbols:
+            return pl.DataFrame()  # 自定义源可静默跳过包含不支持指数的整批。
+        if failing in symbols:
+            raise RuntimeError("基准不可用")
+        return pl.concat([bars(s) for s in symbols])
+
+    monkeypatch.setattr(provider, "get_daily", fetch)
+    store = DataStore(tmp_path)
+    repo = KlineRepository(store)
+    try:
+        repo.append_index_daily(pl.concat([bars(s) for s in CORE_INDEX_SYMBOLS]).with_columns(pl.lit(previous).alias("date")))
+        repo.append_index_daily(bars(active).with_columns(pl.lit(stale).alias("date")))
+        start = _index_window_start(tmp_path, DAY, None, None)
+        assert start == previous
+        end = datetime.combine(DAY, datetime.min.time())
+        caps = CapabilitySet({})
+        prepared = index_sync.prepare_index_daily(caps, list(CORE_INDEX_SYMBOLS),
+                                                  datetime.combine(start, datetime.min.time()), end, coverage_day=DAY)
+        assert prepared.coverage.require(list(CORE_INDEX_SYMBOLS))["active"] == 4
+        assert index_sync.commit_prepared_index_daily(prepared, repo) == 4
+        assert index_sync.sync_abnormal_benchmarks(repo, caps, end_date=end) == 1
+        assert calls == [(set(CORE_INDEX_SYMBOLS), previous), ({missing}, DAY - timedelta(days=150)),
+                         ({failing}, DAY - timedelta(days=150)), ({active}, stale)]
+        assert missing in caplog.text and failing in caplog.text
+        assert _index_window_start(tmp_path, DAY, None, None) == DAY
+        assert set(pl.read_parquet(tmp_path / f"kline_index_daily/date={DAY}/part.parquet")["symbol"]) == {*CORE_INDEX_SYMBOLS, active}
+    finally:
+        store.db.close()
+
+
+def test_returning_benchmark_resumes_old_history_and_new_benchmark_keeps_first_window(tmp_path, route, monkeypatch):
+    from app.services.index_const import ABNORMAL_BENCHMARK_NAMES
+
+    _, provider = route
+    returning, new, missing = ABNORMAL_BENCHMARK_NAMES
+    old = DAY - timedelta(days=230)
+    first_window = DAY - timedelta(days=150)
+    requests = []
+
+    def fetch(symbols, *, start_time, **_):
+        symbol, = symbols
+        start = start_time.date()
+        requests.append((symbol, start))
+        if symbol == missing:
+            return pl.DataFrame()
+        return pl.concat([bars(symbol).with_columns(pl.lit(start).alias("date")), bars(symbol)])
+
+    monkeypatch.setattr(provider, "get_daily", fetch)
+    store = DataStore(tmp_path)
+    repo = KlineRepository(store)
+    try:
+        repo.append_index_daily(bars(returning).with_columns(pl.lit(old).alias("date")))
+        end = datetime.combine(DAY, datetime.min.time())
+        assert index_sync.sync_abnormal_benchmarks(repo, CapabilitySet({}), end_date=end) == 4
+        assert requests == [(returning, first_window), (returning, old), (new, first_window), (missing, first_window)]
+        saved = pl.read_parquet(tmp_path / f"kline_index_daily/date={DAY}/part.parquet")
+        assert set(saved["symbol"]) == {returning, new}
+
+        requests.clear()
+        index_sync.sync_abnormal_benchmarks(repo, CapabilitySet({}), end_date=end, override_start=old)
+        assert requests == [(symbol, old) for symbol in ABNORMAL_BENCHMARK_NAMES]
     finally:
         store.db.close()

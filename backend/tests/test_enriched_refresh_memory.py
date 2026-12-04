@@ -30,7 +30,7 @@ def history(monkeypatch):
 def test_history_metadata_matches_original_refresh(history, tmp_path, with_shares):
     symbols = history["symbol"].unique().sort().to_list()
     instruments = pl.DataFrame({
-        "symbol": symbols[:-1], "name": ["stock", "ST stock", "stock", "stock"],
+        "symbol": symbols[:-1], "name": ["普通甲", "*ST示例", "普通乙", "普通丙"],
         "total_shares": [2000000.0] * 4, "float_shares": [1000000.0] * 4,
     })
     shares = pl.DataFrame({
@@ -38,14 +38,14 @@ def test_history_metadata_matches_original_refresh(history, tmp_path, with_share
         "announce_date": [date(2025, 3, 1)], "float_shares": [500000.0],
     }) if with_shares else None
     benchmark = history.filter(pl.col("symbol") == symbols[0]).with_columns(
-        pl.lit("000001.SH").alias("symbol"),
+        pl.lit("399102.SZ").alias("symbol"),
     )
     index_path = tmp_path / "kline_index_daily" / "part.parquet"
     index_path.parent.mkdir()
     benchmark.write_parquet(index_path)
     expected = pipeline.compute_limit_signals(
         pipeline.compute_signals(pipeline.attach_deviation_columns(
-            pipeline.compute_indicators(history.sort("symbol", "date")), tmp_path,
+            pipeline.compute_indicators(history.sort("symbol", "date")), tmp_path, instruments=instruments,
         )),
         instruments, historical_shares=shares,
     )

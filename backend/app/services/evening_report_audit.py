@@ -82,7 +82,7 @@ def annotate_audit(inputs, records: list[dict], themes: list[dict]) -> dict:
         role = obs['role']
         role_complete = completeness(values, role_fields.get(role, sorted({k for fields in role_fields.values() for k in fields})))
         missing = sorted(key for key in feature_keys if (
-            obs.get(key, {}).get('status') not in ('known', 'approximate')
+            obs.get(key, {}).get('status') not in ('known', 'normal', 'watch', 'edge', 'ordinary_triggered', 'severe_triggered')
             if key in ('price_gaps', 'abnormal_move') else values.get(key) is None))
         pre = obs['eligibility']['inputs']
         hard_checks = {code: pre.get(label) for code, label in (

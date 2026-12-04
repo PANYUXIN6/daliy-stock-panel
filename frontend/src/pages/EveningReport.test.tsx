@@ -340,7 +340,7 @@ function observation(index = 0): EveningObservation {
   return { role: index % 3 === 2 ? 'emotion' : index % 3 === 1 ? 'fallback_leader' : 'true_leader', role_status: 'qualified', board: index % 2 ? 'main' : 'chinext',
     primary_theme: { id: `theme${Math.floor(index / 3)}`, name: `题材${Math.floor(index / 3)}`, strength: 10 - Math.floor(index / 3) }, related_themes: [],
     values: { raw_close: 10 + index, change_pct: index / 100, return_5d: index / 100, return_20d: index / 10, identity_score: 40 + index, amount_day: 200000000 },
-    variables: {}, dip: { status: index % 2 ? 'partial' : 'none', reasons: ['首波与事件前置待核验'], gates: {}, e1: {}, e2: {} }, reason: '完整观察理由，不以低吸条件否决', rank: index + 1, risks: ['首波前置待核验'] }
+    variables: {}, dip: { status: index % 2 ? 'partial' : 'none', reasons: ['首波回调缩量待核验'], gates: {} }, reason: '完整观察理由，不以低吸条件否决', rank: index + 1, risks: ['首波前置待核验'] }
 }
 function newFixture(count = 3) {
   const report = fixture()
@@ -541,4 +541,23 @@ it('个人记录未准备好时按钮禁用，日期切换不保留上一报告�
   await change('报告日期', '2026-11-01')
   expect(displayed()).toHaveLength(3)
   expect((host.querySelector('[aria-label="主角色"]') as HTMLSelectElement).value).toBe('')
+})
+
+it('晚报并列展示低吸、收盘异动和重点监控期，详情读取当日官方基准', async () => {
+  const report = newFixture(1)
+  report.records[0].observation.abnormal_move = {
+    status: 'ordinary_triggered', rule_version: 'abnormal-rule-v1', benchmark: '399107.SZ',
+    as_of: report.trade_date, is_intraday_estimate: false, max_closeness: 1.1,
+    windows: { turnover_3d: { value: 33, ratio: 33, total: 24, threshold: 30, closeness: 1.1, span: 1 } },
+    turnover_status: 'available', key_monitoring: { active: true, triggered_on: '2026-10-30', monitoring_start: report.trade_date, day_count: 1, total_days: 10 },
+    recent_events: [{ date: report.trade_date, level: 'ordinary', reasons: ['turnover'] }],
+  }
+  mocks.get.mockResolvedValue(report)
+  await render()
+  expect(host.textContent).toContain('异动状态')
+  expect(host.textContent).toContain('一般异动已触发')
+  expect(host.textContent).toContain('重点监控期（第1/10日）')
+  await click('查看详情')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('深证A指')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('累计24.0%')
 })

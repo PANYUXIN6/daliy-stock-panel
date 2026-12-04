@@ -62,7 +62,7 @@ datasets:
 
 个股预览的近期公告由巨潮资讯公开接口提供。采集进程按沪深京 A 股代码查询北京时间当天前 14 天至后 3 天的最新 30 条披露，覆盖周五晚间发布、下周一登记的公告。披露日期和精确到分钟的发布时间分别保存；供应商只给日期时，发布时间留空。原文链接限定为巨潮静态域名的 PDF。网页读取 `announcements/stocks/` 的本地快照；刷新失败时保留上次结果。
 
-晚报盘后准备时批量建立当日严重异动事件表，随当日就绪资料保存。E1 统计截至 D 最近九个市场交易日内，沪深主板和创业板分别已有三次、两次同向三日价格异常披露的股票。下一交易日再出现一次同向异常即可达到十日次数门槛。每只股票同日同向只计一次，最近一次严重异常公告披露日之后重新计数。E2 取前一交易日后至 D 正式披露的股票严重异常波动公告，在 D 适用。两项数据完整返回后，空表表示当期无适用记录；来源读取失败时显示待核验。E1 覆盖次数预警分支，E2 的日期是披露首次可用于晚报的交易日。[每日龙虎榜公开原因](https://data.eastmoney.com/stock/tradedetail.html)、[巨潮上市公司公告](https://www.cninfo.com.cn/new/commonUrl/pageOfSearch?url=disclosure/list/search)、[上交所主板严重异常波动](https://www.sse.com.cn/disclosure/diclosure/ycjyxx/main/)、[深交所交易规则第 5.4.4 条](https://docs.static.szse.cn/www/lawrules/rule/trade/current/W020260424690713155663.pdf)。
+晚报与偏移异动页读取本地正式股票日线、换手率和对应指数日线；盘中基准使用实时指数协议。实时报价省略时间戳时，日 K 快照使用本轮抓取毫秒时间戳。缺少官方基准的价格窗口显示待数据，主板换手仍可触发。具体口径见[异动状态](evening-report-dip-wave-spec.md#8-异动状态)。
 
 - `adj_factor` 可提供 `dividend`、`bonus`、`allot`、`allot_price`、`prev_close`，用于等差显示投影和全精度因子链重建，缺省为空。
 - `realtime` 建议补充 `amount`、`change_pct`、`change_amount`、`amplitude`、`turnover_rate`、`name`、`timestamp`。涨跌额为元，时间戳为毫秒。

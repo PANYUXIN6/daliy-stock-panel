@@ -16,6 +16,8 @@ from pathlib import Path
 
 import polars as pl
 
+from app.indicators.pipeline import ENRICHED_COLUMNS_BY_CATEGORY
+from app.market_time import cn_today
 from app.parquet import scan_enriched_parquet
 from app.services.snapshot_cache import SnapshotCache
 from app.tickflow.read_scope import cached_market_only
@@ -27,6 +29,12 @@ logger = logging.getLogger(__name__)
 # 用于没有精确回看需求的场景 (自定义 SQL 选股、盘后管道) 的数据充足性提示 (#303);
 # 策略运行用 engine.required_history_bars 的精确值。
 MIN_INDICATOR_WARMUP_DAYS = 30
+
+# 回算保留供应商换手率及行情时间戳，供偏离窗口与盘中量比使用。
+_HISTORY_INPUT_COLS = (
+    "symbol", "date", "open", "high", "low", "close", "volume", "amount",
+    "raw_close", "raw_high", "raw_low", "turnover_rate", "quote_ts",
+)
 
 
 def _join_instruments(frame: pl.DataFrame, instruments: pl.DataFrame) -> pl.DataFrame:
@@ -124,6 +132,11 @@ class ScreenerService:
         cache, cache_date = self.repo.get_enriched_latest_asset(self.asset_type, end=target_date)
         if cache is not None and not cache.is_empty() and cache_date == target_date:
             df = cache
+            if self.asset_type == "stock" and target_date < cn_today() and "quote_ts" in df.columns:
+                df = df.with_columns(
+                    pl.when(pl.col("quote_ts").is_null()).then(col)
+                    for col in ENRICHED_COLUMNS_BY_CATEGORY["deviation"] if col in df.columns
+                )
             return _join_instruments(df, self.repo.get_instruments_asset(self.asset_type))
 
         if required_bars is not None:
@@ -233,6 +246,7 @@ class ScreenerService:
         读取历史数据作为指标计算的 warmup, 计算完成后只返回目标日期的行。
         """
         from app.indicators.pipeline import (
+            attach_deviation_columns,
             compute_indicators,
             compute_limit_signals,
             compute_signals,
@@ -241,11 +255,6 @@ class ScreenerService:
         # 加载 warmup 历史 (目标日期前 ~120 天)
         enriched_dir = self.repo.store.data_dir / self._enriched_dirname
         start = target_date - timedelta(days=150)
-        # turnover_rate 是 enriched 存储列, 必须随行透传: 否则即时计算后该列
-        # 丢失, 自定义 SQL 用它做条件会 Binder Error 被吞成空结果 (#187)
-        read_cols = ["symbol", "date", "open", "high", "low", "close", "volume",
-                     "amount", "raw_close", "raw_high", "raw_low", "turnover_rate"]
-
         try:
             lf = (
                 scan_enriched_parquet(str(enriched_dir / "**" / "*.parquet"))
@@ -255,8 +264,7 @@ class ScreenerService:
                 )
                 .sort(["symbol", "date"])
             )
-            available = [c for c in read_cols if c in lf.schema]
-            df_hist = lf.select(available).collect()
+            df_hist = lf.select(_HISTORY_INPUT_COLS).collect()
         except Exception as e:  # noqa: BLE001
             logger.warning("warmup history load failed: %s", e)
             df_hist = df_target
@@ -266,10 +274,12 @@ class ScreenerService:
 
         # 计算指标
         df_full = compute_indicators(df_hist)
+        instruments = self.repo.get_instruments_asset(self.asset_type)
+        if self.asset_type == "stock":
+            df_full = attach_deviation_columns(df_full, self.repo.store.data_dir, instruments)
         df_full = compute_signals(df_full)
 
         # 计算涨跌停信号 (需要 instruments; 涨停为股票专有, ETF 跳过)
-        instruments = self.repo.get_instruments_asset(self.asset_type)
         if self.asset_type == "stock" and instruments is not None and not instruments.is_empty():
             df_full = compute_limit_signals(
                 df_full,
@@ -331,6 +341,7 @@ class ScreenerService:
         logger.warning("_load_enriched_history cache miss, computing indicators (%s, %d)...",
                        target_date, lookback_days)
         from app.indicators.pipeline import (
+            attach_deviation_columns,
             compute_indicators,
             compute_limit_signals,
             compute_signals,
@@ -341,14 +352,9 @@ class ScreenerService:
         start = target_date - timedelta(days=(lookback_days + warmup) * 2)
 
         enriched_dir = self.repo.store.data_dir / self._enriched_dirname
-        # 同 _compute_enriched_full: turnover_rate 存储列随行透传 (#187)
-        read_cols = ["symbol", "date", "open", "high", "low", "close", "volume",
-                     "amount", "raw_close", "raw_high", "raw_low", "turnover_rate"]
-
         try:
             lf = scan_enriched_parquet(str(enriched_dir / "**" / "*.parquet"))
-            available = [c for c in read_cols if c in lf.collect_schema().names()]
-            lf = lf.filter(pl.col("date") <= target_date).select(available)
+            lf = lf.filter(pl.col("date") <= target_date).select(_HISTORY_INPUT_COLS)
             if cached is not None and not cached.is_empty():
                 # 只补缺行标的，普通缓存命中不扫描磁盘；新股耗尽历史后沿用 TTL 缓存。
                 df_hist = (
@@ -359,7 +365,7 @@ class ScreenerService:
                 )
                 # 同日内存行情可能新于落盘行；补历史时仍以缓存已有的行情为准。
                 cached_rows = cached.filter(pl.col("symbol").is_in(short_symbols)).select(
-                    [col for col in available if col in cached.columns],
+                    [col for col in _HISTORY_INPUT_COLS if col in cached.columns],
                 )
                 df_hist = (
                     pl.concat([df_hist, cached_rows], how="diagonal_relaxed")
@@ -392,9 +398,11 @@ class ScreenerService:
             return cached if cached is not None else pl.DataFrame()
 
         df_full = compute_indicators(df_hist)
+        instruments = self.repo.get_instruments_asset(self.asset_type)
+        if self.asset_type == "stock":
+            df_full = attach_deviation_columns(df_full, self.repo.store.data_dir, instruments)
         df_full = compute_signals(df_full)
 
-        instruments = self.repo.get_instruments_asset(self.asset_type)
         if self.asset_type == "stock" and instruments is not None and not instruments.is_empty():
             df_full = compute_limit_signals(
                 df_full,

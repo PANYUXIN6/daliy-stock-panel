@@ -1,273 +1,228 @@
-"""异动边缘统计 — 按交易所异动规则口径实时计算个股接近度。
-
-规则 (近似口径, 与交易所《交易规则》的异常波动/严重异常波动披露阈值对齐;
-主板/科创板条款号指上交所《交易规则(2026年修订)》, 2026-07-06 施行):
-- 主板:     连续3日收盘价涨跌幅偏离值累计 ±20% (5.4.2)
-- 创业板/科创板: 3日 ±30% (科创板 6.10)
-- 北交所:   3日 ±40%
-- 严重异常波动 (5.4.3/6.11): 10日累计偏离 +100%(-50%), 30日 +200%(-70%) —
-  负向阈值显著严于正向 (跌方向更早触发), 各板块相同。
-  「10日内4次同向异常波动」情形 (科创板3次) 需事件计数, 暂未实现。
-- 风险警示 (ST/*ST): 2026-07-06 起主板风险警示股票涨跌幅限制调整为 10%,
-  异常波动特别规定 (原 3日±15% / 10日+50% / 30日+100%) 同步废止,
-  与主板普通股票适用同一套标准 (见 price_limits.MAIN_BOARD_ST_LIMIT_CHANGE_DATE)。
-
-偏离值 = 个股 N 日累计涨跌幅 - 对应指数同期涨跌幅 (enriched 运行时列 deviate_Nd)。
-「接近度」= |实时偏离| / 该方向阈值: ≥1 已触发, ≥0.7 边缘, ≥0.5 观察。
-盘中实时叠加: 历史偏离 (已完成交易日) + 今日实时涨跌 - 基准指数今日涨跌。
-"""
-
+"""偏移异动共用正式日度回放；盘中量价信号独立读取。"""
 from __future__ import annotations
 
 import logging
 import threading
 import time
-from dataclasses import dataclass
+from bisect import bisect_left
+from collections import Counter, OrderedDict, defaultdict
+from concurrent.futures import Future
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 import polars as pl
 
-from app.indicators.pipeline import BENCH_KEYS, DEVIATION_WINDOWS, bench_rt_pct_for
+from app.enriched_generation import enriched_publication_incomplete
+from app.indicators.abnormal_rules import (
+    BENCHMARKS,
+    LOOKBACK,
+    VERSION,
+    advance,
+    benchmark_key,
+    replay,
+)
+from app.indicators.pipeline import current_benchmark_returns
 from app.market_time import cn_today
-from app.services import trading_day
+from app.parquet import scan_daily_parquet, scan_enriched_parquet
+from app.price_limits import is_no_limit_day, parse_listing_date
+from app.services.evening_report_inputs import _factor_events, _raw_halt
+from app.services.evening_report_store import discard_stale_abnormal_move
+from app.services.postmarket import read_suspensions
+from app.services.trading_day import calendar_status
+from app.tickflow.sector_review_reader import fingerprint
 
+RULES_META = [
+    {"board": board, "st": False, "thresholds": {"3d": {"up": pct, "down": pct},
+     "10d": {"up": 1., "down": .5}, "30d": {"up": 2., "down": .7}},
+     "note": note} for board, pct, note in (
+         ("主板", .2, "十日同向4次；换手率30倍且累计20%"),
+         ("创业板", .3, "十日同向3次"))
+]
+
+
+def _paths(root, table, days):
+    return tuple(p for day in days for p in sorted((root / table / f"date={day}").glob("*.parquet")))
+
+
+_cache_lock = threading.Lock()
+_state_cache = OrderedDict()
 logger = logging.getLogger(__name__)
 
 
-def _is_closed_session() -> bool:
-    """工作日休市 (国庆等): 探针确定休市才视为无「今日涨跌」可叠加。未知保持叠加。"""
-    return trading_day.is_trading_day() is False
+def daily_states(root, calendar, securities, *, background=False):
+    """Key includes the actual dated files, including corrections that keep the latest date."""
+    days = tuple(calendar[-(LOOKBACK+1):])
+    if enriched_publication_incomplete(root):
+        return None if background else {}
+    if not days or not securities:
+        return {}
+    stock, index, raw = (_paths(root, table, days) for table in
+                         ("kline_daily_enriched", "kline_index_daily", "kline_daily"))
+    if not stock:
+        return {}
+    # Live writes also advance the global stock generation. Reuse a closed generation
+    # when all of its dated inputs are byte-for-byte the same files.
+    stamps = [*stock, *index, *raw, root / "adj_factor/all.parquet",
+              *(root / "trading_status" / f"{d}.json" for d in days)]
+    universe = tuple(sorted(securities))
+    key = (root, days, universe, fingerprint(stamps, root))
+    with _cache_lock:
+        future = _state_cache.get(key)
+        new = future is None
+        if new:
+            future = _state_cache[key] = Future()
+            if len(_state_cache) > 4:
+                _state_cache.popitem(last=False)
+        else:
+            _state_cache.move_to_end(key)
 
-# ── 规则表 ────────────────────────────────────────────────
-
-@dataclass(frozen=True)
-class AbnormalRule:
-    board: str
-    st: bool
-    # 各窗口阈值 (小数): {窗口: (正向, 负向)} — 严重异动负向阈值更严 (见模块 docstring)
-    thresholds: dict[int, tuple[float, float]]
-
-
-# 3日异常波动阈值各板块对称; 10/30日严重异动各板块一致且不对称 (+100%/-50%, +200%/-70%)
-_MAIN = {3: (0.20, 0.20), 10: (1.00, 0.50), 30: (2.00, 0.70)}
-_GEM_STAR = {3: (0.30, 0.30), 10: (1.00, 0.50), 30: (2.00, 0.70)}
-_BSE = {3: (0.40, 0.40), 10: (1.00, 0.50), 30: (2.00, 0.70)}
-
-RULES_META: list[dict[str, Any]] = [
-    {"board": "主板", "st": False, "thresholds": {f"{k}d": {"up": u, "down": d} for k, (u, d) in _MAIN.items()},
-     "note": "3日±20% 异常波动; 严重异常波动 10日+100%(-50%) / 30日+200%(-70%), "
-             "负向更严; 2026-07-06 起风险警示(ST)股票同口径 (原±15%特别规定已废止)"},
-    {"board": "创业板/科创板", "st": False, "thresholds": {f"{k}d": {"up": u, "down": d} for k, (u, d) in _GEM_STAR.items()},
-     "note": "20%涨跌幅板块, 3日±30%"},
-    {"board": "北交所", "st": False, "thresholds": {f"{k}d": {"up": u, "down": d} for k, (u, d) in _BSE.items()},
-     "note": "30%涨跌幅板块, 3日±40%"},
-]
-
-_BENCH_RT_CANDIDATES = ["000002.SH", "000001.SH", "399107.SZ", "399001.SZ", "899050.BJ"]
-
-
-def _bench_key_of(symbol: str) -> str:
-    """symbol → 板块基准键, 与 pipeline._bench_key_expr 同口径 (SH/STAR/SZ/GEM/BJ)。"""
-    code = symbol.split(".")[0]
-    if symbol.endswith(".BJ"):
-        return "BJ"
-    if symbol.endswith(".SH"):
-        return "STAR" if code.startswith("68") else "SH"
-    if symbol.endswith(".SZ"):
-        return "GEM" if code.startswith("30") else "SZ"
-    return ""
-
-
-def board_of(symbol: str) -> str:
-    """按代码前缀判定板块。"""
-    code = symbol.split(".")[0]
-    if symbol.endswith(".BJ") or code[:2] in {"43", "83", "87", "92"}:
-        return "北交所"
-    if code.startswith("68"):
-        return "科创板"
-    if code.startswith(("30", "301")):
-        return "创业板"
-    return "主板"
-
-
-def is_st_name(name: str | None) -> bool:
-    return bool(name) and "ST" in str(name).upper()
-
-
-def rule_for(symbol: str, name: str | None) -> AbnormalRule:
-    board = board_of(symbol)
-    st = is_st_name(name)
-    # 主板风险警示股票 2026-07-06 起与普通股票同标准 (涨跌幅 10%,
-    # 异常波动特别规定废止); st 仅为展示标记。创业板/科创板/北交所本就不区分。
-    if board == "北交所":
-        return AbnormalRule(board, st, _BSE)
-    if board in ("创业板", "科创板"):
-        return AbnormalRule(board, st, _GEM_STAR)
-    return AbnormalRule(board, st, _MAIN)
-
-
-# ── 快照计算 ──────────────────────────────────────────────
-
-_hist_cache_lock = threading.Lock()
-_hist_cache: dict[str, Any] = {}
-_HIST_CACHE_TTL = 60.0
-
-_STATUS_TRIGGERED = "triggered"
-_STATUS_EDGE = "edge"
-_STATUS_WATCH = "watch"
-
-
-def _status_of(closeness: float) -> str:
-    if closeness >= 1.0:
-        return _STATUS_TRIGGERED
-    if closeness >= 0.7:
-        return _STATUS_EDGE
-    return _STATUS_WATCH
-
-
-def _hist_snapshot(repo: Any) -> dict[str, Any]:
-    """enriched 最新日的偏离列快照 (60s 进程内缓存)。"""
-    now = time.monotonic()
-    with _hist_cache_lock:
-        cached = _hist_cache.get("data")
-        if cached is not None and now - cached["_ts"] < _HIST_CACHE_TTL:
-            return cached
-
-    df, cache_date = repo.get_enriched_latest()
-    rows: dict[str, dict[str, Any]] = {}
-    if not df.is_empty() and "symbol" in df.columns:
-        cols = ["symbol", *[c for c in ("name", "close", "change_pct",
-                                        "deviate_3d", "deviate_10d", "deviate_30d") if c in df.columns]]
-        df = df.select(cols)
-        for r in df.iter_rows(named=True):
-            rows[str(r["symbol"])] = {
-                "name": r.get("name"),
-                "close": r.get("close"),
-                "rt_pct": r.get("change_pct"),
-                "deviate_3d": r.get("deviate_3d"),
-                "deviate_10d": r.get("deviate_10d"),
-                "deviate_30d": r.get("deviate_30d"),
-            }
-    payload = {"_ts": now, "rows": rows, "cache_date": cache_date.isoformat() if cache_date else None}
-    with _hist_cache_lock:
-        _hist_cache["data"] = payload
-    return payload
-
-
-def _bench_rt_pct(quote_service: Any) -> float:
-    """基准指数今日实时涨跌 (各候选均值, 小数制, 缺数据时 0)。
-
-    quote_service.get_index_quotes() 返回指数展示缓存, change_pct/pct/pct_change
-    为百分数口径 (CONTRIBUTING §3.1), 消费前显式 /100, 与 enriched 侧小数制
-    change_pct 对齐 (#232); close/prev_close 兜底路径本身是小数, 不转换。
-    """
-    try:
-        df = quote_service.get_index_quotes()
-    except Exception:  # noqa: BLE001 — 可选指数快照不可用时沿用零基准，不中断个股异动计算
-        logger.debug("异动基准指数行情读取失败", exc_info=True)
-        return 0.0
-    if df is None or df.is_empty():
-        return 0.0
-    df = df.filter(pl.col("symbol").is_in(_BENCH_RT_CANDIDATES))
-    if df.is_empty():
-        return 0.0
-    for col in ("change_pct", "pct", "pct_change"):
-        if col in df.columns:
-            vals = df[col].drop_nulls()
-            if vals.len() > 0:
-                return float(vals.mean()) / 100.0
-    if {"close", "prev_close"} <= set(df.columns):
-        sub = df.select(["close", "prev_close"]).drop_nulls()
-        if sub.height > 0:
-            return float((sub["close"] / sub["prev_close"] - 1).mean())
-    return 0.0
-
-
-def build_overview(
-    repo: Any,
-    quote_service: Any = None,
-    *,
-    min_closeness: float = 0.5,
-    limit: int = 200,
-) -> dict[str, Any]:
-    """返回异动边缘总览: 规则表 + 按接近度排序的个股列表。"""
-    hist = _hist_snapshot(repo)
-    cache_date = hist.get("cache_date")
-    hist_rows: dict[str, dict[str, Any]] = hist["rows"]
-
-    bench_rt = _bench_rt_pct(quote_service) if quote_service is not None else 0.0
-    # 实时叠加按板块基准: 科创板减科创50、创业板减创业板综指, 不再全市场混均值
-    bench_by_key: dict[str, float] = {}
-    if quote_service is not None:
+    def build():
         try:
-            index_quotes = quote_service.get_index_quotes()
-        except Exception:  # noqa: BLE001 — 可选指数快照失败按缺失处理，保留历史偏离计算
-            logger.debug("异动偏离指数行情读取失败", exc_info=True)
-            index_quotes = None
-        for k in BENCH_KEYS:
-            bench_by_key[k] = bench_rt_pct_for(index_quotes, k)
-    # 快照的 change_pct 属于 cache_date 当日涨跌, 已经含在 deviate_* 里。
-    # 只有缓存日早于北京今天、且今天仍是交易日时, 才叠加「今日」涨跌;
-    # 周末/节假日没有新的今日涨跌, 再叠一次就是把最近交易日涨跌算两遍。
-    today = cn_today()
-    includes_today = cache_date is not None and cache_date >= today.isoformat()
-    if not includes_today and (today.weekday() >= 5 or _is_closed_session()):
-        includes_today = True
+            states = _daily_states(root, days, universe, stock, index, raw)
+            future.set_result(states)
+        except Exception as exc:  # noqa: BLE001 — forward the worker failure to every waiting caller
+            with _cache_lock:
+                _state_cache.pop(key, None)
+            future.set_exception(exc)
+            if background:
+                logger.warning("异动历史状态预热失败", exc_info=True)
 
-    out_rows: list[dict[str, Any]] = []
-    for symbol, base in hist_rows.items():
-        rule = rule_for(symbol, base.get("name"))
-        rt_pct = base.get("rt_pct")
-        rt_delta = 0.0 if includes_today else (
-            (rt_pct or 0.0) - bench_by_key.get(_bench_key_of(symbol), 0.0)
-        )
+    if new and background:
+        threading.Thread(target=build, name="abnormal-history", daemon=True).start()
+    elif new:
+        build()
+    if background and not future.done():
+        return None
+    return future.result()
 
-        windows: dict[str, dict[str, Any]] = {}
-        max_closeness = 0.0
-        for n in DEVIATION_WINDOWS:
-            hist_dev = base.get(f"deviate_{n}d")
-            if hist_dev is None:
-                continue
-            live = hist_dev + rt_delta
-            up_t, down_t = rule.thresholds[n]
-            threshold = up_t if live >= 0 else down_t
-            closeness = abs(live) / threshold if threshold > 0 else 0.0
-            windows[f"{n}d"] = {
-                "value": round(live, 4),
-                "threshold": threshold,
-                "closeness": round(closeness, 4),
-            }
-            max_closeness = max(max_closeness, closeness)
-        if not windows or max_closeness < min_closeness:
+
+def _daily_states(root, days, securities, stock_files, index_files, raw_files):
+    # Securities contain (symbol, ISO listing date or ""). Names and membership are supplied as-of the caller's day.
+    symbols = [s for s, _ in securities]
+    stocks = (scan_enriched_parquet(stock_files).filter(pl.col("symbol").is_in(symbols) & pl.col("quote_ts").is_null())
+              .select("symbol", pl.col("date").cast(pl.String), "close", "turnover_rate").collect())
+    factors = _factor_events(root, date.fromisoformat(days[-1]), symbols)
+    invalid = set(factors.filter(pl.col("ex_factor").is_null())["symbol"]) if factors is not None else set()
+    halts = defaultdict(set)
+    for item in read_suspensions(root, list(days)):
+        halts[item["symbol"]].add(item["date"])
+    if raw_files:
+        formal = (scan_daily_parquet(raw_files).filter(pl.col("symbol").is_in(symbols) & pl.col("quote_ts").is_null())
+                  .select("symbol", pl.col("date").cast(pl.String), _raw_halt().fill_null(False).alias("halted")).collect())
+        stocks = stocks.join(formal.filter(~pl.col("halted")), on=["symbol", "date"], how="semi")
+        for s, d in formal.filter(pl.col("halted")).select("symbol", "date").iter_rows():
+            halts[s].add(d)
+    groups = stocks.partition_by("symbol", as_dict=True, include_key=False)
+    indices = defaultdict(dict)
+    if index_files:
+        frame = (scan_daily_parquet(index_files).filter(pl.col("symbol").is_in(list(BENCHMARKS.values()))
+                                                        & pl.col("quote_ts").is_null())
+                 .select("symbol", pl.col("date").cast(pl.String), "close").collect())
+        for s, d, c in frame.iter_rows():
+            indices[s][d] = c
+    results = {}
+    for symbol, listing in securities:
+        group = groups.get((symbol,))
+        bars = {day: (None if symbol in invalid else close, turnover)
+                for day, close, turnover in group.iter_rows()} if group is not None else {}
+        halts[symbol].difference_update(bars)
+        benchmark = BENCHMARKS[benchmark_key(symbol)]
+        results[symbol] = replay(symbol, days, bars, indices[benchmark], halts[symbol], listing)
+    return results
+
+
+def _metadata(root):
+    path = root / "instruments/instruments.parquet"
+    return {r["symbol"]: r for r in pl.read_parquet(path).iter_rows(named=True)} if path.is_file() else {}
+
+
+def refresh_report_moves(root, day, records):
+    targets = []
+    for row in records:
+        obs = row.get("observation")
+        if not obs:
             continue
-        out_rows.append({
-            "symbol": symbol,
-            "name": base.get("name"),
-            "board": rule.board,
-            "st": rule.st,
-            "close": base.get("close"),
-            "rt_pct": rt_pct,
-            "windows": windows,
-            "max_closeness": round(max_closeness, 4),
-            "status": _status_of(max_closeness),
-        })
+        discard_stale_abnormal_move(obs)
+        move = obs.get("abnormal_move")
+        if (not move or not move.get("history_complete")) and benchmark_key(row["symbol"], row.get("name")):
+            targets.append(row)
+    if not targets:
+        return
+    try:
+        days = [d for d in calendar_status(root).get("days", []) if d <= day]
+        if not days or days[-1] != day:
+            return
+        meta = _metadata(root)
+        results = daily_states(root, days, [(r["symbol"], str(meta.get(r["symbol"], {}).get("listing_date") or ""))
+                                           for r in targets])
+    except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
+        logger.warning("晚报 %s 异动补算输入不可用: %s", day, exc)
+        return
+    for row in targets:
+        pair = results.get(row["symbol"])
+        if pair and pair[1]:
+            move = row["observation"].get("abnormal_move") or {}
+            # 缺逐日完整性标记的定稿，须有完整回放或原有缺口证据才替换展示值。
+            if (not move or pair[1]["history_complete"] or move.get("history_complete") is False
+                    or move["status"] in ("pending_benchmark", "data_gap")
+                    or move.get("price_gap") or move.get("turnover_status") == "data_gap"):
+                row["observation"]["abnormal_move"] = pair[1]
 
-    out_rows.sort(key=lambda r: r["max_closeness"], reverse=True)
-    counts = {
-        _STATUS_TRIGGERED: sum(1 for r in out_rows if r["status"] == _STATUS_TRIGGERED),
-        _STATUS_EDGE: sum(1 for r in out_rows if r["status"] == _STATUS_EDGE),
-        _STATUS_WATCH: sum(1 for r in out_rows if r["status"] == _STATUS_WATCH),
-    }
-    return {
-        "asof": time.time(),
-        "cache_date": cache_date,
-        "bench_rt_pct": round(bench_rt, 4),
-        "includes_today": includes_today,
-        "rules": RULES_META,
-        "counts": counts,
-        "rows": out_rows[:limit],
-    }
+
+def build_overview(repo, quote_service=None, *, min_closeness=.5, limit=200, background=False,
+                   snapshot: tuple[pl.DataFrame, date | None] | None = None,
+                   benchmark_returns: dict[str, float] | None = None):
+    latest, cache_day = repo.get_enriched_latest() if snapshot is None else snapshot
+    root = Path(repo.store.data_dir)
+    today = cn_today()
+    calendar = [d for d in calendar_status(root).get("days", []) if cache_day and d <= cache_day.isoformat()]
+    meta = _metadata(root)
+    rows = []
+    bases = {}
+    fields = ("symbol", "name", "close", "change_pct", "quote_ts", "turnover_rate")
+    for row in latest.select(c for c in fields if c in latest.columns).iter_rows(named=True):
+        symbol = row["symbol"]
+        info = meta.get(symbol, {})
+        name = row.get("name") or info.get("name")
+        if (benchmark_key(symbol, name) and not info.get("is_st") and info.get("type", "stock") == "stock"
+                and info.get("security_type") in (None, "a_share") and info.get("is_current") is not False):
+            bases[symbol] = (row, name, str(info.get("listing_date") or ""))
+    if benchmark_returns is None:
+        quotes = quote_service.get_index_quotes() if quote_service and bases else None
+        benchmark_returns = current_benchmark_returns(quotes, today)
+    projecting = False
+    if calendar and cache_day.isoformat() == calendar[-1]:
+        for live in (False, True):
+            subset = [(s, listing) for s, (r, _, listing) in bases.items()
+                      if (r.get("quote_ts") is not None) == live]
+            sessions = calendar[:-1] if live else calendar
+            if live and cache_day != today:
+                continue
+            states = daily_states(root, sessions, subset, background=background)
+            if states is None:
+                return None
+            for s, (state, result) in states.items():
+                row, name, listing = bases[s]
+                if live:
+                    projecting = True
+                    rt, index_rt = row.get("change_pct"), benchmark_returns.get(state.benchmark)
+                    stock = state.prev_stock * (1 + rt) if state.prev_stock and rt is not None else None
+                    index = state.prev_index * (1 + index_rt) if state.prev_index and index_rt is not None else None
+                    listed = parse_listing_date(listing)
+                    free = is_no_limit_day(s, listed, today, day_rank=len(calendar) - bisect_left(calendar, listing)) if listed else False
+                    result = advance(state, calendar[-1], stock, index, row.get("turnover_rate"), unrestricted=free, estimate=True)
+                if result:
+                    rows.append(dict(**result, symbol=s, name=name, board="创业板" if s.startswith("30") else "主板",
+                                     st=False, close=row.get("close"), rt_pct=row.get("change_pct")))
+    counts = Counter(r["status"] for r in rows)
+    counts["triggered"] = counts["ordinary_triggered"] + counts["severe_triggered"]
+    visible = [r for r in rows if r["max_closeness"] >= min_closeness or r["key_monitoring"]
+               or r["status"] in ("pending_benchmark", "data_gap")]
+    visible.sort(key=lambda r: (-r["max_closeness"], r["symbol"]))
+    return dict(asof=time.time(), cache_date=cache_day.isoformat() if cache_day else None,
+                includes_today=cache_day == today and not projecting, is_intraday_estimate=projecting,
+                rule_version=VERSION, rules=RULES_META, counts=counts, rows=visible[:limit])
 
 
 # ================================================================

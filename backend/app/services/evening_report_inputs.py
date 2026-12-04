@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import polars as pl
 
 from app.enriched_generation import EnrichedGenerationUnavailableError, get_enriched_generation
+from app.indicators.abnormal_rules import BENCHMARKS, LOOKBACK
 from app.indicators.pipeline import _apply_adj_factor, validated_factor_events
 from app.market_time import cn_now
 from app.parquet import DAILY_STORAGE_SCHEMA, scan_daily_parquet, scan_enriched_parquet
@@ -23,7 +24,6 @@ from app.tickflow.sector_review_reader import SectorReviewReader
 
 def save_ready(data_dir: Path, day: date, coverage, observations: list[dict], market: dict,
                *, before_commit=None) -> dict:
-    from app.services.evening_report_events import sync_events
     from app.services.sentiment_observations import load_observation
 
     instruments = pl.read_parquet(data_dir / 'instruments' / 'instruments.parquet')
@@ -58,7 +58,6 @@ def save_ready(data_dir: Path, day: date, coverage, observations: list[dict], ma
         'industry_status': 'available' if 'industry' in accepted else 'missing',
         'active_symbols': sorted(coverage.active), 'halted_symbols': sorted(halted),
         'halted_evidence': [coverage.halted_evidence[s] for s in sorted(halted)],
-        'severe_events': sync_events(day, calendar=sessions),
     }
     evidence['classification_comparisons'] = _classification_comparisons(
         evidence, previous if previous and previous.get('classifications') else None)
@@ -252,9 +251,13 @@ def load_inputs(repo, day: date, evidence: dict, cancel_check=None, *, replay=Fa
     observations = evidence['classifications']
     memberships = pl.DataFrame([row for o in observations for row in o['memberships']],
                                 schema=dict.fromkeys(['symbol', 'sector_id', 'sector_name', 'source'], pl.String))
-    benchmarks = _deduplicate(SectorReviewReader(data_dir).raw('kline_index_daily', date.fromisoformat(window[0]), day))
-    benchmarks = benchmarks.with_columns(
-        (pl.col('quote_ts').is_null() & pl.col('close').is_finite() & (pl.col('close') > 0)).alias('formal'))
+    benchmark_start = date.fromisoformat(calendar[-(LOOKBACK + 1):][0])
+    paths = SectorReviewReader(data_dir).files('kline_index_daily', benchmark_start, day)
+    benchmarks = (_deduplicate(guarded_collect(scan_daily_parquet(paths)
+                  .filter(pl.col('date').is_between(benchmark_start, day) & pl.col('symbol').is_in(list(BENCHMARKS.values()))
+                          & pl.col('quote_ts').is_null())
+                  .select('symbol', 'date', 'close', (pl.col('close').is_finite() & (pl.col('close') > 0)).alias('formal'))))
+                  if paths else pl.DataFrame())
     check()
     return EveningInputs(
         trade_date=today, next_trade_date=next((d for d in sessions if d > today), None), cutoff=evidence['cutoff'],
@@ -262,7 +265,7 @@ def load_inputs(repo, day: date, evidence: dict, cancel_check=None, *, replay=Fa
         abnormal_benchmarks=benchmarks,
         provenance={'industry_status': evidence['industry_status'], 'suspensions': list(suspensions.values()),
                     'classifications': observations, 'membership_changes': evidence['classification_comparisons'],
-                    'severe_events': evidence.get('severe_events'), 'stock_generation': evidence['stock_generation']})
+                    'stock_generation': evidence['stock_generation']})
 
 
 def _constraint_history(data_dir, prices, symbols, days):

@@ -86,7 +86,6 @@ def market_batch(private_owner, tmp_path, monkeypatch):
             "symbol", "date", *[k for k in columns if k in cached.columns])
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), refresh_cache=lambda: None,
                            get_enriched_history_span=lambda: (calendar[0], day), get_enriched_range=shared_range)
-    monkeypatch.setattr("app.services.evening_report_events.fetch_disclosures", lambda *a: ([], []))
     return SimpleNamespace(root=tmp_path, day=day, calendar=calendar, raw=raw, symbols=symbols,
                            metadata=metadata, observations=observations, coverage=coverage, repo=repo, now=now,
                            market={'phase': 'repair', 'state': 'range', 'promo_rate': .3, 'seal_rate': .8})
@@ -638,14 +637,12 @@ def test_ready_replacement_requires_current_generation_and_uses_only_latest_conc
     state = accepted
     first, second = state.observations
     revised = {**first, 'memberships': [], 'id': 'latest'}
-    event = {'symbol': state.symbols[0], 'date': str(state.day), 'id': 'notice', 'title': '严重异常波动'}
-    monkeypatch.setattr('app.services.evening_report_events.fetch_disclosures', lambda *_: ([event], []))
     last = inputs.save_ready(state.root, state.day, state.coverage, [revised], state.market)
     assert last['industry_status'] == 'missing'
     assert inputs.require_ready(state.root, state.day)['classifications'] == [revised]
     data = inputs.load_inputs(state.repo, state.day, last)
     assert data.memberships.is_empty() and data.provenance['industry_status'] == 'missing'
-    assert data.provenance['severe_events']['events'][state.symbols[0]]['e2']['announcement_id'] == 'notice'
+    assert 'severe_events' not in last and 'severe_events' not in data.provenance
     assert list((state.root / 'evening_report' / 'ready').iterdir()) == [
         state.root / 'evening_report' / 'ready' / f'{state.day}.json']
     bump_enriched_generation(state.root, 'stock')

@@ -92,3 +92,30 @@ def test_daily_append_and_full_flush_keep_last_source_row(tmp_path):
         assert pl.read_parquet(path).select("symbol", "close").rows() == [("600001.SH", 10.)]
     finally:
         repo.db.close()
+
+
+def test_untimestamped_live_poll_marks_all_three_asset_partitions_as_snapshots(tmp_path, monkeypatch):
+    from app.services.data_integrity import inspect_daily_partition
+
+    now = datetime(2026, 10, 9, 10, 20, tzinfo=CN_TZ)
+    monkeypatch.setattr(quote_service, "cn_today", lambda: now.date())
+    monkeypatch.setattr(quote_service.time, "time", now.timestamp)
+    monkeypatch.setattr(quote_service, "_persist_last_fetch", lambda _: None)
+    repo = KlineRepository(DataStore(tmp_path))
+    quote = QuoteService()
+    quote.set_repo(repo)
+    monkeypatch.setattr(quote, "_broadcast_quote_updated", Mock())
+    monkeypatch.setattr(quote, "_flush_live_enriched", Mock())
+    monkeypatch.setattr(repo, "get_index_symbol_set", lambda: {"000001.SH"})
+    monkeypatch.setattr(repo, "get_etf_instruments", lambda: pl.DataFrame({"symbol": ["510300.SH"]}))
+    tables = {"600000.SH": "kline_daily", "000001.SH": "kline_index_daily", "510300.SH": "kline_etf_daily"}
+    rows = [dict(symbol=s, open=10., high=11., low=9., last_price=10., volume=100., amount=1000.) for s in tables]
+    try:
+        quote._process_full_market_records(rows, t0=0, now_ts=now.timestamp())
+        for symbol, table in tables.items():
+            saved = pl.read_parquet(tmp_path / table / f"date={now.date()}/part.parquet")
+            assert saved.select("symbol", "quote_ts").rows() == [(symbol, int(now.timestamp() * 1000))]
+            issue = inspect_daily_partition(tmp_path, table, now.date(), deep=False)
+            assert issue.kind == "snapshot" and issue.symbols == (symbol,)
+    finally:
+        repo.db.close()

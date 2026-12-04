@@ -1,41 +1,33 @@
-"""五道共同门与适用事件路径。研究字段不参与低吸判断。"""
+"""五道共同门与首波回调质量。研究字段不参与低吸判断。"""
 from __future__ import annotations
 
 from app.services.evening_report_rules import all_of, any_of, compare, judgement
 from app.services.evening_report_wave import PARAMETERS
 
-VERSION = "dip-rule-v3"
+VERSION = "dip-rule-v4"
 REASONS = {
     "phase_ebb": "市场处于退潮期",
     "state_cold": "市场情绪冰冷",
     "ge2_zero": "当日无二板及以上个股",
     "structure_invalid": "收盘跌破结构失效线",
     "first_wave_window_closed": "首波回调窗口已关闭",
-    "suspended": "当日停牌",
-    "identity_gate_failed": "低吸地位条件未达标",
-    "amount_below_threshold": "当日成交额未达门槛",
     "pullback_below_min": "当前回撤不足5%",
     "first_impulse_below_min": "已确认摆动涨幅不足20%",
+    "identity_gate_failed": "低吸地位条件未达标",
+    "amount_below_threshold": "当日成交额未达门槛",
+    "wave_quality_weak": "首波回撤质量未达标",
+    "support_not_met": "止跌支撑未成立",
+    "volume_quality_not_met": "回调未缩量或首段量价证据未成立",
     "first_wave_unconfirmed": "首段高低点尚待确认",
     "missing_rows": "日线存在未解释缺口",
     "price_basis_unavailable": "价格复权依据待核验",
-    "t4_unverified": "严重异动事件依据待核验",
-    "required_input_unknown": "必要条件资料待核验",
-    "no_applicable_event": "当前无适用的严重异动事件",
-    "path_not_met": "适用路径的数值形态未满足",
-    "gate_passed_path_partial": "共同资格通过，适用路径仅部分满足",
     "support_missing": "止跌支撑资料待核验",
-    "support_not_met": "止跌支撑未成立",
     "volume_quality_unknown": "正式回调缩量待核验",
-    "volume_quality_not_met": "回调未缩量或首段量价证据未成立",
-    "wave_quality_weak": "首波回撤质量未达标",
-    "all_gates_and_path_passed": "完全符合",
+    "suspended": "当日停牌",
+    "required_input_unknown": "必要条件资料待核验",
+    "all_gates_and_quality_passed": "完全符合",
 }
 QUALITY_FIELDS = ("first_impulse_return", "first_impulse_evidence", "retracement", "volume", "support")
-
-
-def _bounded(value, lower, upper):
-    return all_of(compare(value, lower), compare(value, upper, "le"))
 
 
 def _check(check_id, value, raw, threshold, unit, day, known_at):
@@ -53,16 +45,15 @@ def _branch(name, applicable, passed, raw, threshold, unit, day, known_at):
     return check
 
 
-def dip_labels(values, role, market, regime, *, wave=None, events=None, day="", cutoff=""):
+def dip_labels(values, role, market, regime, *, wave=None, day="", cutoff=""):
     wave = wave or {}
-    events = events or {}
     structure = wave.get("first_pullback_eligible", {"value": None, "reason_codes": ["price_basis_unavailable"]})
     quality = wave.get("required_checks", {})
     quality_passed = all_of(*(quality.get(field) for field in QUALITY_FIELDS))
     notes = []
 
-    def note(code, *, check_id=None, path=None):
-        notes.append({"code": code, "message": REASONS[code], "check_id": check_id, "path": path})
+    def note(code, *, check_id=None):
+        notes.append({"code": code, "message": REASONS[code], "check_id": check_id})
 
     classification = (market.get("sentiment") or {}).get("classification") or market.get("classification") or {}
     state = classification.get("sentiment_state")
@@ -118,58 +109,22 @@ def dip_labels(values, role, market, regime, *, wave=None, events=None, day="", 
             note(code_missing, check_id=key)
         elif value is False:
             note(code_failed, check_id=key)
-    ma, bull_bear = values.get("distance_ma10"), values.get("distance_bull_bear")
-    specs = {
-        "e1": [
-            ("return_3d", compare(values.get("return_3d"), .15, "le"), values.get("return_3d"), {"max": .15}),
-            ("volume_ratio_2_10", compare(values.get("volume_ratio_2_10"), .65, "le"), values.get("volume_ratio_2_10"), {"max": .65}),
-            ("distance_ma10", _bounded(ma, -.02, .06), ma, {"min": -.02, "max": .06}),
-            ("amplitude_ratio_2_10", compare(values.get("amplitude_ratio_2_10"), 1.2, "le"), values.get("amplitude_ratio_2_10"), {"max": 1.2}),
-        ],
-        "e2": [
-            ("volume_ratio_2_10", compare(values.get("volume_ratio_2_10"), .55, "le"), values.get("volume_ratio_2_10"), {"max": .55}),
-            ("low_vs_previous", compare(values.get("low_vs_previous"), 0), values.get("low_vs_previous"), {"min": 0}),
-            ("distance_bull_bear", _bounded(bull_bear, -.05, .05), bull_bear, {"min": -.05, "max": .05}),
-        ],
-    }
-    paths = {}
-    for name, rules in specs.items():
-        applicable = events.get(name)
-        path = judgement({key: value for key, value, _, _ in rules})
-        paths[name] = {**path, "event_applicable": applicable,
-                       "checks": [_check(key, value, raw, threshold, "ratio", day, cutoff)
-                                  for key, value, raw, threshold in rules]}
-    applicable_paths = {name: path for name, path in paths.items() if path["event_applicable"] is True}
-    evidence_passes = any(True in path["inputs"].values() for path in applicable_paths.values())
     status = "none"
     if all_of(*gates.values()) is True:
-        if quality_passed is True and any(path["value"] is True for path in applicable_paths.values()):
+        if quality_passed is True:
             status = "full"
-        elif evidence_passes:
+            notes.clear()
+            note("all_gates_and_quality_passed")
+        elif any(quality.get(key) is True for key in QUALITY_FIELDS[1:]):
             status = "partial"
-    if status == "full":
-        notes.clear()
-        note("all_gates_and_path_passed")
-    else:
-        for name, path in paths.items():
-            if path["event_applicable"] is None:
-                note("t4_unverified", path=name)
-            elif path["event_applicable"] is True:
-                for check_id in path["unknown_reasons"]:
-                    note("required_input_unknown", check_id=check_id, path=name)
-                if not path["unknown_reasons"] and True not in path["inputs"].values():
-                    note("path_not_met", path=name)
-        if all(path["event_applicable"] is False for path in paths.values()):
-            note("no_applicable_event")
-        if status == "partial" and any(path["value"] is not True and True in path["inputs"].values()
-                                       for path in applicable_paths.values()):
-            note("gate_passed_path_partial")
+        elif not notes:
+            note("wave_quality_weak")
     reason_codes = [code for code in REASONS if any(entry["code"] == code for entry in notes)]
     return {"status": status, "rule_version": VERSION, "reason_codes": reason_codes,
             "primary_reason_code": reason_codes[0] if reason_codes else None,
             "primary_reason": REASONS[reason_codes[0]] if reason_codes else None,
             "reasons": [REASONS[code] for code in reason_codes], "reason_details": notes,
-            "gates": judgement(gates), **paths, "leader_qualification": leader, "emotion_qualification": emotion,
+            "gates": judgement(gates), "leader_qualification": leader, "emotion_qualification": emotion,
             "amount_threshold": standard, "risk_hot_fragile": state == "hot_fragile", "branches": [exemption, allowance],
             "checks": [
                 _check("environment", environment, {"phase": phase, "sentiment_state": state}, "允许低吸", "state", day, cutoff),

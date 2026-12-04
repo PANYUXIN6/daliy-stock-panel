@@ -215,9 +215,8 @@ class MonitorRuleEngine:
         self._latest_strategy_result_ids: set[str] = set()
         self._sector_monitor_service = None
         self._sector_condition_state: dict[tuple[str, str], bool] = {}
-        # abnormal 规则边缘触发状态: (rule_id, symbol) → 上一轮是否已达阈值。
-        # 只在 False → True 跳变时告警 (首轮观测不触发, 防止新建规则瞬间刷屏)。
-        self._abnormal_condition_state: dict[tuple[str, str], bool] = {}
+        # 记录规则下各窗口最近一次确定的观测。未见过与已观测到低于阈值必须区分。
+        self._abnormal_condition_state: dict[tuple[str, str], dict[str, bool]] = {}
 
     def set_strategy_engine(self, engine) -> None:
         """注入 StrategyEngine, type=strategy 规则据此跑选股。"""
@@ -808,25 +807,8 @@ class MonitorRuleEngine:
                 )
         return "｜".join(parts)
 
-    def min_abnormal_closeness(self) -> float:
-        """启用的 abnormal 规则中最小的接近度阈值 (小数)。
-
-        供调用方 (quote_service) 构建异动快照时预过滤, 不必按最高阈值拉全量。
-        """
-        thresholds = [
-            float(r.get("threshold_pct", 70)) / 100
-            for r in list(self._rules.values())
-            if r.get("enabled", True) and r.get("type") == "abnormal"
-        ]
-        return min(thresholds) if thresholds else 1.0
-
     def evaluate_abnormal(self, rows: list[dict], *, now: float | None = None) -> list[dict]:
-        """按异动边缘快照评估 type=abnormal 规则。
-
-        rows 为 abnormal_moves.build_overview 的 rows (调用方已按
-        min_abnormal_closeness 预过滤)。rows 为空也照常评估 —— 用于把
-        已消失标的的边缘状态清理回 False。
-        """
+        """按本轮完整异动快照评估上穿；缺报标的保留上一次观测状态。"""
         rules = [
             rule for rule in list(self._rules.values())
             if rule.get("enabled", True) and rule.get("type") == "abnormal"
@@ -860,35 +842,52 @@ class MonitorRuleEngine:
         else:
             scope_symbols = None
 
-        seen: set[str] = set()
         for row in rows:
             symbol = str(row.get("symbol") or "")
             if not symbol or (scope_symbols is not None and symbol not in scope_symbols):
                 continue
-            seen.add(symbol)
-            # 方向/窗口过滤后取接近度最高的窗口作为代表
-            best: tuple[str, float, float, float] | None = None  # (窗口, 接近度, 偏离值, 阈值)
+            state_key = (rule["id"], symbol)
+            previous = self._abnormal_condition_state.get(state_key, {})
+            price_gap = row.get("price_gap") or row.get("status") in ("pending_benchmark", "data_gap")
+            turnover_gap = row.get("turnover_status") == "data_gap"
+            # 缺测窗口保留最近一次确定值；本轮可判断的窗口在下方覆盖。
+            current = {key: hit for key, hit in previous.items()
+                       if (turnover_gap if key == "turnover_3d" else price_gap)}
+            previously_active = False
+            best: tuple[str, float, float, float] | None = None
             for key, win in (row.get("windows") or {}).items():
                 if window_filter != "any" and key != window_filter:
                     continue
+                if key == "turnover_3d" and direction != "both":
+                    continue
+                if key == "same_dir_10d" and direction != "both":
+                    count = win[direction]
+                    win = {**win, "value": count if direction == "up" else -count,
+                           "closeness": count / win["threshold"]}
                 value = win.get("value")
                 if value is None:
                     continue
-                if direction == "up" and value <= 0:
+                closeness = float(win["closeness"])
+                hit = (closeness >= threshold and (direction != "up" or value > 0)
+                       and (direction != "down" or value < 0))
+                if key == "turnover_3d" and turnover_gap and not hit:
+                    # 部分换手跨度缺数，已知跨度低于阈值不足以确认回落。
                     continue
-                if direction == "down" and value >= 0:
-                    continue
-                closeness = float(win.get("closeness") or 0)
-                if best is None or closeness > best[1]:
-                    best = (key, closeness, float(value), float(win.get("threshold") or 0))
-            condition = best is not None and best[1] >= threshold
-            state_key = (rule["id"], symbol)
-            previous = self._abnormal_condition_state.get(state_key)
-            self._abnormal_condition_state[state_key] = condition
-            if previous is None or previous or not condition:
+                current[key] = hit
+                prior = previous.get(key)
+                if prior is True:
+                    previously_active = True
+                if hit and prior is False and (best is None or closeness > best[1]):
+                    best = (key, closeness, float(value), float(win["threshold"]))
+            if current:
+                self._abnormal_condition_state[state_key] = current
+            else:
+                self._abnormal_condition_state.pop(state_key, None)
+            # 全部窗口仍是一次上穿告警。缺测的旧高点只防自身重复，不压住可观测窗口。
+            if previously_active or best is None:
                 continue
 
-            event_type = f"abnormal_{'up' if best[2] > 0 else 'down'}"
+            event_type = "abnormal_turnover" if best[0] == "turnover_3d" else f"abnormal_{'up' if best[2] > 0 else 'down'}"
             cooldown_key = (rule["id"], symbol, event_type)
             last = self._last_fire.get(cooldown_key)
             cooldown = int(rule.get("cooldown_seconds", 3600))
@@ -904,7 +903,7 @@ class MonitorRuleEngine:
                 "type": event_type,
                 "symbol": symbol,
                 "name": row.get("name"),
-                "message": rule.get("message", "") or self._abnormal_message(row, best),
+                "message": self._abnormal_message(row, best, rule.get("message")),
                 "price": row.get("close"),
                 "change_pct": row.get("rt_pct"),
                 "signals": [],
@@ -922,24 +921,23 @@ class MonitorRuleEngine:
                     self._alert_handler(event)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("alert handler failed: %s", exc)
-        # 本轮未出现的标的 (跌出预过滤区间) 状态置 False 而非删除:
-        # 删除会被当成「首轮观测」而不触发, 置 False 才能在回升穿过阈值时再次告警。
-        for key, value in list(self._abnormal_condition_state.items()):
-            if key[0] == rule["id"] and key[1] not in seen and value:
-                self._abnormal_condition_state[key] = False
         return events
 
     @staticmethod
-    def _abnormal_message(row: dict, best: tuple[str, float, float, float]) -> str:
+    def _abnormal_message(row: dict, best: tuple[str, float, float, float], custom=None) -> str:
         window, closeness, value, threshold = best
-        board = row.get("board") or ""
-        tag = f"{board}{'·ST' if row.get('st') else ''}"
-        state = "已达异常波动阈值" if closeness >= 1 else "接近异常波动阈值"
-        return (
-            f"{row.get('name') or row.get('symbol')} {window}偏离值 "
-            f"{value * 100:+.2f}%/阈值{threshold * 100:.0f}% ({tag}) "
-            f"接近度{closeness * 100:.0f}%, {state}"
-        )
+        if window == "turnover_3d":
+            detail = f"主板换手 {value:.1f}倍，累计换手 {row['windows'][window]['total']:.1f}%"
+        elif window == "same_dir_10d":
+            detail = f"10日同向{'涨' if value > 0 else '跌'} {abs(value):.0f}/{threshold:.0f}次"
+        else:
+            detail = f"{window[:-1]}日偏离值 {value * 100:+.2f}%（阈值 {threshold * 100:.0f}%）"
+        if row.get("is_intraday_estimate"):
+            state = "盘中预估触及阈值（非交易所正式认定）" if closeness >= 1 else "盘中预估接近阈值"
+        else:
+            state = "已达异常波动阈值" if closeness >= 1 else "接近异常波动阈值"
+        prefix = custom or f"{row.get('name') or row.get('symbol')} {detail}"
+        return f"{prefix} · 接近度 {closeness * 100:.0f}% · {state}"
 
     def _evaluate_rule(self, df: pl.DataFrame, rule: dict, now: float) -> list[dict]:
         """评估单条规则,返回触发的 events。"""

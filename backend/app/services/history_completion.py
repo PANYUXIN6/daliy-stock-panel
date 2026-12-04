@@ -16,7 +16,7 @@ from app.market_time import CN_TZ, cn_now
 from app.parquet import scan_daily_parquet
 from app.services import daily_health, data_integrity, kline_sync, preferences, trading_day
 from app.services.data_integrity import IntegrityIssue
-from app.services.index_const import CORE_INDEX_SYMBOLS
+from app.services.index_const import PIPELINE_INDEX_SYMBOLS
 from app.tickflow.repository import daily_dirname, enriched_dirname
 
 START = date(2024, 1, 1)
@@ -122,8 +122,8 @@ def _bounds(repo, asset: str, local: pl.DataFrame, end: date) -> pl.DataFrame:
     observed = local.group_by("symbol").agg(pl.col("date").min().alias("start"), pl.col("date").max().alias("end"))
     instruments = repo.get_instruments_asset(asset)
     if asset == "index":
-        instruments = pl.DataFrame({"symbol": list(CORE_INDEX_SYMBOLS)})
-        observed = observed.filter(pl.col("symbol").is_in(CORE_INDEX_SYMBOLS))
+        instruments = pl.DataFrame({"symbol": list(PIPELINE_INDEX_SYMBOLS)})
+        observed = observed.filter(pl.col("symbol").is_in(PIPELINE_INDEX_SYMBOLS))
     elif asset == "stock" and "type" in instruments.columns:
         instruments = instruments.filter(pl.col("type").is_null() | (pl.col("type") == asset))
     if instruments.is_empty():

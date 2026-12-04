@@ -40,7 +40,7 @@ from app.parquet import scan_daily_parquet
 from app.polars_guard import guarded_collect
 from app.services.external_notifications import allowed as external_notifications_allowed
 from app.services.external_notifications import submit as submit_notification
-from app.services.index_const import CORE_INDEX_SYMBOLS
+from app.services.index_const import CORE_INDEX_SYMBOLS, PIPELINE_INDEX_SYMBOLS
 from app.strategy.intraday_signals import IntradaySignalEvaluator
 from app.strategy.monitor import format_alert_quote
 
@@ -256,9 +256,8 @@ class QuoteService:
         # SSE 订阅者集合: 每个 /stream 连接一个 QuoteSubscriber, 事件广播到所有订阅者
         self._subscribers: set[QuoteSubscriber] = set()
         self._app_state = None                   # 延迟注入 (FastAPI app.state)
-        # 异动边缘规则上次评估时间戳 (秒)。异动快照历史部分有 60s 缓存,
-        # 但每次构建仍有全市场循环, 轮询线程里限频到 30s 一次。
-        self._abnormal_last_eval: dict[str, float] = {}
+        # 每个账号上次成功评估的时刻及可用基准，用于区分普通轮询和基准刚恢复的轮询。
+        self._abnormal_last_eval: dict[str, tuple[float, frozenset[str]]] = {}
 
         # 拉取元信息 (给 SSE / status 用)
         self._fetch_time: float = 0.0       # perf_counter (用于计算 quote_age_ms)
@@ -897,8 +896,7 @@ class QuoteService:
         原分区和缓存。整批仍有当日未确认标的时，自动定版继续等待。
         """
         all_index_symbols = set(self._repo.get_index_symbol_set()) if self._repo else set()
-        core_index_symbols = set(CORE_INDEX_SYMBOLS)
-        all_index_symbols.update(core_index_symbols)
+        all_index_symbols.update(PIPELINE_INDEX_SYMBOLS)
         all_etf_symbols = set()
         if self._repo:
             etf_inst = self._repo.get_etf_instruments()
@@ -941,7 +939,7 @@ class QuoteService:
         ]
 
         fetch_ms = (time.perf_counter() - t0) * 1000
-        fetched_at = time.time() * 1000
+        fetched_at = int(time.time() * 1000)
 
         # ---- 更新元信息 ----
         with self._lock:
@@ -951,7 +949,7 @@ class QuoteService:
             self._symbol_count = len(stock_records)
             self._etf_symbol_count = len(etf_records)
             if replace_index_cache:
-                index_quotes = self._build_index_quotes(index_records)
+                index_quotes = self._build_index_quotes(index_records, fetched_at)
                 if final_boundary_ms is not None and self._index_quotes_cache is not None and not self._index_quotes_cache.is_empty():
                     index_quotes = pl.concat(
                         [self._index_quotes_cache, index_quotes], how="diagonal_relaxed",
@@ -972,7 +970,7 @@ class QuoteService:
         self._update_volume_delta(stock_records, fetched_at)
 
         # ---- 写 kline_daily (不复权原始价格, 只有 OHLCV) ----
-        daily_df = self._build_daily(stock_records)
+        daily_df = self._build_daily(stock_records, fetched_at)
         if not daily_df.is_empty() and self._repo:
             try:
                 if final_boundary_ms is not None:
@@ -982,7 +980,7 @@ class QuoteService:
             except Exception as e:  # noqa: BLE001
                 logger.warning("日K写盘失败: %s", e)
 
-        etf_daily_df = self._build_daily(etf_records)
+        etf_daily_df = self._build_daily(etf_records, fetched_at)
         if not etf_daily_df.is_empty() and self._repo:
             try:
                 if final_boundary_ms is not None:
@@ -1006,7 +1004,7 @@ class QuoteService:
         # 盘中 kline_index_enriched 停在上一交易日, 读侧守卫直接跳过不注入。
         # 指数为按码显式拉取 (部分标的) → merge 不截断分区。
         if self._repo:
-            index_daily_df = self._build_daily(index_records)
+            index_daily_df = self._build_daily(index_records, fetched_at)
             if not index_daily_df.is_empty():
                 try:
                     self._repo.merge_live_daily_asset("index", index_daily_df)
@@ -1039,11 +1037,13 @@ class QuoteService:
         return out
 
     @staticmethod
-    def _build_daily(records: list[dict]) -> pl.DataFrame:
+    def _build_daily(records: list[dict], fetched_ms: int | None = None) -> pl.DataFrame:
         """将 API records 转为日K格式 DataFrame (OHLCV + quote_ts, 写 kline_daily 用)。"""
         if not records:
             return pl.DataFrame()
-        df = pl.DataFrame(records)
+        df = pl.DataFrame(records, infer_schema_length=None)
+        if fetched_ms is None:
+            fetched_ms = int(time.time() * 1000)
         cols_map = {
             "symbol": "symbol",
             "last_price": "close",
@@ -1061,21 +1061,24 @@ class QuoteService:
                                      if dst == "quote_ts" else pl.col(src).alias(dst))
         if not select_exprs:
             return pl.DataFrame()
+        if "timestamp" not in df.columns:
+            select_exprs.append(pl.lit(None, dtype=pl.Int64).alias("quote_ts"))
+        day = cn_today()
         result = df.select(select_exprs).with_columns(
-            pl.lit(cn_today()).cast(pl.Date).alias("date"),
+            pl.lit(day).cast(pl.Date).alias("date"),
         )
         # 停牌股回归: 实时源对停牌标的返回停牌前最后一份快照 — OHLCV 全为旧日
         # 真实值, 仅 timestamp 停在旧日。这类记录不属于当日, 不过滤会把旧日 K 线
         # 原样复制成当日假蜡烛 (如 301266.SZ 2026-09-04)。按 quote_ts 的北京
-        # 日期归属过滤; 时间戳缺失/为空的源无法判断, 维持原行为保留。
-        if "quote_ts" in result.columns:
-            day_start_ms = int(
-                datetime.combine(cn_today(), dt_time(0, 0), tzinfo=CN_TZ).timestamp() * 1000
-            )
-            result = result.filter(
-                pl.col("quote_ts").is_null()
-                | pl.col("quote_ts").is_between(day_start_ms, day_start_ms + 86_400_000, closed="left")
-            )
+        # 日期归属过滤；仅对缺时间戳的实时报价补本轮抓取时间。
+        day_start_ms = int(
+            datetime.combine(day, dt_time(0, 0), tzinfo=CN_TZ).timestamp() * 1000
+        )
+        result = result.filter(
+            pl.col("quote_ts").is_null()
+            | pl.col("quote_ts").is_between(day_start_ms, day_start_ms + 86_400_000, closed="left")
+        )
+        result = result.with_columns(pl.col("quote_ts").fill_null(fetched_ms))
         # 停牌/尚无集合竞价的记录 open/high 均为 0。必须在下方用 close 填充前
         # 过滤, 否则零成交行会被伪装成有效日K, 并在 batch 同步后作为实时残留
         # 反复触发历史完整性修复。
@@ -1120,7 +1123,7 @@ class QuoteService:
         return out
 
     @staticmethod
-    def _build_index_quotes(records: list[dict]) -> pl.DataFrame:
+    def _build_index_quotes(records: list[dict], fetched_ms: int | None = None) -> pl.DataFrame:
         """构建指数实时行情缓存，不落股票 parquet。
 
         注意: API 返回的 change_pct/amplitude 是小数 (0.0366 = 3.66%),
@@ -1129,7 +1132,7 @@ class QuoteService:
         """
         if not records:
             return pl.DataFrame()
-        df = pl.DataFrame(records)
+        df = pl.DataFrame(records, infer_schema_length=None)
         keep = [c for c in [
             "symbol", "name", "last_price", "prev_close", "open", "high", "low",
             "volume", "amount", "change_pct", "change_amount", "amplitude", "timestamp", "session",
@@ -1137,6 +1140,10 @@ class QuoteService:
         if not keep or "symbol" not in keep:
             return pl.DataFrame()
         df = df.select(keep)
+        if fetched_ms is not None:
+            timestamp = (pl.col("timestamp").fill_null(fetched_ms) if "timestamp" in df.columns
+                         else pl.lit(fetched_ms, dtype=pl.Int64))
+            df = df.with_columns(timestamp.alias("timestamp"))
         # 自定义源可能不提供 change_pct/change_amount, 按 last_price/prev_close 补算
         # (TickFlow 路径在 _fetch_full_market_quotes 已算好, 此处只补缺失的)
         if "change_pct" not in df.columns and "last_price" in df.columns and "prev_close" in df.columns:
@@ -1259,6 +1266,33 @@ class QuoteService:
             with suppress(AuthError), user_scope(runtime.user):
                 self._evaluate_user_monitors(daily_df, quote_extra, runtime, round_data=round_data)
 
+    def _evaluate_abnormal_monitors(self, runtime, round_data: dict) -> list[dict]:
+        from app.indicators.pipeline import current_benchmark_returns
+        from app.services import abnormal_moves
+
+        enriched, day = round_data["enriched"]
+        if "abnormal_benchmark_returns" not in round_data:
+            round_data["abnormal_benchmark_returns"] = current_benchmark_returns(self.get_index_quotes(), day)
+        benchmark_returns = round_data["abnormal_benchmark_returns"]
+        now = time.time()
+        previous = self._abnormal_last_eval.get(runtime.user.id)
+        if previous is not None:
+            last_time, last_benchmarks = previous
+            if now - last_time < 30 and last_benchmarks.issuperset(benchmark_returns):
+                return []
+
+        if "abnormal_overview" not in round_data:
+            round_data["abnormal_overview"] = abnormal_moves.build_overview(
+                self._repo, min_closeness=0, limit=enriched.height, background=True,
+                snapshot=round_data["enriched"], benchmark_returns=benchmark_returns,
+            )
+        overview = round_data["abnormal_overview"]
+        if overview is None:
+            return []  # 历史仍在预热，下轮继续尝试建立基线。
+        events = runtime.monitor_engine.evaluate_abnormal(overview["rows"])
+        self._abnormal_last_eval[runtime.user.id] = (now, frozenset(benchmark_returns))
+        return events
+
     def _evaluate_user_monitors(self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame | None, runtime, *, round_data=None) -> None:
         """行情更新后评估统一监控规则引擎,并刷新策略结果缓存。"""
         try:
@@ -1312,23 +1346,13 @@ class QuoteService:
                             enriched_today if stock_ready else pl.DataFrame(),
                             self.get_index_quotes(),
                         )
-                    # 异动边缘规则轮: 快照 (enriched 偏离列 + 实时叠加) 由
-                    # abnormal_moves.build_overview 统一构建, 引擎只做边缘触发判定。
-                    # 30s 限频 —— 快照历史部分 60s 缓存, 无需跟行情轮询同频重算。
-                    if engine.has_rule_type("abnormal") and self._repo is not None:
-                        _now_ts = time.time()
-                        if _now_ts - self._abnormal_last_eval.get(runtime.user.id, 0.0) >= 30.0:
-                            self._abnormal_last_eval[runtime.user.id] = _now_ts
-                            try:
-                                from app.services import abnormal_moves
-                                _overview = abnormal_moves.build_overview(
-                                    self._repo, self,
-                                    min_closeness=engine.min_abnormal_closeness(),
-                                    limit=1000,
-                                )
-                                rule_events += engine.evaluate_abnormal(_overview.get("rows") or [])
-                            except Exception as e:  # noqa: BLE001
-                                logger.warning("异动监控规则评估失败 (不影响其他告警): %s", e)
+                    # 上穿判断需要阈值两侧的样本；同轮各账号复用行情，各自评估规则。
+                    if stock_ready and engine.has_rule_type("abnormal") and self._repo is not None:
+                        try:
+                            rule_events += self._evaluate_abnormal_monitors(runtime, round_data)
+                        except Exception as e:  # noqa: BLE001
+                            round_data.setdefault("abnormal_overview", None)
+                            logger.warning("异动监控规则评估失败 (不影响其他告警): %s", e)
                     # 日期提醒轮: 纯日历、无行情, 已在盘中; 引擎内按天 cooldown 保证每天一次
                     if engine.has_rule_type("date"):
                         try:
@@ -1825,8 +1849,15 @@ class QuoteService:
                      不写 daily, 直接传给 compute_enriched_today 避免重复计算。
         """
         try:
+            from app.indicators.pipeline import load_adjustment_factors
+
             today = cn_today()
             t0 = time.perf_counter()
+            factor_dir = {"stock": "adj_factor", "etf": "adj_factor_etf"}.get(asset_type)
+            factors = (
+                load_adjustment_factors(self._repo.store.data_dir / factor_dir / "all.parquet")
+                if factor_dir else None
+            )
 
             # ---- 尝试增量路径 ----
             live_agg = self._repo.get_live_agg() if asset_type == "stock" else pl.DataFrame()
@@ -1865,6 +1896,7 @@ class QuoteService:
                     today_ohlcv=today_ohlcv,
                     instruments=instruments,
                     elapsed_minutes=elapsed_minutes,
+                    factors=factors,
                 )
                 if enriched_today.is_empty():
                     logger.warning("增量计算结果为空, 回退到全量计算")
@@ -1874,7 +1906,7 @@ class QuoteService:
             if not use_incremental:
                 from datetime import timedelta
 
-                from app.indicators.pipeline import compute_enriched
+                from app.indicators.pipeline import compute_enriched, prepare_deviation_history
                 from app.tickflow.repository import _live_agg_window_start
 
                 logger.info("enriched 全量计算 (live_agg=%s, 上次日期=%s)",
@@ -1903,19 +1935,11 @@ class QuoteService:
                 full_df = pl.concat([hist_df, daily_ohlcv], how="diagonal_relaxed")
                 full_df = full_df.sort(["symbol", "date"])
 
-                factor_dir = {"stock": "adj_factor", "etf": "adj_factor_etf"}.get(asset_type)
-                factor_path = self._repo.store.data_dir / factor_dir / "all.parquet" if factor_dir else None
-                factors = pl.DataFrame()
-                if factor_path and factor_path.exists():
-                    try:
-                        factors = pl.read_parquet(factor_path)
-                    except (OSError, pl.exceptions.PolarsError):
-                        logger.debug("实时 enriched 除权因子读取失败", exc_info=True)
                 instruments = self._repo.get_instruments() if asset_type == "stock" else None
 
                 enriched_full = compute_enriched(
                     full_df,
-                    factors=factors,
+                    factors=factors.events if factors is not None else None,
                     instruments=instruments,
                     historical_shares=(
                         self._repo.get_historical_shares()
@@ -1923,10 +1947,12 @@ class QuoteService:
                         else None
                     ),
                 )
-                # momentum_3d 不在指标全集里, 但 deviate_3d 需要; 多日帧上 shift 补算
-                enriched_full = enriched_full.sort(["symbol", "date"]).with_columns(
-                    (pl.col("close") / pl.col("close").shift(3).over("symbol") - 1).alias("momentum_3d")
-                )
+                if asset_type == "stock":
+                    enriched_full = prepare_deviation_history(enriched_full)
+                else:
+                    enriched_full = enriched_full.sort(["symbol", "date"]).with_columns(
+                        (pl.col("close") / pl.col("close").shift(3).over("symbol") - 1).alias("momentum_3d")
+                    )
                 enriched_today = enriched_full.filter(pl.col("date") == today)
 
             if enriched_today.is_empty():
@@ -1942,7 +1968,7 @@ class QuoteService:
                     logger.debug("实时 enriched 指数行情读取失败", exc_info=True)
                     index_quotes = None
                 enriched_today = attach_deviation_columns_today(
-                    enriched_today, self._repo.store.data_dir, index_quotes
+                    enriched_today, self._repo.store.data_dir, index_quotes, instruments=instruments,
                 )
 
             # ---- 写盘 + 更新缓存 ----

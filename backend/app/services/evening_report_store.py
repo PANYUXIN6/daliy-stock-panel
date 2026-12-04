@@ -13,6 +13,7 @@ from collections import Counter
 from datetime import date, timedelta
 from pathlib import Path
 
+from app.indicators.abnormal_rules import VERSION as ABNORMAL_RULE_VERSION
 from app.market_time import cn_now
 from app.services.evening_report_archive import (
     ATTEMPT_RETENTION_DAYS,
@@ -61,6 +62,13 @@ def read_json(path: Path) -> dict | None:
     except (OSError, EOFError, ValueError, zlib.error):
         logger.warning('晚报文件无法读取 %s', path, exc_info=True)
         return None
+
+
+def discard_stale_abnormal_move(observation: dict) -> None:
+    """只在读取副本上淘汰过期的异动快照。"""
+    move = observation.get('abnormal_move')
+    if move is not None and move.get('rule_version') != ABNORMAL_RULE_VERSION:
+        observation.pop('abnormal_move')
 
 
 def report_view(report: dict) -> dict:
@@ -149,6 +157,7 @@ class EveningReportStore:
         entry = self.original_metadata(day, version)
         if not entry:
             return None
+        refresh_moves = view
         base = self._base(entry)
         if entry.get('storage_version') is None:
             # 首版曾分别写出原件与页面视图。任一原件缺失都不会触发重新发布。
@@ -171,7 +180,11 @@ class EveningReportStore:
                 for row in report.get('records', []):
                     obs = row.get('observation') or {}
                     obs.setdefault('values', {k: v.get('value') for k, v in obs.get('variables', {}).items()})
-            return report_view(report) if view else report
+            result = report_view(report) if view else report
+            if refresh_moves:
+                from app.services.abnormal_moves import refresh_report_moves
+                refresh_report_moves(self.root.parent, day, result["records"])
+            return result
         except (TypeError, KeyError, AttributeError):
             logger.warning('晚报归档内容无法读取 %s %s', day, entry['version'], exc_info=True)
             return None

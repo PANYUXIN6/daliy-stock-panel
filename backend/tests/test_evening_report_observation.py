@@ -40,7 +40,7 @@ def test_true_leader_mismatch_is_review_not_fake_confirmed_downgrade():
     assert result["last_true_date"] == "2026-11-10"
 
 
-def test_dip_emotion_side_tag_is_reachable_but_unverified_events_never_confirm():
+def test_dip_emotion_side_tag_is_reachable_but_requires_wave():
     values = {"return_20d": .25, "return_5d": .15, "acceleration_5_20": .60,
               "identity_score": 60, "high_proximity": .90, "space_score": 31.25,
               "amount_day": 800_000_000, "return_3d": .15, "volume_ratio_2_10": .55,
@@ -53,10 +53,7 @@ def test_dip_emotion_side_tag_is_reachable_but_unverified_events_never_confirm()
     assert role["role"] == "fallback_leader"
     assert result["emotion_qualification"] is True
     assert result["leader_qualification"] is False
-    assert result["e1"]["value"] is True and result["e2"]["value"] is True
     assert result["status"] == "none"
-    assert "t4_unverified" in result["reason_codes"]
-    assert result["e1"]["event_applicable"] is None
     assert dip_labels(values, role, {**market, "phase": "ebb"}, "20%")["status"] == "none"
     market["sentiment"]["classification"]["sentiment_state"] = "cold"
     assert dip_labels(values, role, market, "20%")["status"] == "none"
@@ -70,8 +67,6 @@ def test_price_derived_exact_boundaries_keep_closed_and_open_semantics():
               "low_vs_previous": 0., "distance_bull_bear": 10.5 / 10 - 1}
     role = classify_role(values)
     assert role["role"] == "emotion"
-    dip = dip_labels(values, role, {}, "20%")
-    assert dip["e1"]["value"] is True and dip["e2"]["value"] is True
     values["return_5d"] -= .00001
     assert classify_role(values)["role"] == "other"
     values.update(return_20d=15.5 / 10 - 1, return_5d=.3, acceleration_5_20=.6)
@@ -163,7 +158,7 @@ def test_main_board_emotion_is_not_selected_and_same_role_tie_prefers_chinext():
     assert allocate(records, [{"id": "t"}]) == ["c", "a"]
 
 
-def test_window_endpoints_halts_and_nonoverlapping_volume_ratios():
+def test_window_endpoints_halts_and_short_history():
     inputs = observation_inputs()
     rows = {r["date"]: r for r in inputs.prices.filter(pl.col("symbol") == "000000.SZ").to_dicts()}
     for day in inputs.calendar[-12:-2]:
@@ -171,10 +166,8 @@ def test_window_endpoints_halts_and_nonoverlapping_volume_ratios():
     for day in inputs.calendar[-2:]:
         rows[day]["volume"] = 50
     values = stock_values(rows, inputs.calendar, set())
-    assert values["volume_ratio_2_10"] == .5
     assert values["identity_score"] == 68
     assert values["return_20d"] == pytest.approx(.51)
-    assert stock_values(rows, inputs.calendar, {inputs.calendar[-4]})["volume_ratio_2_10"] is None
     assert stock_values(rows, inputs.calendar, {inputs.calendar[-21]})["return_20d"] is None
     short = stock_values(rows, inputs.calendar[-12:], set())
     assert short["return_20d"] is None and short["high_proximity"] is None

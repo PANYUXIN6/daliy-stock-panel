@@ -264,3 +264,145 @@ def test_rule_source_edit_and_strategy_config_changes_refresh_internal_state(env
         orders = paper.load_orders(env.root)
         assert len(orders) == 2
         assert {order["ref_price"] for order in orders} == {11, 16}
+
+
+@pytest.fixture
+def abnormal_market(environment, monkeypatch):
+    from app.services import abnormal_moves
+    from app.services.evening_report_store import atomic_json
+
+    env = environment
+    symbol = SYMBOLS[0]
+    days = [date(2026, 10, d) for d in (12, 13, 14, 15, 16)]
+    index = "000002.SH"
+    atomic_json(env.root / "calendar/trading_days.json", {"days": [d.isoformat() for d in days]})
+    for day in days[:-1]:
+        for table, row in (
+            ("kline_daily_enriched", {"symbol": symbol, "close": 105. if day == days[-2] else 100., "turnover_rate": 1.}),
+            ("kline_index_daily", {"symbol": index, "close": 100.}),
+        ):
+            part = env.root / table / f"date={day}"
+            part.mkdir(parents=True)
+            pl.DataFrame([{**row, "date": day}]).write_parquet(part / "part.parquet")
+
+    service = env.service
+    service.set_repo(env.state.repo)
+    env.state.repo.get_enriched_latest = service.get_enriched_today
+    monkeypatch.setattr(abnormal_moves, "cn_today", lambda: DAY)
+    return env
+
+
+def test_live_abnormal_rules_observe_first_crossing_at_each_users_threshold(abnormal_market, monkeypatch):
+    import time
+
+    from app.services import abnormal_moves
+    from app.strategy.monitor import MonitorRuleEngine
+
+    env = abnormal_market
+    service = env.service
+    index = "000002.SH"
+    clock = start = time.time()
+    monkeypatch.setattr(time, "time", lambda: clock)
+
+    def index_quotes():
+        if clock - start == 100:
+            return pl.DataFrame()
+        return pl.DataFrame({"symbol": [index], "timestamp": [int(clock * 1000)], "change_pct": [0.]})
+
+    monkeypatch.setattr(service, "get_index_quotes", index_quotes)
+    users = [env.users["admin"], env.users["pro"]]
+    runtimes = [env.registry.get(owner) for owner in users]
+    # 测试授权之后的轮询编排。两个独立引擎都要实际运行；线上权限由同文件的角色用例覆盖。
+    for runtime, threshold in zip(runtimes, (70, 90), strict=True):
+        engine = MonitorRuleEngine()
+        engine.set_rules([monitor_rules.normalize({
+            "id": "price_edge", "name": "价格偏离", "type": "abnormal", "direction": "up",
+            "abnormal_window": "3d", "threshold_pct": threshold, "cooldown_seconds": 0,
+        })])
+        monkeypatch.setattr(runtime, "monitor_engine", engine)
+    active = list(runtimes)
+    monkeypatch.setattr(env.registry, "background_active", lambda: active)
+    builds = []
+    build = abnormal_moves.build_overview
+
+    def build_round(*args, **kwargs):
+        builds.append(clock - start)
+        if len(builds) == 1:
+            return None  # 后台历史预热尚未完成，本轮没有有效观测。
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(abnormal_moves, "build_overview", build_round)
+    # 第 100 秒两个账号同时缺基准，第 110 秒都要观测到回落，才能在第 141 秒再次告警。
+    for elapsed, pct in ((0, .02), (1, .02), (5, .02), (32, .10), (36, .14), (70, .14),
+                         (100, .14), (110, .02), (115, .14), (141, .14)):
+        clock = start + elapsed
+        active = runtimes[:1] if elapsed == 1 else runtimes
+        env.live["frame"] = _frame(105 * (1 + pct)).with_columns(
+            pl.lit(pct).alias("change_pct"), pl.lit(int(clock * 1000)).alias("quote_ts"),
+        )
+        if elapsed == 0:
+            assert not build(env.state.repo, service, min_closeness=.7)["rows"]
+            # 行情回调已有本轮快照，不能重新取可能已变化的仓库快照。
+            env.state.repo.get_enriched_latest = lambda: pytest.fail("重复读取当轮行情")
+        service._evaluate_monitors(pl.DataFrame(), None)
+        expected = {32: [users[0].id], 36: [users[1].id], 141: [user.id for user in users]}.get(elapsed, [])
+        assert [(owner, event["type"]) for owner, event in env.broadcasts] == [
+            (owner, "abnormal_up") for owner in expected
+        ]
+        env.broadcasts.clear()
+    assert builds == [0, 1, 5, 32, 36, 70, 100, 110, 141]
+
+
+@pytest.mark.parametrize("late_quote", [True, False], ids=["benchmark_arrives_at_10s", "no_index_source"])
+def test_abnormal_poll_throttle_when_benchmark_is_late_or_absent(abnormal_market, monkeypatch, late_quote):
+    import time
+
+    from app.services import abnormal_moves
+
+    env = abnormal_market
+    service = env.service
+    owner = env.users["admin"]
+    with user_scope(owner):
+        env.registry.get(owner).monitor_engine.set_rules([monitor_rules.normalize({
+            "id": "late_price", "name": "价格偏离", "type": "abnormal", "direction": "up",
+            "abnormal_window": "3d", "threshold_pct": 70, "cooldown_seconds": 0,
+        })])
+
+    clock = start = time.time()
+    quotes = pl.DataFrame()
+    monkeypatch.setattr(time, "time", lambda: clock)
+    monkeypatch.setattr(service, "get_index_quotes", lambda: quotes)
+    build = abnormal_moves.build_overview
+    builds = []
+
+    def build_round(*args, **kwargs):
+        builds.append(clock - start)
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(abnormal_moves, "build_overview", build_round)
+    for elapsed in (0, 4, 8, 10, 15, 29, 30, 39, 41, 59, 60, 71):
+        clock = start + elapsed
+        stamp = int(clock * 1000)
+        if late_quote:
+            if elapsed < 10:
+                # 另一个官方基准已就绪，沪市基准先是旧日报价，随后只有时间戳。
+                quotes = pl.DataFrame({
+                    "symbol": ["399107.SZ", "000002.SH"],
+                    "timestamp": [stamp, stamp - 86_400_000 if elapsed < 8 else stamp],
+                    "change_pct": [0., 0. if elapsed < 8 else None],
+                })
+            else:
+                quotes = pl.DataFrame({"symbol": ["000002.SH"], "timestamp": [stamp], "change_pct": [0.]})
+        pct = .02 if elapsed < 15 else .10
+        env.live["frame"] = _frame(105 * (1 + pct)).with_columns(
+            pl.lit(pct).alias("change_pct"), pl.lit(stamp).alias("quote_ts"),
+        )
+        if elapsed == 0:
+            # 预热历史，让首轮已有完整的股票快照、但仅沪市价格窗口缺基准。
+            row, = build(env.state.repo, service, min_closeness=0)["rows"]
+            assert row["status"] == "pending_benchmark"
+        service._evaluate_monitors(pl.DataFrame(), None)
+        events = [(user_id, event["type"]) for user_id, event in env.broadcasts]
+        assert events == ([(owner.id, "abnormal_up")] if late_quote and elapsed == 41 else [])
+        env.broadcasts.clear()
+    assert builds == ([0, 10, 41, 71] if late_quote else [0, 30, 60])

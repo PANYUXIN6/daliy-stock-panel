@@ -245,13 +245,9 @@ def test_raw_locked_limit_does_not_require_adjusted_prices():
     assert row["access"] == "一字涨停" and row["entry"] is None
 
 
-def test_event_path_unknown_is_distinct_from_absent_and_partial():
+def test_dip_groups_ignore_legacy_event_paths():
     from app.services.evening_report_backtest import sample_group
 
-    def label(e1, e2):
-        dip = {"status": "none", "e1": {"event_applicable": e1}, "e2": {"event_applicable": e2}}
-        return sample_group("dip", {"observation": {"dip": dip}}, {}, "", "", None)
-
-    assert label(False, False) == "无低吸点 · 确认无事件"
-    assert label(None, None) == "无低吸点 · E1/E2待核实"
-    assert label(True, None) == "无低吸点 · E1+E2待核实"
+    for status, label in (("full", "完全符合"), ("partial", "部分符合"), ("none", "无低吸点")):
+        dip = {"status": status, "e1": {"event_applicable": True}}
+        assert sample_group("dip", {"observation": {"dip": dip}}, {}, "", "", None) == label

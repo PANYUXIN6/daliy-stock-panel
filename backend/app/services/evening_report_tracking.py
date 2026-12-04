@@ -13,7 +13,7 @@ import polars as pl
 
 from app.market_time import cn_now
 from app.services.evening_report_start_study import is_live_original
-from app.services.evening_report_store import EveningReportStore
+from app.services.evening_report_store import EveningReportStore, discard_stale_abnormal_move
 from app.services.private_storage import private_path
 from app.services.trading_day import calendar_status
 from app.services.user_context import current_user
@@ -538,6 +538,7 @@ def _recommendations(data_dir: Path, *, day: str | None = None, version: str | N
     closed_through = (now.date() - timedelta(days=now.hour < 15)).isoformat()
     for row in rows:
         row['observation'] = json.loads(row['observation'])
+        discard_stale_abnormal_move(row['observation'])
         row['performance'] = _project_performance(json.loads(row['performance']), calendar,
                                                  positions.get(row['day']), closed_through)
         row['feedback'] = feedback.get(row['episode_id'], _feedback())

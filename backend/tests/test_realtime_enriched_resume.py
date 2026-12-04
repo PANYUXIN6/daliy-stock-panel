@@ -3,12 +3,14 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 import polars as pl
+import pytest
 
 from app.indicators.pipeline import (
     ENRICHED_COLUMNS_BY_CATEGORY,
     SIGNAL_DEPENDENCIES,
     compute_enriched_today,
     compute_indicators,
+    load_adjustment_factors,
 )
 from app.tickflow.repository import DataStore, KlineRepository
 
@@ -154,6 +156,46 @@ def _previous_enriched() -> pl.DataFrame:
         "boll_lower": [9.8],
         "close": [10.0],
     })
+
+
+def test_quote_price_basis_uses_trade_date_and_preserves_unavailable_factors(tmp_path, monkeypatch):
+    day = date(2026, 7, 30)
+    symbols = ["600001.SH", "600002.SH", "600003.SH"]
+    quotes = pl.DataFrame({
+        "symbol": symbols, "date": day, "open": 10., "high": 11., "low": 9., "close": 10.6,
+        "prev_close": 10., "volume": 1000., "amount": 10600.,
+    })
+    # 故意设置不同的昨日比例，以便检验空因子表和无事件标的两种情况。
+    state = quotes.select("symbol").join(_live_state().drop("symbol"), how="cross").with_columns(
+        pl.lit(.7).alias("_adj_factor")
+    )
+    previous = _previous_enriched()
+    events = pl.DataFrame({
+        "symbol": [symbols[0], symbols[0], symbols[1], symbols[1]],
+        "trade_date": [day, day + timedelta(days=2), day, day],
+        "ex_factor": [1.1, 1.25, 1.1, 1.2],
+    })
+    path = tmp_path / "all.parquet"
+    events.write_parquet(path)
+    stored = load_adjustment_factors(path)
+    for factors in (events, stored):
+        result = compute_enriched_today(state, previous, quotes, factors=factors).sort("symbol")
+        prices = result.select("open", "high", "low", "close", "prev_close")
+        assert prices.row(0) == pytest.approx((8., 8.8, 7.2, 8.48, 8.))
+        assert result["ex_rights"].to_list() == [True, None, False]
+        assert prices.row(1) == (None,) * 5  # 同日冲突因子只使该标的不可用
+        assert prices.row(2) == pytest.approx((10., 11., 9., 10.6, 10.))
+        assert result["raw_close"].to_list() == [10.6] * 3
+    # 同一文件版本和交易日的下一轮无需再次读取或计算事件序列。
+    with monkeypatch.context() as patch:
+        patch.setattr(pl, "read_parquet", lambda *a, **kw: pytest.fail("重复读因子文件"))
+        patch.setattr("app.indicators.pipeline.validated_factor_events", lambda *a, **kw: pytest.fail("重复计算因子"))
+        result = compute_enriched_today(state, previous, quotes, factors=load_adjustment_factors(path))
+        assert result["close"][0] == pytest.approx(8.48)
+    for factors in (None, pl.DataFrame()):
+        result = compute_enriched_today(state, previous, quotes, factors=factors)
+        assert result.select("close", "prev_close").row(0) == pytest.approx((7.42, 7.))
+        assert result["ex_rights"][0] is False
 
 
 def test_realtime_enriched_keeps_rows_without_history_and_limits_technical_fields():

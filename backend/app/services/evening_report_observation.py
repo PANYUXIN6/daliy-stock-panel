@@ -4,7 +4,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from math import fsum
-from statistics import mean, median
+from statistics import median
 
 import polars as pl
 
@@ -107,16 +107,9 @@ def stock_values(rows: dict[str, dict], calendar: list[str], halted: set[str]) -
         line = point(calendar[-1], key, True)
         values["distance_" + ("bull_bear" if key == "bull_bear_line" else key)] = close / line - 1 if close and line else None
         values[key] = line
-    recent, prior = window("volume", 2), window("volume", 10, offset=2)
-    values["volume_ratio_2_10"] = mean(recent) / mean(prior) if recent is not None and prior and mean(prior) > 0 else None
-    amplitudes = []
-    if len(calendar) >= 13:
-        for before, day in zip(calendar[-13:-1], calendar[-12:], strict=True):
-            h, low, prev = point(day, "high", True), point(day, "low", True), point(before, "close", True)
-            amplitudes.append((h - low) / prev if h and low and prev else None)
-    values["daily_amplitude"] = amplitudes[-1] if amplitudes else None
-    values["amplitude_ratio_2_10"] = (mean(amplitudes[-2:]) / mean(amplitudes[:-2])
-                                      if len(amplitudes) == 12 and None not in amplitudes and mean(amplitudes[:-2]) > 0 else None)
+    prev_close = point(calendar[-2], "close", True) if len(calendar) > 1 else None
+    high, low = point(calendar[-1], "high", True), point(calendar[-1], "low", True)
+    values["daily_amplitude"] = (high - low) / prev_close if high and low and prev_close else None
     lows = window("low", 3, positive=True)
     values["rising_lows_3d"] = lows[2] > lows[1] > lows[0] if lows else None
     high = point(calendar[-1], "high", True)
@@ -138,8 +131,6 @@ def variable_definitions(keys, inputs) -> dict:
         "space_score": "min(100, 20日涨幅 / 0.8 × 100)",
         "high_proximity": "收盘 / 最近60个市场交易日最高价",
         "acceleration_5_20": "5日涨幅 / 20日涨幅（分母>0）",
-        "volume_ratio_2_10": "最近2日均量 / 此前不重叠10日均量",
-        "amplitude_ratio_2_10": "最近2日平均振幅 / 此前不重叠10日平均振幅",
         "daily_amplitude": "(最高−最低) / 上交易日收盘",
         "intraday_drawdown": "1−收盘/最高",
         "amount_median_20d": "最近20个市场交易日成交额中位数",
@@ -156,7 +147,7 @@ def variable_definitions(keys, inputs) -> dict:
     result = {}
     prices = {"raw_close", "ma5", "ma10", "ma20", "bull_bear_line"}
     counts = {"limit_up_count_20d", "consecutive_limit_ups", "current_wave_index", "completed_wave_count"}
-    flags = {"rising_lows_3d", "first_pullback_active", "severe_event", "near_severe_event"}
+    flags = {"rising_lows_3d", "first_pullback_active"}
     for key in sorted(set(keys) - {"price_gaps", "abnormal_move"}):
         unit = ("元" if key.startswith("amount") or key in prices else "分" if key.endswith("score")
                 else "次" if key in counts else "布尔" if key in flags
@@ -366,10 +357,7 @@ def _lead_scores(theme, records_by_symbol):
     return scores
 
 
-def _label_candidate(record, wave, market, table, day, cutoff):
-    from app.services.evening_report_events import event_paths
-
-    events = event_paths(table, record["symbol"], day)
+def _label_candidate(record, wave, market, day, cutoff):
     obs = record["observation"]
     values = obs["values"]
     if wave:
@@ -384,13 +372,8 @@ def _label_candidate(record, wave, market, table, day, cutoff):
                 values[key] = (wave.get(key.removesuffix("_mean")) or {}).get("mean")
             else:
                 values[key] = wave.get(key)
-    values["severe_event"] = events.get("e2")
-    values["near_severe_event"] = events.get("e1")
     obs["wave"] = wave
-    obs["dip"] = dip_labels(values, obs, market, record["regime"], wave=wave, events=events, day=day, cutoff=cutoff)
-    for path, applicable in events.items():
-        if applicable:
-            obs["dip"][path]["event"] = table["events"][record["symbol"]][path]
+    obs["dip"] = dip_labels(values, obs, market, record["regime"], wave=wave, day=day, cutoff=cutoff)
     obs["variables"] = {key: {"missing_reason": "必要事实或交易日窗口不完整"} for key, value in values.items() if value is None}
     if wave:
         wave["wave_quality"] = {"required_checks": wave.pop("required_checks")}
@@ -471,7 +454,7 @@ def apply_observation(inputs, calendar, prior_roles, cancel):
     for row in rows:
         if row["observation"].get("competed_quota_type"):
             symbol = row["symbol"]
-            _label_candidate(row, waves.get(symbol), inputs.market, inputs.provenance.get("severe_events"), day, inputs.cutoff)
+            _label_candidate(row, waves.get(symbol), inputs.market, day, inputs.cutoff)
     _position_details(inputs, rows, calendar)
     audit = annotate_audit(inputs, rows, themes)
     return {"records": rows, "selected": selected, "themes": ranked, "audit": audit,
@@ -479,16 +462,16 @@ def apply_observation(inputs, calendar, prior_roles, cancel):
 
 
 def _position_details(inputs, records, calendar):
-    from app.indicators.pipeline import _BENCHMARK_PREFERENCE
+    from app.indicators.abnormal_rules import BENCHMARKS, benchmark_key, replay
     from app.indicators.price_gaps import compute_price_gaps
-    from app.services.abnormal_moves import rule_for
 
     selected = {r["symbol"] for r in records if r["selected"] or r["observation"].get("competed_quota_type")}
     price_frame = inputs.prices.with_columns(pl.col("date").cast(pl.String)).filter(
         pl.col("symbol").is_in(selected) & pl.col("date").is_in(calendar))
     groups = {key[0]: group for key, group in price_frame.partition_by("symbol", as_dict=True).items()}
     benchmarks = inputs.abnormal_benchmarks
-    indices = {key[0]: {str(r["date"]): r for r in group.to_dicts()}
+    listings = dict(inputs.metadata.select("symbol", "listing_date").iter_rows()) if "listing_date" in inputs.metadata.columns else {}
+    indices = {key[0]: {str(r["date"]): r["close"] for r in group.to_dicts() if r.get("formal") is True}
                for key, group in benchmarks.partition_by("symbol", as_dict=True).items()} if not benchmarks.is_empty() else {}
     halted = defaultdict(set)
     for row in inputs.provenance.get("suspensions", []):
@@ -516,23 +499,9 @@ def _position_details(inputs, records, calendar):
             obs["price_gaps"] = {"status": "known", "as_of": inputs.trade_date, "window_start": min(present), "intervals": gaps}
         else:
             obs["price_gaps"] = {"status": "unknown", "as_of": inputs.trade_date, "intervals": [], "reason": "正式高低价序列或交易日窗口不完整"}
-        meta_board = obs.get("board")
-        key = "GEM" if meta_board == "chinext" else "SH" if symbol.endswith(".SH") else "SZ" if symbol.endswith(".SZ") else None
-        benchmark = next((s for s in _BENCHMARK_PREFERENCE.get(key, []) if s in indices), None)
-        windows = {}
-        stock = {str(r["date"]): r for r in bars.to_dicts()} if bars is not None else {}
-        for n, thresholds in rule_for(symbol, record["name"]).thresholds.items():
-            if len(calendar) <= n or benchmark is None:
-                continue
-            first, last = calendar[-n - 1], calendar[-1]
-            endpoints = [stock.get(d, {}) for d in (first, last)] + [indices[benchmark].get(d, {}) for d in (first, last)]
-            if not all(r.get("formal") is True and finite(r.get("close"), positive=True) for r in endpoints):
-                continue
-            a, b, x, y = [r["close"] for r in endpoints]
-            deviation = b / a - y / x
-            threshold = thresholds[0 if deviation >= 0 else 1]
-            windows[str(n)] = {"window": n, "value": deviation, "threshold": threshold, "closeness": abs(deviation) / threshold}
-        obs["abnormal_move"] = {"status": "approximate" if windows else "unknown", "benchmark": benchmark,
-                                "is_approximate": True, "rule_version": VERSION,
-                                "windows": windows, "as_of": inputs.trade_date,
-                                "limitation": "近似偏离接近度，不等同官方严重异动事件；事件计数路径未覆盖"}
+        key = benchmark_key(symbol, record["name"])
+        if key:
+            stock = {r["date"]: (r["close"], r.get("turnover_rate")) for r in bars.iter_rows(named=True)
+                     if r.get("formal") is True} if bars is not None else {}
+            _, obs["abnormal_move"] = replay(symbol, calendar, stock, indices.get(BENCHMARKS[key], {}),
+                                              halted[symbol], listings.get(symbol))

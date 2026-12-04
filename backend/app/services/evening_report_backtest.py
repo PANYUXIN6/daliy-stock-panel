@@ -30,13 +30,7 @@ def compact_sample(record):
             "role": obs.get("role"),
             "board": obs.get("board"),
             "values": {key: values.get(key) for key in (*SUPPORT_RATIOS, *SUPPORT_RATIOS.values())},
-            "dip": {
-                "status": dip.get("status"),
-                **{
-                    name: {"event_applicable": (dip.get(name) or {}).get("event_applicable")}
-                    for name in ("e1", "e2")
-                },
-            },
+            "dip": {"status": dip.get("status")},
             "wave": {
                 key: wave.get(key)
                 for key in (
@@ -263,15 +257,7 @@ def sample_group(dimension, record, market, state, appearance, star):
             + PHASE_LABELS.get(market.get("phase") or classification.get("phase"), "阶段待定")
         )
     if dimension == "dip":
-        events = {p.upper(): (dip.get(p) or {}).get("event_applicable") for p in ("e1", "e2")}
-        paths = [p for p, value in events.items() if value is True]
-        unknown = [p for p, value in events.items() if value is None]
-        if unknown:
-            paths.append("/".join(unknown) + "待核实")
-        tier = {"none": "无低吸点", "partial": "部分符合", "full": "完全符合"}.get(
-            dip.get("status"), "未知"
-        )
-        return tier + " · " + ("+".join(paths) or "确认无事件")
+        return {"none": "无低吸点", "partial": "部分符合", "full": "完全符合"}.get(dip.get("status"), "未知")
     if dimension == "role":
         roles = {
             "true_leader": "真龙",

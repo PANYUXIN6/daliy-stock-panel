@@ -1,3 +1,4 @@
+import { MonitoringPeriod, windowText } from '@/components/AbnormalMove'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useCurrentUser } from '@/lib/auth'
 import { Link, Navigate, useSearchParams } from 'react-router-dom'
@@ -24,7 +25,7 @@ import { useQuoteStatus } from '@/lib/useSharedQueries'
  * 异动监控 — 全时段异动中心, 盘中与多日偏移两个 tab:
  *
  * - 盘中异动 (盘中实时): enriched 当日信号聚合 — 涨停/炸板/翘板/跌停/新高/新低/放量
- * - 偏移异动 (多日累计): 交易所异动规则口径 (3日±20%/30%/40%, 10日+100%, 30日+200%)
+ * - 偏移异动 (多日累计): 沪深主板、创业板普通 A 股价格偏离、换手率与同向次数
  *   实时计算个股「偏离值/阈值」接近度, 找出处于异动边缘的标的。
  *
  * 偏移异动计算量可控: 主开关默认关闭, 开启后才发起轮询 (每 60s 一次); 关闭后
@@ -33,17 +34,24 @@ import { useQuoteStatus } from '@/lib/useSharedQueries'
  * 统一触发记录/站内通知/外部渠道推送。
  */
 
-const WINDOW_KEYS = ['3d', '10d', '30d'] as const
+const WINDOW_KEYS = ['3d', 'turnover_3d', 'same_dir_10d', '10d', '30d'] as const
 type WindowKey = (typeof WINDOW_KEYS)[number]
 
 const WINDOW_LABELS: Record<WindowKey, string> = {
   '3d': '3日偏离',
+  turnover_3d: '主板换手',
+  same_dir_10d: '10日同向次数',
   '10d': '10日偏离',
   '30d': '30日偏离',
 }
 
 const STATUS_META: Record<AbnormalStatus, { label: string; cls: string; bar: string }> = {
-  triggered: { label: '已触发', cls: 'bg-danger/15 text-danger', bar: 'bg-danger' },
+  normal: { label: '正常', cls: 'text-secondary', bar: 'bg-muted' },
+  pending_benchmark: { label: '基准待数据', cls: 'text-muted', bar: 'bg-muted' },
+  data_gap: { label: '行情待数据', cls: 'text-muted', bar: 'bg-muted' },
+  intraday_triggered: { label: '盘中预估触线', cls: 'border border-dashed border-warning text-warning', bar: 'bg-warning' },
+  severe_triggered: { label: '严重异动已触发', cls: 'bg-danger/15 text-danger', bar: 'bg-danger' },
+  ordinary_triggered: { label: '一般异动已触发', cls: 'bg-danger/15 text-danger', bar: 'bg-danger' },
   edge: { label: '异动边缘', cls: 'bg-warning/15 text-warning', bar: 'bg-warning' },
   watch: { label: '观察', cls: 'bg-elevated text-secondary', bar: 'bg-muted' },
 }
@@ -411,7 +419,10 @@ function DeviationView({ onPreview }: {
   const [rulesOpen, setRulesOpen] = useState(false)
   // 上次计算结果: 开启时每次成功计算都落本地, 关闭后仍展示
   const [lastResult, setLastResult] = useState<AbnormalOverview | null>(
-    () => (storage.abnormalLastResult.get(null) as AbnormalOverview | null) ?? null,
+    () => {
+      const saved = storage.abnormalLastResult.get(null) as AbnormalOverview | null
+      return saved?.rule_version === 'abnormal-rule-v1' ? saved : null
+    },
   )
   const [windowFilter, setWindowFilter] = useState<'all' | WindowKey>('all')
   const [direction, setDirection] = useState<'both' | 'up' | 'down'>('both')
@@ -419,9 +430,6 @@ function DeviationView({ onPreview }: {
   const [minCloseness, setMinCloseness] = useState(0.5)
   const [query, setQuery] = useState('')
   const [watchlistOnly, setWatchlistOnly] = useState(false)
-  // 默认过滤 ST/*ST 风险警示股票 (口径与后端 is_st_name 一致: 名称含 ST)
-  const [excludeSt, setExcludeSt] = useState(true)
-
   const { data: quoteStatus } = useQuoteStatus()
   const overview = useQuery({
     queryKey: QK.abnormalOverview(minCloseness, 300),
@@ -474,20 +482,23 @@ function DeviationView({ onPreview }: {
     }
     if (direction !== 'both') {
       list = list.filter(r => {
-        const w = windowFilter !== 'all' ? r.windows[windowFilter] : dominantWindow(r)
-        const v = w?.value ?? 0
-        return direction === 'up' ? v > 0 : v < 0
+        return WINDOW_KEYS.some(key => {
+          if (key === 'turnover_3d' || (windowFilter !== 'all' && windowFilter !== key)) return false
+          const w = r.windows[key]
+          if (!w) return false
+          if (key === 'same_dir_10d') return (w[direction] ?? 0) / w.threshold >= minCloseness
+          return w.closeness >= minCloseness && (direction === 'up' ? w.value > 0 : w.value < 0)
+        })
       })
     }
     if (boardFilter !== 'all') list = list.filter(r => r.board === boardFilter)
     if (watchlistOnly) list = list.filter(r => watchSymbols.has(r.symbol))
-    if (excludeSt) list = list.filter(r => !(r.name ?? '').toUpperCase().includes('ST'))
     const q = query.trim().toLowerCase()
     if (q) {
       list = list.filter(r => `${r.symbol} ${r.name ?? ''}`.toLowerCase().includes(q))
     }
     return list
-  }, [view, windowFilter, direction, boardFilter, watchlistOnly, excludeSt, watchSymbols, query, minCloseness])
+  }, [view, windowFilter, direction, boardFilter, watchlistOnly, watchSymbols, query, minCloseness])
 
   // 切股导航列表: 当前筛选后的行序
   const navItems = useMemo(() => toNavItems(rows), [rows])
@@ -508,13 +519,7 @@ function DeviationView({ onPreview }: {
             {ruleChips()}
           </div>
           <p className="mt-2.5 border-t border-border/60 pt-2 text-[10px] leading-relaxed text-muted">
-            口径说明: 偏离值 = 个股 N 日累计涨跌幅 − 对应指数同期涨跌幅 (沪主板: 上证A指/上证指数,
-            科创板: 科创50, 深主板: 深证A指/深证成指, 创业板: 创业板综指, 北: 北证50)。
-            阈值为交易所异常波动披露标准的近似值, 仅供风险提示,
-            不构成监管认定。每只股票在 3日/10日/30日 三档各算一个接近度 (|偏离值| ÷ 该档阈值,
-            阈值随板块不同; 2026-07-06 起主板风险警示股票与普通股票同口径), 表格「接近度」列与状态取三档中的最高值,
-            来源窗口的偏离值颜色加重显示、其余窗口淡化; ≥100% 已触发、≥70% 边缘、≥50% 观察。
-            偏离列亦可在自选/选股的「异动」列组中启用, 并可作为监控规则与自定义信号的阈值字段。
+            沪市主板、深市主板、创业板分别对照上证A指、深证A指、创业板综指。主板换手须同时满足日均换手达到前五日均值的30倍、累计换手达20%。盘中预估以盘后收盘和交易所通知为准。
           </p>
         </div>
       )}
@@ -526,8 +531,7 @@ function DeviationView({ onPreview }: {
             <FlaskConical className="mx-auto h-8 w-8 text-muted/50" />
             <div className="mt-3 text-sm font-medium text-foreground">监控未开启</div>
             <p className="mx-auto mt-2 max-w-lg text-xs leading-relaxed text-muted">
-              开启后按交易所异动规则实时计算全市场个股的涨跌幅偏离值 (个股 N 日累计涨跌 −
-              对应指数同期), 找出接近触发「异常波动 / 严重异常波动」的标的。
+              开启后监控沪深主板和创业板非 ST 股票，查看价格偏离、主板换手率和同向异动次数。
               计算量较大, 默认关闭; 每次计算的结果会保留, 关闭后仍可查看 (不再实时更新)。
             </p>
             {isAdmin && <p className="mx-auto mt-2 max-w-lg text-[11px] leading-relaxed text-muted/80">
@@ -570,13 +574,14 @@ function DeviationView({ onPreview }: {
           {/* 统计 + 控制 */}
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             <StatusChip label="已触发" count={counts?.triggered} tone="danger" />
-            <StatusChip label="异动边缘" count={counts?.edge} tone="warning" />
-            <StatusChip label="观察" count={counts?.watch} tone="muted" />
+            <StatusChip label="盘中预估触线" count={counts && (counts.intraday_triggered ?? 0)} tone="warning" />
+            <StatusChip label="基准待数据" count={counts && (counts.pending_benchmark ?? 0)} tone="muted" />
+            <StatusChip label="异动边缘" count={counts && (counts.edge ?? 0)} tone="warning" />
+            <StatusChip label="观察" count={counts && (counts.watch ?? 0)} tone="muted" />
             {enabled && (
               <span className="text-[10px] text-muted">
                 数据截至 {data?.cache_date ?? '—'}
-                {data?.includes_today ? ' (含今日收盘)' : ' · 已叠加今日实时涨跌'}
-                {data ? ` · 基准指数今日 ${(data.bench_rt_pct * 100).toFixed(2)}%` : ''}
+                {data && (data.is_intraday_estimate ? ' · 盘中预估，以收盘与交易所通知为准' : ' · 盘后收盘')}
               </span>
             )}
             <div className="ml-auto flex items-center gap-2">
@@ -647,7 +652,7 @@ function DeviationView({ onPreview }: {
               onChange={v => setBoardFilter(v)}
               options={[
                 { value: 'all' as const, label: '全板块' },
-                ...BOARDS.map(b => ({ value: b, label: b })),
+                ...(['主板', '创业板'] as const).map(b => ({ value: b, label: b })),
               ]}
             />
             <label className="flex items-center gap-1.5 text-[11px] text-secondary" title="只看自选列表中的标的">
@@ -658,15 +663,6 @@ function DeviationView({ onPreview }: {
                 className="h-3 w-3 accent-accent"
               />
               只看自选
-            </label>
-            <label className="flex items-center gap-1.5 text-[11px] text-secondary" title="过滤 ST/*ST 风险警示股票">
-              <input
-                type="checkbox"
-                checked={excludeSt}
-                onChange={e => setExcludeSt(e.target.checked)}
-                className="h-3 w-3 accent-accent"
-              />
-              过滤ST
             </label>
             <label className="flex items-center gap-1.5 text-[11px] text-secondary" title="接近度下限 (|偏离|/阈值)">
               接近度 ≥ {(minCloseness * 100).toFixed(0)}%
@@ -708,7 +704,7 @@ function DeviationView({ onPreview }: {
                   ))}
                   <th
                     className="w-36 px-2 py-2 text-left"
-                    title="取 3日/10日/30日 三档中最高的 |偏离值|÷对应档阈值; ≥100% 已触发, ≥70% 边缘, ≥50% 观察"
+                    title="取五项指标中的最高接近度。盘中触线以盘后收盘与交易所通知为准"
                   >
                     接近度
                     <span className="ml-1 normal-case text-muted/60">(最高档)</span>
@@ -719,13 +715,13 @@ function DeviationView({ onPreview }: {
               <tbody>
                 {overview.isLoading ? (
                   <tr>
-                    <td colSpan={9} className="px-3 py-10 text-center text-muted">
-                      正在计算全市场偏离值…
+                    <td colSpan={11} className="px-3 py-10 text-center text-muted">
+                      正在计算沪深主板与创业板异动…
                     </td>
                   </tr>
                 ) : enabled && overview.isError ? (
                   <tr>
-                    <td colSpan={9} className="px-3 py-10 text-center">
+                    <td colSpan={11} className="px-3 py-10 text-center">
                       <div className="flex flex-col items-center gap-2">
                         <span className="text-xs text-secondary">偏离计算请求失败，请重试</span>
                         <button
@@ -742,7 +738,7 @@ function DeviationView({ onPreview }: {
                   </tr>
                 ) : rows.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="px-3 py-10 text-center text-muted">
+                    <td colSpan={11} className="px-3 py-10 text-center text-muted">
                       {view ? '当前没有满足条件的标的' : '暂无数据'}
                     </td>
                   </tr>
@@ -767,7 +763,7 @@ function DeviationView({ onPreview }: {
   function ruleChips() {
     return (view?.rules ?? FALLBACK_RULES).map((rule, i) => {
       // 对称窗口 (3日) 显示 ±X%; 严重异动窗口正负阈值不同, 显示 +X%/−Y%
-      const thr = WINDOW_KEYS.map(w => {
+      const thr = (['3d', '10d', '30d'] as const).map(w => {
         const t = rule.thresholds[w]
         const s = t.up === t.down ? `±${fmtThreshold(t.up)}` : `+${fmtThreshold(t.up)}/−${fmtThreshold(t.down)}`
         return `${w.replace('d', '日')}${s}`
@@ -778,7 +774,7 @@ function DeviationView({ onPreview }: {
             {rule.board}
             {rule.st && <span className="ml-1 text-danger">ST</span>}
           </div>
-          <div className="mt-0.5 font-mono text-[10px] text-muted">{thr}</div>
+          <div className="mt-0.5 font-mono text-[10px] text-muted">{thr} · {rule.note}</div>
         </div>
       )
     })
@@ -849,6 +845,11 @@ const AbnormalRowView = memo(function AbnormalRowView({ row, rank, onPreview }: 
         // 接近度取最高档: 来源窗口颜色加重 (加粗), 其余窗口淡化, 以此区分「哪一档」
         const isDominant = dominant?.key === w
         // 后端 threshold 已按偏离方向取对应侧 (严重异动负向阈值更严)
+        if (w === 'turnover_3d' || w === 'same_dir_10d') return (
+          <td key={w} className="whitespace-nowrap px-2 py-1.5 text-right font-mono">
+            {info ? windowText(w, info) : w === 'turnover_3d' && row.turnover_status === 'not_applicable' ? '不适用' : '待数据'}
+          </td>
+        )
         const sign = info && info.value >= 0 ? '+' : '−'
         return (
           <td key={w} className="px-2 py-1.5 text-right">
@@ -869,7 +870,7 @@ const AbnormalRowView = memo(function AbnormalRowView({ row, rank, onPreview }: 
       <td className="px-2 py-1.5">
         <div
           className="flex items-center gap-1.5"
-          title="取 3日/10日/30日 三档中最高的 |偏离值|÷对应档阈值; ≥100% 已触发, ≥70% 边缘, ≥50% 观察"
+          title="取五项指标中的最高接近度。盘中触线以盘后收盘与交易所通知为准"
         >
           <div className="h-1.5 w-20 overflow-hidden rounded-full bg-elevated">
             <div
@@ -884,6 +885,7 @@ const AbnormalRowView = memo(function AbnormalRowView({ row, rank, onPreview }: 
       </td>
       <td className="px-2 py-1.5 text-center">
         <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${meta.cls}`}>{meta.label}</span>
+        <MonitoringPeriod move={row} />
       </td>
     </tr>
   )
@@ -932,7 +934,7 @@ function SegmentedControl<T extends string>({ value, onChange, options }: {
  *  阈值为 {正, 负} 双侧: 3日对称, 严重异动 10日+100%/−50%、30日+200%/−70% (负向更严)
  *  2026-07-06 起主板风险警示(ST)股票与普通股票同标准 (原±15%特别规定已废止) */
 const FALLBACK_RULES: Array<{ board: string; st: boolean; thresholds: Record<string, { up: number; down: number }>; note: string }> = [
-  { board: '主板', st: false, thresholds: { '3d': { up: 0.2, down: 0.2 }, '10d': { up: 1.0, down: 0.5 }, '30d': { up: 2.0, down: 0.7 } }, note: '' },
-  { board: '创业板/科创板', st: false, thresholds: { '3d': { up: 0.3, down: 0.3 }, '10d': { up: 1.0, down: 0.5 }, '30d': { up: 2.0, down: 0.7 } }, note: '' },
-  { board: '北交所', st: false, thresholds: { '3d': { up: 0.4, down: 0.4 }, '10d': { up: 1.0, down: 0.5 }, '30d': { up: 2.0, down: 0.7 } }, note: '' },
+  { board: '主板', st: false, thresholds: { '3d': { up: 0.2, down: 0.2 }, '10d': { up: 1.0, down: 0.5 }, '30d': { up: 2.0, down: 0.7 } }, note: '10日同向4次' },
+  { board: '创业板', st: false, thresholds: { '3d': { up: 0.3, down: 0.3 }, '10d': { up: 1.0, down: 0.5 }, '30d': { up: 2.0, down: 0.7 } }, note: '10日同向3次' },
+
 ]

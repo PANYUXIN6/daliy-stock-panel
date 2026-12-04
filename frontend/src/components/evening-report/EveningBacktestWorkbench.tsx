@@ -75,7 +75,7 @@ export function EveningBacktestWorkbench() {
   const busy = job.running
   const replayResult = job.data?.result
   const warmupIssues = Object.entries(replayResult?.warmup_unavailable ?? {})
-  const dimensions: Record<string, string> = { wave: '指数周期与浪号', dip: '低吸档位 × E1/E2', role: '角色 × 板块', emotion: '波浪 × 情绪', appearance: '上榜连续性 × 个股波次' }
+  const dimensions: Record<string, string> = { wave: '指数周期与浪号', dip: '低吸档位', role: '角色 × 板块', emotion: '波浪 × 情绪', appearance: '上榜连续性 × 个股波次' }
   if (pool === 'live') dimensions.star = '事前星标'
   return <section aria-label="晚报回测工作台" className="space-y-4 rounded-lg border border-border bg-surface p-4 sm:p-5">
     <div className="flex flex-wrap items-end gap-3">

@@ -30,7 +30,7 @@ from app.services import (
     user_runtime,
 )
 from app.services.daily_coverage import DailyCoverage, DailyCoverageError
-from app.services.index_const import CORE_INDEX_SYMBOLS
+from app.services.index_const import CORE_INDEX_SYMBOLS, PIPELINE_INDEX_SYMBOLS
 from app.services.pipeline_jobs import JobStore
 from app.services.regime_builder import compute_regime_incremental as calculate_environment
 from app.tickflow.capabilities import Cap, CapabilityLimits, CapabilitySet
@@ -66,7 +66,6 @@ def closing(tmp_path, monkeypatch):
     from app.services import evening_report_inputs
     from app.services.evening_report_store import atomic_json
 
-    monkeypatch.setattr("app.services.evening_report_events.fetch_disclosures", lambda *a: ([], []))
     monkeypatch.setattr(evening_report_inputs, "cn_now", lambda: datetime(2026, 10, 16, 16, tzinfo=CN_TZ))
     atomic_json(tmp_path / "calendar" / "trading_days.json", {"days": [str(DAY)], "start": str(DAY), "end": str(DAY)})
     monkeypatch.setattr(daily_pipeline, "cn_today", lambda: DAY)
@@ -116,8 +115,11 @@ def closing(tmp_path, monkeypatch):
         return frame.height
 
     def index(repo, capset, *, coverage=None, symbols_override, **kwargs):
-        steps.append("indices")
+        if len(symbols_override) == 1:
+            assert symbols_override[0] in PIPELINE_INDEX_SYMBOLS[4:]
+            return 0
         assert symbols_override == list(CORE_INDEX_SYMBOLS)
+        steps.append("indices")
         frame = bars(controls.index_symbols)
         if coverage is not None:
             coverage.observe(frame)
@@ -128,6 +130,7 @@ def closing(tmp_path, monkeypatch):
         return len(controls.index_symbols)
 
     def prepare_index(capset, symbols, start_date, end_date, *, coverage_day, **kwargs):
+        assert symbols == list(CORE_INDEX_SYMBOLS)
         coverage = DailyCoverage(coverage_day)
         frame = bars(controls.index_symbols)
         coverage.observe(frame)
@@ -167,6 +170,7 @@ def closing(tmp_path, monkeypatch):
     monkeypatch.setattr(daily_pipeline.kline_sync, "sync_adj_factor", lambda *_, **__: (steps.append("adj") or 0, []))
     monkeypatch.setattr(daily_pipeline, "run_pipeline", indicators)
     monkeypatch.setattr(daily_pipeline.index_sync, "sync_index_instruments", lambda *_, **__: 4)
+    monkeypatch.setattr(daily_pipeline.kline_sync, "iter_daily_frames", lambda *args, **kwargs: iter(()))
     monkeypatch.setattr(daily_pipeline.index_sync, "sync_and_persist_index_daily", index)
     monkeypatch.setattr(daily_pipeline.index_sync, "prepare_index_daily", prepare_index)
     monkeypatch.setattr(daily_pipeline.index_sync, "commit_prepared_index_daily", commit_index)
@@ -279,7 +283,7 @@ def test_user_workflow_does_not_compute_analysis_after_classification_failure(cl
 
 def test_pure_index_and_classification_fetch_overlap_indicators_but_commit_on_owner_thread(closing, monkeypatch):
     repo, caps, steps, _ = closing
-    (repo.store.data_dir / "kline_index_enriched" / f"date={DAY}").mkdir(parents=True)
+    write(repo.store.data_dir, "kline_index_daily", bars(list(PIPELINE_INDEX_SYMBOLS)))
     calculating = Event()
     fetching_index = Event()
     fetching_concept = Event()
@@ -329,7 +333,7 @@ def test_pure_index_and_classification_fetch_overlap_indicators_but_commit_on_ow
 
 def test_required_index_prefetch_failure_cannot_reuse_cached_inputs(closing, monkeypatch):
     repo, caps, steps, _ = closing
-    (repo.store.data_dir / "kline_index_enriched" / f"date={DAY}").mkdir(parents=True)
+    write(repo.store.data_dir, "kline_index_daily", bars(list(PIPELINE_INDEX_SYMBOLS)))
     monkeypatch.setattr(daily_pipeline.index_sync, "prepare_index_daily", Mock(side_effect=ValueError("指数取数失败")))
     with pytest.raises(daily_pipeline.PipelineStageError, match="指数取数失败"):
         daily_pipeline.run_now(repo, caps, postmarket=True)
@@ -631,3 +635,20 @@ def test_incomplete_score_requires_current_explicit_unavailable(closing, monkeyp
     with pytest.raises(DailyCoverageError, match="缺少有效计算状态"):
         daily_pipeline.run_now(repo, caps, postmarket=True)
     assert "publication" not in steps
+
+
+def test_core_index_window_only_tracks_formal_core_closes(tmp_path):
+    old = DAY - timedelta(days=27)
+    for d, symbols in ((old, PIPELINE_INDEX_SYMBOLS), (DAY, CORE_INDEX_SYMBOLS)):
+        path = tmp_path / "kline_index_daily" / f"date={d}" / "part.parquet"
+        path.parent.mkdir(parents=True)
+        bars(symbols, d).write_parquet(path)
+    assert daily_pipeline._index_window_start(tmp_path, DAY, None, None) == DAY
+    path = tmp_path / "kline_index_daily" / f"date={DAY}" / "part.parquet"
+    prices = bars(PIPELINE_INDEX_SYMBOLS)
+    prices.with_columns(pl.when(pl.col("symbol") == "399102.SZ").then(pl.lit(123, dtype=pl.Int64)).alias("quote_ts")).write_parquet(path)
+    assert daily_pipeline._index_window_start(tmp_path, DAY, None, None) == DAY
+    prices.write_parquet(path)
+    assert daily_pipeline._index_window_start(tmp_path, DAY, None, None) == DAY
+    prices.with_columns(pl.when(pl.col("symbol") == CORE_INDEX_SYMBOLS[0]).then(pl.lit(123, dtype=pl.Int64)).alias("quote_ts")).write_parquet(path)
+    assert daily_pipeline._index_window_start(tmp_path, DAY, None, None) == old

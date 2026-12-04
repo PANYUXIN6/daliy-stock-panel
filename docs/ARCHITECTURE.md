@@ -48,7 +48,7 @@ web 的 `_web_lifespan` 创建只读 `DataStore`、`KlineRepository` 和 [QuoteM
 
 自动任务取得正式日线后，`postmarket.reconcile_daily_status` 仅为未解释的缺行调用独立的 [交易状态适配器](../backend/app/data_providers/trading_status.py)，按目标日期核对东方财富停复牌区间与 IPO 日程。确认的全天停牌和尚未上市分别计入 `DailyCoverage.halted/not_listed`；当日上市／复牌、盘中临停、未知日期及实际取数失败仍须正式日线。状态分页、日期或网络异常阻止指标与环境计算。适配器每轮重新请求，沿用任务取消检查，不改变行情来源、仓库、generation 或发布缓存；状态结果仅随本次验收摘要保存。
 
-[pipeline_prefetch.py](../backend/app/services/pipeline_prefetch.py) 在自动任务的日线与因子就绪后，以最多两个工作线程预取近端核心指数、概念／行业分类、竞价风向标和龙虎榜，与股票指标计算重叠。指数窗口最多 14 个自然日，深历史沿用原分批路径；预取线程不访问仓库写入、DuckDB 或指标计算，主线程按原验收依赖等待并提交。取消时停止未开始的预取，等待在途请求退出再释放任务槽。环境前的缓存刷新和任务边界最终刷新保留，自动成功路径不在复盘发布前重复全量加载股票指标。供应商限频继续生效，TickFlow 首批也等待进程内预约槽；预算不跨进程共享。
+[pipeline_prefetch.py](../backend/app/services/pipeline_prefetch.py) 在自动任务的日线与因子就绪后，以最多两个工作线程预取近端核心指数、概念／行业分类、竞价风向标和龙虎榜，与股票指标计算重叠。核心指数预取窗口最多 14 个自然日，三只可选异动基准在提交阶段按各自正式收盘日期单独同步，深历史沿用分批路径；预取线程不访问仓库写入、DuckDB 或指标计算，主线程按原验收依赖等待并提交。取消时停止未开始的预取，等待在途请求退出再释放任务槽。环境前的缓存刷新和任务边界最终刷新保留，自动成功路径不在复盘发布前重复全量加载股票指标。供应商限频继续生效，TickFlow 首批也等待进程内预约槽；预算不跨进程共享。
 
 数据源选择来自 [preferences.py](../backend/app/services/preferences.py)。`TickFlowProvider` 定义在 `data_providers/tickflow_provider.py`，但当前日线、除权、分钟和实时主链仍由 `kline_sync.py`、`quote_service.py` 等服务调用 `tickflow/client.py` 的 SDK 客户端；不能把适配类当作这些流程的统一入口。YAML 源和 `plugin.yaml` 插件由 [custom/loader.py](../backend/app/data_providers/custom/loader.py) 发现并供自定义源分支调用。字段、时间和资产类型在取数边界归一化后落入共享存储。能力矩阵由 [CAPABILITY_REGISTRY](../backend/app/data_providers/capabilities.py) 与各源声明构建，前端通过 `usable` 判断当前能力。
 
@@ -106,7 +106,7 @@ ETF资金页面底部固定展示“国家队持仓占比参考”，随页面�
 
 `/evening-report` 按交易日读取已发布的共享定稿。观察表最多五个题材，每题材最多两只龙头和一只创业板情绪股。筛选和排序只作用于这份名单，星标与盈亏存于当前账号。选股规则见[名单与归档设计](evening-report-optimization-plan.md)。
 
-盘后管道负责正式行情与共享指标的验收，晚报作为只读下游。步骤 8 保存 D 的一份就绪记录；独立晚报任务在既有写入槽内核对交易日和股票指标代次，读取最终验收输入。`evening_report_observation.py` 计算题材、角色与配额；`evening_report_wave.py` 对截至 D 的固定日线窗口计算波次；`evening_report_dip.py` 汇总低吸五道门和日频事件前置。`evening_report_events.py` 将交易公开信息中的同向异常次数预警（E1）及巨潮披露的严重异常波动公告（E2）写入 D 的就绪记录。同步失败时照常生成名单，低吸的事件条件标为待核验。只有 D 新成立的第二段启动进入当日定稿。算法、停牌和缺数处理见[波次与低吸规格](evening-report-dip-wave-spec.md)。
+盘后管道负责正式行情与共享指标的验收，晚报作为只读下游。步骤 8 保存 D 的一份就绪记录；独立晚报任务在既有写入槽内核对交易日和股票指标代次，读取最终验收输入。`evening_report_observation.py` 计算题材、角色与配额；`evening_report_wave.py` 对截至 D 的固定日线窗口计算波次；`evening_report_dip.py` 按五道门和首波质量分档。晚报与偏移异动页共享 `indicators/abnormal_rules.py` 的逐日规则，`abnormal_moves.py` 提供本地回放与盘中投影。基准补齐后历史视图可以按报告日刷新异动明细。只有 D 新成立的第二段启动进入当日定稿。算法、停牌和缺数处理见[波次与低吸规格](evening-report-dip-wave-spec.md)。
 
 报告按交易日原子发布，一日一份。详情直接读归档；独立回看和离线评价从已发布报告定位样本，从评估时的正式行情仓取价。调度、跨午夜完成及主管道与晚报各自的失败条件见[盘后约定](postmarket-pipeline.md#每日晚报的就绪定稿与回看)。
 

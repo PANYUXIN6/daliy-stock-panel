@@ -179,7 +179,7 @@ def compute_wave(symbol, rows_by_date, calendar, halted, *, listing_date=None):
     l0, h1, l1 = (cycle.get(key) for key in ("L0", "H1", "L1"))
     closed = cycle.get("close_reason")
     suspended = target in halted
-    retracement = pullback_volume = pullback = None
+    low_price = retracement = pullback_volume = pullback = None
     impulse_volume = cycle.get("impulse_volume")
     if h1 and not gap:
         first = idx[h1["extreme_date"]]
@@ -217,7 +217,7 @@ def compute_wave(symbol, rows_by_date, calendar, halted, *, listing_date=None):
         "missing_from": gap, "first_wave_start": l0, "first_wave_high": h1, "first_pullback_low": l1,
         "provisional_extreme": candidate, "current_wave_index": cycle.get("current") if not gap else None,
         "completed_wave_count": cycle.get("completed", 0) if not gap else None,
-        "first_impulse_return": amplitude, "first_wave_pullback": pullback, "retrace_pct": retracement,
+        "first_impulse_return": amplitude, "first_wave_pullback": pullback, "retrace_pct": retracement, "pullback_low_price": low_price,
         "impulse_volume": impulse_volume, "pullback_volume": pullback_volume, "pullback_volume_ratio": volume_ratio,
         "first_pullback_active": bool(h1 and not closed) if not gap else None,
         "first_pullback_eligible": {"value": eligible, "reason_codes": [reason] if reason else []},

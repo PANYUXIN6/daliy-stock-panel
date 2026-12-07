@@ -54,7 +54,7 @@ export const QK = {
   auctionOverviewRoot: ['auction-board', 'overview'] as const,
   auctionDates: ['auction-board', 'dates'] as const,
   auctionStatus: ['auction-board', 'status'] as const,
-  auctionOverview: (date: string, userId: string) => ['auction-board', 'overview', date, userId] as const,
+  auctionOverview: (date: string, userId: string, includeObservation = false) => ['auction-board', 'overview', date, userId, includeObservation] as const,
   auctionBenchmark: (date: string) => ['auction-benchmark', date] as const,
   abnormalOverview:     (minCloseness: number, limit: number) => ['abnormal-overview', minCloseness, limit] as const,
   // 盘中异动信号聚合 (异动监控「盘中」tab)
@@ -216,7 +216,7 @@ export const DATASET_QUERY_PREFIXES: Record<string, readonly string[]> = {
   daily_integrity: ['data-integrity'],
   index_waves: ['index-waves', 'evening-backtest'],
   evening_backtest: ['evening-backtest'],
-  evening_report: ['auction-board', 'evening-backtest', 'evening-report'],
+  evening_report: ['auction-board', 'evening-backtest', 'evening-report', 'monitor-rules'],
   evening_report_tracking: ['evening-backtest', 'evening-personal'],
   etf_reference: ['etf-reference'],
   etf_flow: ['etf-flow'],

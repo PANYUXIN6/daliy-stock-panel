@@ -179,11 +179,11 @@ async def sandbox_replay(request: Request, body: ReplayRange):
 
 @router.get('/backtest')
 def backtest(request: Request, start: _date, end: _date, pool: Literal['live', 'sandbox'] = 'live',
-             basis: Literal['next_open', 'support_touch', 'report_close'] = 'next_open',
+             basis: Literal['auto', 'next_open', 'support_touch', 'report_close'] = 'auto',
              support: Literal['either', 'ma10', 'bull_bear_line'] = 'either',
              gap_min: float = Query(-.04, ge=-1, allow_inf_nan=False),
              gap_max: float = Query(.02, ge=-1, allow_inf_nan=False),
-             dimension: Literal['wave', 'dip', 'role', 'emotion', 'appearance', 'star'] = 'wave',
+             dimension: Literal['wave', 'dip', 'pool', 'niche', 'emotion', 'appearance', 'star'] = 'wave',
              benchmark: Literal['auto', '000001.SH', '399006.SZ', 'resonance'] = 'auto',
              mode: Literal['causal', 'retrospective'] = 'causal',
              segment_start: _date | None = None, segment_end: _date | None = None):

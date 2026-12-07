@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import contextmanager
@@ -12,6 +13,7 @@ from pathlib import Path
 import polars as pl
 
 from app.market_time import cn_now
+from app.services.evening_report_rules import SELECTION_POLICY_VERSION
 from app.services.evening_report_start_study import is_live_original
 from app.services.evening_report_store import EveningReportStore, discard_stale_abnormal_move
 from app.services.private_storage import private_path
@@ -39,6 +41,33 @@ def _personal_path(data_dir: Path) -> Path:
     return private_path(data_dir, 'evening_report', 'records.sqlite3')
 
 
+def _current_db(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+        return False
+    row = db.execute("SELECT value FROM meta WHERE key='selection_policy'").fetchone()
+    return bool(row and row[0] == SELECTION_POLICY_VERSION)
+
+
+def _prepare_tracking(path):
+    if not path.exists():
+        return
+    if path.is_symlink() or path.resolve() != path.absolute():
+        raise ValueError("跟踪数据库路径不能经过符号链接")
+    with _database(path) as db:
+        if db is not None:
+            return
+    # Collector 的唯一写入槽串行迁移。已有保留文件时拒绝覆盖。
+    legacy = path.with_name("tracking.legacy.sqlite3")
+    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as previous:
+        if previous.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+            policy = previous.execute("SELECT value FROM meta WHERE key='selection_policy'").fetchone()
+            if policy == ("mainline-track-v1",):
+                legacy = path.with_name("tracking.mainline-track-v1.sqlite3")
+    if legacy.exists() or legacy.is_symlink():
+        raise ValueError("历史跟踪库已存在，保留两份文件")
+    os.rename(path, legacy)
+
+
 @contextmanager
 def _database(path: Path, *, write: bool = False):
     if not write and not path.exists():
@@ -49,6 +78,9 @@ def _database(path: Path, *, write: bool = False):
     db = sqlite3.connect(path if write else path.as_uri() + '?mode=ro', uri=not write, timeout=15)
     db.row_factory = sqlite3.Row
     try:
+        if not write and path.name == "tracking.sqlite3" and not _current_db(db):
+            yield None
+            return
         if not write and not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
             yield None
             return
@@ -66,6 +98,8 @@ def _database(path: Path, *, write: bool = False):
 
 
 def _schema(db):
+    db.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    db.execute("INSERT OR IGNORE INTO meta VALUES(?,?)", ("selection_policy", SELECTION_POLICY_VERSION))
     db.execute('CREATE TABLE IF NOT EXISTS refresh_runs(request_key TEXT PRIMARY KEY, completed_at TEXT NOT NULL)')
     db.execute("CREATE TABLE IF NOT EXISTS reports(version TEXT PRIMARY KEY, day TEXT NOT NULL, kind TEXT NOT NULL, audit_feature_keys TEXT NOT NULL DEFAULT '[]', audit_sample_count INTEGER, forward_sample INTEGER NOT NULL)")
     db.execute('''CREATE TABLE IF NOT EXISTS episodes(
@@ -77,7 +111,7 @@ def _schema(db):
         id TEXT PRIMARY KEY, version TEXT NOT NULL, day TEXT NOT NULL, month TEXT NOT NULL,
         symbol TEXT NOT NULL, name TEXT, episode_id TEXT NOT NULL, observation TEXT NOT NULL,
         appearance_seq INTEGER NOT NULL,
-        absence_count_at_recommendation INTEGER)''')
+        absence_count_at_recommendation INTEGER, pool TEXT NOT NULL, niche TEXT)''')
     db.execute('CREATE INDEX IF NOT EXISTS recommendations_month ON recommendations(month, day)')
     db.execute('CREATE INDEX IF NOT EXISTS recommendations_episode ON recommendations(episode_id)')
     db.execute('''CREATE TABLE IF NOT EXISTS outcome_evaluations(
@@ -156,10 +190,11 @@ def _register(db, report: dict, calendar: list[str], *, audit_rows: list[dict] |
                 for key in observation.get('values', {})}}
 
         db.execute('''INSERT INTO recommendations(id,version,day,month,symbol,name,episode_id,observation,
-                      appearance_seq,absence_count_at_recommendation)
-                      VALUES(?,?,?,?,?,?,?,?,?,?)''',
+                      appearance_seq,absence_count_at_recommendation,pool,niche)
+                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
                    (reference, version, day, day[:7], symbol, row.get('name'), episode,
-                    json.dumps(observation, ensure_ascii=False, allow_nan=False), appearance, 0))
+                    json.dumps(observation, ensure_ascii=False, allow_nan=False), appearance, 0,
+                    observation["pool"]["id"], observation["niche"]["id"]))
     # Selected and comparable features live in the permanent snapshot. Audit-only
     # securities have compact decisions and never acquire a personal identity.
     if report.get('audit'):
@@ -293,6 +328,7 @@ def refresh_tracking(data_dir: Path, inputs, cancel_check=None, *, evaluate=True
     path = _shared_path(data_dir)
     check = cancel_check or (lambda: None)
     check()
+    _prepare_tracking(path)
     with _database(path) as db:
         known = {row[0] for row in db.execute('SELECT version FROM reports')} if db else set()
     reports = []
@@ -589,28 +625,34 @@ def personal_history(data_dir: Path, month: str | None = None) -> dict:
     return {'user_id': user.id, 'records': rows}
 
 
-def personal_overview(data_dir: Path) -> dict:
-    user = current_user()
-    rows = _recommendations(data_dir)
-    episodes = {row['episode_id']: row for row in rows if row['id'] == row['first_reference']}
-    states = [row['feedback'] for row in episodes.values()]
-    forward = [row for row in episodes.values() if row['forward_sample']]
+def _pool_performance(rows):
     performance = {}
     for window in ('1', '3', '5'):
-        samples = [row['performance'][window] for row in forward]
+        samples = [row['performance'][window] for row in rows]
         counts = Counter(row['status'] for row in samples)
         valid = [row['return'] for row in samples if row['status'] == 'evaluated']
         performance[window] = {'total': len(samples), 'evaluated': counts['evaluated'],
                                'not_due': counts['not_due'], 'overdue_pending_review': counts['overdue_pending_review'],
                                'unavailable': counts['unavailable'],
                                'mean_return': sum(valid) / len(valid) if valid else None}
+    return performance
+
+
+def personal_overview(data_dir: Path) -> dict:
+    user = current_user()
+    rows = _recommendations(data_dir)
+    episodes = {row['episode_id']: row for row in rows if row['id'] == row['first_reference']}
+    states = [row['feedback'] for row in episodes.values()]
+    forward = [row for row in episodes.values() if row['forward_sample']]
+    performance = _pool_performance(forward)
+    by_pool = {pool: _pool_performance([r for r in forward if r["pool"] == pool]) for pool in "ABC"}
     return {'user_id': user.id, 'episode_count': len(episodes),
             'recommendation_count': len(rows),
             'starred': sum(row['starred'] for row in states),
             'unstarred': sum(not row['starred'] for row in states),
             'profit': sum(row['outcome'] == 'profit' for row in states),
             'loss': sum(row['outcome'] == 'loss' for row in states),
-            'unmarked': sum(row['outcome'] is None for row in states), 'performance': performance}
+            'unmarked': sum(row['outcome'] is None for row in states), 'performance': performance, 'performance_by_pool': by_pool}
 
 
 def refresh_completed(data_dir: Path, request_key: str) -> bool:
@@ -632,6 +674,9 @@ def prune_tracking(data_dir: Path, today: date, cancel_check=None) -> dict:
         return {'removed_audit_rows': 0}
     if path.is_symlink() or path.resolve().parent != (Path(data_dir) / 'evening_report').resolve():
         raise ValueError('晚报维护数据库超出模块目录')
+    with _database(path) as db:
+        if db is None:
+            return {'removed_audit_rows': 0}
     cutoff = (today - timedelta(days=AUDIT_RETENTION_DAYS)).isoformat()
     expired_versions = [(day['versions'][0]['version'],) for day in EveningReportStore(data_dir).dates()
                         if day['date'] < cutoff]

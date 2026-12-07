@@ -27,7 +27,7 @@ function fixture(version = 'v1'): Report {
     date: '2026-11-02', trade_date: '2026-11-02', next_trade_date: '2026-11-03', cutoff: '2026-11-02 17:00', generated_at: '2026-11-02 18:00', version, kind: 'original', mode: 'live', status: 'published', rule_version: 'test-v1', summary: `${version}固定摘要`, market: { phase: 'unclassified', phase_reason: '阶段未命中规则' }, selected: ['000001.SZ'],
     records: [{ symbol: '000001.SZ', name: '样例股份', selected: true,
       observation: { ...observation(), risks: ['市场政策证据不足', '位置尚未确认', '当前风险不能计算'] } }],
-    sectors: [], statistics: { scope_count: 100, eligible_count: 90, report_count: 1, selected_count: 1, zero_selection_reasons: [] }, provenance: { source_date: null },
+    statistics: { scope_count: 100, eligible_count: 90, branch_count: 1, pool_counts: { A: 0, B: 0, C: 1 }, selected_count: 1, zero_selection_reasons: [] }, provenance: { source_date: null },
   }
 }
 let host: HTMLDivElement, root: Root, client: QueryClient
@@ -164,12 +164,12 @@ it('按归档名单顺序展示且每股只出现一次', async () => {
   report.selected = ['stock6', 'stock4', 'stock2', 'stock0', 'stock5', 'stock1', 'stock3', 'stock6']
   mocks.get.mockResolvedValue(report)
   await render()
-  expect([...host.querySelectorAll('[data-report-stock] button')].map(node => node.textContent)).toEqual(['股票6', '股票4', '股票2', '股票0', '股票5', '股票1', '股票3'])
+  expect(displayed()).toEqual(['stock6', 'stock4', 'stock2', 'stock0', 'stock5', 'stock1', 'stock3'])
   expect(host.textContent).not.toContain('完整明细')
   expect(host.textContent).not.toContain('固定摘要')
 })
 it('零入选明确空态，不能回退显示未入选对象或审计计数', async () => {
-  const report = fixture(); report.selected = []; report.statistics.report_count = 148; report.summary = '完整跟踪148只'
+  const report = fixture(); report.selected = []; report.statistics.eligible_count = 148; report.summary = '完整跟踪148只'
   report.statistics.zero_selection_reasons = ['入选题材中没有满足角色及交易资格的可分配个股']
   mocks.get.mockResolvedValue(report)
   await render()
@@ -183,19 +183,19 @@ it('零入选明确空态，不能回退显示未入选对象或审计计数', a
 it('使用实际入选题材及原始收盘价，比例和成交额单位正确且限制保留', async () => {
   const report = fixture()
   const obs = report.records[0].observation
-  obs.primary_theme = { id: 'chosen', name: '实际题材', strength: 5 }
+  obs.primary_branch = { ...obs.primary_branch!, id: 'chosen', name: '实际题材' }
   obs.values = { raw_close: 10, return_5d: .12, return_20d: .2, amount_day: 200000000 }
   mocks.get.mockResolvedValue(report)
   await render()
-  for (const text of ['实际题材', obs.reason, '10.00', '+12.00%', '+20.00%', '2.00亿', '市场政策证据不足', '位置尚未确认']) expect(host.textContent).toContain(text)
+  for (const text of ['实际题材', obs.pool!.reason, '10.00', '+12.00%', '+20.00%', '2.00亿', '市场政策证据不足', '位置尚未确认']) expect(host.textContent).toContain(text)
 })
 it('缺少角色与收盘价时保留待核验状态', async () => {
   const report = fixture()
-  report.records[0].observation.role = null
+  report.records[0].observation.niche = undefined
   report.records[0].observation.values.raw_close = null
   mocks.get.mockResolvedValue(report)
   await render()
-  expect(host.textContent).toContain('角色待核验')
+  expect(host.textContent).toContain('生态位待核验')
   expect(host.querySelector('td[title="必要数据缺失，不能补零"]')?.textContent).toBe('—')
 })
 
@@ -283,7 +283,7 @@ it('恢复计算保留真实生成说明，不展示历史审计长页', async (
 
 it('观察名单保留未归类、过热与成交限制提示，不从完整记录补位', async () => {
   const report = fixture()
-  report.selection_policy_version = 'observation-v2'
+  report.selection_policy_version = 'mainline-track-v2'
   report.market = { state: 'neutral', phase: 'unclassified', phase_reason: 'no_rule_match' }
   const row = report.records[0]
   row.observation.risks = ['价格位置过热', '当日一字涨停，存在成交限制']
@@ -293,7 +293,7 @@ it('观察名单保留未归类、过热与成交限制提示，不从完整记�
   await render()
   expect(host.querySelectorAll('[data-report-stock]')).toHaveLength(1)
   await click('查看详情')
-  for (const text of ['1只观察', '市场中性', '阶段未归类：当前未命中阶段规则', '价格位置过热', '当日一字涨停，存在成交限制', '等待下一交易日正式收盘', '不代表盈利预期或买点']) expect(document.body.textContent).toContain(text)
+  for (const text of ['本期观察 1 只', '市场中性', '阶段未归类：当前未命中阶段规则', '价格位置过热', '当日一字涨停，存在成交限制', '等待下一交易日正式收盘', '不代表盈利预期或买点']) expect(document.body.textContent).toContain(text)
   for (const text of ['未入选对象', '尚未满足：不过热', '阶段仍待确认']) expect(host.textContent).not.toContain(text)
   expect(document.querySelector('[role="dialog"]')?.textContent?.match(/价格位置过热/g)).toHaveLength(1)
 })
@@ -337,84 +337,42 @@ it.each([
 })
 
 function observation(index = 0): EveningObservation {
-  return { role: index % 3 === 2 ? 'emotion' : index % 3 === 1 ? 'fallback_leader' : 'true_leader', role_status: 'qualified', board: index % 2 ? 'main' : 'chinext',
-    primary_theme: { id: `theme${Math.floor(index / 3)}`, name: `题材${Math.floor(index / 3)}`, strength: 10 - Math.floor(index / 3) }, related_themes: [],
+  return { pool: { id: "C", reason: "突破承接未确认", reason_code: "attack_not_confirmed" }, primary_branch: { id: `theme${Math.floor(index / 3)}`, name: `题材${Math.floor(index / 3)}`, rank: 1, score: 60, is_persistent: true }, niche: { id: index % 3 === 2 ? "dragon" : "relay", label: index % 3 === 2 ? "总龙" : "接力", rank: 1, evidence: {} }, board: index % 2 ? 'main' : 'chinext',
     values: { raw_close: 10 + index, change_pct: index / 100, return_5d: index / 100, return_20d: index / 10, identity_score: 40 + index, amount_day: 200000000 },
-    variables: {}, dip: { status: index % 2 ? 'partial' : 'none', reasons: ['首波回调缩量待核验'], gates: {} }, reason: '完整观察理由，不以低吸条件否决', rank: index + 1, risks: ['首波前置待核验'] }
+    variables: {}, dip: { status: index % 2 ? 'partial' : 'none', primary_reason: '首波回调缩量待核验' }, risks: ['首波前置待核验'] }
 }
 function newFixture(count = 3) {
   const report = fixture()
   report.records = Array.from({ length: count }, (_, index) => ({ ...report.records[0], symbol: `0000${String(index).padStart(2, '0')}.SZ`, name: `观察股票${index}`, observation: observation(index) }))
   report.selected = report.records.map(record => record.symbol)
+  report.branches = [...new Map(report.records.map(row => {
+    const b = row.observation.primary_branch!
+    return [b.id, { ...b, selected_count: report.records.filter(r => r.observation.primary_branch?.id === b.id).length,
+      member_count: 4, missing_count: 0, dims: { W: 2, H: 3, P6: 4, V: 5, vol_ratio: 1, n_cap: 1 } }]
+  })).values()]
   return report
 }
 function displayed() { return [...host.querySelectorAll('[data-report-stock]')].map(node => node.getAttribute('data-report-stock')) }
 
-it.each([
-  { policy: 'another-selection-policy', sectorObservation: { selected_count: 0 }, options: ['全部', '零入选题材（已入围，0只入选）', '题材0'] },
-  { policy: 'theme-observation-v2', sectorObservation: {}, options: ['全部', '题材0'] },
-])('题材筛选按归档字段展示，名单标记为 $policy', async ({ policy, sectorObservation, options }) => {
-  const report = newFixture()
-  report.selection_policy_version = policy
-  report.sectors = [{ id: 'empty', name: '零入选题材', observation: sectorObservation }]
+it('按归档分池和生态位筛选，空分支保留在摘要中', async () => {
+  const report = newFixture(3)
+  report.branches!.push({ ...report.branches![0], id: 'empty', name: '空分支', selected_count: 0 })
+  report.records[0].observation.pool!.id = 'A'
+  report.records[1].observation.pool!.id = 'B'
+  report.records[1].observation.dip!.status = 'full'
   mocks.get.mockResolvedValue(report)
   await render()
-  const select = host.querySelector('[aria-label="题材"]') as HTMLSelectElement
-  expect([...select.options].map(option => option.textContent)).toEqual(options)
-  const hasEmptyTheme = 'selected_count' in sectorObservation
-  await change('题材', hasEmptyTheme ? 'empty' : 'theme0')
-  expect(displayed()).toEqual(hasEmptyTheme ? [] : report.selected)
-})
-
-it('按当日角色筛选，并展示所选题材的归档热度和波次状态', async () => {
-  const report = newFixture(2)
-  const obs = report.records[0].observation
-  obs.role = 'historical_leader'
-  obs.daily_role = 'emotion'
-  obs.role_status = 'review_pending'
-  obs.wave = {
-    data_status: 'known', missing_from: null, first_wave_start: null, first_wave_high: null,
-    first_pullback_low: null, provisional_extreme: null, pullback_phase_at_time: null, window_close_reason_codes: [],
-
+  expect(host.querySelector('[aria-label="入围分支"]')?.textContent).toContain('空分支')
+  for (const label of ['A 进攻池', 'B 低吸池', 'C 观察池']) {
+    expect(host.querySelector(`[aria-label="${label}"]`)?.querySelectorAll('[data-report-stock]')).toHaveLength(1)
   }
-  report.sectors = [{ id: 'theme0', name: '题材0', observation: { selected_count: 2, member_count: 18,
-    strength: 5.72, missing_count: 3, daily: [{ date: report.trade_date, limit_up: 4 }] } }]
-  mocks.get.mockResolvedValue(report)
-  await render()
-  await change('题材', 'theme0')
-  for (const text of ['题材0（2只入选）', '当日涨停 4 只 / 完整成员 18 只', '近5日强度 5.72 · 近5日缺少 3 条成员日行情']) expect(host.textContent).toContain(text)
-  for (const role of ['true_leader', 'emotion']) {
-    await change('主角色', role)
-    expect(displayed()).toEqual([])
-  }
-  await change('主角色', '')
-  await change('角色状态', 'review_pending')
-  expect(displayed()).toEqual([report.selected[0]])
-  await click('查看详情')
-  const detail = document.querySelector('[role="dialog"]')!.textContent
-  expect(detail).toContain('结构已核验')
-})
-
-it('低吸按归档三档筛选，资料待核验时显示具体原因', async () => {
-  const report = newFixture(6)
-  const statuses = ['full', 'partial', 'none', 'none', 'full', 'partial'] as const
-  report.records.forEach((row, index) => { row.observation!.dip.status = statuses[index] })
-  report.records[1].observation.dip.primary_reason = '回调量能待核验'
-  report.records[3].observation.dip.primary_reason = '必要资料待核验'
-  mocks.get.mockResolvedValue(report)
-  await render()
-  const select = host.querySelector('[aria-label="低吸状态"]') as HTMLSelectElement
-  expect([...select.options].map(option => option.textContent)).toEqual(['全部', '完全符合', '部分符合', '无低吸点'])
   await change('低吸状态', 'full')
-  expect(displayed()).toEqual([report.records[0].symbol, report.records[4].symbol])
-  await change('低吸状态', 'partial')
-  expect(displayed()).toEqual([report.records[1].symbol, report.records[5].symbol])
-  const stockCell = host.querySelector(`[data-report-stock="${report.records[1].symbol}"]`)
-  expect(stockCell?.textContent).toContain('回调量能待核验')
-  expect(stockCell?.closest('tr')?.textContent).toContain('低吸：部分符合 · 回调量能待核验')
-  await change('低吸状态', 'none')
-  expect(displayed()).toEqual([report.records[2].symbol, report.records[3].symbol])
-  expect(host.textContent).toContain('低吸：无低吸点 · 必要资料待核验')
+  expect(displayed()).toEqual([report.records[1].symbol])
+  await click('清除筛选')
+  await change('生态位', 'dragon')
+  expect(displayed()).toEqual([report.records[2].symbol])
+  await change('题材', 'empty')
+  expect(displayed()).toEqual([])
 })
 
 async function feedbackClick(text: string, symbol = '000000.SZ') {
@@ -444,9 +402,9 @@ it('15只观察股票按归档排序；组合筛选、数值排序及恢复都�
   expect(displayed().at(-1)).toBe(report.records[0].symbol)
   await click('恢复原报告顺序')
   expect(displayed()).toEqual(report.selected)
-  await change('题材', 'theme1'); await change('主角色', 'fallback_leader'); await change('交易板块', 'chinext'); await change('低吸状态', 'none')
+  await change('题材', 'theme1'); await change('生态位', 'relay'); await change('交易板块', 'chinext'); await change('观察池', 'C')
   expect(displayed()).toEqual([report.records[4].symbol])
-  await change('角色状态', 'review_pending')
+  await change('观察池', 'B')
   expect(host.textContent).toContain('没有符合当前筛选的股票')
   expect(host.textContent).toContain('本报告仍有 15 只')
   await click('清除筛选')
@@ -536,11 +494,11 @@ it('个人记录未准备好时按钮禁用，日期切换不保留上一报告�
   await render()
   expect(host.textContent).toContain('个人观察记录准备中')
   expect([...host.querySelectorAll('[aria-label="观察股票0的个人反馈"] button')].every(button => (button as HTMLButtonElement).disabled)).toBe(true)
-  await change('题材', 'theme0'); await change('主角色', 'emotion')
+  await change('题材', 'theme0'); await change('生态位', 'dragon')
   expect(displayed()).toHaveLength(1)
   await change('报告日期', '2026-11-01')
   expect(displayed()).toHaveLength(3)
-  expect((host.querySelector('[aria-label="主角色"]') as HTMLSelectElement).value).toBe('')
+  expect((host.querySelector('[aria-label="生态位"]') as HTMLSelectElement).value).toBe('')
 })
 
 it('晚报并列展示低吸、收盘异动和重点监控期，详情读取当日官方基准', async () => {

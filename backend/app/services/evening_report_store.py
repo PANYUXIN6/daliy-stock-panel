@@ -9,7 +9,6 @@ import re
 import threading
 import uuid
 import zlib
-from collections import Counter
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -23,6 +22,7 @@ from app.services.evening_report_archive import (
     SCHEMA_VERSION,
     split_report,
 )
+from app.services.evening_report_rules import SELECTION_POLICY_VERSION
 
 logger = logging.getLogger(__name__)
 _LOCK = threading.RLock()
@@ -77,24 +77,9 @@ def report_view(report: dict) -> dict:
               'kind', 'mode', 'status', 'rule_version',
               'scope_version', 'selection_policy_version', 'disclaimer', 'summary', 'market', 'records', 'selected', 'limitations',
               'events', 'late_generation', 'recovery_note', 'storage_version', 'retention', 'as_of',
-              'wave_rule', 'dip_rule_version', 'variable_definitions', 'industry_status')
+              'wave_rule', 'dip_rule_version', 'regime_route', 'branches', 'attack_rule_version', 'variable_definitions', 'industry_status')
     result = {key: report[key] for key in fields if key in report}
     result['records'] = [row for row in report.get('records', []) if row.get('selected')]
-    result['sectors'] = [{key: value for key, value in sector.items() if key not in ('scores', 'members', 'classification_members')}
-                         for sector in report.get('sectors', [])]
-    for sector in result['sectors']:
-        if 'observation' in sector:
-            sector['observation'] = {key: value for key, value in sector['observation'].items()
-                                     if key not in ('members', 'lead_source_members', 'missing')}
-        sector['ranking_evidence'] = {
-            kind: {'status': value.get('status'), 'missing_count': len(value.get('missing', [])),
-                   'insufficient_count': len(value.get('insufficient', [])),
-                   'missing_components': dict(Counter(item['component'] for item in value.get('missing', []))),
-                   'insufficient_regimes': sorted({str(item.get('regime')) for item in value.get('insufficient', [])})}
-            for kind, value in sector.get('ranking_evidence', {}).items()}
-        change = sector.get('membership_change', {})
-        sector['membership_change'] = {key: value for key, value in change.items() if key not in ('added', 'removed')}
-        sector['membership_change'].update({key + '_count': len(change.get(key, [])) for key in ('added', 'removed')})
     result['statistics'] = {key: value for key, value in report.get('statistics', {}).items()
                             if key not in ('selection_path_audit', 'identity_continuity_audit', 'legacy_confirmation_audit')}
     provenance = report.get('provenance', {})
@@ -133,6 +118,9 @@ class EveningReportStore:
         if not isinstance(ref, str) or not re.fullmatch('[a-f0-9]{32}', ref):
             logger.warning('晚报 %s 的归档标识不可读', day)
             return None
+        if entry.get('selection_policy_version') != SELECTION_POLICY_VERSION:
+            logger.debug('跳过其他选股规则的定稿 %s', day)
+            return None
         return entry if version is None or version == ref else None
 
     def _base(self, entry: dict) -> Path:
@@ -159,27 +147,13 @@ class EveningReportStore:
             return None
         refresh_moves = view
         base = self._base(entry)
-        if entry.get('storage_version') is None:
-            # 首版曾分别写出原件与页面视图。任一原件缺失都不会触发重新发布。
-            snapshot = base.with_suffix('.view.json')
-            if view and snapshot.is_file():
-                report = read_json(snapshot)
-                view = False  # 已是定稿视图，无需再次投影。
-            else:
-                report = read_json(base.with_suffix('.json'))
-        else:
-            report = read_json(base.with_suffix('.json.gz'))
+        report = read_json(base.with_suffix('.json.gz'))
         if report is None:
             logger.warning('已发布的晚报归档缺失或不可读 %s %s', day, entry['version'])
             return None
         try:
             if not isinstance(report.get('records'), list):
                 raise TypeError('invalid records')
-            # 旧归档将数值存在 variables 中。只从请求的这一份文件取值。
-            if report.get('storage_version') == 'evening-storage-v2':
-                for row in report.get('records', []):
-                    obs = row.get('observation') or {}
-                    obs.setdefault('values', {k: v.get('value') for k, v in obs.get('variables', {}).items()})
             result = report_view(report) if view else report
             if refresh_moves:
                 from app.services.abnormal_moves import refresh_report_moves
@@ -205,9 +179,11 @@ class EveningReportStore:
             if self._path(day).exists():
                 report = self.get(day)
                 if report is None:
-                    raise ValueError('已发布的晚报归档无法读取')
+                    raise ValueError('该日已发布，定稿口径不符或归档无法读取，保留原件')
                 return report
-            report = {**payload, 'date': day, 'mode': 'live', 'status': 'published',
+            if payload.get('selection_policy_version', SELECTION_POLICY_VERSION) != SELECTION_POLICY_VERSION:
+                raise ValueError('只能发布现行选股规则的晚报')
+            report = {**payload, 'selection_policy_version': SELECTION_POLICY_VERSION, 'date': day, 'mode': 'live', 'status': 'published',
                       'storage_version': SCHEMA_VERSION, 'version': uuid.uuid4().hex, 'kind': 'original',
                       'generated_at': cn_now().isoformat(), 'input_reference': input_reference}
             permanent, audit, boundary = split_report(report)

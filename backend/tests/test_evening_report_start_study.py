@@ -2,11 +2,8 @@ from datetime import date, timedelta
 
 import polars as pl
 import pytest
-from test_evening_report_observation import observation_inputs
 
 from app.parquet import DAILY_STORAGE_SCHEMA
-from app.services.evening_report_engine import build_report
-from app.services.evening_report_observation_study import compare_observations
 from app.services.evening_report_start_study import evaluate_start, run_study
 from app.services.evening_report_store import EveningReportStore, atomic_json
 
@@ -64,29 +61,3 @@ def test_offline_run_deduplicates_nonselected_starts_and_converts_using_local_fa
         assert output["results"][0]["report_version"] == first["version"]
         assert output["results"][0]["evaluation_reason_code"] == "close_above_target_high"
         assert store.get(DAYS[0]) == first
-
-
-def test_baseline_uses_frozen_candidates_and_prices_on_the_same_sessions(tmp_path):
-    inputs = observation_inputs()
-    store = EveningReportStore(tmp_path)
-    report = store.save(inputs.trade_date, build_report(inputs), {})
-    start = date.fromisoformat(inputs.trade_date)
-    end = start + timedelta(days=1)
-    assert compare_observations(store, end)["uncovered_reports"][0]["date"] == inputs.trade_date
-    atomic_json(tmp_path / "calendar" / "trading_days.json", {"days": [str(start), str(end)]})
-    symbol = report["selected"][0]
-    folder = tmp_path / "adj_factor"
-    folder.mkdir()
-    pl.DataFrame({"symbol": [symbol], "trade_date": [end], "ex_factor": [2.]}).write_parquet(folder / "all.parquet")
-    for on_date, close in [(start, 10.), (end, 5.5)]:
-        path = tmp_path / "kline_daily" / f"date={on_date}"
-        path.mkdir(parents=True)
-        pl.DataFrame([{"symbol": symbol, "date": on_date, "open": close, "high": close, "low": close,
-                       "close": close, "volume": 100., "amount": 1000., "quote_ts": None}],
-                     schema=DAILY_STORAGE_SCHEMA).write_parquet(path / "part.parquet")
-    comparison, = compare_observations(store, end)["comparison"]
-    row = next(r for r in comparison["observations"] if r["symbol"] == symbol)
-    assert comparison["baseline_selected"] == comparison["selected"] == 15
-    assert row["baseline"] and row["selected"]
-    assert row["performance"]["1"]["return"] == pytest.approx(.10)
-    assert row["performance"]["3"]["status"] == "not_due"

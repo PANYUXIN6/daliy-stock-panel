@@ -134,14 +134,14 @@ def test_api_isolates_pools_and_revalues_archived_support_on_split(
         "observation": {
             **RECORD["observation"],
             "board": "main",
-            "role": "true_leader",
+            "pool": {"id": "B"}, "niche": {"id": "dragon", "label": "总龙"}, "eligibility": {"inputs": {}}, "data_completeness": {"missing_fields": []},
             "decision": {
                 "all_reason_codes": [],
                 "steps": [],
                 "comparison_eligible": True,
                 "comparison_group": None,
                 "rank_global_role": 1,
-                "rank_within_theme_role": 1,
+                "rank_within_niche": 1,
             },
         },
     }
@@ -163,7 +163,9 @@ def test_api_isolates_pools_and_revalues_archived_support_on_split(
         {
             **report,
             "trade_date": DAYS[1],
-            "mode": "sandbox",
+            "records": [row, {**row, "symbol": "600002.SH", "observation": {
+                **row["observation"], "pool": {"id": "C"}, "attack": {"grade": "A2"}}}],
+            "mode": "sandbox", "selection_policy_version": "mainline-track-v2",
             "status": "complete",
             "coverage": {"missing": 0},
         },
@@ -185,7 +187,7 @@ def test_api_isolates_pools_and_revalues_archived_support_on_split(
         )
         target = root / "kline_daily" / f"date={d}" / "prices.parquet"
         target.parent.mkdir(parents=True)
-        frame.write_parquet(target)
+        pl.concat([frame, frame.with_columns(pl.lit("600002.SH").alias("symbol"))]).write_parquet(target)
     factor = root / "adj_factor" / "all.parquet"
     factor.parent.mkdir()
     pl.DataFrame(
@@ -195,15 +197,22 @@ def test_api_isolates_pools_and_revalues_archived_support_on_split(
     app.include_router(router)
     app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=root))
     with TestClient(app) as client:
-        params = dict(start=DAYS[0], end=DAYS[-1], basis="support_touch", dimension="role")
+        params = dict(start=DAYS[0], end=DAYS[-1], basis="support_touch", dimension="niche")
         url = "/api/evening-report/backtest"
         live = client.get(url, params=params).json()
         assert live["samples"][0]["entry"] == pytest.approx(49.0)
         assert [s["day"] for s in live["samples"]] == [DAYS[0]]
         assert live["groups"][0]["windows"][0]["win"] == 1.0
-        assert live["samples"][0]["group"] == "真龙 · 10%"
+        assert live["samples"][0]["group"] == "总龙"
         sandbox = client.get(url, params={**params, "pool": "sandbox"}).json()
-        assert [s["day"] for s in sandbox["samples"]] == [DAYS[1]]
+        assert [s["day"] for s in sandbox["samples"]] == [DAYS[1], DAYS[1]]
+        assert [s["track"] for s in sandbox["samples"]] == ["B", "C"]
+        for dimension, basis, count in [("wave", "auto", 1), ("pool", "auto", 2), ("wave", "report_close", 2)]:
+            result = client.get(url, params={**params, "pool": "sandbox", "basis": basis, "dimension": dimension}).json()
+            assert sum(g["count"] for g in result["groups"]) == count
+            assert result["samples"][1]["windows"][0]["net"] is not None
+            evaluated = sum(g["windows"][0]["evaluated"] for g in result["groups"])
+            assert evaluated == sum(s["windows"][0]["net"] is not None for s in result["samples"][:count])
         assert "当前概念快照" in sandbox["notice"]
         assert (
             client.get(url, params={**params, "pool": "sandbox", "dimension": "star"}).status_code
@@ -251,3 +260,15 @@ def test_dip_groups_ignore_legacy_event_paths():
     for status, label in (("full", "完全符合"), ("partial", "部分符合"), ("none", "无低吸点")):
         dip = {"status": status, "e1": {"event_applicable": True}}
         assert sample_group("dip", {"observation": {"dip": dip}}, {}, "", "", None) == label
+
+
+@pytest.mark.parametrize(("basis", "support", "fill"), [
+    ("auto", "ma10", 48.5), ("support_touch", "either", 48.5),
+    ("support_touch", "ma10", 49.), ("support_touch", "bull_bear_line", 48.),
+])
+def test_selected_support_overrides_plan_only_for_explicit_line(basis, support, fill):
+    record = {**RECORD, "observation": {**RECORD["observation"], "pool": {"id": "B"},
+                                        "next_day_plan": {"support_price": 97., "basis_close": 100.}}}
+    result = evaluate_sample(record, DAYS, market(), set(), basis=basis, support=support,
+                             gap_min=-.04, gap_max=.02, as_of=DAYS[-1])
+    assert result["entry"] == pytest.approx(fill)

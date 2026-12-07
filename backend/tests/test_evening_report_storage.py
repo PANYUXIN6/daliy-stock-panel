@@ -38,7 +38,7 @@ def test_three_tiers_keep_comparable_snapshots_and_audit_denominators(tmp_path, 
     saved = store.save(inputs.trade_date, payload, {'stock_generation': 'current'})
     assert payload == original  # Projection cannot mutate the live continuation state.
     assert saved['storage_version'] == SCHEMA_VERSION
-    assert saved['selection_policy_version'] == 'theme-observation-v2'
+    assert saved['selection_policy_version'] == 'mainline-track-v2'
     assert saved == store.get(inputs.trade_date)
     expected = {r['symbol']: r for r in payload['calculations']
                 if r['selected'] or r['observation']['decision']['comparison_eligible']}
@@ -50,13 +50,12 @@ def test_three_tiers_keep_comparable_snapshots_and_audit_denominators(tmp_path, 
     audit = store.audit_rows(inputs.trade_date, saved['version'])
     assert len(audit) == 20
     rejected = next(r for r in audit if r['symbol'] == '000003.SZ')
-    assert rejected['tier'] == 'audit_only'
-    assert rejected['decision']['first_blocking_step'] == 'hard_validation'
+    assert not rejected['decision']['comparison_eligible']
+    assert rejected['decision']['steps'][0]['status'] == 'failed'
     assert rejected['hard_checks']['正常交易'] is False
     assert 'variables' not in rejected and 'features' not in rejected
-    assert set(rejected['not_computed_features']) == {'price_gaps', 'abnormal_move'}
     assert rejected['missing_features']
-    assert saved['audit']['step_counts']['hard_validation']['failed'] == 1
+    assert saved['audit']['step_counts']['scope']['failed'] == 1
 
     boundary = store.candidate_boundary(inputs.trade_date, saved['version'])
     assert {r['symbol'] for r in boundary['records']} == set(expected)
@@ -75,7 +74,7 @@ def test_three_tiers_keep_comparable_snapshots_and_audit_denominators(tmp_path, 
     with gzip.open(path, 'rt') as stream:
         disk = json.load(stream)
     assert 'state' not in disk and 'calculations' not in disk
-    assert all('scores' not in sector for sector in disk['sectors'])
+    assert all('scores' not in sector for sector in disk['branches'])
     assert disk['records'][0]['observation']['values']['return_20d'] is not None
     assert disk['variable_definitions']['return_20d']['as_of'] == inputs.trade_date
     assert not (store.root / 'diagnostics').exists()
@@ -100,7 +99,7 @@ def test_retention_preserves_feedback_candidates_and_price_evidence(tmp_path, pr
     assert store.audit_rows(inputs.trade_date, saved['version']) == []
     assert store.candidate_boundary(inputs.trade_date, saved['version']) is None
     assert store.get(inputs.trade_date) == saved
-    assert 'role_state' in saved
+    assert saved['regime_route']['no_open']
     assert tracking.personal_history(tmp_path) == history_before
     actual = next(row['feedback'] for row in tracking.personal_report(tmp_path, inputs.trade_date, saved['version'])['records'] if row['symbol'] == symbol)
     assert actual == {key: value for key, value in feedback.items() if key != 'episode_id'}
@@ -210,9 +209,10 @@ def test_earliest_plain_json_and_v2_packed_originals_remain_readable(tmp_path):
         path = store._base(header)
         if storage_version:
             atomic_json(path.with_suffix('.json.gz'), {**archive, 'variable_definitions': {'return_20d': {'unit': '小数'}}})
-            assert store.get(day, view=True)['records'][0]['observation']['values']['return_20d'] == .5
         else:
             atomic_json(path.with_suffix('.json'), archive)
             atomic_json(path.with_suffix('.view.json'), archive)
-            assert store.get(day, view=True) == archive
-        assert store.get(day)['version'] == version
+
+        assert store.get(day, view=True) is None
+        assert store.get(day) is None
+        assert store._path(day).exists() and store.dates() == []

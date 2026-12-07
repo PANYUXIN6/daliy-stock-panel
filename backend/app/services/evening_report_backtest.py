@@ -27,7 +27,8 @@ def compact_sample(record):
     wave = obs.get("wave") or {}
     return {key: record.get(key) for key in ("symbol", "name", "regime", "selected")} | {
         "observation": {
-            "role": obs.get("role"),
+            "pool": obs.get("pool"), "niche": obs.get("niche"), "next_day_plan": obs.get("next_day_plan"),
+            "attack": {k: value for k, value in (obs.get("attack") or {}).items() if k in ("grade", "minute_coverage")},
             "board": obs.get("board"),
             "values": {key: values.get(key) for key in (*SUPPORT_RATIOS, *SUPPORT_RATIOS.values())},
             "dip": {"status": dip.get("status")},
@@ -74,6 +75,10 @@ def evaluate_sample(
     obs = record.get("observation") or {}
     values = obs.get("values") or {}
     wave = obs.get("wave") or {}
+    track = (obs.get("pool") or {}).get("id")
+    use_plan_support = basis == "auto" or support == "either"
+    if track == "C" or basis == "auto":
+        basis = {"A": "next_open", "B": "support_touch", "C": "report_close"}[track]
     symbol = record["symbol"]
     bars = [prices.get((symbol, d), {}) for d in days]
     day_close = price(bars[0], "close")
@@ -117,6 +122,9 @@ def evaluate_sample(
         ),
         default=None,
     )
+    plan = obs.get("next_day_plan") or {}
+    if use_plan_support and day_close and price(plan, "support_price") and price(plan, "basis_close"):
+        line = day_close * (plan["support_price"] / plan["basis_close"])
     archived_close = next(
         (
             values[key] * (1 + values[ratio])
@@ -130,7 +138,7 @@ def evaluate_sample(
 
     if basis == "report_close":
         fill = day_close
-        status = "收盘观察" if fill else "行情待核实"
+        status = ("观察样本" if track == "C" else "收盘观察") if fill else "行情待核实"
     elif access != "可买":
         status = access
     elif published_at and published_at >= buy_day + "T09:30:00":
@@ -183,6 +191,7 @@ def evaluate_sample(
             }
         )
     return {
+        "entry_basis": basis,
         "entry_date": days[0] if basis == "report_close" else buy_day,
         "entry": fill,
         "access": access,
@@ -258,14 +267,10 @@ def sample_group(dimension, record, market, state, appearance, star):
         )
     if dimension == "dip":
         return {"none": "无低吸点", "partial": "部分符合", "full": "完全符合"}.get(dip.get("status"), "未知")
-    if dimension == "role":
-        roles = {
-            "true_leader": "真龙",
-            "fallback_leader": "兜底龙",
-            "historical_leader": "历史龙头",
-            "emotion": "情绪股",
-        }
-        return roles.get(obs.get("role"), "其他") + " · " + (record.get("regime") or "板块未知")
+    if dimension == "pool":
+        return {"A": "A 进攻", "B": "B 低吸", "C": "C 观察"}.get((obs.get("pool") or {}).get("id"), "未知")
+    if dimension == "niche":
+        return (obs.get("niche") or {}).get("label", "未知")
     if dimension == "appearance":
         if wave.get("structure_invalidated"):
             phase = "结构失效"
@@ -315,7 +320,9 @@ def analyze(
 
     def report(day):
         if pool == "sandbox":
-            return read_json(sandbox_path(root, day))
+            from app.services.evening_report_rules import SELECTION_POLICY_VERSION
+            snapshot = read_json(sandbox_path(root, day))
+            return snapshot if snapshot and snapshot.get("selection_policy_version") == SELECTION_POLICY_VERSION else None
         item = store.get(day)
         return item if item and is_live_original(item) else None
 
@@ -352,7 +359,7 @@ def analyze(
                     notes.append("旧版回放未记录题材成员覆盖，重新回放后可核验")
                 elif theme["missing_member_days"]:
                     notes.append(
-                        f"近 5 日有 {theme['affected_themes']}/{theme['theme_count']} 个参与排名的概念缺行情，"
+                        f"近 27 日有 {theme['affected_themes']}/{theme['theme_count']} 个参与排名的概念缺行情，"
                         f"缺 {theme['missing_member_days']}/{theme['expected_member_days']} 个题材成员交易日，"
                         "可能改变前五题材和名单（同股跨题材分别计数）"
                     )
@@ -361,7 +368,7 @@ def analyze(
                 if item.get("price_gaps"):
                     notes.append("历史行情缺口可能影响指标和名单：" + "、".join(item["price_gaps"]))
                 if history:
-                    notes.append("历史龙头跟踪资料不全：" + "、".join(history))
+                    notes.append("分支历史行情资料不全：" + "、".join(history))
                 if notes:
                     diagnostics.append({"day": day, "reason": "；".join(notes)})
         if item:
@@ -439,9 +446,13 @@ def analyze(
                     "symbol": row["symbol"],
                     "name": row.get("name"),
                     "group": group,
+                    "track": (row["observation"].get("pool") or {}).get("id"),
+                    "attack_grade": (row["observation"].get("attack") or {}).get("grade"),
                     **result,
                 }
             )
+    include_observations = dimension == "pool" or basis == "report_close"
+    grouped_samples = samples if include_observations else [s for s in samples if s["track"] != "C"]
     return {
         "pool": pool,
         "notice": NOTICE if pool == "sandbox" else "",
@@ -450,5 +461,5 @@ def analyze(
         "diagnostics": diagnostics,
         "sessions": len(selected),
         "samples": samples,
-        "groups": summarize(samples),
+        "groups": summarize(grouped_samples),
     }

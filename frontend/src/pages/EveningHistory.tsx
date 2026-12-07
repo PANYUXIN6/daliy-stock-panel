@@ -12,13 +12,13 @@ import { StockDataTable } from '@/components/stock-table/StockDataTable'
 import { useTableSort } from '@/components/stock-table/useTableSort'
 import { EveningPersonalNav } from '@/components/evening-report/EveningPersonalNav'
 import { EveningFeedbackButtons, useEveningFeedback } from '@/components/evening-report/EveningFeedbackButtons'
-import { EveningFilters, emptyEveningFilters, eveningControl, matchesEveningFilters, roleLabels } from '@/components/evening-report/EveningFilters'
+import { EveningFilters, emptyEveningFilters, eveningControl, matchesEveningFilters } from '@/components/evening-report/EveningFilters'
 import { EveningAllocationRank, EveningObservationDetails, EveningPerformanceDetails, eveningPerformanceLabel } from '@/components/evening-report/EveningObservationDetails'
 
 const columns: ColumnConfig[] = [
   { id: 'day', label: '推荐日期', source: { type: 'computed', key: 'day' }, visible: true },
   { id: 'stock', label: '股票', source: { type: 'builtin', key: 'symbol' }, visible: true },
-  { id: 'theme', label: '题材 / 角色', source: { type: 'computed', key: 'theme' }, visible: true },
+  { id: 'theme', label: '分支 / 生态位', source: { type: 'computed', key: 'theme' }, visible: true },
   ...(['1', '3', '5'] as const).map((key): ColumnConfig => ({ id: key, label: `D+${key}价格表现`, source: { type: 'computed', key }, visible: true, align: 'right' })),
   { id: 'detail', label: '跟踪过程', source: { type: 'computed', key: 'detail' }, visible: true },
   { id: 'feedback', label: '我的记录', source: { type: 'computed', key: 'feedback' }, visible: true },
@@ -56,7 +56,7 @@ function HistoryContent({ userId, history, onOpenDetails }: { userId: string; hi
   const feedback = useEveningFeedback(userId)
   const sort = useTableSort<EveningPersonalRecord>(sortValue)
   const records = history.records
-  const themes = [...new Map(records.flatMap(record => record.observation?.primary_theme?.id ? [[record.observation.primary_theme.id, record.observation.primary_theme] as const] : [])).values()]
+  const themes = [...new Map(records.flatMap(record => record.observation?.primary_branch?.id ? [[record.observation.primary_branch.id, record.observation.primary_branch] as const] : [])).values()]
   const visible = sort.sortRows(records.filter(record => (!day || record.day === day) && matchesEveningFilters(record, filters, record.feedback)), columns)
   const detail = visible.find(record => record.id === detailId)
   function toggleDetails(id: string) {
@@ -68,7 +68,7 @@ function HistoryContent({ userId, history, onOpenDetails }: { userId: string; hi
     const cell = 'px-3 py-3 align-top'
     if (column.id === 'day') return <td className={`${cell} whitespace-nowrap text-xs`}><Link className="text-accent hover:underline" to={reportUrl(record)}>{record.day}</Link></td>
     if (column.id === 'stock') return <td className={`${cell} min-w-32`} data-history-stock={record.symbol}><p className="font-semibold">{record.name}</p><p className="mt-1 font-mono text-xs text-muted">{record.symbol}</p></td>
-    if (column.id === 'theme') return <td className={`${cell} min-w-40`}><p className="text-xs">{record.observation?.primary_theme?.name ?? '题材未记录'}</p><p className="mt-1 text-xs text-secondary">{roleLabels[record.observation?.role ?? ''] ?? '角色待核验'}{record.observation?.role_status === 'review_pending' && ' · 待复核'}</p><EveningAllocationRank observation={record.observation} /></td>
+    if (column.id === 'theme') return <td className={`${cell} min-w-40`}><p className="text-xs">{record.observation?.primary_branch?.name ?? '题材未记录'}</p><p className="mt-1 text-xs text-secondary">{record.observation?.niche?.label} · {record.observation?.pool?.id}池</p><EveningAllocationRank observation={record.observation} /></td>
     if (column.id === 'detail') return <td className={`${cell} min-w-36 text-xs`}><p className="text-secondary">{record.ended_at ? `已结束 ${record.ended_at}` : '持续观察'}</p><button className="min-h-9 text-accent hover:underline" aria-expanded={detailId === record.id} onClick={() => toggleDetails(record.id)}>{detailId === record.id ? '收起记录' : '查看跟踪过程'}</button></td>
     if (column.id === 'feedback') return <td className={`${cell} sticky right-0 z-[1] min-w-[156px] bg-surface`}><EveningFeedbackButtons name={record.name} record={record} state={feedback.states[record.episode_id]} onChange={feedback.change} onRetry={() => feedback.retry(record.episode_id)} /></td>
     const performance = record.performance[column.id as '1' | '3' | '5']

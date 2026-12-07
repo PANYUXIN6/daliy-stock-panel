@@ -7,7 +7,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.strategy import custom_signals
 from app.strategy.intraday_features import INTRADAY_FEATURES
@@ -29,7 +29,7 @@ def _invalidate(request: Request) -> None:
 class ConditionModel(BaseModel):
     left: str        # 字段名（日线在白名单 / 盘中在特征白名单）
     op: str          # > >= < <= == != ; 盘中额外: cross_up cross_down
-    right: str       # "field:xxx" 或数字字符串
+    right: str = Field(coerce_numbers_to_str=True)  # "field:xxx" 或数字字符串
     leftDays: int = 0    # noqa: N815 -- 持久化信号及前端沿用此字段名; 左字段取几日前 (0=当日, 默认; 盘中信号必须为 0)
     rightDays: int = 0   # noqa: N815 -- 持久化信号及前端沿用此字段名; 右字段取几日前 (仅 right 为字段时有意义; 盘中信号必须为 0)
 
@@ -158,7 +158,11 @@ def save_signal(req: SignalModel, request: Request):
         custom_signals.validate(sig)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-    custom_signals.save_one(_data_dir(request), sig)
+    root = _data_dir(request)
+    existing = next((s for s in custom_signals.load_all(root) if s["id"] == sig["id"]), None)
+    if existing and existing.get("managed_by"):
+        sig["managed_by"] = existing["managed_by"]
+    custom_signals.save_one(root, sig)
     _invalidate(request)
     return {"ok": True, "signal": sig}
 

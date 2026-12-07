@@ -51,7 +51,7 @@ export function EveningBacktestWorkbench() {
   const [end, setEnd] = useState(() => cnDateFromUtc(new Date().toISOString()))
   const [pool, setPool] = useState('live')
   const [mode, setMode] = useState<WaveMode>('causal')
-  const [basis, setBasis] = useState('next_open')
+  const [basis, setBasis] = useState('auto')
   const [dimension, setDimension] = useState('wave')
   const [benchmark, setBenchmark] = useState('auto')
   const [support, setSupport] = useState('either')
@@ -75,7 +75,7 @@ export function EveningBacktestWorkbench() {
   const busy = job.running
   const replayResult = job.data?.result
   const warmupIssues = Object.entries(replayResult?.warmup_unavailable ?? {})
-  const dimensions: Record<string, string> = { wave: '指数周期与浪号', dip: '低吸档位', role: '角色 × 板块', emotion: '波浪 × 情绪', appearance: '上榜连续性 × 个股波次' }
+  const dimensions: Record<string, string> = { wave: '指数周期与浪号', dip: '低吸档位', pool: '观察池', niche: '生态位', emotion: '波浪 × 情绪', appearance: '上榜连续性 × 个股波次' }
   if (pool === 'live') dimensions.star = '事前星标'
   return <section aria-label="晚报回测工作台" className="space-y-4 rounded-lg border border-border bg-surface p-4 sm:p-5">
     <div className="flex flex-wrap items-end gap-3">
@@ -100,7 +100,7 @@ export function EveningBacktestWorkbench() {
     {segment && <div className="space-y-2 text-sm">{indexNames[segment.symbol]} · {segment.start} ～ {segment.end} · {segment.label} <button className="ml-2 text-accent" onClick={() => setSegment(null)}>清除波段筛选</button>
       {mode === 'retrospective' && user?.role === 'admin' && <AdjustWave initial={segment} onSaved={() => setSegment(null)} />}</div>}
     <div className="flex flex-wrap items-end gap-3 border-t border-border pt-4">
-      <Select label="买入基准" value={basis} change={setBasis} options={{ next_open: '次日开盘', support_touch: '触及支撑', report_close: '报告日收盘（观察）' }} />
+      <Select label="买入基准" value={basis} change={setBasis} options={{ auto: '按池自动选择', next_open: '次日开盘', support_touch: '触及支撑', report_close: '报告日收盘（观察）' }} />
       {basis === 'next_open' && <><label className="grid gap-1 text-xs">开盘下限 %<input className={eveningControl + ' w-20'} type="number" value={min} onChange={e => setMin(e.target.value)} /></label>
         <label className="grid gap-1 text-xs">开盘上限 %<input className={eveningControl + ' w-20'} type="number" value={max} onChange={e => setMax(e.target.value)} /></label></>}
       {basis === 'support_touch' && <Select label="D 日支撑" options={{ either: '任一可用支撑先触达', ma10: 'MA10', bull_bear_line: '多空线' }} value={support} change={setSupport} />}
@@ -110,6 +110,6 @@ export function EveningBacktestWorkbench() {
     {!validGap && <p role="alert">请核对开盘上下限。</p>}
     {result.isLoading && <p role="status">正在对齐交易日和行情…</p>}
     {result.isError && <p role="alert">{result.error.message} <button className="text-accent" onClick={() => void result.refetch()}>重试回测</button></p>}
-    {result.data && validDates && validGap && <EveningBacktestResults data={result.data} support={basis === 'support_touch'} />}
+    {result.data && validDates && validGap && <EveningBacktestResults data={result.data} support={basis === 'support_touch' || result.data.groups.some(g => g.touch_count > 0)} />}
   </section>
 }

@@ -1106,8 +1106,13 @@ export interface AuctionRow {
   watchlisted: boolean
   group_ids: string[]
   evening_selected: boolean
-  theme_name: string | null
-  wave_phase: NonNullable<EveningObservation['wave']>['pullback_phase_at_time']
+  branch_name?: string | null
+  evening_pool?: string | null
+  evening_niche?: string | null
+  reference_price?: number | null
+  stop_price?: number | null
+  theme_name?: string | null
+  wave_phase?: NonNullable<EveningObservation['wave']>['pullback_phase_at_time']
   dip_status: EveningDipStatus | null
 }
 
@@ -2357,7 +2362,6 @@ export interface EveningRecord {
   wait_conditions?: string[]
   observation: EveningObservation
 }
-export type EveningRole = 'historical_leader' | 'true_leader' | 'fallback_leader' | 'emotion' | 'other'
 export type EveningDipStatus = 'full' | 'partial' | 'none'
 export interface EveningDipCheck {
   check_id: string
@@ -2382,36 +2386,35 @@ export interface EveningVariable {
   rule_version?: string
   missing_reason?: string | null
 }
+export interface EveningBranch {
+  id: string; name: string; rank: number; score: number; is_persistent: boolean
+}
+export interface RankedEveningBranch extends EveningBranch {
+  selected_count: number; member_count: number; missing_count: number
+  dims: Record<'W' | 'H' | 'P6' | 'V' | 'vol_ratio' | 'n_cap', number | null>
+}
 export interface EveningObservation {
-  role: EveningRole | null
-  role_status: 'qualified' | 'review_pending'
+  primary_branch?: EveningBranch
+  related_branches?: EveningBranch[]
+  liquidity?: { a_base: number | null; threshold: number; passed: boolean | null }
+  niche?: { id: string; label: string; rank: number; evidence: { divergence?: number | null; first?: string | null; excess?: number | null } }
+  quota?: { decision: string; slot_limit: number; branch_limit: number }
+  pool?: { id: 'A' | 'B' | 'C'; reason: string; reason_code: string }
+  attack?: { grade: 'A1' | 'A2' | null; position: string; checks: Record<string, string>; minute_coverage: { bars: number; coverage: number } }
+  next_day_plan?: { reference_prices: { reference: number | null; close: number }; support_price: number | null; stop_price: number; stop_basis: string; trigger: string }
+
   board: string | null
-  primary_theme: { id: string; name: string; strength: number | null } | null
-  related_themes: { id: string; name: string; strength?: number | null }[]
   values: Record<string, number | boolean | string | null>
-  variables: Record<string, EveningVariable>
-  daily_role?: EveningRole
-  role_by_history_tracking?: EveningRole | null
-  role_condition_completeness?: { status: 'complete' | 'partial' | 'unknown'; missing_fields: string[] }
-  data_completeness?: { status: 'complete' | 'partial'; missing_fields: string[] }
-  related_theme_ids_all?: string[]
-  related_theme_count_all?: number
-  related_theme_count_in_top5?: number
-  snapshot?: { as_of: string; data_cutoff: string; schema_version: string; rule_version: string }
-  verification?: Record<string, { status: 'unknown' | 'verified' | 'not_applicable'; value: unknown; reason_code: string }>
+  variables?: Record<string, EveningVariable>
+  data_completeness?: { status: 'complete' | 'partial' | 'unknown'; missing_fields: string[] }
+  eligibility?: { value: boolean | null; inputs: Record<string, boolean | null> }
   decision?: {
     steps: { step: string; status: 'passed' | 'failed' | 'unknown' | 'not_executed'; failed_reason_codes: string[]; unknown_reason_codes: string[] }[]
-    first_blocking_step: string | null; blocking_reason_code: string | null; all_reason_codes: string[]
-    selected: boolean; comparison_eligible: boolean; comparison_group: unknown[] | null
-    competed_quota_type: 'leader' | 'emotion' | null; occupied_quota_type: 'leader' | 'emotion' | null
-    quota_fallback_allowed: boolean; rank_within_theme_role: number | null; rank_global_role: number | null
-    quota_limit: number | null
-    sorting_rule_version: string; competed_themes: string[]; final_theme: string | null
-    dedup_rule_version: string; dedup_decision_basis: string; merged_into_row_id: string | null
+    all_reason_codes: string[]; comparison_eligible: boolean; comparison_group: [string, string, string] | null
+    rank_within_niche: number | null; quota_limit: number | null
   }
-  dip: { status: EveningDipStatus; reasons: string[]; rule_version?: string; primary_reason?: string | null; primary_reason_code?: string | null
-    checks?: EveningDipCheck[]
-    gates: Record<string, unknown>
+  dip?: { status: EveningDipStatus; rule_version?: string; primary_reason?: string | null
+    primary_reason_code?: string | null; reason_codes?: string[]; checks?: EveningDipCheck[]
   }
   wave?: {
     wave_quality?: { required_checks: Record<string, boolean | null> }
@@ -2425,8 +2428,6 @@ export interface EveningObservation {
     pullback_phase_at_time: 'pullback_ge_5pct' | 'recovered_lt_5pct' | 'window_closed' | null
     window_close_reason_codes: ('closed_by_start' | 'closed_by_new_high' | 'closed_by_stale')[]
   } | null
-  reason: string
-  rank?: number | null
   risks?: string[]
   price_gaps?: { status: 'known' | 'unknown'; as_of: string; intervals: { date: string; direction: string; lower: number; upper: number }[]; reason?: string }
   abnormal_move?: AbnormalMoveSummary
@@ -2496,9 +2497,16 @@ export interface EveningPersonalHistory {
 export interface EveningFeedbackOverview {
   user_id: string; episode_count: number; recommendation_count: number
   starred: number; unstarred: number; profit: number; loss: number; unmarked: number
+  performance_by_pool?: Record<'A' | 'B' | 'C', EveningFeedbackOverview['performance']>
   performance: Record<'1' | '3' | '5', { total: number; evaluated: number; not_due: number; overdue_pending_review: number; unavailable: number; mean_return: number | null }>
 }
 export interface EveningReport {
+  regime_route?: {
+    tier: string; reason: string; no_open: boolean; phase: string; state: string; sentiment_state: string | null
+    pools: { A: string[]; B: string[]; C: boolean }; a_min_grade: 'A1' | 'A2'
+  }
+  branches?: RankedEveningBranch[]
+  attack_rule_version?: string
   industry_status?: string
   variable_definitions?: Record<string, EveningVariable>
   date: string
@@ -2523,11 +2531,11 @@ export interface EveningReport {
   records: EveningRecord[]
   selected: string[]
   limitations?: string[]
-  sectors: { id: string; name: string; observation: Record<string, unknown>; membership_change?: Record<string, unknown> }[]
   statistics: {
     scope_count: number
     eligible_count: number
-    report_count: number
+    branch_count: number
+    pool_counts: Record<"A" | "B" | "C", number>
     selected_count: number
     zero_selection_reasons: string[]
   }
@@ -2563,6 +2571,7 @@ export interface EveningBacktest {
   diagnostics: { day: string; reason: string }[]
   groups: { group: string; count: number; touch: number | null; touch_count: number; windows: BacktestMetric[] }[]
   samples: { day: string; symbol: string; name: string; group: string; status: string; access: string
+    track?: "A" | "B" | "C"; attack_grade?: "A1" | "A2" | null; entry_basis?: "next_open" | "support_touch" | "report_close"
     entry: number | null; entry_date: string | null; gap: number | null
     windows: { n: number; date: string | null; status: string; net: number | null; hit: boolean | null; broken: boolean | null }[] }[]
 }
@@ -3877,8 +3886,8 @@ export const api = {
   /** 盘前风向标 (fuyao 专有; 同花顺竞价筛选名单, 含当日/次日真实收益) */
   auctionDates: () => request<{ dates: string[] }>('/api/auction-board/dates'),
   auctionStatus: () => request<AuctionStatus>('/api/auction-board/status'),
-  auctionOverview: (date: string, signal?: AbortSignal) =>
-    request<AuctionOverview>(`/api/auction-board/overview?date=${encodeURIComponent(date)}`, { signal }),
+  auctionOverview: (date: string, signal?: AbortSignal, includeObservation = false) =>
+    request<AuctionOverview>(`/api/auction-board/overview?date=${encodeURIComponent(date)}&include_observation=${includeObservation}`, { signal }),
   auctionCollect: () => request<AuctionStatus>('/api/auction-board/collect', { method: 'POST' }),
   auctionSchedule: (enabled: boolean) => request<AuctionStatus>('/api/auction-board/schedule', {
     method: 'PUT', body: JSON.stringify({ enabled }),

@@ -27,7 +27,7 @@ def save_ready(data_dir: Path, day: date, coverage, observations: list[dict], ma
     from app.services.sentiment_observations import load_observation
 
     instruments = pl.read_parquet(data_dir / 'instruments' / 'instruments.parquet')
-    fields = ('symbol', 'name', 'type', 'exchange', 'board', 'security_type', 'is_st', 'is_current', 'listing_date')
+    fields = ('symbol', 'name', 'type', 'exchange', 'board', 'security_type', 'is_st', 'is_current', 'listing_date', 'as_of', 'limit_up')
     metadata = instruments.select(c for c in fields if c in instruments.columns).to_dicts()
     expected = {row['symbol'] for row in metadata if _scope(row) is True}
     accepted = {}
@@ -262,7 +262,7 @@ def load_inputs(repo, day: date, evidence: dict, cancel_check=None, *, replay=Fa
     return EveningInputs(
         trade_date=today, next_trade_date=next((d for d in sessions if d > today), None), cutoff=evidence['cutoff'],
         calendar=calendar, prices=prices, memberships=memberships, metadata=metadata, market=evidence['market'],
-        abnormal_benchmarks=benchmarks,
+        abnormal_benchmarks=benchmarks, minute_loader=lambda symbols, d: repo.get_minute_by_dates(symbols, [date.fromisoformat(d)]),
         provenance={'industry_status': evidence['industry_status'], 'suspensions': list(suspensions.values()),
                     'classifications': observations, 'membership_changes': evidence['classification_comparisons'],
                     'stock_generation': evidence['stock_generation']})

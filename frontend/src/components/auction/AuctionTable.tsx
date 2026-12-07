@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import type { AuctionRow } from '@/lib/api'
-import { fmtBigNum, fmtPct, priceColorClass } from '@/lib/format'
-import { dipLabels, phaseLabels } from '@/components/evening-report/EveningFilters'
+import { fmtBigNum, fmtPct, fmtPrice, priceColorClass } from '@/lib/format'
+import { dipLabels } from '@/components/evening-report/EveningFilters'
 import { openStockPreview } from '@/extensions/stockPreview'
 
 const PAGE_SIZE = 40
@@ -30,7 +30,7 @@ export function AuctionTable({ rows, empty, showReport = false }: {
             <td className="px-3 py-2 text-left"><button type="button" className="text-left text-foreground hover:text-accent" onClick={event => { event.stopPropagation(); open() }}>
               {row.name || row.symbol}<small className="ml-1.5 font-mono text-muted">{row.symbol}</small>
             </button></td>
-            {showReport && <td className="px-3 text-secondary">{[row.theme_name, row.wave_phase && phaseLabels[row.wave_phase], row.dip_status && dipLabels[row.dip_status]].filter(Boolean).join(' · ') || '—'}</td>}
+            {showReport && <td className="px-3 text-secondary">{[row.branch_name, row.evening_pool && row.evening_pool + '池', row.evening_niche, row.reference_price && '参考 ' + fmtPrice(row.reference_price), row.stop_price && '止损 ' + fmtPrice(row.stop_price), row.dip_status && dipLabels[row.dip_status]].filter(Boolean).join(' · ') || '—'}</td>}
             <td className={`px-3 ${priceColorClass(row.open_gap_pct)}`}>
               {row.open_gap_pct >= 0.05 && <small className="mr-1 rounded bg-danger/10 px-1 text-danger">追高风险</small>}
               {row.open_gap_pct <= -0.04 && <small className="mr-1 rounded bg-warning/10 px-1 text-warning">大幅低开</small>}

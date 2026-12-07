@@ -185,7 +185,7 @@ def run_scheduled(repo, scheduler, *, retry: bool = False) -> None:
             )
 
 
-def overview(root: Path, day: date) -> dict:
+def overview(root: Path, day: date, include_observation: bool = False) -> dict:
     day_str = day.isoformat()
     calendar = trading_day.calendar_status(root)
     previous = (
@@ -197,7 +197,7 @@ def overview(root: Path, day: date) -> dict:
     selected = {
         r["symbol"]: r.get("observation") or {}
         for r in (report or {}).get("records", [])
-        if r.get("selected")
+        if r.get("selected") and (include_observation or (r["observation"].get("pool") or {}).get("id") in ("A", "B"))
     }
     watched = {r["symbol"]: r["group_ids"] for r in watchlist.list_symbols()}
     result = {
@@ -241,8 +241,11 @@ def overview(root: Path, day: date) -> dict:
             watchlisted=symbol in watched,
             group_ids=watched.get(symbol, []),
             evening_selected=symbol in selected,
-            theme_name=(obs.get("primary_theme") or {}).get("name"),
-            wave_phase=(obs.get("wave") or {}).get("pullback_phase_at_time"),
+            branch_name=(obs.get("primary_branch") or {}).get("name"),
+            evening_pool=(obs.get("pool") or {}).get("id"),
+            evening_niche=(obs.get("niche") or {}).get("label"),
+            reference_price=((obs.get("next_day_plan") or {}).get("reference_prices") or {}).get("reference"),
+            stop_price=(obs.get("next_day_plan") or {}).get("stop_price"),
             dip_status=(obs.get("dip") or {}).get("status"),
         )
         result["items"].append(row)

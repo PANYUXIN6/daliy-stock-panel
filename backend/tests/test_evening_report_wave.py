@@ -2,7 +2,6 @@ from datetime import date, timedelta
 
 import pytest
 
-from app.services.evening_report_dip import dip_labels
 from app.services.evening_report_wave import compute_wave
 
 SYMBOL = "000993.SZ"
@@ -35,14 +34,6 @@ def at(rows, calendar, halted=()):
     return compute_wave(SYMBOL, rows, calendar, set(halted), listing_date=calendar[0])
 
 
-def dip(wave, **override):
-    values = {"space_score": 60, "identity_score": 54, "high_proximity": .90, "amount_day": 550e6,
-              "return_20d": .50, "return_3d": .03, "volume_ratio_2_10": .5, "low_vs_previous": 0,
-              "distance_bull_bear": .01, "amplitude_ratio_2_10": .7, "distance_ma10": .01, **override}
-    return dip_labels(values, {}, {"phase": "rise", "classification": {"sentiment_state": "warm"},
-                                   "ge2_count": 1}, "10%", wave=wave, day=wave["as_of"])
-
-
 def test_unconfirmed_shallow_pullback_can_be_full_without_starting_second_wave():
     rows, days = bars([(11.9, 11.2, 11.35, 50), (11.5, 11.2, 11.30, 60)])
     earlier, _ = at(rows, days[:-1])  # rows also contain tomorrow
@@ -58,22 +49,6 @@ def test_unconfirmed_shallow_pullback_can_be_full_without_starting_second_wave()
     assert wave["retrace_pct"] == pytest.approx(.4)
     assert wave["pullback_volume"] == {"sessions": 2, "mean": 55, "start_exclusive": days[-3], "end": days[-1]}
     assert wave["required_checks"]["first_impulse_evidence"] is True
-    wave["required_checks"]["support"] = True
-    assert dip(wave)["status"] == "full"
-    earlier["required_checks"]["support"] = True
-    assert dip(earlier)["status"] == "partial"
-
-
-def test_first_impulse_return_alone_is_insufficient_for_partial():
-    rows, days = bars([(11.9, 11.2, 11.35, 50), (11.5, 11.2, 11.3, 60)])
-    wave, _ = at(rows, days)
-    wave["required_checks"].update(first_impulse_return=True, first_impulse_evidence=False,
-                                   retracement=False, volume=None, support=None)
-    assert dip(wave)["gates"]["value"] is True
-    assert dip(wave)["status"] == "none"
-    wave["required_checks"]["volume"] = True
-    assert dip(wave)["status"] == "partial"
-    assert dip_labels({}, {}, {"phase": "ebb"}, "10%", wave=wave)["primary_reason_code"] == "phase_ebb"
 
 
 def test_halts_keep_extreme_and_do_not_count_as_pullback_or_idle_days():

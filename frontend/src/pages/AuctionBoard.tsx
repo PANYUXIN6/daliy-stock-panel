@@ -41,6 +41,7 @@ function ObservationPool({ data }: { data: AuctionOverview }) {
 }
 
 export function AuctionBoard() {
+  const [includeC, setIncludeC] = useState(false)
   const [params, setParams] = useSearchParams()
   const user = useCurrentUser()
   const qc = useQueryClient()
@@ -53,8 +54,8 @@ export function AuctionBoard() {
   const defaultDate = current?.window === 'waiting' || current?.window === 'open' ? today : dates.data?.dates[0] ?? today
   const date = selected && /^\d{4}-\d{2}-\d{2}$/.test(selected) ? selected : defaultDate
   const choices = [...new Set([today, date, ...(dates.data?.dates ?? [])])].sort().reverse()
-  const overview = useQuery({ queryKey: QK.auctionOverview(date, user?.id ?? ''),
-    queryFn: ({ signal }) => api.auctionOverview(date, signal), refetchOnMount: 'always', enabled: !!user && (!!selected || !dates.isPending) })
+  const overview = useQuery({ queryKey: QK.auctionOverview(date, user?.id ?? '', includeC),
+    queryFn: ({ signal }) => api.auctionOverview(date, signal, includeC), refetchOnMount: 'always', enabled: !!user && (!!selected || !dates.isPending) })
   const collect = useMutation({ mutationFn: api.auctionCollect,
     onSuccess: fresh => { qc.setQueryData(QK.auctionStatus, fresh); setParams({ date: fresh.date }); },
     onSettled: () => qc.invalidateQueries({ queryKey: QK.auctionRoot }) })
@@ -89,7 +90,7 @@ export function AuctionBoard() {
     </div>
     <div className="mx-3 grid min-w-0 gap-3 sm:mx-5 xl:grid-cols-[minmax(0,1fr)_minmax(300px,360px)]">
       <div className="min-w-0 space-y-3">
-        {overview.data ? <><ObservationPool data={overview.data} /><AuctionRadar key={date} items={overview.data.items} /></>
+        {overview.data ? <><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={includeC} onChange={e => setIncludeC(e.target.checked)} />含 C 观察池</label><ObservationPool data={overview.data} /><AuctionRadar key={date} items={overview.data.items} /></>
           : overview.isError ? <button role="alert" className="p-4 text-sm text-warning" onClick={() => overview.refetch()}>竞价快照读取失败 · 重试</button>
             : <p className="p-4 text-sm text-muted">正在读取竞价快照…</p>}
       </div>

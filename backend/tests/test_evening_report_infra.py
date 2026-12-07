@@ -800,27 +800,27 @@ def test_sandbox_replays_engine_after_cache_window_without_publishing(accepted):
     assert failed['days'] == 0 and '正式日线覆盖不足' in failed['unavailable'][day]
     assert live.get(day) == original
 
-    first_dates = state.calendar[:8]
-    partition = state.root / 'kline_daily_enriched' / f'date={first_dates[5]}'
+    first_dates = state.calendar[:30]
+    partition = state.root / 'kline_daily_enriched' / f'date={first_dates[27]}'
     backup = state.root / 'repair-source'
     partition.rename(backup)
-    result = replay(repo, first_dates[0], first_dates[7], lambda *a, **k: None)
-    assert set(result['unavailable']) == {str(d) for d in [*first_dates[:4], first_dates[5]]}
+    result = replay(repo, first_dates[0], first_dates[29], lambda *a, **k: None)
+    assert set(result['unavailable']) == {str(d) for d in [*first_dates[:26], first_dates[27]]}
     assert result['days'] == 3
-    valid = read_json(sandbox_path(state.root, str(first_dates[7])))
-    assert str(first_dates[5]) in valid['history_gaps']
-    assert str(first_dates[5]) in valid['price_gaps']
-    assert replay(repo, first_dates[7], first_dates[7], lambda *a, **k: None)['days'] == 1
+    valid = read_json(sandbox_path(state.root, str(first_dates[29])))
+    assert str(first_dates[27]) in valid['history_gaps']
+    assert str(first_dates[27]) in valid['price_gaps']
+    assert replay(repo, first_dates[29], first_dates[29], lambda *a, **k: None)['days'] == 1
 
-    later = state.calendar[11]  # 缺口日在五个预热日之前，只重跑目标日。
+    later = state.calendar[54]  # 缺口日在分支预热窗口之前，只重跑目标日。
     assert replay(repo, later, later, lambda *a, **k: None)['days'] == 1
     later_report = read_json(sandbox_path(state.root, str(later)))
-    assert str(first_dates[5]) in later_report['price_gaps']
-    assert str(first_dates[5]) not in later_report['history_gaps']
+    assert str(first_dates[27]) in later_report['price_gaps']
+    assert str(first_dates[27]) not in later_report['history_gaps']
     backup.rename(partition)
     assert replay(repo, later, later, lambda *a, **k: None)['days'] == 1
-    assert str(first_dates[5]) not in read_json(sandbox_path(state.root, str(later)))['price_gaps']
-    assert read_json(sandbox_path(state.root, str(first_dates[5])))['status'] == 'unavailable'
+    assert str(first_dates[27]) not in read_json(sandbox_path(state.root, str(later)))['price_gaps']
+    assert read_json(sandbox_path(state.root, str(first_dates[27])))['status'] == 'unavailable'
 
 
 def test_wave_adjustment_requires_a_formal_bar_of_the_selected_index(tmp_path):

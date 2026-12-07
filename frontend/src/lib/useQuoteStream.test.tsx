@@ -184,11 +184,11 @@ it.each(['regime', 'config'])('%s 外部更新在关闭实时刷新时也撤销�
   } finally { await act(async () => root.unmount()); qc.clear(); vi.unstubAllGlobals() }
 })
 
-it('晚报发布仅刷新晚报查询，行情推送不改变归档事实', async () => {
+it('晚报发布刷新晚报与监控规则查询，行情推送不改变归档事实', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.stubGlobal('EventSource', Stream)
   const qc = new QueryClient()
-  const reportKeys = [QK.eveningReport('2026-11-02'), QK.eveningReport('2026-11-02', 'original'), QK.eveningReportStatus('2026-11-02')]
+  const reportKeys = [QK.eveningReport('2026-11-02'), QK.eveningReport('2026-11-02', 'original'), QK.eveningReportStatus('2026-11-02'), QK.monitorRules]
   for (const key of [...reportKeys, QK.watchlist]) qc.setQueryData(key, { value: 1 })
   const host = document.createElement('div'); const root = createRoot(host)
   try {

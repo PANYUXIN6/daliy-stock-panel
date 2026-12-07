@@ -8,7 +8,8 @@ import pytest
 from app.indicators.abnormal_rules import LOOKBACK, DailyState, advance, benchmark_key, replay
 from app.market_time import CN_TZ
 from app.services import abnormal_moves
-from app.services.evening_report_store import EveningReportStore, atomic_json
+from app.services.evening_report_rules import SELECTION_POLICY_VERSION
+from app.services.evening_report_store import EveningReportStore, atomic_json, read_json
 
 SH = "600000.SH"
 INDEX = "000002.SH"
@@ -154,8 +155,8 @@ def test_historical_view_replays_repaired_inputs_as_of_report_day(tmp_path, miss
     store = EveningReportStore(tmp_path)
     d = days[6]
     version = "ab" * 16
-    entry = dict(version=version, generated_at=d)
-    path = store._base(entry).with_suffix(".json")
+    entry = dict(version=version, generated_at=d, selection_policy_version=SELECTION_POLICY_VERSION)
+    path = store._base(entry).with_suffix(".json.gz")
     atomic_json(store._path(d), {"versions": [entry]})
     atomic_json(
         path,
@@ -168,7 +169,7 @@ def test_historical_view_replays_repaired_inputs_as_of_report_day(tmp_path, miss
                     "selected": True,
                     "name": "浦发银行",
                     "observation": {
-                        "dip": {"rule_version": "dip-rule-v3", "status": "none"},
+                        "dip": {"rule_version": "dip-rule-v5", "status": "none"},
                         "abnormal_move": {"status": "approximate", "as_of": d},
                     },
                 }
@@ -188,8 +189,7 @@ def test_historical_view_replays_repaired_inputs_as_of_report_day(tmp_path, miss
     if missing == "turnover":
         assert move["turnover_status"] == "data_gap"
     # 按真实定稿保存当前规则的结果，重读时不能依靠版本失效碰巧触发补算。
-    import json
-    archived = json.loads(original)
+    archived = read_json(path)
     archived["records"][0]["observation"]["abnormal_move"] = move
     atomic_json(path, archived)
     original = path.read_bytes()
@@ -204,7 +204,7 @@ def test_historical_view_replays_repaired_inputs_as_of_report_day(tmp_path, miss
     assert move["status"] == "ordinary_triggered" and move["as_of"] == d
     assert move["turnover_status"] == "available"
     assert [(e["date"], e["spans"]) for e in move["recent_events"]] == [(d, {"price_deviation": 2})]
-    assert obs()["dip"]["rule_version"] == "dip-rule-v3" and path.read_bytes() == original
+    assert obs()["dip"]["rule_version"] == "dip-rule-v5" and path.read_bytes() == original
 
 
 def test_replay_remembers_benchmark_gap_after_resumption_resets_price_windows():
@@ -249,8 +249,8 @@ def test_report_recovers_recent_event_after_its_turnover_window_has_moved_on(tmp
     del move["history_complete"]
     rows[0]["selected"] = True
     store = EveningReportStore(tmp_path)
-    entry = dict(version="ab" * 16, generated_at=day)
-    path = store._base(entry).with_suffix(".json")
+    entry = dict(version="ab" * 16, generated_at=day, selection_policy_version=SELECTION_POLICY_VERSION)
+    path = store._base(entry).with_suffix(".json.gz")
     atomic_json(store._path(day), {"versions": [entry]})
     atomic_json(path, {"date": day, "records": rows, "selected": [SH]})
     published = path.read_bytes()

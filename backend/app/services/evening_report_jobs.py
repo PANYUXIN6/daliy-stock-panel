@@ -1,6 +1,7 @@
 """Independent evening generation using the collector's existing job and write slots."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from contextvars import copy_context
@@ -41,15 +42,28 @@ def _save_attempt(data_dir: Path, day: str, value: dict) -> None:
         atomic_json(_attempt_path(data_dir, day), value)
 
 
-def _notify_final(data_dir: Path, day: str, version: str) -> None:
+def _notify_final(data_dir: Path, day: str, version: str, *, force_publish: bool = False) -> None:
     from app.services.shared_runtime import publish_data_update
 
     with _ATTEMPT_LOCK:
         attempt = _read_attempt(data_dir, day)
-        if attempt.get('notified_version') == version:
+        already_notified = attempt.get('notified_version') == version
+        if already_notified and not force_publish:
             return
         publish_data_update(data_dir, ['evening_report'])
-        _save_attempt(data_dir, day, {**attempt, 'notified_version': version})
+        if not already_notified:
+            _save_attempt(data_dir, day, {**attempt, 'notified_version': version})
+
+
+def _sync_monitor(store, day, report=None) -> bool:
+    from app.services.evening_report_monitor import sync_after_publication
+    try:
+        report = report or store.get(day)
+        if report:
+            return bool(sync_after_publication(store.root.parent, report))
+    except Exception:
+        logger.exception("晚报已定稿，次日托管监控待刷新")
+    return False
 
 
 def status(data_dir: Path, day: str | None = None) -> dict:
@@ -99,7 +113,8 @@ def generate(repo, day: date, *, progress, diagnostics: bool = False) -> dict:
     report_date = day.isoformat()
     original = store.original_metadata(report_date)
     if original:
-        _notify_final(data_dir, report_date, original['version'])
+        changed = _sync_monitor(store, report_date)
+        _notify_final(data_dir, report_date, original['version'], force_publish=changed)
         return {'date': report_date, 'status': 'published', 'version': original['version'], 'reused': True}
 
     def check():
@@ -108,14 +123,13 @@ def generate(repo, day: date, *, progress, diagnostics: bool = False) -> dict:
     check()
     evidence = require_ready(data_dir, day)
     inputs = load_inputs(repo, day, evidence, check)
-    previous_day = max((d for d in inputs.calendar if d < report_date), default=None)
-    previous = store.get(previous_day) if previous_day else None
-    payload = build_report(inputs, previous=previous, cancel_check=check)
+    payload = build_report(inputs, cancel_check=check)
     if diagnostics:
         store.save_diagnostic(payload, reason='administrator_requested')
     reference = {key: evidence[key] for key in ('stock_generation', 'cutoff')}
     report = store.save(report_date, payload, reference, before_publish=check)
-    _notify_final(data_dir, report_date, report['version'])
+    changed = _sync_monitor(store, report_date, report)
+    _notify_final(data_dir, report_date, report['version'], force_publish=changed)
     return {'date': report_date, 'status': 'published', 'version': report['version'], 'reused': False}
 
 
@@ -193,8 +207,9 @@ async def trigger(repo, quote_service=None, *, day: date, revision: bool = False
     report_date = day.isoformat()
     original = store.original_metadata(report_date)
     if original:
+        changed = await asyncio.to_thread(_sync_monitor, store, report_date)
         try:
-            _notify_final(data_dir, report_date, original['version'])
+            _notify_final(data_dir, report_date, original['version'], force_publish=changed)
         except OSError as exc:
             raise HTTPException(status_code=503, detail='晚报已定稿，刷新通知仍待确认，可重试') from exc
         return {'date': report_date, 'status': 'published', 'version': original['version'], 'reused': True}
@@ -372,8 +387,9 @@ async def run_scheduled(repo) -> dict | None:
         return None
     current = status(repo.store.data_dir, day.isoformat())
     if current['status'] == 'published':
+        changed = await asyncio.to_thread(_sync_monitor, EveningReportStore(repo.store.data_dir), day.isoformat())
         try:
-            _notify_final(repo.store.data_dir, day.isoformat(), current['version'])
+            _notify_final(repo.store.data_dir, day.isoformat(), current['version'], force_publish=changed)
         except OSError:
             logger.warning('晚报已定稿，刷新通知待重试：%s', day, exc_info=True)
         return await _queue_tracking(repo, day.isoformat())

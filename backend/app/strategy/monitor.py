@@ -75,7 +75,6 @@ def format_alert_quote(price, change_pct) -> str:
     return " · ".join(parts)
 
 
-_SIGNAL_PREFIXES = ("signal_", "csg_")
 
 
 # ── 自选分组作用域: group_id → 成员集合解析 (进程内缓存) ────
@@ -134,10 +133,6 @@ def _group_members_or_none(rule: dict) -> frozenset[str] | None:
                 rule.get("id"), group_id,
             )
     return members
-
-
-def _is_signal_field(field: str) -> bool:
-    return any(field.startswith(p) for p in _SIGNAL_PREFIXES)
 
 
 _COND_FLAG_PREFIX = "__cond_hit_"
@@ -298,6 +293,9 @@ class MonitorRuleEngine:
         return (
             rule.get("type"),
             rule.get("strategy_id"),
+            rule.get("conditions"),
+            rule.get("logic", "and"),
+            rule.get("source"),
             rule.get("score_min"),
             rule.get("score_max"),
             rule.get("asset_type", "stock"),
@@ -433,8 +431,13 @@ class MonitorRuleEngine:
 
     def intraday_signal_symbols(self, asset_type: str) -> set[str]:
         """返回启用的分时信号规则所需标的并集。"""
+        from app.services.evening_report_monitor import active_on
+
+        today = cn_today().isoformat()
         symbols: set[str] = set()
         for rule in list(self._rules.values()):
+            if rule.get("managed_by") and not active_on(rule, self._data_dir, today):
+                continue
             if (
                 rule.get("enabled", True)
                 and rule.get("asset_type", "stock") == asset_type
@@ -564,7 +567,10 @@ class MonitorRuleEngine:
 
         # list() 快照: 本方法跑在行情轮询线程, API 线程同时 add/remove 规则
         # 会触发 "dictionary changed size during iteration", 整轮告警丢失
+        from app.services.evening_report_monitor import active_on
         for rule_id, rule in list(self._rules.items()):
+            if rule.get("managed_by") and not active_on(rule, self._data_dir, cn_today().isoformat()):
+                continue
             if rule.get("asset_type", "stock") != asset_type:
                 continue
             if rule.get("type") in ("sector", "abnormal", "date"):

@@ -110,6 +110,8 @@ async def _application_lifespan(app: FastAPI):
     app.state.repo = repo
     from app.services.user_runtime import UserRuntimeRegistry
     app.state.user_runtimes = UserRuntimeRegistry(app.state)
+    from app.services.evening_report_monitor import bind_runtime
+    bind_runtime(app.state.user_runtimes)
     app.state.user_runtimes.recover_interrupted()
     # 保留已有股票指标代次的初始化入口，正式晚报也依赖该版本标记。
     if settings.backtest_matrix_disk_cache_enabled:

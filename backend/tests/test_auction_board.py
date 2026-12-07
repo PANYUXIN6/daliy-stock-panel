@@ -131,7 +131,7 @@ def test_collect_real_units_gate_and_archive_enrichment(
                     "symbol": SYMBOL,
                     "selected": True,
                     "observation": {
-                        "primary_theme": {"name": "能源"},
+                        "primary_branch": {"name": "能源"}, "pool": {"id": "B"}, "niche": {"label":"总龙"},
                         "wave": {"pullback_phase_at_time": "window_closed"},
                         "dip": {"status": "full"},
                     },
@@ -144,9 +144,9 @@ def test_collect_real_units_gate_and_archive_enrichment(
     assert item["day0_oc_pct"] == pytest.approx(12 / 10.5 - 1)
     assert item["day0_pct"] == pytest.approx(0.2)
     assert (
-        item["evening_selected"] and item["theme_name"] == "能源" and item["dip_status"] == "full"
+        item["evening_selected"] and item["branch_name"] == "能源" and item["dip_status"] == "full"
     )
-    assert item["wave_phase"] == "window_closed" and item["group_ids"] == [group["id"]]
+    assert item["evening_pool"] == "B" and item["evening_niche"] == "总龙" and item["group_ids"] == [group["id"]]
     with user_scope(UserContext("b" * 32, "guest", tmp_path)):
         response = board.overview(tmp_path, DAY)
         assert not response["groups"] and not response["items"][0]["watchlisted"]

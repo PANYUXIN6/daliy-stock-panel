@@ -62,7 +62,7 @@ VD_BASIC_FILTER_DEFAULTS: dict = {
 }
 
 # 布尔信号列前缀 (op=truth 时 field 取这些)
-_SIGNAL_PREFIXES = ("signal_", "csg_")
+_SIGNAL_PREFIXES = ("signal_", "csg_", "csgi_")
 
 
 def runtime_rule_allowed(_rule: dict, role: str) -> bool:
@@ -290,9 +290,9 @@ def validate(rule: dict) -> None:
             field = c.get("field", "")
             op = c.get("op", "")
             if op == "truth":
-                # 布尔信号: field 必须是 signal_/csg_ 前缀
+                # 布尔信号: field 必须是 signal_/csg_/csgi_ 前缀
                 if not _is_signal_field(field):
-                    raise ValueError(f"第 {i+1} 个条件: op=truth 时 field 必须是信号列 (signal_/csg_ 前缀): {field!r}")
+                    raise ValueError(f"第 {i+1} 个条件: op=truth 时 field 必须是信号列 (signal_/csg_/csgi_ 前缀): {field!r}")
             elif op in OPS:
                 # 阈值比较: field 必须在白名单, 需要 value
                 if field not in ALLOWED_FIELDS:
@@ -307,7 +307,9 @@ def validate(rule: dict) -> None:
         raise ValueError(f"scope 必须是 {SCOPES} 之一")
     if rule.get("scope") == "symbols":
         syms = rule.get("symbols")
-        if not isinstance(syms, list) or len(syms) == 0:
+        paused_attack = (rule.get("id") == "evening_a_attack" and rule.get("managed_by") == "evening_report"
+                         and rule.get("enabled") is False)
+        if not isinstance(syms, list) or (not syms and not paused_attack):
             raise ValueError("scope=symbols 时 symbols 不能为空")
     if rule.get("scope") == "watchlist_group":
         # 动态绑定自选分组: 评估时实时解析成员 (分组后续增删自动生效)。

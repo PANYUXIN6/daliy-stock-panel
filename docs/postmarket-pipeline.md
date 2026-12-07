@@ -100,7 +100,7 @@
 3. **保存最终一次验收。** 步骤 8 写入当日单个原子就绪 JSON，标明 D、是否就绪、`stock_generation` 及生成必需的当日事实。异动明细从本地正式行情独立计算。三只异动基准缺失记录告警，步骤 6 的指数硬验收只核对四只核心指数。本轮重新准备时失效先前标记，成功后原子替换。定稿只使用最终有效输入，既不追踪同日各次变化，也不要求历史分区文件保持原大小或修改时间。手动生成若缺当日就绪，复用 `run_now(postmarket=True, evening_only=True)` 准备必需输入。与自动晚报一致，分类中只要求概念就绪，行业失败或跳过只标行业缺失，继续准备并发布。
 4. **派生与发布。** 主管道释放写入槽与容量后，晚报任务重新取得这些资源，检查 D 是否已有定稿及 D 的就绪标记与指标代次。后续分钟、盘口或榜单失败不影响已就绪晚报。手动取消停止自动派生，普通失败可在当天重试，管理员可明确恢复。定稿前遵循已有任务取消检查。写临时文件后用 `os.replace` 发布，无需用全局取消锁包裹文件替换。当天已提交且数据齐全的任务即使排队或运行跨过 00:00，也按原 D 自然完成，不复核管理员会话，不采入下一交易日数据。
 5. **读定稿和回看。** 普通登录用户可以读共享定稿，生成及取消限管理员。D 只发布一次，重复请求返回同一归档标识，修订请求拒绝。通知失败可复用原件补发。D 日没有提交任务，或直到跨日仍缺少必需输入的，保留缺报。下一交易日用截至当日的日线计算当前状态。GET 只读指定定稿，详情所需的市场、题材和个股证据均取自本期。已发布归档文件缺失或损坏时记录告警并返回 `missing`。已经发布的旧晚报始终只读。
-6. **独立派生。** 回看和 T5 均从已发布报告取样本、从评估时的本地仓取正式日 K、因子与日历。个人记录由账号隔离，回看失败不撤回定稿。定稿成功后为管理员刷新 D+1 托管盘中信号与监控规则（[选股规格 8.2](evening-report-selection.md#82-d1-托管监控默认开启)），启用的监控标的按现有规则进入普通分钟采集池；刷新失败只记日志，不影响定稿与通知，已发布定稿的重复请求会再次尝试刷新。保留期维护继续使用独立 `evening_retention` 任务及原有启动和凌晨检查窗口，清理范围见[存储约定](evening-report.md#定稿读取与存储)。
+6. **独立派生。** 回看和 T5 均从已发布报告取样本、从评估时的本地仓取正式日 K、因子与日历。个人记录由账号隔离，回看失败不撤回定稿。定稿成功后为管理员刷新 D+1 托管盘中信号与监控规则（[D+1 托管监控](evening-report.md#d1-托管监控默认开启)），启用的监控标的按现有规则进入普通分钟采集池；刷新失败只记日志，不影响定稿与通知，已发布定稿的重复请求会再次尝试刷新。保留期维护继续使用独立 `evening_retention` 任务及原有启动和凌晨检查窗口，清理范围见[存储约定](evening-report.md#定稿读取与存储)。
 
 ## 代码与验证入口
 
@@ -108,7 +108,7 @@
 - 顺序编排：`backend/app/jobs/daily_pipeline.py::run_now(postmarket=True)`。
 - 历史自检与修补：`services/data_integrity.py`、`daily_health.py`、`integrity_check.py`、`repair_daily.py`；`test_data_integrity_api.py`、`test_precise_daily_repair.py`、`test_daily_repair_history_discovery.py`。
 - 有界预取：`backend/app/services/pipeline_prefetch.py`；纯取数与顺序提交分别由 `index_sync.py`、`ext_presets.py`、`auction_benchmark.py`、`dragon_tiger.py` 提供。
-- 晚报生成与存储见 [jobs](../backend/app/services/evening_report_jobs.py)、[inputs](../backend/app/services/evening_report_inputs.py) 和 [store](../backend/app/services/evening_report_store.py)。名单、波次和个人回看的职责见[选股规格](evening-report-selection.md)与[输入、定稿与个人记录](evening-report.md)，金融边界与审查标准见[专项验收](evening-report-dip-wave-spec.md#11-验收与审查边界)。
+- 晚报生成与存储见 [jobs](../backend/app/services/evening_report_jobs.py)、[inputs](../backend/app/services/evening_report_inputs.py) 和 [store](../backend/app/services/evening_report_store.py)。名单、波次、个人回看与验收边界统一见[每日晚报规格](evening-report.md)（审查边界见[验收与审查边界](evening-report.md#验收与审查边界)）。
 - 共享任务边界：`backend/app/api/pipeline.py::trigger_pipeline_job`、`pipeline_jobs.py`。
 - 回归：`test_postmarket_pipeline.py`、`test_postmarket_universe.py`、`test_postmarket_trading_status.py`、`test_trading_status_provider.py`、`test_daily_sync_coverage.py`、`test_manual_collection_schedule.py`、`test_pipeline_capacity.py`、`test_fuyao_provider.py`、`test_fuyao_classifications.py`、`test_evening_report_infra.py`。
 

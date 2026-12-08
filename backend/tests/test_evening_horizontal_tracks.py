@@ -1,4 +1,4 @@
-"""Slice 3 验收测试：创业板首板洗盘轨（W）与无主线期趋势慢爬轨（S · P1/P2/P3）及下游集成。"""
+"""Slice 3 验收测试：创业板首板洗盘轨（W）与无主线期趋势慢爬轨（S · T0/T1/T2）及下游集成。"""
 from __future__ import annotations
 
 import math
@@ -45,11 +45,11 @@ def _build_fixture(market: dict):
                 "signal_limit_up": lu, "signal_limit_down": False, "consecutive_limit_ups": consec,
             })
 
-    # 2) 3 只趋势慢爬候选：600200(P1 贴MA10缩量), 600201(P2 行进观察), 600202(P3 上沿超6%预警)
+    # 2) 3 只趋势慢爬候选：600200(T0 贴MA10缩量), 600201(T1 行进观察), 600202(T2 上沿超6%预警)
     slow_specs = [
-        ("600200.SH", "慢爬P1", 0.010, 0.01, 0.7),   # 距 MA10 +1%, 缩量 0.7 -> P1
-        ("600201.SH", "慢爬P2", 0.011, 0.04, 1.1),   # 距 MA10 +4%, 略放量 -> P2
-        ("600202.SH", "慢爬P3", 0.012, 0.08, 1.0),   # 距 MA10 +8% > 6% -> P3
+        ("600200.SH", "慢爬T0", 0.010, 0.01, 0.7),   # 距 MA10 +1%, 缩量 0.7 -> T0
+        ("600201.SH", "慢爬T1", 0.011, 0.04, 1.1),   # 距 MA10 +4%, 略放量 -> T1
+        ("600202.SH", "慢爬T2", 0.012, 0.08, 1.0),   # 距 MA10 +8% > 6% -> T2
     ]
     for sym, name, slope, dist10, vratio in slow_specs:
         meta.append({"symbol": sym, "name": name, "board": "main", "in_scope": True,
@@ -91,14 +91,14 @@ def test_active_rotation_selects_gem_washout_and_slow_climb_and_wires_downstream
     assert w_rows[0]["observation"]["next_day_plan"]["support_price"] == pytest.approx(11.5)
     assert w_rows[0]["observation"]["next_day_plan"]["stop_price"] == pytest.approx(11.5 * 0.93)
 
-    # 趋势慢爬同时选出 P1/P2/P3，但只有 P1 生成次日预案
+    # 趋势慢爬同时选出 T0/T1/T2，但只有 T0 生成次日预案
     s_by_sym = {r["symbol"]: r for r in s_rows}
     assert set(s_by_sym) == {"600200.SH", "600201.SH", "600202.SH"}
-    assert s_by_sym["600200.SH"]["observation"]["slow_climb"]["grade"] == "P1"
+    assert s_by_sym["600200.SH"]["observation"]["slow_climb"]["grade"] == "T0"
     assert s_by_sym["600200.SH"]["observation"].get("next_day_plan") is not None
-    assert s_by_sym["600201.SH"]["observation"]["slow_climb"]["grade"] == "P2"
+    assert s_by_sym["600201.SH"]["observation"]["slow_climb"]["grade"] == "T1"
     assert s_by_sym["600201.SH"]["observation"].get("next_day_plan") is None
-    assert s_by_sym["600202.SH"]["observation"]["slow_climb"]["grade"] == "P3"
+    assert s_by_sym["600202.SH"]["observation"]["slow_climb"]["grade"] == "T2"
     assert s_by_sym["600202.SH"]["observation"].get("next_day_plan") is None
 
     # 归档拆分与托管监控零故障复用
@@ -114,13 +114,13 @@ def test_active_rotation_selects_gem_washout_and_slow_climb_and_wires_downstream
 
 
 def test_mindset_gate_controls_horizontal_tracks_across_tiers():
-    # trend_divergence：关闭 gem_washout，开放 slow_climb (P1/P2/P3)
+    # trend_divergence：关闭 gem_washout，开放 slow_climb (T0/T1/T2)
     td = build_report(_build_fixture({"phase": "ebb", "state": "strong", "limit_down": 5}))
     assert td["mindset_decision"]["tier"] == "trend_divergence"
     assert td["statistics"]["pool_counts"]["W"] == 0
     assert td["statistics"]["pool_counts"]["S"] == 3
 
-    # defensive_converge + expanding：关闭 gem_washout，slow_climb 仅放行 P1
+    # defensive_converge + expanding：关闭 gem_washout，slow_climb 仅放行 T0
     dc = build_report(_build_fixture({"phase": "climax", "state": "range", "loss_effect_trend": "expanding"}))
     assert dc["mindset_decision"]["tier"] == "defensive_converge"
     assert dc["statistics"]["pool_counts"]["W"] == 0

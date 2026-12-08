@@ -1,4 +1,4 @@
-import type { EveningDipStatus, EveningFeedback, EveningObservation } from '@/lib/api'
+import type { EveningDipStatus, EveningObservation } from '@/lib/api'
 
 export const nicheLabels = { dragon: '总龙', core_cap: '容量中军', relay: '接力', catch_up: '补涨', chinext_elastic: '20cm 情绪' }
 export const poolLabels = { A: 'A 进攻池', B: 'B 低吸池', C: 'C 观察池', W: 'W 创业板洗盘', S: 'S 趋势慢爬' }
@@ -8,11 +8,11 @@ export function dipLabel(dip: EveningObservation['dip']): string { return dip ? 
 export const boardLabels: Record<string, string> = { main: '沪深主板', chinext: '创业板' }
 export const eveningControl = 'min-h-10 rounded-md border border-border bg-surface px-3 py-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50'
 export interface EveningFilterState {
-  search: string; theme: string; niche: string; pool: string; board: string; dip: string; star: string; outcome: string
+  search: string; theme: string; niche: string; pool: string; board: string; dip: string
 }
-export const emptyEveningFilters: EveningFilterState = { search: '', theme: '', niche: '', pool: '', board: '', dip: '', star: '', outcome: '' }
+export const emptyEveningFilters: EveningFilterState = { search: '', theme: '', niche: '', pool: '', board: '', dip: '' }
 
-export function matchesEveningFilters(row: { symbol: string; name: string; observation?: EveningObservation | null }, filters: EveningFilterState, feedback?: EveningFeedback): boolean {
+export function matchesEveningFilters(row: { symbol: string; name: string; observation?: EveningObservation | null }, filters: EveningFilterState): boolean {
   const observation = row.observation
   const search = filters.search.trim().toLocaleLowerCase()
   return (!search || `${row.symbol} ${row.name}`.toLocaleLowerCase().includes(search))
@@ -21,8 +21,6 @@ export function matchesEveningFilters(row: { symbol: string; name: string; obser
     && (!filters.pool || observation?.pool?.id === filters.pool)
     && (!filters.board || observation?.board === filters.board)
     && (!filters.dip || (observation?.pool?.id === 'B' && observation.dip?.status === filters.dip))
-    && (!filters.star || (feedback !== undefined && feedback.starred === (filters.star === 'starred')))
-    && (!filters.outcome || (feedback !== undefined && feedback.outcome === (filters.outcome === 'unmarked' ? null : filters.outcome)))
 }
 
 export function EveningFilters({ value, onChange, onClear, themes, variant = 'report' }: {
@@ -46,8 +44,6 @@ export function EveningFilters({ value, onChange, onClear, themes, variant = 're
       {select('pool', '观察池', poolLabels)}
       {variant === 'report' && select('board', '交易板块', boardLabels)}
       {variant === 'report' && select('dip', '低吸状态', dipLabels)}
-      {variant === 'history' && select('star', '星标', { starred: '已星标', unstarred: '未星标' })}
-      {variant === 'history' && select('outcome', '盈亏', { profit: '盈', loss: '亏', unmarked: '未标记' })}
       <button className={`${eveningControl} sm:ml-auto`} onClick={() => onClear ? onClear() : onChange({ ...emptyEveningFilters })}>清除筛选</button>
     </div>
   </div>

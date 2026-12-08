@@ -104,11 +104,11 @@ ETF资金页面底部固定展示“国家队持仓占比参考”，随页面�
 
 ## 每日晚报
 
-`/evening-report` 按交易日读取已发布的共享定稿：顶部展示双指数实时浪态、L2 心法网关决策（6 档路由、`pre_ok` 闸门、`position_cap` 仓位上限与开放轨道）及入围分支，正文依次展示主线三池（A 进攻、B 低吸、C 观察，合计最多 15 只，C 池符合条件的总龙另附精简关注标签）与双横向轨（W 创业板首板洗盘最多 3 只、S 趋势慢爬最多 5 只）。筛选和排序只作用于这份名单，星标与盈亏存于当前账号。选股口径、存储、页面与个人记录见[每日晚报规格](evening-report.md)。
+`/evening-report` 按交易日读取已发布的共享定稿：顶部展示双指数实时浪态、L2 心法网关决策（6 档路由、`pre_ok` 闸门、`position_cap` 仓位上限与开放轨道）及入围分支，正文依次展示主线三池（A 进攻、B 低吸、C 观察，合计最多 15 只，C 池符合条件的总龙另附精简关注标签）与双横向轨（W 创业板首板洗盘最多 3 只、S 趋势慢爬最多 5 只）。筛选和排序只作用于这份名单。选股口径、存储、页面与观察历史见[每日晚报规格](evening-report.md)。
 
 盘后管道负责正式行情与共享指标的验收，晚报作为只读下游。步骤 8 提取触板股微观特征（`limit_up_micro.py`）、预热入围候选财报并保存 D 的一份就绪记录；独立晚报任务在既有写入槽内核对交易日和股票指标代次，读取最终验收输入。选股由 L1 客观盘眼（`market_eye.py`）→ L2 心法网关（`evening_report_mindset.py`）→ 分支四维 Top5（融合逆势率、本地龙虎榜净买与微观分歧）→ 点时财报排雷（`evening_report_risk_screen.py`）与席位画像（`dragon_tiger_seats.py`）→ 五大生态位与 A/B/C 分池及横向 W/S 轨一次计算，不读取上一份定稿状态；`evening_report_wave.py` 计算波次，`indicators/abnormal_rules.py` 共享逐日异动推演与次日剩余空间预测（`project_next_day_headroom`）。波次算法、停牌、缺数与异动口径见[波次与异动](evening-report.md#波次与异动)。
 
-报告按交易日原子发布，一日一份。定稿后为管理员刷新 D+1 托管盘中信号与监控规则（覆盖 A、B、W 及 S 池 P1），启用的监控标的随之进入普通分钟采集池。盘中 `09:25` 盘前网关与 `14:30` 尾盘先手槽由 `evening_report_intraday.py` 独立落盘至 `intraday_slots/` 与 `market_eye/slot=<slot>/`（与 `reports/` 物理隔离），`09:25` 熔断时自动暂停 `evening_a_attack` 且保留止损告警，并驱动已启用 `evening_plan` 规则的模拟盘账户按仓位上限跟单。调度、跨午夜完成及主管道与晚报各自的失败条件见[盘后约定](postmarket-pipeline.md#每日晚报的就绪定稿与回看)。
+报告按交易日原子发布，一日一份。定稿后为管理员刷新 D+1 托管盘中信号与监控规则（覆盖 A、B、W 及 S 池 T0），启用的监控标的随之进入普通分钟采集池。盘中 `09:25` 盘前网关与 `14:30` 尾盘先手槽由 `evening_report_intraday.py` 独立落盘至 `intraday_slots/` 与 `market_eye/slot=<slot>/`（与 `reports/` 物理隔离），`09:25` 熔断时自动暂停 `evening_a_attack` 且保留止损告警，并驱动已启用 `evening_plan` 规则的模拟盘账户按仓位上限跟单。调度、跨午夜完成及主管道与晚报各自的失败条件见[盘后约定](postmarket-pipeline.md#每日晚报的就绪定稿与回看)。
 
 ## 实时行情与事件流
 

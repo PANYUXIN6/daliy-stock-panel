@@ -2433,7 +2433,7 @@ export interface EveningObservation {
   pool?: { id: PoolId; reason: string; reason_code: string }
   attack?: { grade: 'A1' | 'A2' | null; position: string; checks: Record<string, string>; minute_coverage: { bars: number; coverage: number } }
   gem_washout?: { rule_version?: string; purity_score: number; vol_ratio_d1: number; dist_ma5: number; micro_available?: boolean }
-  slow_climb?: { rule_version?: string; grade: 'P1' | 'P2' | 'P3'; slope: number; r2: number; max_drawdown_20d: number; contrarian_bonus?: number | null; rank_score?: number }
+  slow_climb?: { rule_version?: string; grade: 'T0' | 'T1' | 'T2'; slope: number; r2: number; max_drawdown_20d: number; contrarian_bonus?: number | null; rank_score?: number }
   next_day_plan?: { reference_prices: { reference: number | null; close: number }; support_price: number | null; stop_price: number; stop_basis: string; trigger: string }
   dragon_watch?: { tag: string; ma5: number; low_ref?: number | null; headroom_pct?: number | null } | null
 
@@ -2465,11 +2465,6 @@ export interface EveningObservation {
   risks?: string[]
   price_gaps?: { status: 'known' | 'unknown'; as_of: string; intervals: { date: string; direction: string; lower: number; upper: number }[]; reason?: string }
   abnormal_move?: AbnormalMoveSummary
-}
-export interface EveningFeedback {
-  starred: boolean
-  outcome: 'profit' | 'loss' | null
-  updated_at: string | null
 }
 export interface EveningPerformance {
   window: number
@@ -2508,7 +2503,6 @@ export interface EveningPersonalRecord {
   episode_id: string
   observation: EveningObservation | null
   performance: Record<'1' | '3' | '5', EveningPerformance>
-  feedback: EveningFeedback
   started_at: string; last_seen: string; ended_at: string | null
   first_reference: string
   historical: boolean
@@ -2521,18 +2515,9 @@ export interface EveningPersonalRecord {
 export interface EveningPersonal {
   user_id: string; date: string; version: string; ready: boolean; records: EveningPersonalRecord[]
 }
-export interface EveningFeedbackRequest {
-  date: string; version: string; symbol: string; starred: boolean; outcome: 'profit' | 'loss' | null
-}
 export interface EveningPersonalHistory {
   user_id: string
   records: EveningPersonalRecord[]
-}
-export interface EveningFeedbackOverview {
-  user_id: string; episode_count: number; recommendation_count: number
-  starred: number; unstarred: number; profit: number; loss: number; unmarked: number
-  performance_by_pool?: Partial<Record<PoolId, EveningFeedbackOverview['performance']>>
-  performance: Record<'1' | '3' | '5', { total: number; evaluated: number; not_due: number; overdue_pending_review: number; unavailable: number; mean_return: number | null }>
 }
 export interface EveningReport {
   regime_route?: MindsetDecision
@@ -2615,7 +2600,7 @@ export interface EveningBacktest {
   diagnostics: { day: string; reason: string }[]
   groups: { group: string; count: number; touch: number | null; touch_count: number; windows: BacktestMetric[] }[]
   samples: { day: string; symbol: string; name: string; group: string; status: string; access: string
-    track?: PoolId; strategy_track?: TrackId; attack_grade?: "A1" | "A2" | null; slow_climb_grade?: "P1" | "P2" | "P3" | null
+    track?: PoolId; strategy_track?: TrackId; attack_grade?: "A1" | "A2" | null; slow_climb_grade?: "T0" | "T1" | "T2" | null
     entry_basis?: "next_open" | "support_touch" | "report_close" | "intraday_5m_confirm"
     entry: number | null; entry_date: string | null; gap: number | null; stopped_on?: string | null
     windows: { n: number; date: string | null; status: string; net: number | null; hit: boolean | null; broken: boolean | null }[] }[]
@@ -2627,12 +2612,8 @@ export const api = {
     request<EveningBacktest>(`/api/evening-report/backtest?${new URLSearchParams(params)}`, { signal, quiet: true }),
   replayEvening: (start: string, end: string) =>
     request<{job_id: string}>('/api/evening-report/backtest/replay', { method: 'POST', body: JSON.stringify({ start, end }) }),
-  adjustIndexWave: (body: {symbol: IndexCode; start: string; end: string; pattern: string | null; wave: string | null; previous_range?: [string, string]}) =>
-    request<{saved: boolean}>('/api/evening-report/index-waves/adjustment', { method: 'PUT', body: JSON.stringify(body) }),
   eveningPersonal: (date: string, version: string, signal?: AbortSignal) => request<EveningPersonal>(`/api/evening-report/personal?${new URLSearchParams({ date, version })}`, { signal, quiet: true }),
-  eveningFeedback: (body: EveningFeedbackRequest) => request<EveningFeedback & { episode_id: string }>('/api/evening-report/feedback', { method: 'PUT', body: JSON.stringify(body), quiet: true }),
   eveningHistory: (month: string, signal?: AbortSignal) => request<EveningPersonalHistory>(`/api/evening-report/history?${new URLSearchParams({ month })}`, { signal, quiet: true }),
-  eveningFeedbackOverview: (signal?: AbortSignal) => request<EveningFeedbackOverview>('/api/evening-report/overview', { signal, quiet: true }),
   eveningReport: (date: string, version = '', signal?: AbortSignal) => request<EveningReport | EveningReportStatus>(`/api/evening-report?${new URLSearchParams({ date, mode: 'live', ...(version ? { version } : {}) })}`, { signal, quiet: true }),
   // 未指定日期时返回本地日历中截至北京时间今日的最近交易日状态。
   eveningReportStatus: (date = '', signal?: AbortSignal) => request<EveningReportStatus>(`/api/evening-report/status${date ? `?date=${encodeURIComponent(date)}` : ''}`, { signal, quiet: true }),

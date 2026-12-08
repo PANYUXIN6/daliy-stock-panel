@@ -7,19 +7,26 @@ import { loadFrontendExtensions, finalizeFrontendExtensions } from '@/extensions
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { EveningReport } from './EveningReport'
 import { EveningReportContent } from '@/components/evening-report/EveningReportContent'
-import { type EveningReport as Report, type EveningFeedback, type EveningObservation, type EveningPerformance, type EveningPersonalRecord, type User } from '@/lib/api'
+import { type EveningReport as Report, type EveningObservation, type EveningPerformance, type EveningPersonalRecord, type User } from '@/lib/api'
 import { AuthContext } from '@/lib/auth'
 import { QK } from '@/lib/queryKeys'
-const mocks = vi.hoisted(() => ({ get: vi.fn(), status: vi.fn(), add: vi.fn(), rebuild: vi.fn(), personal: vi.fn(), feedback: vi.fn(), watched: [] as {symbol: string}[] }))
+const mocks = vi.hoisted(() => ({ get: vi.fn(), status: vi.fn(), add: vi.fn(), rebuild: vi.fn(), personal: vi.fn(), indexWaves: vi.fn(), watched: [] as {symbol: string}[] }))
 vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), api: {
-  indexWaves: async () => ({ '000001.SH': [{ causal: { regime: '上升', wave: '3' } }], '399006.SZ': [] }),
+  indexWaves: mocks.indexWaves,
   eveningReport: mocks.get,
   eveningReportStatus: mocks.status,
   watchlistList: async () => ({ symbols: mocks.watched }),
   watchlistGroups: async () => ({ groups: [{ id: 'group-a', name: '观察组', color: 'blue' }] }),
   watchlistAdd: mocks.add, eveningReportRebuild: mocks.rebuild,
-  eveningPersonal: mocks.personal, eveningFeedback: mocks.feedback,
+  eveningPersonal: mocks.personal,
 } }))
+vi.mock('@/components/evening-report/IndexWaveChart', () => ({
+  indexNames: { '000001.SH': '上证指数', '399006.SZ': '创业板指' },
+  IndexWaveChart: ({ symbol, rows }: { symbol: string; rows: { causal?: { regime: string; wave: string } | null }[] }) => {
+    const last = rows.at(-1)?.causal
+    return <section data-wave-chart={symbol}>{symbol === '000001.SH' ? '上证指数' : '创业板指'}{last ? ` · ${last.regime} ${last.wave}浪` : ''}</section>
+  },
+}))
 vi.mock('@/lib/useCollectorJob', () => ({ useCollectorJob: (id: string | null) => ({ running: false, cancel: {}, data: id ? { status: 'succeeded', progress: 100, error: null } : undefined, message: id ?? '' }) }))
 vi.mock('@/components/StockPreviewDialog', () => ({ StockPreviewDialog: ({ symbol, onClose }: { symbol: string | null; onClose: () => void }) => symbol ? <div role="dialog">当前行情 {symbol}<button onClick={onClose}>关闭</button></div> : null }))
 function fixture(version = 'v1'): Report {
@@ -35,21 +42,15 @@ beforeAll(async () => {
   await loadFrontendExtensions({ assistant: () => import('@/custom/assistant/extension') })
   finalizeFrontendExtensions(new Set())
 })
-let saved: Map<string, EveningFeedback>
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   mocks.get.mockReset().mockImplementation(async (_date: string, version: string) => fixture(version || 'v1'))
   mocks.status.mockReset().mockImplementation(async (date: string) => ({ date: date || '2026-11-02', status: 'waiting', reason: '等待本轮完整分类观察' }))
   mocks.add.mockReset(); mocks.rebuild.mockReset(); mocks.watched = []
-  saved = new Map()
+  mocks.indexWaves.mockReset().mockResolvedValue({ '000001.SH': [{ date: '2026-11-02', causal: { regime: '上升', wave: '3' } }], '399006.SZ': [] })
   mocks.personal.mockReset().mockImplementation(async (date: string, version: string) => {
     const report = await mocks.get(date, version)
     return { user_id: 'test', date, version, ready: true, records: (report.records ?? []).filter((row: Report['records'][number]) => report.selected.includes(row.symbol)).map((row: Report['records'][number]) => personalRecord(row, date, version, report.kind)) }
-  })
-  mocks.feedback.mockReset().mockImplementation(async request => {
-    const feedback = { starred: request.starred, outcome: request.outcome, updated_at: '2026-11-02T18:30:00+08:00' }
-    saved.set(request.symbol, feedback)
-    return { episode_id: request.symbol, ...feedback }
   })
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
   client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } } })
@@ -58,7 +59,7 @@ afterEach(async () => { await act(async () => root.unmount()); client.clear(); h
 function personalRecord(row: Report['records'][number], date: string, version: string, reportKind: EveningPersonalRecord['report_kind'] = 'original'): EveningPersonalRecord {
   const performance = (window: number): EveningPerformance => ({ window, target_date: null, as_of: date, return: null, status: 'not_due', reason: '目标日未到', trading_constraints: [], data_version: null })
   return { id: `${version}:${row.symbol}`, version, report_kind: reportKind, day: date, month: date.slice(0, 7), symbol: row.symbol, name: row.name, episode_id: row.symbol, observation: row.observation ?? null,
-    feedback: saved.get(row.symbol) ?? { starred: false, outcome: null, updated_at: null }, started_at: date, last_seen: date, ended_at: null, first_reference: `${version}:${row.symbol}`, historical: false,
+    started_at: date, last_seen: date, ended_at: null, first_reference: `${version}:${row.symbol}`, historical: false,
     performance: { '1': performance(1), '3': performance(3), '5': performance(5) } }
 }
 async function render(role = 'guest', entry = '/evening-report') { await act(async () => root.render(<AuthContext.Provider value={{ id: 'test', role } as User}><QueryClientProvider client={client}><MemoryRouter initialEntries={[entry]}><EveningReport /></MemoryRouter></QueryClientProvider></AuthContext.Provider>)); await settle(); await settle(); await settle() }
@@ -293,47 +294,28 @@ it('观察名单保留未归类、过热与成交限制提示，不从完整记�
   await render()
   expect(host.querySelectorAll('[data-report-stock]')).toHaveLength(1)
   await click('查看详情')
-  for (const text of ['本期观察 1 只', '市场中性', '阶段未归类：当前未命中阶段规则', '价格位置过热', '当日一字涨停，存在成交限制', '等待下一交易日正式收盘', '不代表盈利预期或买点']) expect(document.body.textContent).toContain(text)
-  for (const text of ['未入选对象', '尚未满足：不过热', '阶段仍待确认']) expect(host.textContent).not.toContain(text)
+  for (const text of ['本期观察 1 只', '价格位置过热', '当日一字涨停，存在成交限制', '等待下一交易日正式收盘']) expect(document.body.textContent).toContain(text)
+  for (const text of ['未入选对象', '尚未满足：不过热', '阶段仍待确认', '不代表盈利预期或买点', '分类口径：']) expect(host.textContent).not.toContain(text)
   expect(document.querySelector('[role="dialog"]')?.textContent?.match(/价格位置过热/g)).toHaveLength(1)
 })
 
-it.each([
-  [{ state: 'lean_strong', phase: 'rally' }, '市场偏强；短线活跃'],
-  [{ state: 'neutral', phase: 'unclassified', phase_reason: 'pending_confirmation' }, '阶段候选待确认'],
-  [{ state: 'unavailable', phase: 'unknown' }, '市场状态不可用；阶段未知：核心输入不足'],
-  [{ phase: 'unclassified' }, '阶段未归类，具体原因未记录'],
-])('市场状态与阶段按归档含义展示：%j', async (market, sentence) => {
-  const report = fixture()
-  report.market = market
+it('晚报精简展示入围分支与主表，隐藏内部评分、辨识度与审计长句', async () => {
+  const report = newFixture(1)
+  report.branches = [
+    { id: 'b1', name: '量子科技', rank: 1, score: 99.1, is_persistent: true, selected_count: 1, member_count: 10, missing_count: 0, dims: { W: 9.5, H: 100.0, P6: 110.1, V: 92.4, vol_ratio: 1.5, n_cap: 3 } },
+  ]
+  report.records[0].observation.slow_climb = { grade: 'T0', slope: 0.0112, r2: 0.912, max_drawdown_20d: 0.054 }
   mocks.get.mockResolvedValue(report)
   await render()
+  expect(host.textContent).toContain('1 · 量子科技')
+  expect(host.textContent).toContain('持续主线 · 入选 1 只')
+  expect(mocks.indexWaves).toHaveBeenCalledWith('2026-08-05', '2026-11-02', expect.anything())
+  expect(host.querySelectorAll('[data-wave-chart]')).toHaveLength(2)
+  for (const hidden of ['99.1 分', '爆发宽度', '空间高度', '辨识度', '槽位', '斜率', '分类口径：', '下个交易日', '不代表盈利预期或买点']) {
+    expect(host.textContent).not.toContain(hidden)
+  }
   await click('查看详情')
-  expect(host.textContent).toContain(sentence)
-  expect(document.body.textContent).toContain('当前风险不能计算')
-  expect(host.textContent).toContain('位置尚未确认')
-  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1)
-})
-
-
-it.each([
-  { label: '全部未知且名单为空', dates: [null, null], selected: false, expected: '分类口径：本轮观察，源生效日未知' },
-  { label: '已知日期去重并保留不同来源日期', dates: ['2026-10-28', '2026-10-29', '2026-10-28'], selected: true, expected: '分类口径：本轮观察，分类截至2026-10-28、2026-10-29' },
-  { label: '部分来源未知', dates: ['2026-10-28', null], selected: true, expected: '分类口径：本轮观察，分类截至2026-10-28；部分来源生效日未知' },
-  { label: '未取得分类观察时点', dates: undefined, selected: false, expected: '分类口径：分类观察时点未记录' },
-])('报告顶部保留分类时点说明：$label', async ({ dates, selected, expected }) => {
-  const report = fixture()
-  if (!selected) report.selected = []
-  report.provenance = dates ? { classifications: dates.map(source_effective_date => ({
-    source: 'https://example.test/classifications', source_effective_date,
-    obtained_at: '2026-10-30 18:00', source_published_at: '2026-10-27',
-  })) } : {}
-  await act(async () => root.render(<EveningReportContent report={report} reportNotes={[]} />))
-  const notes = [...host.querySelectorAll('header p')].filter(p => p.textContent?.startsWith('分类口径：'))
-  expect(notes).toHaveLength(1)
-  expect(notes[0].textContent).toBe(expected)
-  expect(host.textContent?.split(expected)).toHaveLength(2)
-  for (const text of ['https://example.test', '2026-10-30 18:00', '2026-10-27']) expect(host.textContent).not.toContain(text)
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('斜率')
 })
 
 function observation(index = 0): EveningObservation {
@@ -375,13 +357,6 @@ it('按归档分池和生态位筛选，空分支保留在摘要中', async () =
   expect(displayed()).toEqual([])
 })
 
-async function feedbackClick(text: string, symbol = '000000.SZ') {
-  const row = host.querySelector(`[data-report-stock="${symbol}"]`)?.closest('tr')
-  const button = [...row!.querySelectorAll('button')].find(button => button.getAttribute('aria-label')?.includes(text))!
-  expect(button).toBeTruthy()
-  await act(async () => button.click()); await settle(); await settle()
-}
-
 it('15只观察股票按归档排序；组合筛选、数值排序及恢复都不重选、不改归档', async () => {
   const report = newFixture(15)
   report.records[0].observation!.values.return_5d = null
@@ -414,22 +389,11 @@ it('15只观察股票按归档排序；组合筛选、数值排序及恢复都�
   expect(mocks.rebuild).not.toHaveBeenCalled()
 })
 
-it('星标与盈亏独立、盈亏互斥且均可取消；反馈不触发行情或自选操作', async () => {
+it('晚报表格不再展示我的记录列和星标盈亏按钮', async () => {
   mocks.get.mockResolvedValue(newFixture())
   await render()
-  const invalidate = vi.spyOn(client, 'invalidateQueries')
-  await feedbackClick('符合我的审美')
-  await feedbackClick('我亏了')
-  expect(saved.get('000000.SZ')).toMatchObject({ starred: true, outcome: 'loss' })
-  await feedbackClick('我赚了')
-  expect(saved.get('000000.SZ')).toMatchObject({ starred: true, outcome: 'profit' })
-  await feedbackClick('我赚了')
-  expect(saved.get('000000.SZ')).toMatchObject({ starred: true, outcome: null })
-  await feedbackClick('符合我的审美')
-  expect(saved.get('000000.SZ')).toMatchObject({ starred: false, outcome: null })
-  expect(document.querySelector('[role="dialog"]')).toBeNull()
-  expect(mocks.add).not.toHaveBeenCalled()
-  expect(invalidate.mock.calls.every(([options]) => ['evening-personal', 'evening-backtest'].includes(String(options?.queryKey?.[0])) && options?.queryKey?.[1] === 'test')).toBe(true)
+  expect(host.textContent).not.toContain('我的记录')
+  expect(host.querySelector('[aria-label*="个人反馈"]')).toBeNull()
 })
 
 it('详情按钮打开独立弹窗，关闭后恢复焦点，切股与切报告不残留旧详情', async () => {
@@ -469,31 +433,10 @@ it('详情按钮打开独立弹窗，关闭后恢复焦点，切股与切报告�
   expect(displayed()).toHaveLength(1)
 })
 
-it('保存失败保持原状态，重试提交相同状态，保存中禁止快速重复提交', async () => {
-  mocks.get.mockResolvedValue(newFixture())
-  mocks.feedback.mockRejectedValueOnce(new Error('连接中断'))
-  await render(); await feedbackClick('符合我的审美')
-  expect(host.textContent).toContain('连接中断')
-  const group = host.querySelector('[aria-label="观察股票0的个人反馈"]')!
-  expect(group.querySelector('[aria-pressed="true"]')).toBeNull()
-  const request = mocks.feedback.mock.calls[0][0]
-  let resolve!: (value: unknown) => void
-  mocks.feedback.mockImplementationOnce(() => new Promise(done => { resolve = done }))
-  await click('重试保存')
-  expect(mocks.feedback.mock.calls[1][0]).toEqual(request)
-  expect([...group.querySelectorAll('button')].every(button => button.disabled)).toBe(true)
-  await act(async () => group.querySelector('button')!.click())
-  expect(mocks.feedback).toHaveBeenCalledTimes(2)
-  await act(async () => { saved.set('000000.SZ', { starred: true, outcome: null, updated_at: null }); resolve({ episode_id: '000000.SZ', ...saved.get('000000.SZ') }) }); await settle()
-  expect(group.querySelector('[aria-pressed="true"]')).not.toBeNull()
-})
-
-it('个人记录未准备好时按钮禁用，日期切换不保留上一报告筛选', async () => {
+it('日期切换不保留上一报告筛选', async () => {
   mocks.get.mockImplementation(async (day: string) => ({ ...newFixture(), date: day, trade_date: day }))
   mocks.personal.mockResolvedValue({ user_id: 'test', ready: false, records: [] })
   await render()
-  expect(host.textContent).toContain('个人观察记录准备中')
-  expect([...host.querySelectorAll('[aria-label="观察股票0的个人反馈"] button')].every(button => (button as HTMLButtonElement).disabled)).toBe(true)
   await change('题材', 'theme0'); await change('生态位', 'dragon')
   expect(displayed()).toHaveLength(1)
   await change('报告日期', '2026-11-01')

@@ -214,7 +214,7 @@ def overview(root: Path, day: date, include_observation: bool = False) -> dict:
         pool_id = (obs.get("pool") or {}).get("id")
         if pool_id in ("A", "B", "W"):
             return True
-        return pool_id == "S" and (obs.get("slow_climb") or {}).get("grade") == "P1"
+        return pool_id == "S" and (obs.get("slow_climb") or {}).get("grade") == "T0"
 
     selected = {
         r["symbol"]: r.get("observation") or {}

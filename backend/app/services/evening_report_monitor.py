@@ -64,7 +64,7 @@ def desired_rules(report):
         pool_id = (obs.get("pool") or {}).get("id")
         if not row["selected"] or pool_id == "C":
             continue
-        if pool_id == "S" and (obs.get("slow_climb") or {}).get("grade") != "P1":
+        if pool_id == "S" and (obs.get("slow_climb") or {}).get("grade") != "T0":
             continue
         plan = obs.get("next_day_plan")
         if not plan:
@@ -78,7 +78,7 @@ def desired_rules(report):
                 {"field": "close", "op": "<=", "value": plan["support_price"] * 1.01},
                 {"field": "close", "op": ">=", "value": plan["stop_price"]}], "info", 3600))
         elif pool_id in ("W", "S"):
-            label = "创业板洗盘" if pool_id == "W" else "趋势慢爬P1"
+            label = "创业板洗盘" if pool_id == "W" else "趋势慢爬T0"
             rules.append(rule("evening_dip_" + key, f"{symbol} {label}回踩到位（按D日价位）", [symbol], [
                 {"field": "close", "op": "<=", "value": plan["support_price"] * 1.01},
                 {"field": "close", "op": ">=", "value": plan["stop_price"]}], "info", 3600))

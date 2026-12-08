@@ -103,6 +103,10 @@ class GroupAssignRequest(BaseModel):
     group_id: str | None = None
 
 
+class BatchRemoveRequest(BaseModel):
+    symbols: list[str]
+
+
 class ImportCodesRequest(BaseModel):
     text: str
 
@@ -147,6 +151,15 @@ def add_batch(req: BatchAddRequest, request: Request):
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     return {"symbols": _with_names(rows, request), "added": added}
+
+
+@router.post("/batch-remove")
+def remove_batch(req: BatchRemoveRequest, request: Request):
+    try:
+        rows, removed = watchlist.remove_batch(req.symbols)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"symbols": _with_names(rows, request), "removed": removed}
 
 
 @router.get("/groups")

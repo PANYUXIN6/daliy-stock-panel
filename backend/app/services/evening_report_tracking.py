@@ -1,4 +1,4 @@
-"""共享推荐历史、客观回看与账号级反馈。"""
+"""共享推荐历史与客观回看。"""
 from __future__ import annotations
 
 import json
@@ -16,7 +16,6 @@ from app.market_time import cn_now
 from app.services.evening_report_rules import SELECTION_POLICY_VERSION
 from app.services.evening_report_start_study import is_live_original
 from app.services.evening_report_store import EveningReportStore, discard_stale_abnormal_move
-from app.services.private_storage import private_path
 from app.services.trading_day import calendar_status
 from app.services.user_context import current_user
 
@@ -29,16 +28,8 @@ _PENDING_EVALUATIONS = ' OR '.join(
 )
 
 
-class FeedbackConflictError(ValueError):
-    pass
-
-
 def _shared_path(data_dir: Path) -> Path:
     return Path(data_dir) / 'evening_report' / 'tracking.sqlite3'
-
-
-def _personal_path(data_dir: Path) -> Path:
-    return private_path(data_dir, 'evening_report', 'records.sqlite3')
 
 
 def _current_db(db):
@@ -127,15 +118,6 @@ def _schema(db):
         version TEXT NOT NULL, rule_version TEXT NOT NULL, data_version TEXT NOT NULL,
         evaluated_at TEXT NOT NULL, payload TEXT NOT NULL,
         PRIMARY KEY(version,rule_version,data_version))''')
-
-
-def _personal_schema(db):
-    db.execute("""CREATE TABLE IF NOT EXISTS star_events(
-        episode_id TEXT NOT NULL, at TEXT NOT NULL, starred INTEGER NOT NULL, legacy INTEGER NOT NULL,
-        PRIMARY KEY(episode_id, at))""")
-    db.execute('''CREATE TABLE IF NOT EXISTS feedback(
-        episode_id TEXT PRIMARY KEY, starred INTEGER NOT NULL, outcome TEXT,
-        revision INTEGER NOT NULL, updated_at TEXT NOT NULL)''')
 
 
 def _selected(report: dict) -> list[dict]:
@@ -508,17 +490,6 @@ def audit_history(data_dir: Path, version: str) -> dict:
     return {'records': rows, 'analyses': analyses}
 
 
-def _feedback(row=None) -> dict:
-    return {'starred': bool(row['starred']) if row else False,
-            'outcome': row['outcome'] if row else None,
-            'updated_at': row['updated_at'] if row else None}
-
-
-def _all_feedback(data_dir: Path) -> dict:
-    with _database(_personal_path(data_dir)) as db:
-        return {row['episode_id']: _feedback(row) for row in db.execute('SELECT * FROM feedback')} if db else {}
-
-
 def _project_performance(performance: dict, calendar: list[str], position: int | None,
                          closed_through: str) -> dict:
     projected = dict(performance)
@@ -567,7 +538,6 @@ def _recommendations(data_dir: Path, *, day: str | None = None, version: str | N
                 sql += ' WHERE ' + ' AND '.join(clauses)
             sql += ' ORDER BY r.day DESC,r.rowid'
             rows = [dict(row) for row in db.execute(sql, params)]
-    feedback = _all_feedback(data_dir)
     calendar = calendar_status(data_dir).get('days', []) if rows else []
     positions = {value: index for index, value in enumerate(calendar)}
     now = cn_now()
@@ -577,7 +547,6 @@ def _recommendations(data_dir: Path, *, day: str | None = None, version: str | N
         discard_stale_abnormal_move(row['observation'])
         row['performance'] = _project_performance(json.loads(row['performance']), calendar,
                                                  positions.get(row['day']), closed_through)
-        row['feedback'] = feedback.get(row['episode_id'], _feedback())
         row['count_key'] = [current_user().id, row['symbol'], row['episode_id'], row['day']]
     return rows
 
@@ -588,35 +557,6 @@ def personal_report(data_dir: Path, day: str, version: str) -> dict:
     with _database(_shared_path(data_dir)) as db:
         ready = bool(db and db.execute('SELECT 1 FROM reports WHERE version=? AND day=?', (version, day)).fetchone())
     return {'user_id': user.id, 'date': day, 'version': version, 'ready': ready, 'records': rows}
-
-
-def update_feedback(data_dir: Path, *, day: str, version: str, symbol: str,
-                    starred: bool, outcome: str | None) -> dict:
-    report = EveningReportStore(data_dir).get(day, version, view=True)
-    if not report or symbol not in {row['symbol'] for row in _selected(report)}:
-        raise ValueError('只能记录该报告中已入选的股票')
-    reference = f'{version}:{symbol}'
-    with _database(_shared_path(data_dir)) as db:
-        row = db.execute('SELECT episode_id FROM recommendations WHERE id=?', (reference,)).fetchone() if db else None
-    if row is None:
-        raise FeedbackConflictError('观察历史正在准备，请稍后刷新重试')
-    episode = row['episode_id']
-    if outcome not in (None, 'profit', 'loss') or not isinstance(starred, bool):
-        raise ValueError('反馈状态无效')
-    with _database(_personal_path(data_dir), write=True) as db:
-        _personal_schema(db)
-        now = cn_now().isoformat()
-        old = db.execute('SELECT updated_at,starred FROM feedback WHERE episode_id=?', (episode,)).fetchone()
-        if old and not db.execute('SELECT 1 FROM star_events WHERE episode_id=? LIMIT 1', (episode,)).fetchone():
-            db.execute('INSERT INTO star_events VALUES(?,?,?,1)', (episode, old['updated_at'], old['starred']))
-        if not old or bool(old['starred']) != starred:
-            db.execute('INSERT OR REPLACE INTO star_events VALUES(?,?,?,0)', (episode, now, int(starred)))
-        # 既有数据库的 revision 列为必填，当前状态更新不依赖它。
-        db.execute("""INSERT INTO feedback(episode_id,starred,outcome,revision,updated_at) VALUES(?,?,?,0,?)
-                      ON CONFLICT(episode_id) DO UPDATE SET starred=excluded.starred,
-                      outcome=excluded.outcome,updated_at=excluded.updated_at""",
-                   (episode, int(starred), outcome, now))
-        return {'episode_id': episode, 'starred': starred, 'outcome': outcome, 'updated_at': now}
 
 
 def personal_history(data_dir: Path, month: str | None = None) -> dict:
@@ -642,17 +582,11 @@ def personal_overview(data_dir: Path) -> dict:
     user = current_user()
     rows = _recommendations(data_dir)
     episodes = {row['episode_id']: row for row in rows if row['id'] == row['first_reference']}
-    states = [row['feedback'] for row in episodes.values()]
     forward = [row for row in episodes.values() if row['forward_sample']]
     performance = _pool_performance(forward)
     by_pool = {pool: _pool_performance([r for r in forward if r["pool"] == pool]) for pool in "ABCWS"}
     return {'user_id': user.id, 'episode_count': len(episodes),
-            'recommendation_count': len(rows),
-            'starred': sum(row['starred'] for row in states),
-            'unstarred': sum(not row['starred'] for row in states),
-            'profit': sum(row['outcome'] == 'profit' for row in states),
-            'loss': sum(row['outcome'] == 'loss' for row in states),
-            'unmarked': sum(row['outcome'] is None for row in states), 'performance': performance, 'performance_by_pool': by_pool}
+            'recommendation_count': len(rows), 'performance': performance, 'performance_by_pool': by_pool}
 
 
 def refresh_completed(data_dir: Path, request_key: str) -> bool:
@@ -706,35 +640,3 @@ def refresh_after_publication(data_dir: Path, day: str, cancel_check=None, reque
         with _database(_shared_path(data_dir), write=True) as db:
             db.execute('INSERT OR REPLACE INTO refresh_runs VALUES(?,?)', (request_key, cn_now().isoformat()))
     return {**result, 'evaluation_ready': warning is None, 'evaluation_warning': warning}
-
-
-def preopen_stars(data_dir: Path, start: str, end: str, next_days: dict) -> dict:
-    """Resolve recommendations against their own next opening in the current account."""
-    with _database(_shared_path(data_dir)) as shared:
-        if not shared:
-            return {}
-        recommendations = shared.execute('SELECT day,symbol,episode_id FROM recommendations WHERE day BETWEEN ? AND ?',
-                                         (start, end)).fetchall()
-    if not recommendations:
-        return {}
-    episodes = json.dumps(sorted({r['episode_id'] for r in recommendations}))
-    restriction = ' WHERE episode_id IN (SELECT value FROM json_each(?))'
-    histories = defaultdict(list)
-    with _database(_personal_path(data_dir)) as db:
-        if db:
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='star_events'").fetchone():
-                for episode, at, starred, legacy in db.execute(
-                        'SELECT episode_id,at,starred,legacy FROM star_events' + restriction + ' ORDER BY at', (episodes,)):
-                    histories[episode].append((at, bool(starred), bool(legacy)))
-            for episode, at, starred in db.execute('SELECT episode_id,updated_at,starred FROM feedback' + restriction, (episodes,)):
-                if episode not in histories:
-                    histories[episode].append((at, bool(starred), True))
-    states = {}
-    for day, symbol, episode in recommendations:
-        cutoff = next_days.get(day)
-        if not cutoff:
-            continue
-        history = histories.get(episode, [])
-        before = [star for at, star, _ in history if at < cutoff + 'T09:30:00']
-        states[day, symbol] = before[-1] if before else None if history and history[0][2] else False
-    return states

@@ -69,9 +69,6 @@ def test_full_audit_and_recommendations_share_outcomes_without_sharing_identity(
     assert unselected['id'].startswith('audit:')
     assert 'episode_id' not in unselected
     assert unselected['performance']['1']['status'] == 'not_due'
-    with pytest.raises(ValueError, match='已入选'):
-        tracking.update_feedback(tmp_path, day=inputs.trade_date, version=original['version'],
-                                 symbol=unselected['symbol'], starred=True, outcome=None)
     tracking.refresh_tracking(tmp_path, inputs)
     personal = tracking.personal_history(tmp_path)['records']
     assert len(personal) == 15

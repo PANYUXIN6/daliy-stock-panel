@@ -100,18 +100,18 @@ def _sample_report() -> dict:
                 },
             },
             {
-                "symbol": "300001.SZ", "name": "慢爬P1", "selected": True,
+                "symbol": "300001.SZ", "name": "慢爬T0", "selected": True,
                 "observation": {
                     "pool": {"id": "S"},
-                    "slow_climb": {"grade": "P1"},
+                    "slow_climb": {"grade": "T0"},
                     "next_day_plan": {"support_price": 30.0, "stop_price": 28.5},
                 },
             },
             {
-                "symbol": "300002.SZ", "name": "慢爬P2", "selected": True,
+                "symbol": "300002.SZ", "name": "慢爬T1", "selected": True,
                 "observation": {
                     "pool": {"id": "S"},
-                    "slow_climb": {"grade": "P2"},
+                    "slow_climb": {"grade": "T1"},
                     "next_day_plan": {"support_price": 15.0, "stop_price": 14.0},
                 },
             },
@@ -136,7 +136,7 @@ def test_0925_pre_ok_false_suspends_attack_preserves_stops_and_manual_off(tmp_pa
         {"symbol": "600099.SH", "name": "*ST退市", "prev_close": 10.0, "auction_price": 9.5, "open_gap_pct": -0.05, "auction_vol_ratio": 1.0},
         {"symbol": "000001.SZ", "name": "龙一", "prev_close": 10.0, "auction_price": 10.1, "open_gap_pct": 0.01, "auction_vol_ratio": 1.5},
         {"symbol": "000002.SZ", "name": "中军", "prev_close": 20.0, "auction_price": 21.0, "open_gap_pct": 0.05, "auction_vol_ratio": 2.0},
-        {"symbol": "300001.SZ", "name": "慢爬P1", "prev_close": 30.0, "auction_price": 28.0, "open_gap_pct": -0.0667, "auction_vol_ratio": 1.0},
+        {"symbol": "300001.SZ", "name": "慢爬T0", "prev_close": 30.0, "auction_price": 28.0, "open_gap_pct": -0.0667, "auction_vol_ratio": 1.0},
     ]
 
     # 使用真实 AuthStore（隔离 root_a / root_b），不猴补 auth.get_store 避免污染 user_deletion
@@ -316,7 +316,7 @@ def test_paper_auto_evening_plan_cap_and_pre_ok_gate(tmp_path: Path):
         assert blocked["orders"] == []
         assert blocked["skipped_reason"] is not None
 
-        # 2. pre_ok=True, position_cap=0.40, 3 只可交易标的（自动跳过 S(P2)）
+        # 2. pre_ok=True, position_cap=0.40, 3 只可交易标的（自动跳过 S(T1)）
         # 单票上限 = min(100000*0.15, 100000*0.40/3) = 13333.33 -> 100 股向下取整
         ok = paper_auto.execute_evening_plan_orders(
             tmp_path,
@@ -327,7 +327,7 @@ def test_paper_auto_evening_plan_cap_and_pre_ok_gate(tmp_path: Path):
             report=report,
         )
         by_sym = {o["symbol"]: o["qty"] for o in ok["orders"]}
-        assert set(by_sym) == {"000001.SZ", "000002.SZ", "300001.SZ"}  # 300002.SZ (S P2) 不参与跟单
+        assert set(by_sym) == {"000001.SZ", "000002.SZ", "300001.SZ"}  # 300002.SZ (S T1) 不参与跟单
         assert by_sym["000001.SZ"] == 1300  # floor(13333.33 / 10 / 100) * 100
         assert by_sym["000002.SZ"] == 600   # floor(13333.33 / 20 / 100) * 100
         assert by_sym["300001.SZ"] == 400   # floor(13333.33 / 30 / 100) * 100

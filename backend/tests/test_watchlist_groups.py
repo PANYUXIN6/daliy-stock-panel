@@ -310,3 +310,20 @@ def test_batch_transfer_preserves_membership_metadata_and_is_atomic(monkeypatch,
     moved = transfer("move", source, symbols)
     assert [r["group_ids"] for r in moved] == [[other, target]] * 2
     assert transfer("move", None, symbols) == [{**r, "group_ids": [target]} for r in before]
+
+
+def test_remove_batch_only_deletes_selected_symbols(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    watchlist.add_batch(["600000.SH", "000001.SZ", "300750.SZ"])
+    request = _request()
+
+    with pytest.raises(HTTPException) as exc:
+        watchlist_api.remove_batch(watchlist_api.BatchRemoveRequest(symbols=[]), request)
+    assert exc.value.status_code == 400
+
+    res = watchlist_api.remove_batch(
+        watchlist_api.BatchRemoveRequest(symbols=["600000.SH", "300750.SZ"]), request
+    )
+    assert res["removed"] == 2
+    assert [r["symbol"] for r in res["symbols"]] == ["000001.SZ"]
+    assert [r["symbol"] for r in watchlist.list_symbols()] == ["000001.SZ"]

@@ -22,12 +22,14 @@ const row: SectorReviewRow = {
   original_members: 6, formed_members: 6, exclusions: {}, eligible_for_comparison: true, data_complete: false,
   missing_reasons: {}, member_up_ratio: .8, member_median_return: .01, member_return_count: 6, core_members: [],
   latest: { date: '2026-10-19', status: 'partial', day_return: .02, benchmark_return: -.01, breadth_up: .8 },
-  observations: [{ date: '2026-10-19', status: 'partial', day_return: .02, benchmark_return: -.01, strength: true, daily_resonance_candidate: null }],
+  observations: [{ date: '2026-10-19', status: 'partial', day_return: .02, benchmark_return: -.01, strength: true, daily_resonance_candidate: false, daily_independent_strength: true }],
   candidate: true, confirmed_first_strength_date: '2026-10-19', earliest_observed_strength_date: '2026-10-19', first_strength_offset: 0, strength_streak: 1, streak_complete: true,
 }
 const data: SectorReviewResult = {
   status: 'partial', context: { mode: 'event', kind: 'industry', dimension_id: 'd', level: 1, benchmark: '000001.SH', as_of: '2026-10-19', event_date: '2026-10-19', view_as_of: '2026-10-19', window: null, formation_date: '2026-10-16' },
-  rules_version: 'sector-review-v1', snapshot_id: 'v1', membership_basis: 'current_snapshot_backcast', calculation_basis: 'recomputed', warnings: [],
+  rules_version: 'sector-review-v3', snapshot_id: 'v3', membership_basis: 'current_snapshot_backcast', calculation_basis: 'recomputed', warnings: [],
+  benchmark_evidence: { date: '2026-10-19', day_return: -0.01, amount: 1e11, amount_ratio: 0.9, pre_returns: { '5': -0.02, '20': -0.03 }, low_vs_prev_close: -0.015, close_position: 0.5, prior20_close_high: 3500, labels: { reclaim_with_expansion: false, rebound_with_expansion: false, breakout20_with_expansion: false } },
+  response_overview: { same_day_candidates: 0, same_day_independent_strength: 1, first_strength_counts: { '2026-10-19': 1 }, window_finished: false, overlap_note: '' },
   coverage: { total_sectors: 2, evaluated_sectors: 1, complete_sectors: 0 }, rows: [row, { ...row, sector_id: 'b', name: '待评估板块', path: '待评估板块', candidate: null, relative_return: null, sector_return: null }],
 }
 const info: SectorReviewAvailability = {
@@ -70,6 +72,8 @@ it('retains price candidates with missing auxiliary evidence, and filters three-
   expect(host.textContent).toContain('测试行业')
   expect(host.textContent).not.toContain('待评估板块')
   expect(host.textContent).toContain('数据不足')
+  expect(host.textContent).toContain('T日独立放量走强 1 个')
+  expect(host.textContent).toContain('T日独立走强：满足')
   expect(host.textContent).toContain('3.03%')
   await select(host, '结果筛选', 'unknown')
   expect(host.textContent).toContain('待评估板块')
@@ -151,6 +155,20 @@ it('normalizes an unsupported URL level before the first source request', async 
   expect(mocks.review).toHaveBeenCalled()
   expect(mocks.review.mock.calls.every(([, params]) => params.level === 1)).toBe(true)
   expect(host.querySelector('[data-location]')?.textContent).toContain('level=1')
+})
+
+it('keeps relative_leader in default countertrend filter during sideways/up windows', async () => {
+  mocks.review.mockResolvedValue({
+    ...data,
+    context: { ...data.context, mode: 'countertrend', window: 10 },
+    rows: [
+      { ...row, sector_id: 'lead', name: '华为昇腾', path: '华为昇腾', classification: 'relative_leader', sector_return: .15, benchmark_return: .017, relative_return: .13 },
+      { ...row, sector_id: 'lag', name: '落后板块', path: '落后板块', classification: 'lagging_in_rise', sector_return: .005, benchmark_return: .017, relative_return: -.012 },
+    ],
+  })
+  const { host } = await mount(<SectorReview />, '/sector-review?view=countertrend&kind=industry&dimension_id=d&as_of=2026-10-19&window=10')
+  expect(host.textContent).toContain('华为昇腾')
+  expect(host.textContent).not.toContain('落后板块')
 })
 
 it('invalidates on daily/classification/calendar/config updates without quote-driven recomputation', () => {

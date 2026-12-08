@@ -80,14 +80,11 @@ def test_three_tiers_keep_comparable_snapshots_and_audit_denominators(tmp_path, 
     assert not (store.root / 'diagnostics').exists()
 
 
-def test_retention_preserves_feedback_candidates_and_price_evidence(tmp_path, private_owner):
+def test_retention_preserves_tracking_candidates_and_price_evidence(tmp_path, private_owner):
     inputs = rejected_inputs()
     store = EveningReportStore(tmp_path)
     saved = store.save(inputs.trade_date, build_report(inputs), {'stock_generation': 'current'})
     tracking.refresh_tracking(tmp_path, inputs)
-    symbol = saved['selected'][0]
-    feedback = tracking.update_feedback(tmp_path, day=inputs.trade_date, version=saved['version'],
-                                        symbol=symbol, starred=True, outcome='profit')
     history_before = tracking.personal_history(tmp_path)
     before = date.fromisoformat(inputs.trade_date) + timedelta(days=AUDIT_RETENTION_DAYS)
     store.prune(before)
@@ -101,8 +98,6 @@ def test_retention_preserves_feedback_candidates_and_price_evidence(tmp_path, pr
     assert store.get(inputs.trade_date) == saved
     assert saved['regime_route']['no_open']
     assert tracking.personal_history(tmp_path) == history_before
-    actual = next(row['feedback'] for row in tracking.personal_report(tmp_path, inputs.trade_date, saved['version'])['records'] if row['symbol'] == symbol)
-    assert actual == {key: value for key, value in feedback.items() if key != 'episode_id'}
     assert len(tracking.audit_history(tmp_path, saved['version'])['records']) == 19
     assert store.prune(today)['removed_files'] == 0
 

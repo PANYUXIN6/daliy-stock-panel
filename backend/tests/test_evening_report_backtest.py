@@ -214,10 +214,6 @@ def test_api_isolates_pools_and_revalues_archived_support_on_split(
             evaluated = sum(g["windows"][0]["evaluated"] for g in result["groups"])
             assert evaluated == sum(s["windows"][0]["net"] is not None for s in result["samples"][:count])
         assert "当前概念快照" in sandbox["notice"]
-        assert (
-            client.get(url, params={**params, "pool": "sandbox", "dimension": "star"}).status_code
-            == 422
-        )
         assert client.get(url, params={**params, "gap_min": 0.1, "gap_max": 0}).status_code == 422
 
 
@@ -259,7 +255,7 @@ def test_dip_groups_ignore_legacy_event_paths():
 
     for status, label in (("full", "完全符合"), ("partial", "部分符合"), ("none", "无低吸点")):
         dip = {"status": status, "e1": {"event_applicable": True}}
-        assert sample_group("dip", {"observation": {"dip": dip}}, {}, "", "", None) == label
+        assert sample_group("dip", {"observation": {"dip": dip}}, {}, "", "") == label
 
 
 @pytest.mark.parametrize(("basis", "support", "fill"), [
@@ -365,14 +361,14 @@ def test_a_entry_intraday_5m_confirm_and_track_auto_basis():
     )
     assert short_res["entry"] is None and short_res["status"] == "分钟数据不足"
 
-    # W / S(P1) 自动走 support_touch，S(P2) 自动走 report_close 观察
-    s_p1 = {**RECORD, "observation": {**RECORD["observation"], "track": "slow_climb",
-                                      "pool": {"id": "S"}, "slow_climb": {"grade": "P1"}}}
-    s_p2 = {**RECORD, "observation": {**RECORD["observation"], "track": "slow_climb",
-                                      "pool": {"id": "S"}, "slow_climb": {"grade": "P2"}}}
-    assert evaluate_sample(s_p1, DAYS, p, set(), basis="auto", support="either",
+    # W / S(T0) 自动走 support_touch，S(T1) 自动走 report_close 观察
+    s_t0 = {**RECORD, "observation": {**RECORD["observation"], "track": "slow_climb",
+                                      "pool": {"id": "S"}, "slow_climb": {"grade": "T0"}}}
+    s_t1 = {**RECORD, "observation": {**RECORD["observation"], "track": "slow_climb",
+                                      "pool": {"id": "S"}, "slow_climb": {"grade": "T1"}}}
+    assert evaluate_sample(s_t0, DAYS, p, set(), basis="auto", support="either",
                            gap_min=-0.04, gap_max=0.02, as_of=DAYS[-1])["entry_basis"] == "support_touch"
-    assert evaluate_sample(s_p2, DAYS, p, set(), basis="auto", support="either",
+    assert evaluate_sample(s_t1, DAYS, p, set(), basis="auto", support="either",
                            gap_min=-0.04, gap_max=0.02, as_of=DAYS[-1])["entry_basis"] == "report_close"
 
 
@@ -387,7 +383,7 @@ def test_track_excludes_observations_and_pool_splits_slow_climb_grades(private_o
 
     atomic_json(tmp_path / "calendar/trading_days.json", {"days": DAYS})
     syms = [("600001.SH", "B", "mainline", None), ("600002.SH", "C", "mainline", None),
-            ("600003.SH", "S", "slow_climb", "P1"), ("600004.SH", "S", "slow_climb", "P2"),
+            ("600003.SH", "S", "slow_climb", "T0"), ("600004.SH", "S", "slow_climb", "T1"),
             ("300001.SZ", "W", "gem_washout", None)]
     for i, d in enumerate(DAYS):
         price = 10.0 + i * 0.2
@@ -409,7 +405,7 @@ def test_track_excludes_observations_and_pool_splits_slow_climb_grades(private_o
             "wave": {},
             **({"slow_climb": {"grade": sc_grade}} if sc_grade else {}),
             **({"next_day_plan": {"support_price": 10.2, "stop_price": 9.5, "basis_close": 10.0}}
-               if pool_id in ("B", "W") or sc_grade == "P1" else {}),
+               if pool_id in ("B", "W") or sc_grade == "T0" else {}),
         }
         recs.append({"symbol": sym, "name": sym, "regime": "10%", "selected": True, "observation": obs})
 
@@ -435,5 +431,5 @@ def test_track_excludes_observations_and_pool_splits_slow_climb_grades(private_o
 
     pool_auto = analyze(tmp_path, **kw, basis="auto", dimension="pool")
     assert {g["group"]: g["count"] for g in pool_auto["groups"]} == {
-        "B 低吸": 1, "C 观察": 1, "S 趋势慢爬(P1)": 1, "S 观察(P2/P3)": 1, "W 创业板洗盘": 1,
+        "B 低吸": 1, "C 观察": 1, "S 趋势慢爬(T0)": 1, "S 观察(T1/T2)": 1, "W 创业板洗盘": 1,
     }

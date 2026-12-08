@@ -944,12 +944,21 @@ export function Watchlist() {
     },
   })
 
-  const clearAll = useMutation({
-    mutationFn: () => api.watchlistClear(),
-    onSuccess: () => {
-      setConfirmClear(false)
-      // 立即清空 enriched 缓存
-      qc.setQueryData(['watchlist-enriched', extColumnsParam], { rows: [], as_of: null, elapsed_ms: 0 })
+  const removeSelected = useMutation({
+    mutationFn: (symbols: string[]) => api.watchlistRemoveBatch(symbols),
+    onSuccess: (data, symbols) => {
+      const removedSet = new Set(symbols)
+      setConfirmDeleteSelected(false)
+      setSelectedSymbols(prev => {
+        const next = new Set(prev)
+        symbols.forEach(s => next.delete(s))
+        return next
+      })
+      qc.setQueryData(QK.watchlist, { symbols: data.symbols })
+      qc.setQueryData(['watchlist-enriched', extColumnsParam], (old: any) => {
+        if (!old?.rows) return old
+        return { ...old, rows: old.rows.filter((r: any) => !removedSet.has(r.symbol)) }
+      })
       qc.invalidateQueries({ queryKey: QK.watchlist })
       qc.invalidateQueries({ queryKey: ['watchlist-enriched'] })
     },
@@ -1014,7 +1023,7 @@ export function Watchlist() {
   useEffect(() => { setSelectedSymbols(new Set()); setTransferTarget('') }, [selectedGroup])
 
   // 二次确认状态
-  const [confirmClear, setConfirmClear] = useState(false)
+  const [confirmDeleteSelected, setConfirmDeleteSelected] = useState(false)
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null)
 
   // 稳定的 per-symbol 回调 (供 memo 化的 StockCard 使用, 避免每次渲染都传新引用)
@@ -1224,6 +1233,8 @@ export function Watchlist() {
   )
 
   const visibleSelection = sortedRows.map(row => row.symbol as string).filter(symbol => selectedSymbols.has(symbol))
+  const deletableSelection = viewMode === 'table' && !groupCardsOpen ? visibleSelection : []
+  const canDeleteSelected = deletableSelection.length > 0 && !removeSelected.isPending
   const transferTargets = groups.filter(group => group.id !== activeGroupId)
   const canTransfer = visibleSelection.length > 0 && transferTargets.some(group => group.id === transferTarget) && !transfer.isPending
 
@@ -1523,9 +1534,21 @@ export function Watchlist() {
               <>
                 <div className="w-px h-5 bg-border" />
                 <button
-                  onClick={() => setConfirmClear(true)}
-                  className="inline-flex items-center justify-center h-8 w-8 rounded-btn bg-danger/10 text-danger hover:bg-danger/20 transition-colors duration-150 ease-smooth"
-                  title="清空自选"
+                  onClick={() => { removeSelected.reset(); setConfirmDeleteSelected(true) }}
+                  disabled={!canDeleteSelected}
+                  className={`inline-flex items-center justify-center h-8 w-8 rounded-btn transition-colors duration-150 ease-smooth ${
+                    canDeleteSelected
+                      ? 'bg-danger/10 text-danger hover:bg-danger/20'
+                      : 'bg-elevated text-muted opacity-50 cursor-not-allowed'
+                  }`}
+                  title={
+                    deletableSelection.length > 0
+                      ? `删除选中的 ${deletableSelection.length} 只自选`
+                      : viewMode === 'table' && !groupCardsOpen
+                        ? '请先勾选要删除的个股'
+                        : '请先在列表视图勾选要删除的个股'
+                  }
+                  aria-label="删除选中自选"
                 >
                   <Trash2 className="h-4 w-4" />
                 </button>
@@ -1718,10 +1741,10 @@ export function Watchlist() {
               columns={visibleColumns}
               rows={sortedRows}
               selection={{
-                header: <input type="checkbox" aria-label="选择当前列表全部标的" disabled={transfer.isPending}
+                header: <input type="checkbox" aria-label="选择当前列表全部标的" disabled={transfer.isPending || removeSelected.isPending}
                   checked={visibleSelection.length > 0 && visibleSelection.length === sortedRows.length}
                   onChange={e => setSelectedSymbols(new Set(e.target.checked ? sortedRows.map(row => row.symbol as string) : []))} />,
-                cell: row => <input type="checkbox" aria-label={`选择 ${row.symbol}`} disabled={transfer.isPending} checked={selectedSymbols.has(row.symbol)}
+                cell: row => <input type="checkbox" aria-label={`选择 ${row.symbol}`} disabled={transfer.isPending || removeSelected.isPending} checked={selectedSymbols.has(row.symbol)}
                   onChange={e => {
                     const next = new Set(selectedSymbols)
                     if (e.target.checked) next.add(row.symbol)
@@ -2001,9 +2024,9 @@ export function Watchlist() {
         </div>
       </div>
 
-      {/* 清空确认弹窗 */}
+      {/* 删除选中自选确认弹窗 */}
       <AnimatePresence>
-        {confirmClear && (
+        {confirmDeleteSelected && deletableSelection.length > 0 && (
           <div className="fixed inset-0 z-50 flex items-center justify-center">
             <motion.div
               initial={{ opacity: 0 }}
@@ -2011,7 +2034,7 @@ export function Watchlist() {
               exit={{ opacity: 0 }}
               transition={{ duration: 0.15 }}
               className="absolute inset-0 bg-black/60 backdrop-blur-sm"
-              onClick={() => setConfirmClear(false)}
+              onClick={() => { if (!removeSelected.isPending) setConfirmDeleteSelected(false) }}
             />
             <motion.div
               initial={{ opacity: 0, scale: 0.95, y: 12 }}
@@ -2020,23 +2043,27 @@ export function Watchlist() {
               transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
               className="relative w-[90vw] max-w-[380px] rounded-card border border-border bg-base shadow-2xl p-6"
             >
-              <h3 className="text-sm font-medium text-foreground mb-2">确认清空自选</h3>
+              <h3 className="text-sm font-medium text-foreground mb-2">确认删除选中自选</h3>
               <p className="text-xs text-secondary mb-5">
-                将移除全部 {allSymbols.length} 只自选股，此操作不可恢复。
+                将从自选列表中移除已选中的 {deletableSelection.length} 只股票，此操作不可恢复。
               </p>
+              {removeSelected.isError && (
+                <p role="alert" className="text-xs text-danger mb-4">{removeSelected.error.message}</p>
+              )}
               <div className="flex items-center justify-end gap-2">
                 <button
-                  onClick={() => setConfirmClear(false)}
-                  className="px-3 py-1.5 rounded-btn bg-elevated text-secondary hover:bg-elevated/80 text-sm transition-colors"
+                  onClick={() => setConfirmDeleteSelected(false)}
+                  disabled={removeSelected.isPending}
+                  className="px-3 py-1.5 rounded-btn bg-elevated text-secondary hover:bg-elevated/80 text-sm transition-colors disabled:opacity-50"
                 >
                   取消
                 </button>
                 <button
-                  onClick={() => clearAll.mutate()}
-                  disabled={clearAll.isPending}
+                  onClick={() => removeSelected.mutate(deletableSelection)}
+                  disabled={removeSelected.isPending}
                   className="px-3 py-1.5 rounded-btn bg-danger/15 text-danger hover:bg-danger/25 text-sm font-medium transition-colors disabled:opacity-50"
                 >
-                  {clearAll.isPending ? '清除中...' : '确认清空'}
+                  {removeSelected.isPending ? '删除中...' : '确认删除'}
                 </button>
               </div>
             </motion.div>

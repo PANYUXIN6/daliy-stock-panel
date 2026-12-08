@@ -163,7 +163,7 @@ def _is_tradable_record(row: dict) -> bool:
     pool_id = (obs.get("pool") or {}).get("id")
     if pool_id in ("A", "B", "W"):
         return True
-    return pool_id == "S" and (obs.get("slow_climb") or {}).get("grade") == "P1"
+    return pool_id == "S" and (obs.get("slow_climb") or {}).get("grade") == "T0"
 
 
 def _scan_formal_enriched(
@@ -784,7 +784,7 @@ def _screen_1430_candidates(
     name_map: dict[str, str] | None = None,
     decision: dict | None = None,
 ) -> tuple[list[dict], list[dict]]:
-    """14:30 两类尾盘先手确认：W 轨创业板首板次日缩量企稳 + B/S(P1) 贴线企稳。"""
+    """14:30 两类尾盘先手确认：W 轨创业板首板次日缩量企稳 + B/S(T0) 贴线企稳。"""
     live_map = {r["symbol"]: r for r in live_frame.iter_rows(named=True)} if not live_frame.is_empty() else {}
     open_tracks = (decision or {}).get("open_tracks") or {}
     mainline_excluded = {
@@ -803,7 +803,7 @@ def _screen_1430_candidates(
     st_set = st_symbols or set()
     names = name_map or {}
     allowed_b = set(open_tracks.get("mainline_B") or ())
-    allow_slow_p1 = "P1" in (open_tracks.get("slow_climb") or ())
+    allow_slow_t0 = "T0" in (open_tracks.get("slow_climb") or ())
     pullback_hits: list[dict] = []
     for rec in (report or {}).get("records", []):
         if not rec.get("selected"):
@@ -813,7 +813,7 @@ def _screen_1430_candidates(
         if pool_id not in ("B", "S"):
             continue
         if pool_id == "S":
-            if (obs.get("slow_climb") or {}).get("grade") != "P1" or (decision is not None and not allow_slow_p1):
+            if (obs.get("slow_climb") or {}).get("grade") != "T0" or (decision is not None and not allow_slow_t0):
                 continue
         elif decision is not None:
             niche_id = (obs.get("niche") or {}).get("id")
@@ -936,7 +936,7 @@ def build_1430_slot(
         subtitle = f"{day_str} 14:30 · 仓位上限:{round(decision['position_cap'] * 100)}%"
         lines = [
             f"- 盘中环境：{decision.get('cycle_tier')}（{decision.get('reason')}）",
-            f"- W 轨尾盘确认：{len(gem_hits)} 只；B/S(P1) 贴线确认：{len(pullback_hits)} 只",
+            f"- W 轨尾盘确认：{len(gem_hits)} 只；B/S(T0) 贴线确认：{len(pullback_hits)} 只",
         ]
         _dispatch_brief("晚报 14:30 尾盘确认", subtitle, "\n".join(lines), "evening_1430", {"date": day_str})
     return doc

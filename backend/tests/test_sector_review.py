@@ -539,17 +539,124 @@ def test_classification_identity_duplicates_and_policy(market):
 
 
 def test_rules_three_values():
+    assert rules.RULES_VERSION == "sector-review-v3"
     assert rules.tri_and(False, None) is False
     assert rules.tri_and(True, None) is None
     assert rules.tri_or(True, None) is True
-    assert (
-        rules.observation(
-            date(2026, 1, 1),
-            {"day_return": 0.0001, "amount_ratio": 1.01, "breadth_up": 0.51},
-            {"day_return": 0.0001, "amount_ratio": 1.01},
-        )["daily_resonance_candidate"]
-        is True
+    obs = rules.observation(
+        date(2026, 1, 1),
+        {"day_return": 0.0001, "amount_ratio": 1.01, "breadth_up": 0.51},
+        {"day_return": 0.0001, "amount_ratio": 1.01},
     )
+    assert obs["daily_resonance_candidate"] is True
+    assert obs["daily_independent_strength"] is False
+    # Benchmark down and shrinking: not index resonance, still independent sector strength.
+    indep = rules.observation(
+        date(2026, 1, 2),
+        {"day_return": 0.02, "amount_ratio": 1.3, "breadth_up": 0.7},
+        {"day_return": -0.005, "amount_ratio": 0.9},
+    )
+    assert indep["daily_resonance_candidate"] is False
+    assert indep["daily_independent_strength"] is True
+    assert rules.is_strong_period({"classification": "relative_leader", "sector_return": 0.05})
+    assert rules.is_strong_period({"classification": "countertrend_up", "sector_return": 0.01})
+    assert rules.is_strong_period({"classification": "resilient", "sector_return": -0.01})
+    assert rules.is_strong_period({"classification": "benchmark_flat", "sector_return": 0.02})
+    assert not rules.is_strong_period({"classification": "benchmark_flat", "sector_return": -0.01})
+    assert not rules.is_strong_period({"classification": "lagging_in_rise", "sector_return": 0.01})
+
+
+def test_halt_tolerant_coverage_and_independent_strength(tmp_path):
+    import json
+
+    days = [
+        date(2026, 1, 5) + timedelta(days=i)
+        for i in range(60)
+        if (date(2026, 1, 5) + timedelta(days=i)).weekday() < 5
+    ]
+    (tmp_path / "calendar").mkdir()
+    (tmp_path / "calendar/trading_days.json").write_text(
+        json.dumps({"start": days[0].isoformat(), "end": days[-1].isoformat(), "days": [d.isoformat() for d in days]})
+    )
+    symbols = [f"6000{i:02d}.SH" for i in range(20)]
+    (tmp_path / "instruments").mkdir()
+    pl.DataFrame(
+        {
+            "symbol": symbols,
+            "name": [f"股{i}" for i in range(20)],
+            "exchange": ["SH"] * 20,
+            "type": ["stock"] * 20,
+            "listing_date": ["2020-01-01"] * 20,
+            "is_current": [True] * 20,
+        }
+    ).write_parquet(tmp_path / "instruments/part.parquet")
+    base = tmp_path / "ext_data/test_concept"
+    base.mkdir(parents=True)
+    (base / "config.json").write_text(
+        json.dumps({"id": "test_concept", "label": "概念", "mode": "snapshot", "fields": [{"name": "concept"}]})
+    )
+    pl.DataFrame({"symbol": symbols, "concept": ["华为昇腾"] * 20}).write_parquet(base / "part.parquet")
+    halt_day = days[31]
+    for i, day in enumerate(days):
+        active = [s for s in symbols if not (day == halt_day and s == symbols[0])]
+        prices = [10.0 * (1.01**i)] * len(active)
+        amounts = [2000.0 if i >= 30 else 1000.0] * len(active)
+        raw = pl.DataFrame(
+            {
+                "symbol": active,
+                "date": [day] * len(active),
+                "open": prices,
+                "high": [p * 1.01 for p in prices],
+                "low": [p * 0.99 for p in prices],
+                "close": prices,
+                "volume": [100.0] * len(active),
+                "amount": amounts,
+            }
+        )
+        for table in ("kline_daily", "kline_daily_enriched"):
+            p = tmp_path / table / f"date={day}/part.parquet"
+            p.parent.mkdir(parents=True)
+            (raw if table == "kline_daily" else raw.with_columns(pl.col("close").alias("raw_close"))).write_parquet(p)
+        bp = 100.0 * (0.999**i)
+        idx = pl.DataFrame(
+            {
+                "symbol": list(service.CORE_INDEX_NAMES),
+                "date": [day] * 4,
+                "open": [bp] * 4,
+                "high": [bp * 1.01] * 4,
+                "low": [bp * 0.99] * 4,
+                "close": [bp] * 4,
+                "volume": [100.0] * 4,
+                "amount": [9000.0 if i >= 30 else 10000.0] * 4,
+            }
+        )
+        p = tmp_path / "kline_index_daily" / f"date={day}/part.parquet"
+        p.parent.mkdir(parents=True)
+        idx.write_parquet(p)
+    repo = SimpleNamespace(sector_review_reader=lambda: SectorReviewReader(tmp_path))
+    avail = service.availability(repo)
+    assert avail["default_date"] == str(days[-1])
+    ev = service.get_snapshot(repo, mode="event", kind="concept", event_date=days[30], view_as_of=days[32]).payload
+    row = ev["rows"][0]
+    assert ev["response_overview"]["same_day_candidates"] == 0
+    assert ev["response_overview"]["same_day_independent_strength"] == 1
+    assert row["observations"][0]["daily_resonance_candidate"] is False
+    assert row["observations"][0]["daily_independent_strength"] is True
+    # Halt day (19/20 = 95% >= 90%) still aggregates cleanly with mean-based amount ratio.
+    assert row["observations"][1]["day_return"] == pytest.approx(0.01)
+    assert row["observations"][1]["amount_ratio"] == pytest.approx(2.0)
+    assert row["observations"][1]["status"] == "ready"
+    assert row["member_return_count"] == 20
+    assert row["member_up_ratio"] == pytest.approx(1.0)
+    # Resumed stock gets 2-day return on day 32 and full 3-day window return.
+    detail = service.members(
+        repo, mode="event", kind="concept", event_date=days[30], view_as_of=days[32],
+        sector_id=row["sector_id"], snapshot_id=ev["snapshot_id"],
+    )
+    halted_member = next(r for r in detail["rows"] if r["symbol"] == symbols[0])
+    assert halted_member["observations"][1]["day_return"] is None
+    assert halted_member["observations"][2]["day_return"] == pytest.approx(1.01**2 - 1)
+    assert halted_member["window_return"] == pytest.approx(1.01**3 - 1)
 
 
 def test_shared_review_requires_login_but_is_available_to_guest(market):

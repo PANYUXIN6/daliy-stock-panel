@@ -205,7 +205,7 @@ it('客观回看更新只刷新当前账号个人查询，不波及其他账号�
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.stubGlobal('EventSource', Stream)
   const qc = new QueryClient()
-  const own = [QK.eveningPersonal('user-a', '2026-11-02', 'v1'), QK.eveningHistory('user-a', '2026-11'), QK.eveningFeedbackOverview('user-a')]
+  const own = [QK.eveningPersonal('user-a', '2026-11-02', 'v1'), QK.eveningHistory('user-a', '2026-11')]
   const others = [QK.eveningPersonal('user-b', '2026-11-02', 'v1'), QK.eveningReport('2026-11-02'), QK.watchlist]
   for (const key of [...own, ...others]) qc.setQueryData(key, { value: 1 })
   const root = createRoot(document.createElement('div'))

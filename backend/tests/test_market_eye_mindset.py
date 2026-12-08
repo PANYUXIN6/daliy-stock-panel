@@ -104,14 +104,14 @@ def test_mindset_gateway_pre_ok_tiers_and_position_cap(tmp_path):
                                  "prev_lu_red_rate": 0.10, "prev_lu_big_loss_rate": 0.80, "nuclear_button_count": 5})
     assert small["pre_ok"] is None and small["tier"] == "active_rotation"
 
-    # 3) trend_divergence：连板 ebb 但广度 strong 且跌停 < 20 -> 关闭连板 A 池，开放 core_cap B 池与 slow_climb P1-P3
+    # 3) trend_divergence：连板 ebb 但广度 strong 且跌停 < 20 -> 关闭连板 A 池，开放 core_cap B 池与 slow_climb T0-T2
     td = mindset_from_market({"phase": "ebb", "state": "strong", "limit_down": 8, "previous_limit_up_valid": 15,
                               "prev_lu_red_rate": 0.55, "prev_lu_big_loss_rate": 0.10, "nuclear_button_count": 0})
     assert td["tier"] == "trend_divergence"
     assert td["open_tracks"]["mainline_A"] == []
     assert td["open_tracks"]["mainline_B"] == ["core_cap"]
     assert td["open_tracks"]["gem_washout"] is False
-    assert td["open_tracks"]["slow_climb"] == ["P1", "P2", "P3"]
+    assert td["open_tracks"]["slow_climb"] == ["T0", "T1", "T2"]
     assert td["position_cap"] == 0.5
 
     # 4) 指数下杀浪 + 亏钱效应扩散扣减 position_cap

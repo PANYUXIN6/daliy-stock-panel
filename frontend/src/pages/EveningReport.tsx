@@ -2,7 +2,7 @@ import { useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { RefreshCw } from 'lucide-react'
-import { api, type EveningReport as Report, type EveningRecord, type EveningReportStatus } from '@/lib/api'
+import { api, type EveningReport as Report, type EveningRecord, type EveningReportStatus, type IndexCode } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { eveningPerformanceQueryOptions, refreshEveningPerformance } from '@/lib/useSharedQueries'
 import { useCurrentUser } from '@/lib/auth'
@@ -12,8 +12,14 @@ import { PageHeader } from '@/components/PageHeader'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { WatchlistAddMenu } from '@/components/WatchlistAddMenu'
 import { EveningReportContent } from '@/components/evening-report/EveningReportContent'
-import { EveningFeedbackButtons, useEveningFeedback } from '@/components/evening-report/EveningFeedbackButtons'
 import { EveningPersonalNav } from '@/components/evening-report/EveningPersonalNav'
+import { IndexWaveChart, indexNames } from '@/components/evening-report/IndexWaveChart'
+
+function shiftIsoDate(iso: string, days: number) {
+  const value = new Date(`${iso}T00:00:00Z`)
+  value.setUTCDate(value.getUTCDate() + days)
+  return value.toISOString().slice(0, 10)
+}
 
 const panel = 'rounded-xl border border-border bg-surface p-4 sm:p-5'
 const control = 'rounded border border-border bg-elevated px-3 py-2 text-xs text-foreground disabled:opacity-50'
@@ -85,12 +91,10 @@ function ReportContent({ report }: { report: Report }) {
   const personal = useQuery({ ...eveningPerformanceQueryOptions, queryKey: personalKey,
     queryFn: ({ signal }) => api.eveningPersonal(report.date, report.version, signal), enabled: !!user,
     refetchInterval: query => query.state.data?.ready === false ? 5_000 : false })
-  const waves = useQuery({ queryKey: QK.indexWaves(report.date, report.date),
-    queryFn: ({ signal }) => api.indexWaves(report.date, report.date, signal) })
-  const feedback = useEveningFeedback(user?.id ?? '')
+  const waveStart = shiftIsoDate(report.date, -89)
+  const waves = useQuery({ queryKey: QK.indexWaves(waveStart, report.date),
+    queryFn: ({ signal }) => api.indexWaves(waveStart, report.date, signal) })
   const records = personal.data && personal.data.user_id === user?.id ? personal.data.records : []
-  const personalReady = !!personal.data?.ready && personal.data.user_id === user?.id
-  const bySymbol = new Map(records.map(record => [record.symbol, record]))
   const [preview, setPreview] = useState<{ symbol: string; name?: string; list: { symbol: string; name: string }[] } | null>(null)
   const [adds, setAdds] = useState<Record<string, AddState>>({})
   // 同步锁避免重复点击改写自选加入信息。
@@ -117,17 +121,14 @@ function ReportContent({ report }: { report: Report }) {
     {adds[row.symbol]?.error && <div role="alert" className="text-danger">{adds[row.symbol].error}<button className="ml-2 underline" onClick={() => void add(row, adds[row.symbol].group)}>按原分组重试</button></div>}
   </div>
   return <>
-    {personal.isError ? <p role="alert" className="text-sm text-danger">个人记录读取失败：{personal.error.message}<button className={`${control} ml-2`} onClick={() => void personal.refetch()}>重试个人记录</button></p> : !personalReady && <p role="status" className="text-xs text-secondary">{personal.isLoading ? '正在读取个人记录…' : '个人观察记录准备中，完成后可设置星标与盈亏。'}</p>}
-    <EveningReportContent waveBadges={<div className="flex flex-wrap gap-2 text-xs" aria-label="当日实时指数浪态">
-      {(['000001.SH', '399006.SZ'] as const).map(code => {
-        const state = waves.data?.[code]?.[0]?.causal
-        return <span key={code} className="rounded-md border border-border bg-surface px-2 py-1">{code === '000001.SH' ? '上证' : '创业板'} · {state ? state.regime + ' ' + state.wave + '浪' : waves.isLoading ? '加载中' : waves.isError ? '读取失败' : '待确认'}</span>
-      })}
+    {personal.isError && <p role="alert" className="text-sm text-danger">观察记录读取失败：{personal.error.message}<button className={`${control} ml-2`} onClick={() => void personal.refetch()}>重试读取</button></p>}
+    <EveningReportContent waveBadges={<div aria-label="近90日指数波浪">
+      {waves.isLoading && <p role="status" className="text-xs text-secondary">正在读取近 90 日指数波浪…</p>}
+      {waves.isError && <p role="alert" className="text-xs text-danger">指数波浪读取失败：{waves.error.message}</p>}
+      {waves.data && <div className="grid gap-3 lg:grid-cols-2">{(Object.keys(indexNames) as IndexCode[]).map(code =>
+        <IndexWaveChart key={code} symbol={code} rows={waves.data[code] ?? []} />)}</div>}
     </div>} report={report} renderActions={actions} onOpenStock={open} personalRecords={records}
-      onOpenDetails={user ? () => void refreshEveningPerformance(qc, personalKey) : undefined} renderFeedback={row => {
-      const record = bySymbol.get(row.symbol)
-      return <EveningFeedbackButtons name={row.name} record={record} state={record ? feedback.states[record.episode_id] : undefined} disabled={!personalReady || personal.isError} onChange={feedback.change} onRetry={() => record && feedback.retry(record.episode_id)} />
-    }} />
+      onOpenDetails={user ? () => void refreshEveningPerformance(qc, personalKey) : undefined} />
     {watchlist.isError && <p role="alert" className="text-xs text-danger">自选状态加载失败，暂不能添加：{watchlist.error.message}<button className="ml-2 underline" onClick={() => void watchlist.refetch()}>重试加载自选</button></p>}
     <StockPreviewDialog symbol={preview?.symbol ?? null} name={preview?.name} navList={preview?.list} onNavigate={(symbol, name) => setPreview(previous => previous ? { ...previous, symbol, name } : null)} onClose={() => setPreview(null)} />
   </>

@@ -18,7 +18,6 @@ from app.services import evening_report_tracking as tracking
 from app.services.auth import AuthStore
 from app.services.auth_access import install_auth_middleware
 from app.services.evening_report_store import EveningReportStore
-from app.services.user_context import UserContext, user_scope
 
 SYMBOL = '300001.SZ'
 
@@ -50,11 +49,6 @@ def history(private_owner, tmp_path, monkeypatch):
                                  'variables': {'return_20d': {'value': .35}}}}]}, {})
 
     return SimpleNamespace(root=tmp_path, days=days, inputs=inputs, store=store, publish=publish)
-
-
-def mark(history, report, *, starred=True, outcome=None):
-    return tracking.update_feedback(history.root, day=report['date'], version=report['version'],
-                                    symbol=SYMBOL, starred=starred, outcome=outcome)
 
 
 @pytest.mark.parametrize('calendar_state', ['known_target', 'short_calendar', 'unconfirmed_recommendation'])
@@ -95,11 +89,11 @@ def test_mature_window_pending_review_is_shared_by_history_detail_and_overview(h
 
 
 def test_episode_continues_through_theme_change_and_closes_after_five_valid_absences(history):
-    first = history.publish(0)
+    history.publish(0)
     history.publish(1, theme='题材乙')
     for index in range(2, 7):
         history.publish(index, selected=False)
-    renewed = history.publish(7)
+    history.publish(7)
     tracking.refresh_tracking(history.root, history.inputs)
     rows = tracking.personal_history(history.root)['records']
     assert len(rows) == 3
@@ -111,10 +105,8 @@ def test_episode_continues_through_theme_change_and_closes_after_five_valid_abse
     assert (rows[2]['appearance_seq'], rows[1]['appearance_seq'], rows[0]['appearance_seq']) == (1, 2, 1)
     assert 'ended_at' not in rows[2]['observation']
     assert rows[1]['observation']['primary_branch']['name'] == '题材乙'
-    mark(history, first)
-    assert not tracking.personal_report(history.root, renewed['date'], renewed['version'])['records'][0]['feedback']['starred']
     overview = tracking.personal_overview(history.root)
-    assert overview['episode_count'] == 2 and overview['starred'] == 1
+    assert overview['episode_count'] == 2
     assert overview['recommendation_count'] == 3
     assert overview['performance']['1']['total'] == 2  # fixed first recommendation anchors
 
@@ -129,25 +121,6 @@ def test_missing_report_interrupts_absence_count_and_repeated_refresh_is_idempot
     rows = tracking.personal_history(history.root)['records']
     assert len({row['episode_id'] for row in rows}) == 1
     assert rows[0]['ended_at'] is None
-
-
-def test_cancel_switch_duplicate_retry_and_account_isolation(history):
-    report = history.publish(0)
-    tracking.refresh_tracking(history.root, history.inputs)
-    first = mark(history, report, outcome='loss')
-    assert first['starred'] and first['outcome'] == 'loss'
-    assert mark(history, report, outcome='loss')['outcome'] == 'loss'
-    second = mark(history, report, starred=False, outcome='profit')
-    assert not second['starred'] and second['outcome'] == 'profit'
-    mark(history, report, starred=False, outcome=None)
-    state = tracking.personal_report(history.root, report['date'], report['version'])['records'][0]['feedback']
-    assert not state['starred'] and state['outcome'] is None
-    overview = tracking.personal_overview(history.root)
-    assert (overview['starred'], overview['profit'], overview['loss'], overview['unmarked']) == (0, 0, 0, 1)
-    with user_scope(UserContext('b' * 32, 'guest', history.root)):
-        other = tracking.personal_report(history.root, report['date'], report['version'])
-        assert other['records'][0]['feedback']['updated_at'] is None
-    assert history.store.get(report['date']) == report
 
 
 def test_performance_uses_calendar_and_same_adjusted_basis_with_explicit_constraints(history):
@@ -203,15 +176,10 @@ def test_gets_are_readonly_and_feedback_has_exact_guest_permission(history):
         assert not tracking._shared_path(history.root).exists()
         assert not (history.root / 'users' / guest['id'] / 'evening_report').exists()
         tracking.refresh_tracking(history.root, history.inputs)
-        body = {'date': report['date'], 'version': report['version'], 'symbol': SYMBOL,
-                'starred': True, 'outcome': None}
-        assert client.put('/api/evening-report/feedback', json=body).status_code == 200
+        assert client.get('/api/evening-report/history').json()['records'][0]['symbol'] == SYMBOL
+        assert client.get('/api/evening-report/overview').json()['episode_count'] == 1
         assert client.post('/api/evening-report/rebuild', json={'date': report['date']}).status_code == 403
-        assert client.post('/api/evening-report/feedback', json=body).status_code == 403
-        assert client.put('/api/evening-report/feedback', json={**body, 'owner': 'a' * 32}).status_code == 422
-        assert client.put('/api/evening-report/feedback', json=body,
-                          headers={'Origin': 'https://evil.example'}).status_code == 403
-    assert tracking.personal_overview(history.root)['starred'] == 0
+        assert client.put('/api/evening-report/feedback', json={}).status_code == 403
 
 
 def test_derived_history_failure_keeps_publication_in_a_separate_job(history, monkeypatch):
@@ -238,14 +206,13 @@ def test_derived_history_failure_keeps_publication_in_a_separate_job(history, mo
     assert history.store.original_metadata(report['date'])['version'] == report['version']
 
 
-def test_unready_market_inputs_do_not_block_feedback_on_published_reports(history, monkeypatch):
+def test_unready_market_inputs_still_register_published_reports(history, monkeypatch):
     report = history.publish(0)
     monkeypatch.setattr(shared_runtime, 'publish_data_update', lambda *_: None)
     monkeypatch.setattr(tracking, 'calendar_status', lambda *_: {'days': history.days})
     result = tracking.refresh_after_publication(history.root, history.days[-1], request_key='test_unready')
     assert result['evaluation_ready'] is False
     assert tracking.personal_report(history.root, report['date'], report['version'])['ready']
-    assert mark(history, report)['starred']
     assert not tracking.refresh_completed(history.root, 'test_unready')
     monkeypatch.setattr(tracking, 'cn_now', lambda: datetime.fromisoformat(history.days[-1] + 'T17:00:00+08:00'))
     row = tracking.personal_history(history.root)['records'][0]
@@ -284,9 +251,8 @@ def test_tracking_notification_failure_retries_after_restart_without_duplicate_r
     assert failed['status'] == 'failed' and '更新通知暂时无法写入' in failed['error']
     assert history.store.get(day) == report
     assert not tracking.refresh_completed(history.root, failed['request_key'])
-    # Registration succeeded before the notification failed; feedback must survive retry.
+    # Registration succeeded before the notification failed; retry must stay idempotent.
     assert tracking.personal_report(history.root, day, report['version'])['ready']
-    feedback = mark(history, report, outcome='profit')
 
     restarted = pipeline_jobs.JobStore(store_dir=history.root / 'jobs')
     monkeypatch.setattr(pipeline_jobs, 'job_store', restarted)
@@ -302,8 +268,7 @@ def test_tracking_notification_failure_retries_after_restart_without_duplicate_r
     notification = json.loads((history.root / 'runtime' / 'data_update.json').read_text())
     assert notification['datasets'] == ['evening_report_tracking']
     rows = tracking.personal_history(history.root)['records']
-    assert len(rows) == 1 and rows[0]['feedback']['starred'] == feedback['starred']
-    assert rows[0]['feedback']['outcome'] == 'profit'
+    assert len(rows) == 1
     assert asyncio.run(scheduled_check()) is None
 
 
@@ -435,22 +400,3 @@ def test_completed_endpoints_retry_only_the_missing_path(history):
         assert after[window]['path']['missing_count'] == 0
         assert after[window]['path']['max_adverse_return'] == pytest.approx(-.10)
     assert tracking.refresh_tracking(history.root, inputs)['evaluated_recommendations'] == 0
-
-
-def test_preopen_stars_ignore_later_feedback_and_other_accounts(history, monkeypatch):
-    first, second = history.publish(0), history.publish(1)
-    tracking.refresh_tracking(history.root, history.inputs)
-    days = history.days
-    next_days = {days[0]: days[1], days[1]: days[2]}
-    def clock(day, time):
-        monkeypatch.setattr(tracking, 'cn_now', lambda: datetime.fromisoformat(day + 'T' + time + '+08:00'))
-    clock(days[0], '20:00')
-    mark(history, first)
-    clock(days[1], '09:30')
-    mark(history, second, starred=False)
-    clock(days[2], '14:00')
-    mark(history, second)
-    assert tracking.preopen_stars(history.root, days[0], days[1], next_days) == {
-        (days[0], SYMBOL): True, (days[1], SYMBOL): False}
-    with user_scope(UserContext('b' * 32, 'guest', history.root)):
-        assert not any(tracking.preopen_stars(history.root, days[0], days[1], next_days).values())

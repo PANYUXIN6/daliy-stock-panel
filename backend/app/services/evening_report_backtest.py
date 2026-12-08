@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date, datetime, time
-from itertools import groupby, pairwise
+from itertools import groupby
 from math import isfinite
 from statistics import median
 
@@ -90,7 +90,7 @@ def _is_observation_only(obs: dict) -> bool:
     if pool_id == "C":
         return True
     if pool_id == "S":
-        return (obs.get("slow_climb") or {}).get("grade") != "P1"
+        return (obs.get("slow_climb") or {}).get("grade") != "T0"
     return False
 
 
@@ -395,7 +395,7 @@ def summarize(samples):
     return summary
 
 
-def sample_group(dimension, record, market, state, appearance, star):
+def sample_group(dimension, record, market, state, appearance):
     obs = record.get("observation") or {}
     wave = obs.get("wave") or {}
     dip = obs.get("dip") or {}
@@ -419,7 +419,7 @@ def sample_group(dimension, record, market, state, appearance, star):
     if dimension == "pool":
         pool_id = (obs.get("pool") or {}).get("id")
         if pool_id == "S":
-            return "S 趋势慢爬(P1)" if (obs.get("slow_climb") or {}).get("grade") == "P1" else "S 观察(P2/P3)"
+            return "S 趋势慢爬(T0)" if (obs.get("slow_climb") or {}).get("grade") == "T0" else "S 观察(T1/T2)"
         return POOL_LABELS.get(pool_id, "未知")
     if dimension == "track":
         return TRACK_LABELS.get(obs.get("track") or "mainline", "未知")
@@ -439,7 +439,7 @@ def sample_group(dimension, record, market, state, appearance, star):
                 else "波次待定"
             )
         return appearance + " · " + phase
-    return "事前星标" if star is True else "未星标" if star is False else "星标时点未知"
+    return "未知"
 
 
 def analyze(
@@ -465,7 +465,6 @@ def analyze(
     from app.services.evening_report_sandbox import NOTICE, sandbox_path
     from app.services.evening_report_start_study import is_live_original
     from app.services.evening_report_store import EveningReportStore, read_json
-    from app.services.evening_report_tracking import preopen_stars
     from app.services.index_wave_regime import closed_through, index_history
     from app.services.trading_day import calendar_status
 
@@ -491,10 +490,6 @@ def analyze(
         and (not segment_start or segment_start <= d)
         and (not segment_end or d <= segment_end)
     ]
-    next_days = dict(pairwise(calendar))
-    stars = (
-        preopen_stars(root, start, end, next_days) if dimension == "star" and pool == "live" else {}
-    )
     prev = None
     if selected and positions[selected[0]]:
         prev = report(calendar[positions[selected[0]] - 1])
@@ -564,7 +559,6 @@ def analyze(
                     item.get("market") or {},
                     label,
                     appearance,
-                    stars.get((day, symbol)),
                 )
                 days = calendar[positions[day] : positions[day] + 7]
                 candidates.append((compact_sample(row), days, group, published_at))

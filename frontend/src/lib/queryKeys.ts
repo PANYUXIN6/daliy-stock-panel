@@ -20,7 +20,6 @@ export const QK = {
   eveningPersonalRoot: (userId: string) => ['evening-personal', userId] as const,
   eveningPersonal: (userId: string, date: string, version: string) => ['evening-personal', userId, 'report', date, version] as const,
   eveningHistory: (userId: string, month: string) => ['evening-personal', userId, 'history', month] as const,
-  eveningFeedbackOverview: (userId: string) => ['evening-personal', userId, 'overview'] as const,
   sectorReviewAvailability: ['sector-review', 'availability'] as const,
   sectorReview: (mode: string, params: object) => ['sector-review', mode, params] as const,
   sectorReviewMembers: (mode: string, params: object, sector: string, snapshot: string, page: number) => ['sector-review', 'members', mode, params, sector, snapshot, page] as const,

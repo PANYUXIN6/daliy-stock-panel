@@ -130,13 +130,17 @@ def test_review_filters_all_rows_before_count_and_limit(monkeypatch, mode):
 
     rows.extend(row(i, False, "countertrend_up", True) for i in range(16))
     rows.append(row(16, True, "pending", None))
+    rows.append(row(160, True, "lagging_in_rise", False))
     assert tool(args, ctx)["matching_count"] == 0
     rows.extend([row(17, True, "resilient", False), row(18, True, "relative_leader", True)])
     rows.extend(row(i, True, "countertrend_up", True) for i in range(19, 35))
     result = tool(args, ctx)
-    first = 17 if mode == "countertrend" else 18
-    assert result["matching_count"] == 17
-    assert [r["sector_id"] for r in result["rows"]] == [str(i) for i in [first, *range(19, 33)]]
+    if mode == "countertrend":
+        assert result["matching_count"] == 18
+        assert [r["sector_id"] for r in result["rows"]] == [str(i) for i in [17, 18, *range(19, 32)]]
+    else:
+        assert result["matching_count"] == 17
+        assert [r["sector_id"] for r in result["rows"]] == [str(i) for i in [18, *range(19, 33)]]
 
 
 @pytest.mark.parametrize("mode", ["countertrend", "event"])

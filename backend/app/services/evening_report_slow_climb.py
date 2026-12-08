@@ -1,4 +1,4 @@
-"""无主线期趋势慢爬轨（slow_climb）：20日对数线性回归斜率/R² 通道 + P1/P2/P3 分级。"""
+"""无主线期趋势慢爬轨（slow_climb）：20日对数线性回归斜率/R² 通道 + T0/T1/T2 分级。"""
 from __future__ import annotations
 
 import math
@@ -18,9 +18,9 @@ MAX_DRAWDOWN_20D = 0.08
 MIN_DAILY_RET_10D = -0.05
 
 GRADE_REASONS = {
-    "P1": "慢爬通道贴线缩量低吸",
-    "P2": "慢爬通道行进观察",
-    "P3": "慢爬通道上沿预警",
+    "T0": "慢爬通道贴线缩量低吸",
+    "T1": "慢爬通道行进观察",
+    "T2": "慢爬通道上沿预警",
 }
 
 
@@ -68,12 +68,12 @@ def _classify_grade(
         and finite(change_pct) and change_pct >= 0.04
     )
     if (finite(dist_ma10) and dist_ma10 > 0.06) or surge:
-        return "P3"
+        return "T2"
     near_ma10 = finite(dist_ma10) and -0.015 <= dist_ma10 <= 0.025
     near_bull = finite(dist_bull) and -0.015 <= dist_bull <= 0.025
     if r2 >= 0.85 and (near_ma10 or near_bull) and finite(vol_ratio_5d) and vol_ratio_5d < 1.0:
-        return "P1"
-    return "P2"
+        return "T0"
+    return "T1"
 
 
 def select_slow_climb(
@@ -88,7 +88,7 @@ def select_slow_climb(
     abnormal_fn,
     financial_risks: dict[str, dict] | None = None,
 ) -> list[dict]:
-    """向量化对数线性回归筛选趋势慢爬通道标的（P1/P2/P3，最多 5 只）。"""
+    """向量化对数线性回归筛选趋势慢爬通道标的（T0/T1/T2，最多 5 只）。"""
     allowed_grades = list((route.get("open_tracks") or {}).get("slow_climb") or [])
     if not allowed_grades or route.get("pre_ok") is False or len(calendar) < 21:
         return []
@@ -210,7 +210,7 @@ def select_slow_climb(
             or headroom_tight(abnormal, meta.get("board"))
         ):
             continue
-        # 昨日量比用于 P3 连续两日放量判据
+        # 昨日量比用于 T2 连续两日放量判据
         prev_vols = [
             rows[d]["volume"] for d in calendar[-7:-2]
             if d in rows and d not in halts[symbol] and rows[d].get("formal") is True and finite(rows[d].get("volume"), positive=True)
@@ -228,8 +228,8 @@ def select_slow_climb(
         )
         if grade not in allowed_grades:
             continue
-        plan = _slow_climb_plan(vals) if grade == "P1" else None
-        if grade == "P1" and not plan:
+        plan = _slow_climb_plan(vals) if grade == "T0" else None
+        if grade == "T0" and not plan:
             continue
         contrarians = [contrarian_by_sector[s] for s in concept_map.get(symbol, ()) if s in contrarian_by_sector]
         max_contrarian = max(contrarians) if contrarians else None
@@ -244,7 +244,7 @@ def select_slow_climb(
             "wave": {},
             "abnormal_move": abnormal,
             **({"financial_risk": fin} if fin else {}),
-            "risks": (["通道上沿防均值回归"] if grade == "P3" else []) + ([fin["risk_note"]] if (fin and fin.get("risk_note")) else []),
+            "risks": (["通道上沿防均值回归"] if grade == "T2" else []) + ([fin["risk_note"]] if (fin and fin.get("risk_note")) else []),
             "pool": {"id": "S", "reason_code": f"slow_climb_{grade.lower()}", "reason": GRADE_REASONS[grade], "no_open": False},
             "slow_climb": {
                 "rule_version": VERSION,

@@ -6,7 +6,7 @@ import math
 ACTIVE_A = ("dragon", "relay", "chinext_elastic", "second_wave", "dragon_turnover")
 CORE_B = ("dragon", "core_cap")
 OPEN_B = (*CORE_B, "relay", "chinext_elastic", "catch_up")
-ALL_SLOW_GRADES = ("P1", "P2", "P3")
+ALL_SLOW_GRADES = ("T0", "T1", "T2")
 
 ROUTES = {
     "no_open": ((), (), "周期禁止开仓"),
@@ -103,7 +103,7 @@ def evaluate_mindset(snapshot: dict) -> dict:
     )
     slow_grades = (
         list(ALL_SLOW_GRADES) if tier in ("trend_divergence", "ignite_repair", "active_rotation")
-        else ["P1"] if tier in ("defensive_converge", "conservative")
+        else ["T0"] if tier in ("defensive_converge", "conservative")
         else []
     )
     open_tracks = {

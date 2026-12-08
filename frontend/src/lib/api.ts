@@ -2322,7 +2322,8 @@ export interface SectorReviewObservation {
   amount_share?: number | null; share_delta?: number | null
   members?: number; return_count?: number; amount_count?: number
   daily_classification?: string; strength?: boolean | null; same_day_up?: boolean | null
-  amount_expansion?: boolean | null; majority_up?: boolean | null; daily_resonance_candidate?: boolean | null
+  amount_expansion?: boolean | null; sector_amount_expansion?: boolean | null; majority_up?: boolean | null
+  daily_resonance_candidate?: boolean | null; daily_independent_strength?: boolean | null
   relative_lead?: boolean | null
   relative_return_delta?: number | null; breadth_up_delta?: number | null; amount_ratio_delta?: number | null
   core_up_count?: number | null; core_count?: number; core_amount_share?: number | null
@@ -2353,7 +2354,7 @@ export interface SectorReviewResult {
   rows: SectorReviewRow[]; warnings: string[]
   coverage: { total_sectors: number; evaluated_sectors: number; complete_sectors: number; original_market_members?: number; formed_market_members?: number; exchanges?: string[]; market_exclusions?: Record<string, number>; excluded_by_policy?: number }
   benchmark_evidence?: { date: string; day_return: number | null; amount: number | null; amount_ratio: number | null; pre_returns: Record<string, number | null>; low_vs_prev_close: number | null; close_position: number | null; prior20_close_high: number | null; labels: Record<string, boolean | null> }
-  response_overview?: { same_day_candidates: number; first_strength_counts: Record<string, number>; window_finished: boolean; overlap_note: string }
+  response_overview?: { same_day_candidates: number; same_day_independent_strength?: number; first_strength_counts: Record<string, number>; window_finished: boolean; overlap_note: string }
   etf?: { status: string; reason: string }
 }
 export interface SectorReviewMembers {

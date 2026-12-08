@@ -172,6 +172,7 @@ def _availability(reader, versions) -> dict:
                 good = rows.filter(
                     pl.col("formal_complete") | (pl.col("reason") == "halted")
                 ).height
+                has_snapshot = rows.filter(pl.col("reason") == "non_formal_snapshot").height > 0
                 index_rows = indices.filter(
                     (pl.col("date") == day)
                     & pl.col("symbol").is_in(list(CORE_INDEX_NAMES))
@@ -195,8 +196,9 @@ def _availability(reader, versions) -> dict:
                         }
                     )
                 if (
-                    good == expected.height
-                    and good > 0
+                    expected.height > 0
+                    and not has_snapshot
+                    and good / expected.height >= rules.MARKET_MIN_COVERAGE
                     and index_rows["symbol"].n_unique() == len(CORE_INDEX_NAMES)
                 ):
                     default = day.isoformat()
@@ -426,8 +428,18 @@ def _build(
     names = dict(instruments.select("symbol", "name").iter_rows())
     period_grid = grid.filter(pl.col("date").is_in(period))
     window_returns = period_grid.group_by("symbol").agg(
-        pl.when(pl.col("day_return").count() == len(period))
-        .then((pl.col("day_return") + 1).product() - 1)
+        pl.when(
+            ((pl.col("date") == end) & pl.col("price").is_not_null()).any()
+            & ((pl.col("price").is_not_null() & pl.col("day_return").is_null()).sum() == 0)
+            & (
+                pl.col("reason")
+                .is_in(["non_formal_snapshot", "invalid_quote", "adjusted_price_unavailable"])
+                .sum()
+                == 0
+            )
+            & (pl.col("day_return").count() > 0)
+        )
+        .then((pl.col("day_return").drop_nulls() + 1).product() - 1)
         .otherwise(None)
         .alias("window_return")
     )
@@ -484,6 +496,11 @@ def _build(
             )
         member_returns = [window_return_map.get(s) for s in formed]
         valid_returns = [v for v in member_returns if v is not None]
+        member_cov_ok = (
+            bool(formed)
+            and len(valid_returns) / len(formed) >= rules.SECTOR_MIN_COVERAGE
+            and len(valid_returns) >= min(len(formed), rules.MIN_MEMBERS)
+        )
         reasons = Counter(
             eligibility_map.get(s, {}).get("exclusion_reason") or "unknown_asset"
             for s in members
@@ -498,11 +515,11 @@ def _build(
             "formed_members": len(formed),
             "exclusions": dict(reasons),
             "eligible_for_comparison": len(formed) >= rules.MIN_MEMBERS,
-            "member_up_ratio": sum(v > 0 for v in valid_returns) / len(formed)
-            if formed and len(valid_returns) == len(formed)
+            "member_up_ratio": sum(v > 0 for v in valid_returns) / len(valid_returns)
+            if member_cov_ok
             else None,
             "member_median_return": float(pl.Series(valid_returns).median())
-            if formed and len(valid_returns) == len(formed)
+            if member_cov_ok
             else None,
             "member_return_count": len(valid_returns),
             "latest": observations[-1],
@@ -625,6 +642,11 @@ def _build(
             "same_day_candidates": sum(
                 r["eligible_for_comparison"]
                 and r["observations"][0]["daily_resonance_candidate"] is True
+                for r in rows
+            ),
+            "same_day_independent_strength": sum(
+                r["eligible_for_comparison"]
+                and r["observations"][0]["daily_independent_strength"] is True
                 for r in rows
             ),
             "first_strength_counts": {

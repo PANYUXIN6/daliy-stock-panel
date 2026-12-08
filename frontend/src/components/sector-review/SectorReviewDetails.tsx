@@ -28,7 +28,7 @@ export function SectorReviewDetails({ row, mode, params, snapshotId, onRefresh }
           <td className="py-2 pr-3">{pct(o.day_return)} / {pct(o.benchmark_return)}</td><td>{pct(o.relative_return)}</td><td>{ratio(o.amount_ratio)}</td>
           <td>{pct(o.breadth_up)} / {pp(o.breadth_diff)}</td><td>{pct(o.breadth_expanding)}</td><td>{amount(o.amount)} / {pp(o.share_delta)}</td>
           <td>{OBSERVATION_STATES[o.status] ?? o.status}<br />{o.members != null ? `收益 ${o.return_count}/${o.members} · 额 ${o.amount_count}/${o.members}` : '—'}{o.daily_classification && <><br />{CLASSIFICATIONS[o.daily_classification]}</>}</td>
-          <td>{['ready', 'partial', 'data_missing'].includes(o.status) ? <span>价格走强：{truth(o.strength)}<br />同日上涨：{truth(o.same_day_up)}<br />双额扩张：{truth(o.amount_expansion)}<br />过半上涨：{truth(o.majority_up)}<br />共振候选：{truth(o.daily_resonance_candidate)}</span> : '—'}</td>
+          <td>{['ready', 'partial', 'data_missing'].includes(o.status) ? <span>价格走强：{truth(o.strength)}<br />同日上涨：{truth(o.same_day_up)}<br />双额扩张：{truth(o.amount_expansion)}<br />板块放量：{truth(o.sector_amount_expansion)}<br />过半上涨：{truth(o.majority_up)}<br />大盘共振：{truth(o.daily_resonance_candidate)}<br />独立走强：{truth(o.daily_independent_strength)}</span> : '—'}</td>
         </tr>)}</tbody>
       </table>
     </div>

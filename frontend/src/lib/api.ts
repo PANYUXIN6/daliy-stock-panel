@@ -3265,6 +3265,11 @@ export const api = {
       `/api/watchlist/${encodeURIComponent(symbol)}`,
       { method: 'DELETE' },
     ),
+  watchlistRemoveBatch: (symbols: string[]) =>
+    request<{ symbols: WatchlistEntry[]; removed: number }>(
+      '/api/watchlist/batch-remove',
+      { method: 'POST', body: JSON.stringify({ symbols }) },
+    ),
   watchlistMoveToTop: (symbol: string) =>
     request<{ symbols: WatchlistEntry[] }>(
       `/api/watchlist/${encodeURIComponent(symbol)}/top`,

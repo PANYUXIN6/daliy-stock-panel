@@ -257,6 +257,19 @@ def remove(symbol: str) -> list[dict]:
         return df.to_dicts()
 
 
+def remove_batch(symbols: list[str]) -> tuple[list[dict], int]:
+    targets = {s.strip() for s in symbols if isinstance(s, str) and s.strip()}
+    if not targets:
+        raise ValueError("请选择要删除的自选股")
+    with _LOCK:
+        df = _read_entries()
+        kept = df.filter(~pl.col("symbol").is_in(list(targets)))
+        removed = df.height - kept.height
+        if removed > 0:
+            _write_entries(kept)
+        return kept.to_dicts(), removed
+
+
 def move_to_top(symbol: str) -> list[dict]:
     with _LOCK:
         df = _read_entries()

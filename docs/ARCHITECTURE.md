@@ -48,7 +48,7 @@ web 的 `_web_lifespan` 创建只读 `DataStore`、`KlineRepository` 和 [QuoteM
 
 自动任务取得正式日线后，`postmarket.reconcile_daily_status` 仅为未解释的缺行调用独立的 [交易状态适配器](../backend/app/data_providers/trading_status.py)，按目标日期核对东方财富停复牌区间与 IPO 日程。确认的全天停牌和尚未上市分别计入 `DailyCoverage.halted/not_listed`；当日上市／复牌、盘中临停、未知日期及实际取数失败仍须正式日线。状态分页、日期或网络异常阻止指标与环境计算。适配器每轮重新请求，沿用任务取消检查，不改变行情来源、仓库、generation 或发布缓存；状态结果仅随本次验收摘要保存。
 
-[pipeline_prefetch.py](../backend/app/services/pipeline_prefetch.py) 在自动任务的日线与因子就绪后，以最多两个工作线程预取近端核心指数、概念／行业分类、竞价风向标和龙虎榜，与股票指标计算重叠。指数窗口最多 14 个自然日，深历史沿用原分批路径；预取线程不访问仓库写入、DuckDB 或指标计算，主线程按原验收依赖等待并提交。取消时停止未开始的预取，等待在途请求退出再释放任务槽。环境前的缓存刷新和任务边界最终刷新保留，自动成功路径不在复盘发布前重复全量加载股票指标。供应商限频继续生效，TickFlow 首批也等待进程内预约槽；预算不跨进程共享。
+[pipeline_prefetch.py](../backend/app/services/pipeline_prefetch.py) 在自动任务的日线与因子就绪后，以最多两个工作线程预取近端核心指数、概念／行业分类、竞价风向标和龙虎榜，与股票指标计算重叠。核心指数预取窗口最多 14 个自然日，三只可选异动基准在提交阶段按各自正式收盘日期单独同步，深历史沿用分批路径；预取线程不访问仓库写入、DuckDB 或指标计算，主线程按原验收依赖等待并提交。取消时停止未开始的预取，等待在途请求退出再释放任务槽。环境前的缓存刷新和任务边界最终刷新保留，自动成功路径不在复盘发布前重复全量加载股票指标。供应商限频继续生效，TickFlow 首批也等待进程内预约槽；预算不跨进程共享。
 
 数据源选择来自 [preferences.py](../backend/app/services/preferences.py)。`TickFlowProvider` 定义在 `data_providers/tickflow_provider.py`，但当前日线、除权、分钟和实时主链仍由 `kline_sync.py`、`quote_service.py` 等服务调用 `tickflow/client.py` 的 SDK 客户端；不能把适配类当作这些流程的统一入口。YAML 源和 `plugin.yaml` 插件由 [custom/loader.py](../backend/app/data_providers/custom/loader.py) 发现并供自定义源分支调用。字段、时间和资产类型在取数边界归一化后落入共享存储。能力矩阵由 [CAPABILITY_REGISTRY](../backend/app/data_providers/capabilities.py) 与各源声明构建，前端通过 `usable` 判断当前能力。
 
@@ -80,7 +80,7 @@ ETF 显式同步遇到未完成发布时，先使用本地 ETF 日线与因子�
 
 独立的「重点ETF资金看板」入口为 `/etf-flow`，调用 `api/etf_flow.py`、`services/etf_flow.py` 与 `services/etf_flow_sync.py`。日线和分钟复用路由与仓库，单位净值复用 `fund_nav`，份额及分类目录由 `data_providers/etf_public.py` 对接公开交易所数据。固定20只池与宽基分类池分别统计，日度支持2024起历史，分钟按实际取得范围统计；原始采集中间进度与最终展示快照分开原子保存，覆盖元数据按快照版本缓存。缺失保持空值并返回覆盖数；首次手动同步后加入普通分钟池，交易日晚20:00起独立补充。该页面底部另展示下述四ETF市值比例，两者数据集独立，详见[数据和缓存约定](etf-flow-board.md)。
 
-ETF资金页面底部固定展示“国家队持仓占比参考”，随页面观察日期筛选并响应刷新操作；市场看板不再加载该模块。分子为 510300.SH、510330.SH、159919.SZ、510310.SH 的同日场内份额 × 单位净值之和，分母为沪深300流通市值；内部 `ratio` 为小数制，前端按百分比显示一条曲线。它是四只ETF的规模代理，包含所有持有人，并非国家队账户真实持仓；不纳入场外份额、联接基金或其他ETF。份额适配器将交易所万份转换为份，分母将上交所月报亿元转换为元；不得替换为自由流通市值、累计净值或市价。
+ETF资金页面底部固定展示“国家队持仓占比参考”，随页面观察日期筛选并响应刷新操作；市场看板不再加载该模块。分子为 510300.SH、510330.SH、159919.SZ、510310.SH 的同日场内份额 × 单位净值之和，分母为沪深300流通市值；内部 `ratio` 为小数制，前端按百分比显示一条曲线。它是四只ETF的规模代理，包含所有持有人，并非国家队账户真实持仓；不纳入场外份额、联接基金或其他ETF。沪市份额适配器将万份转换为份，深市复用官方 Excel 入库的份额，分母将上交所月报亿元转换为元；不得替换为自由流通市值、累计净值或市价。
 
 `services/etf_reference.py` 持有滚动一年窗口，只有分母公布且四只ETF份额、净值与中证指数交易日期完整对齐后才原子发布 `data/market_reference/csi300_etf.json`（含计算输入、分母和结果）。分母免费官方来源按月发布，因此末日允许落后于ETF最新日期，不前填或估算未发布分母。每日刷新最新已发布月份及单位净值，只补缺少的历史份额；失败不覆盖已验证快照。`last_check.json` 持久化每日盘后检查结果；每天北京时间16:00开始检查，执行槽忙时每整点补查至23:00。collector盘后启动可补查，盘前启动不自动取数；盘前手动检查或旧版早间检查不抵消当天盘后检查，盘后完成后重启不重复检查，显式手动请求可重试。自动调度还读取共享 JobStore 中本 ETF 任务的 `outcome=cancelled` 终态，将取消完成时间转为北京时间；当天手动取消后不自动重提，容量排队期间取消与进程重启同样有效，次日恢复，管理员显式强制重试保留。仅异常类型不能证明是手动取消，超时失败不命中此规则；不新增取消状态副本。collector 独立调度、执行槽和取消沿用现有任务边界，详见[独立任务约定](postmarket-pipeline.md#开关与独立任务)。
 
@@ -104,11 +104,11 @@ ETF资金页面底部固定展示“国家队持仓占比参考”，随页面�
 
 ## 每日晚报
 
-`/evening-report` 按交易日读取已发布的共享定稿。观察表最多五个题材，每题材最多两只龙头和一只创业板情绪股。筛选和排序只作用于这份名单，星标与盈亏存于当前账号。选股规则见[名单与归档设计](evening-report-optimization-plan.md)。
+`/evening-report` 按交易日读取已发布的共享定稿：顶部展示双指数实时浪态、L2 心法网关决策（6 档路由、`pre_ok` 闸门、`position_cap` 仓位上限与开放轨道）及入围分支，正文依次展示主线三池（A 进攻、B 低吸、C 观察，合计最多 15 只，C 池符合条件的总龙另附精简关注标签）与双横向轨（W 创业板首板洗盘最多 3 只、S 趋势慢爬最多 5 只）。筛选和排序只作用于这份名单，星标与盈亏存于当前账号。选股口径、存储、页面与个人记录见[每日晚报规格](evening-report.md)。
 
-盘后管道负责正式行情与共享指标的验收，晚报作为只读下游。步骤 8 保存 D 的一份就绪记录；独立晚报任务在既有写入槽内核对交易日和股票指标代次，读取最终验收输入。`evening_report_observation.py` 计算题材、角色与配额；`evening_report_wave.py` 对截至 D 的固定日线窗口计算波次；`evening_report_dip.py` 汇总低吸五道门和日频事件前置。`evening_report_events.py` 将交易公开信息中的同向异常次数预警（E1）及巨潮披露的严重异常波动公告（E2）写入 D 的就绪记录。同步失败时照常生成名单，低吸的事件条件标为待核验。只有 D 新成立的第二段启动进入当日定稿。算法、停牌和缺数处理见[波次与低吸规格](evening-report-dip-wave-spec.md)。
+盘后管道负责正式行情与共享指标的验收，晚报作为只读下游。步骤 8 提取触板股微观特征（`limit_up_micro.py`）、预热入围候选财报并保存 D 的一份就绪记录；独立晚报任务在既有写入槽内核对交易日和股票指标代次，读取最终验收输入。选股由 L1 客观盘眼（`market_eye.py`）→ L2 心法网关（`evening_report_mindset.py`）→ 分支四维 Top5（融合逆势率、本地龙虎榜净买与微观分歧）→ 点时财报排雷（`evening_report_risk_screen.py`）与席位画像（`dragon_tiger_seats.py`）→ 五大生态位与 A/B/C 分池及横向 W/S 轨一次计算，不读取上一份定稿状态；`evening_report_wave.py` 计算波次，`indicators/abnormal_rules.py` 共享逐日异动推演与次日剩余空间预测（`project_next_day_headroom`）。波次算法、停牌、缺数与异动口径见[波次与异动](evening-report.md#波次与异动)。
 
-报告按交易日原子发布，一日一份。详情直接读归档；独立回看和离线评价从已发布报告定位样本，从评估时的正式行情仓取价。调度、跨午夜完成及主管道与晚报各自的失败条件见[盘后约定](postmarket-pipeline.md#每日晚报的就绪定稿与回看)。
+报告按交易日原子发布，一日一份。定稿后为管理员刷新 D+1 托管盘中信号与监控规则（覆盖 A、B、W 及 S 池 P1），启用的监控标的随之进入普通分钟采集池。盘中 `09:25` 盘前网关与 `14:30` 尾盘先手槽由 `evening_report_intraday.py` 独立落盘至 `intraday_slots/` 与 `market_eye/slot=<slot>/`（与 `reports/` 物理隔离），`09:25` 熔断时自动暂停 `evening_a_attack` 且保留止损告警，并驱动已启用 `evening_plan` 规则的模拟盘账户按仓位上限跟单。调度、跨午夜完成及主管道与晚报各自的失败条件见[盘后约定](postmarket-pipeline.md#每日晚报的就绪定稿与回看)。
 
 ## 实时行情与事件流
 
@@ -151,7 +151,7 @@ collector 的 [QuoteService](../backend/app/services/quote_service.py) 默认每
 
 候选核验快照保存在个人策略结果缓存的 `verification` 中，区分已确认、待核验和利润条件未通过。只有已确认股票进入 `rows`、当日曾命中及策略聚合；前端仅展示确认结果与任务状态，未确认候选及其计数保留在后台，不作为选股结果展示。普通同日重算保留最近显式核验快照，跨日清除。休市期间的可用日期映射到之后首个交易日，日期级数据无法证明具体夜间披露时刻；仍沿用供应商更新日与本地观察日规则，已建基线后在跳空当日才观察到的新版本不能倒填为当天确认，即使本次查询成功也可能持续待核验。后续修订不抹除既定事件。
 
-晚报回测工作台使用双指数波浪及晚报专用统计接口，详见[回测口径](evening-report-optimization-plan.md#晚报回测工作台)。旧策略回测、因子试算和手动挖掘的 HTTP 路由已撤销。选股评分与信号创建共用 `GET /api/screener/scoring-columns`，财报可用时间继续由 [backtest/fundamentals.py](../backend/app/backtest/fundamentals.py) 对齐。历史研究归档及底层计算模块保留。
+晚报回测工作台使用双指数波浪及晚报专用统计接口，详见[回测口径](evening-report.md#晚报回测工作台)。旧策略回测、因子试算和手动挖掘的 HTTP 路由已撤销。选股评分与信号创建共用 `GET /api/screener/scoring-columns`，财报可用时间继续由 [backtest/fundamentals.py](../backend/app/backtest/fundamentals.py) 对齐。历史研究归档及底层计算模块保留。
 
 ## 多用户计算与缓存
 

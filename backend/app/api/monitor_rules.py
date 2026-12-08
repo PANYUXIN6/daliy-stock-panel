@@ -13,6 +13,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from app.market_time import cn_today
 from app.services.user_runtime import runtime_for
 from app.strategy import monitor_rules
 from app.strategy.intraday_signals import INTRADAY_SIGNAL_LABELS, uses_intraday_signals
@@ -125,6 +126,11 @@ class RuleModel(BaseModel):
     threshold_amount: float = 1e6    # metric=amount 时: 单轮增量 >= 此值(元)时报警
     # 基础过滤 (与策略 basic_filter 语义对齐): 值为 null 表示不过滤
     basic_filter: dict = {}
+    managed_by: str | None = None
+
+
+def _is_evening_managed_id(rule_id: str) -> bool:
+    return rule_id == "evening_a_attack" or rule_id.startswith(("evening_b_", "evening_stop_"))
 
 
 # ── 字段选项 ─────────────────────────────────────────────
@@ -213,16 +219,21 @@ def get_options(request: Request):
 @router.get("")
 def list_rules(request: Request):
     repo = request.app.state.repo
+    data_dir = _data_dir(request)
     rules = [
         _reconcile_index_asset_type(r, repo)
-        for r in monitor_rules.load_all(_data_dir(request))
+        for r in monitor_rules.load_all(data_dir)
     ]
+    from app.services.evening_report_monitor import expired_on
     from app.services.kline_sync import intraday_monitor_support
 
+    today = cn_today().isoformat()
     support = intraday_monitor_support(getattr(request.app.state, "capabilities", None))
     intraday_rules = [
         rule for rule in rules
-        if rule.get("enabled", True) and uses_intraday_signals(rule)
+        if rule.get("enabled", True)
+        and uses_intraday_signals(rule)
+        and not expired_on(rule, data_dir, today)
     ]
     pooled_symbols = {
         str(symbol)
@@ -269,45 +280,65 @@ def list_rules(request: Request):
 # ── 新建 / 更新 ────────────────────────────────────────
 @router.post("")
 def save_rule(req: RuleModel, request: Request):
-    rule = monitor_rules.normalize(req.model_dump())
-    rule = _reconcile_index_asset_type(rule, request.app.state.repo)
-    # 连板梯队封单监控 (type=ladder) 依赖五档盘口数据, 需 Pro+ (DEPTH5_BATCH 能力)。
-    # 无能力时拒绝创建, 避免规则存了却永远无法触发。
-    if rule.get("type") == "ladder":
-        from app.tickflow.capabilities import Cap
-        capset = getattr(request.app.state, "capabilities", None)
-        if capset is None or not capset.has(Cap.DEPTH5_BATCH):
-            raise HTTPException(
-                status_code=403,
-                detail="封单监控需要 Pro+ 套餐 (批量五档能力),请升级后在「设置」页配置",
-            )
-    if rule.get("type") == "strategy":
-        from app.strategy.engine import StrategyDataContext
-
-        strategy_engine = getattr(runtime_for(request), "strategy_engine", None)
-        if strategy_engine is None:
-            raise HTTPException(status_code=503, detail="策略引擎未初始化")
-        try:
-            strategy = strategy_engine.get(str(rule.get("strategy_id")))
-            if strategy.meta.get("realtime_supported") is False:
-                raise ValueError("该策略仅支持手动日线筛选，不能开启实时监控")
-            strategy_engine.validate_context(
-                strategy,
-                StrategyDataContext(
-                    asset_type=str(rule.get("asset_type") or "stock"),
-                    timeframe="1d",
-                    as_of=date.today(),
-                ),
-            )
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
-    # 编辑现有规则时, 保留原 created_at (避免按时间排序时位置跳动)
-    existing = monitor_rules.load_one(_data_dir(request), rule["id"])
+    if not monitor_rules.ID_RE.match(req.id):
+        raise HTTPException(
+            status_code=400,
+            detail=f"规则 id 非法 (仅小写字母数字下划线, 1-40字符): {req.id!r}",
+        )
+    existing = monitor_rules.load_one(_data_dir(request), req.id)
     # 批次派生规则由「持仓提醒」页托管, 监控中心只读 (启停/改/删均回持仓页)
     if existing and existing.get("lot_id"):
         raise HTTPException(status_code=409, detail="该规则由「持仓提醒」页托管, 请在持仓提醒页修改")
-    if existing and existing.get("created_at"):
-        rule["created_at"] = existing["created_at"]
+    if existing and existing.get("managed_by") == "evening_report":
+        rule = dict(existing)
+        if rule.get("symbols"):
+            rule["enabled"] = bool(req.enabled)
+            rule.pop("paused_reason", None)
+        elif req.enabled:
+            rule["enabled"] = True
+        else:
+            rule["enabled"] = False
+    elif existing is None and (_is_evening_managed_id(req.id) or req.managed_by == "evening_report"):
+        raise HTTPException(
+            status_code=409,
+            detail="该晚报托管规则已随最新定稿更新或移除，请刷新页面",
+        )
+    else:
+        rule = monitor_rules.normalize(req.model_dump(exclude={"managed_by"}))
+        rule = _reconcile_index_asset_type(rule, request.app.state.repo)
+        # 连板梯队封单监控 (type=ladder) 依赖五档盘口数据, 需 Pro+ (DEPTH5_BATCH 能力)。
+        # 无能力时拒绝创建, 避免规则存了却永远无法触发。
+        if rule.get("type") == "ladder":
+            from app.tickflow.capabilities import Cap
+            capset = getattr(request.app.state, "capabilities", None)
+            if capset is None or not capset.has(Cap.DEPTH5_BATCH):
+                raise HTTPException(
+                    status_code=403,
+                    detail="封单监控需要 Pro+ 套餐 (批量五档能力),请升级后在「设置」页配置",
+                )
+        if rule.get("type") == "strategy":
+            from app.strategy.engine import StrategyDataContext
+
+            strategy_engine = getattr(runtime_for(request), "strategy_engine", None)
+            if strategy_engine is None:
+                raise HTTPException(status_code=503, detail="策略引擎未初始化")
+            try:
+                strategy = strategy_engine.get(str(rule.get("strategy_id")))
+                if strategy.meta.get("realtime_supported") is False:
+                    raise ValueError("该策略仅支持手动日线筛选，不能开启实时监控")
+                strategy_engine.validate_context(
+                    strategy,
+                    StrategyDataContext(
+                        asset_type=str(rule.get("asset_type") or "stock"),
+                        timeframe="1d",
+                        as_of=date.today(),
+                    ),
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+        # 编辑现有规则时, 保留原 created_at (避免按时间排序时位置跳动)
+        if existing and existing.get("created_at"):
+            rule["created_at"] = existing["created_at"]
     try:
         monitor_rules.validate(rule)
     except ValueError as e:
@@ -333,25 +364,30 @@ def save_rule(req: RuleModel, request: Request):
         if sector_service.unavailable_target_keys(targets):
             raise HTTPException(status_code=400, detail="所选指数未加入实时指数池, 请先在实时监控设置中启用")
     if rule.get("enabled", True) and uses_intraday_signals(rule):
+        from app.services.evening_report_monitor import expired_on
         from app.services.kline_sync import intraday_monitor_support
 
-        support = intraday_monitor_support(getattr(request.app.state, "capabilities", None))
-        if not support["available"]:
-            raise HTTPException(status_code=403, detail=str(support["reason"]))
-        symbols = set(str(symbol) for symbol in rule.get("symbols", []) if symbol)
-        for saved in monitor_rules.load_all(_data_dir(request)):
-            if (
-                saved.get("id") != rule.get("id")
-                and saved.get("enabled", True)
-                and uses_intraday_signals(saved)
-            ):
-                symbols.update(str(symbol) for symbol in saved.get("symbols", []) if symbol)
-        max_symbols = int(support["max_symbols"])
-        if len(symbols) > max_symbols:
-            raise HTTPException(
-                status_code=400,
-                detail=f"当前分时数据能力最多监听 {max_symbols} 只标的,当前规则合计 {len(symbols)} 只",
-            )
+        data_dir = _data_dir(request)
+        today = cn_today().isoformat()
+        if not expired_on(rule, data_dir, today):
+            support = intraday_monitor_support(getattr(request.app.state, "capabilities", None))
+            if not support["available"]:
+                raise HTTPException(status_code=403, detail=str(support["reason"]))
+            symbols = set(str(symbol) for symbol in rule.get("symbols", []) if symbol)
+            for saved in monitor_rules.load_all(data_dir):
+                if (
+                    saved.get("id") != rule.get("id")
+                    and saved.get("enabled", True)
+                    and uses_intraday_signals(saved)
+                    and not expired_on(saved, data_dir, today)
+                ):
+                    symbols.update(str(symbol) for symbol in saved.get("symbols", []) if symbol)
+            max_symbols = int(support["max_symbols"])
+            if len(symbols) > max_symbols:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"当前分时数据能力最多监听 {max_symbols} 只标的,当前规则合计 {len(symbols)} 只",
+                )
     monitor_rules.save_one(_data_dir(request), rule)
     _sync_engine(request)
     return {"ok": True, "rule": rule}

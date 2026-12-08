@@ -1,3 +1,4 @@
+import { AbnormalBadge } from '@/components/AbnormalMove'
 import { useId, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { EveningRecord, EveningReport, EveningPersonalRecord, MarketSentimentClassification } from '@/lib/api'
@@ -7,7 +8,7 @@ import { StockDataTable } from '@/components/stock-table/StockDataTable'
 import { useTableSort } from '@/components/stock-table/useTableSort'
 import { SentimentClassification } from '@/components/SentimentClassification'
 import { Modal } from '@/components/Modal'
-import { EveningFilters, emptyEveningFilters, matchesEveningFilters, roleLabels, boardLabels, dipLabel, eveningControl } from './EveningFilters'
+import { EveningFilters, emptyEveningFilters, matchesEveningFilters, poolLabels, nicheLabels, boardLabels, dipLabel, eveningControl } from './EveningFilters'
 import { EveningAllocationRank, EveningObservationDetails, EveningPerformanceDetails } from './EveningObservationDetails'
 
 /** 只消费归档入选顺序；不从完整候选数据中补名额或重新排名。 */
@@ -32,7 +33,7 @@ function plain(text: string): string {
 function uniqueReasons(reasons: string[]) { return [...new Set(reasons.filter(Boolean).map(plain))] }
 
 function marketSentence(market: EveningReport['market']): string {
-  const states: Record<string, string> = { strong: '强势', lean_strong: '偏强', neutral: '中性', lean_weak: '偏弱', weak: '弱势' }
+  const states: Record<string, string> = { strong: '强势', lean_strong: '偏强', neutral: '中性', range: '震荡', lean_weak: '偏弱', weak: '弱势' }
   const phases: Record<string, string> = { ice: '短线低迷', ignite: '短线启动', rally: '短线活跃', climax: '短线高热', ebb: '短线退潮', repair: '短线修复' }
   const state = typeof market.state === 'string' ? states[market.state] : undefined
   const phase = typeof market.phase === 'string' ? phases[market.phase] : undefined
@@ -60,15 +61,19 @@ function classificationSentence(provenance: EveningReport['provenance']): string
   return `分类口径：本轮观察，分类截至${knownDates.join('、')}${effectiveDates.includes(null) ? '；部分来源生效日未知' : ''}`
 }
 
+const routeLabels: Record<string, string> = {
+  ...nicheLabels, dragon_turnover: '总龙换手', second_wave: '二波启动', catch_up_switch: '高低切补涨',
+}
 const numericColumns = [
   ['raw_close', '报告日收盘'], ['change_pct', '当日涨跌幅'], ['return_5d', '5日涨幅'],
   ['return_20d', '20日涨幅'], ['identity_score', '辨识度'], ['amount_day', '成交额'],
 ]
 const columns: ColumnConfig[] = [
   { id: 'stock', source: { type: 'builtin', key: 'symbol' }, label: '股票', visible: true },
-  { id: 'theme', source: { type: 'computed', key: 'theme' }, label: '题材 / 角色', visible: true },
+  { id: 'theme', source: { type: 'computed', key: 'theme' }, label: '分支 / 生态位', visible: true },
   ...numericColumns.map(([id, label]): ColumnConfig => ({ id, label, source: { type: 'computed', key: id }, visible: true, align: 'right' })),
-  { id: 'reason', source: { type: 'computed', key: 'reason' }, label: '观察依据 / 低吸', visible: true },
+  { id: 'reason', source: { type: 'computed', key: 'reason' }, label: '入池依据 / 次日预案', visible: true },
+  { id: 'abnormal', source: { type: 'computed', key: 'abnormal_move' }, label: '异动状态', visible: true },
   { id: 'risk', source: { type: 'computed', key: 'risk' }, label: '风险与待核验', visible: true },
   { id: 'feedback', source: { type: 'computed', key: 'feedback' }, label: '我的记录', visible: true },
 ]
@@ -96,33 +101,9 @@ export function EveningReportContent({ report, waveBadges, renderActions, report
   const detailTitleId = useId()
   const sort = useTableSort<EveningRecord>(sortValue)
   const feedback = new Map(personalRecords.map(record => [record.symbol, record]))
-  // 首版定稿只有当时的入选身份与说明，没有观察变量或低吸明细。
-  if (report.records.some(row => !row.observation)) {
-    return <section aria-label="历史晚报" className="space-y-3">
-      {waveBadges}
-      <h2 className="font-semibold">{report.trade_date}</h2><p>{report.summary}</p>
-      <ol className="space-y-2">{selected.map(row => <li key={row.symbol}>
-        <button className="text-accent" onClick={() => onOpenStock?.(row, selected)}>{row.name} · {row.symbol}</button>
-        {row.purpose && <span className="ml-3">{row.purpose}</span>}
-        {renderFeedback?.(row)}
-      </li>)}</ol>
-    </section>
-  }
-  const themeNames = new Map<string, string>()
-  for (const sector of report.sectors) {
-    const count = sector.observation?.selected_count
-    if (sector.name && typeof count === 'number') {
-      themeNames.set(sector.id, count === 0 ? `${sector.name}（已入围，0只入选）` : `${sector.name}（${count}只入选）`)
-    }
-  }
-  for (const row of selected) {
-    const theme = row.observation.primary_theme
-    if (theme?.id && !themeNames.has(theme.id)) themeNames.set(theme.id, theme.name)
-  }
-  const themes = Array.from(themeNames, ([id, name]) => ({ id, name }))
-  const selectedTheme = report.sectors.find(sector => sector.id === filters.theme)?.observation
-  const themeDay = Array.isArray(selectedTheme?.daily)
-    ? selectedTheme.daily.find(day => day.date === report.trade_date) : undefined
+  const route = report.regime_route
+  const branches = report.branches ?? []
+  const themes = branches.map(b => ({ id: b.id, name: b.name }))
   const visible = sort.sortRows(selected.filter(row => matchesEveningFilters(row, filters, feedback.get(row.symbol)?.feedback)), columns)
   const detailRow = selected.find(row => row.symbol === detail)
   function openDetails(symbol: string) {
@@ -135,17 +116,31 @@ export function EveningReportContent({ report, waveBadges, renderActions, report
   const classification = sentiment?.classification
   const renderCell = (row: EveningRecord, column: ColumnConfig) => {
     const observation = row.observation
-    const dipReason = observation.dip.status === 'full' ? null : observation.dip.primary_reason
+    const plan = observation.next_day_plan
     const className = 'px-3 py-3 align-top'
     if (column.id === 'stock') return <td className={`${className} sticky left-0 z-[1] w-32 min-w-32 max-w-32 bg-surface sm:w-40 sm:min-w-40 sm:max-w-40`} data-report-stock={row.symbol}>
       <button className="block max-w-[104px] truncate text-left font-semibold text-foreground underline-offset-4 hover:text-accent hover:underline focus-visible:outline-accent sm:max-w-40" onClick={() => onOpenStock ? onOpenStock(row, visible) : openDetails(row.symbol)} aria-label={`${row.name}查看当前行情`}>{row.name}</button>
       <div className="mt-1 font-mono text-xs text-muted">{row.symbol}</div><div className="mt-1 text-[11px] text-secondary">{boardLabels[observation.board ?? ''] ?? '交易板块待核验'}</div>
-      <div className="mt-1 text-[11px] text-secondary sm:hidden">{roleLabels[observation.role ?? ''] ?? '角色待核验'} · {dipLabel(observation.dip)}{dipReason && <span className="block">{dipReason}</span>}</div>
+      <div className="mt-1 text-[11px] text-secondary sm:hidden">{observation.niche?.label} · {observation.pool?.reason}</div>
+      <button className="mt-1 min-h-8 text-xs font-medium text-accent underline-offset-4 hover:underline" aria-haspopup="dialog" onClick={() => openDetails(row.symbol)}>查看详情</button>
     </td>
-    if (column.id === 'theme') return <td className={`${className} min-w-36`}><div className="max-w-44 break-words font-medium">{row.observation.primary_theme?.name ?? '题材未记录'}</div><div className="mt-1 text-xs text-secondary">{roleLabels[observation.role ?? ''] ?? '角色待核验'}</div>{observation.role_status === 'review_pending' && <span className="text-xs text-warning">跟踪待复核</span>}</td>
+    if (column.id === 'theme') {
+      const trackLabel = observation.pool?.id === 'W' ? '创业板首板洗盘' : observation.pool?.id === 'S' ? `趋势慢爬 · ${observation.slow_climb?.grade ?? ''}` : null
+      return <td className={className}><div>{observation.primary_branch?.name ?? trackLabel ?? '—'}</div><div className="text-xs text-secondary">{observation.niche?.label ?? trackLabel ?? '生态位待核验'}</div></td>
+    }
     if (column.id === 'feedback') return <td className={`${className} sticky right-0 z-[1] min-w-[156px] bg-surface shadow-[-1px_0_0_0_hsl(var(--border))]`}>{renderFeedback?.(row) ?? <span className="text-xs text-muted">个人记录未加载</span>}</td>
-    if (column.id === 'reason') return <td className={`${className} min-w-60 max-w-72`}><p className="text-xs leading-5">{observation.reason}</p><p className="mt-1 text-xs text-secondary">低吸：{dipLabel(observation.dip)}{dipReason && ` · ${dipReason}`}</p>
-      <EveningAllocationRank observation={observation} /><button className="mt-1 min-h-8 text-xs font-medium text-accent underline-offset-4 hover:underline" aria-haspopup="dialog" onClick={() => openDetails(row.symbol)}>查看详情</button></td>
+    if (column.id === 'abnormal') return <td className={`${className} min-w-36 text-xs`}><AbnormalBadge move={observation.abnormal_move} /></td>
+    if (column.id === 'reason') {
+      const watch = observation.dragon_watch
+      const headroomPct = watch && typeof watch.headroom_pct === 'number' && Number.isFinite(watch.headroom_pct) ? watch.headroom_pct : null
+      return <td className={`${className} min-w-60 max-w-72`}><p className="text-xs leading-5">{observation.attack?.grade ?? observation.slow_climb?.grade} {observation.pool?.reason}</p>
+        {observation.pool?.id === 'B' && <p>低吸 · {dipLabel(observation.dip)}</p>}
+        {observation.gem_washout && <p className="text-xs text-secondary">缩量 {(observation.gem_washout.vol_ratio_d1 * 100).toFixed(0)}% · 纯度 {observation.gem_washout.purity_score.toFixed(2)}</p>}
+        {observation.slow_climb && <p className="text-xs text-secondary">斜率 {(observation.slow_climb.slope * 100).toFixed(2)}% · R² {observation.slow_climb.r2.toFixed(3)} · 回撤 {(observation.slow_climb.max_drawdown_20d * 100).toFixed(1)}%</p>}
+        {plan && <p className="text-xs text-secondary">参考 {fmtPrice(plan.reference_prices.reference)} · 止损 {fmtPrice(plan.stop_price)}</p>}
+        {watch && <p className="text-xs text-accent">{watch.tag} · MA5 {fmtPrice(watch.ma5)}{headroomPct !== null ? ` · 异动${fmtPct(headroomPct, 1)}` : ''}</p>}
+        <EveningAllocationRank observation={observation} /></td>
+    }
     if (column.id === 'risk') { const notes = riskNotes(row); return <td className={`${className} min-w-56 max-w-72`}><p className="text-xs leading-5 text-warning">{notes.slice(0, 2).join('；') || '无新增价格风险提示'}</p>{notes.length > 2 && <button className="min-h-8 text-xs text-accent" aria-haspopup="dialog" onClick={() => openDetails(row.symbol)}>另有 {notes.length - 2} 项，查看详情</button>}</td> }
     const value = sortValue(row, column)
     const percent = column.id === 'change_pct' || column.id.startsWith('return_')
@@ -156,25 +151,45 @@ export function EveningReportContent({ report, waveBadges, renderActions, report
     <header className="space-y-1">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <h2 className="text-lg font-semibold text-foreground">{report.trade_date}</h2>
-        <span className="text-sm text-secondary">{selected.length}只观察 · 最多5个题材，每题材2龙头+1情绪股</span>
+        <span className="text-sm text-secondary">本期观察 {selected.length} 只</span>
       </div>
       <p className="text-sm text-secondary">{marketSentence(report.market)} 下个交易日：{report.next_trade_date ?? '待确认'}。</p>
       <p className="text-xs leading-5 text-secondary">{classificationSentence(report.provenance)}{report.industry_status === 'missing' && ' · 行业缺失'}</p>
       {(report.late_generation || report.recovery_note) && <p className="text-xs text-warning">{report.recovery_note ?? '迟到生成'} · 实际生成时间：{report.generated_at}</p>}
     </header>
+    {route && <section aria-label="周期路由" className={`rounded-lg border p-4 ${route.no_open ? 'border-warning/50 bg-warning/5' : 'border-border bg-surface'}`}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <h3 className="font-semibold">{route.reason}</h3>
+        {route.pre_ok !== undefined && <span className={`text-xs ${route.pre_ok === false ? 'font-medium text-warning' : 'text-secondary'}`}>盘前准入：{route.pre_ok === true ? '通过' : route.pre_ok === false ? '熔断' : '样本待核验'}</span>}
+        {typeof route.position_cap === 'number' && <span className="text-xs text-secondary">参考总仓位上限：{(route.position_cap * 100).toFixed(0)}%</span>}
+      </div>
+      {route.no_open ? <p className="mt-1 text-sm text-secondary">全部入选股票进入 C 观察池。</p> :
+        <dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">{(['A', 'B'] as const).map(id => <div key={id}>
+          <dt className="font-medium">{poolLabels[id]}{id === 'A' && route.a_min_grade === 'A1' && ' · 仅 A1'}</dt>
+          <dd className="text-secondary">{route.pools[id].map(k => routeLabels[k] ?? k).join('、') || '关闭'}</dd>
+        </div>)}
+        {route.open_tracks && <><div><dt className="font-medium">W 创业板洗盘</dt><dd className="text-secondary">{route.open_tracks.gem_washout ? '开放（≤3只）' : '关闭'}</dd></div>
+          <div><dt className="font-medium">S 趋势慢爬</dt><dd className="text-secondary">{route.open_tracks.slow_climb.length ? `开放（${route.open_tracks.slow_climb.join('/')}）` : '关闭'}</dd></div></>}
+        </dl>}
+    </section>}
     {classification ? <SentimentClassification data={classification} /> : <p className="text-xs text-muted">情绪分类资料暂不可用。</p>}
     <EveningFilters value={filters} onChange={setFilters} themes={themes} />
-    {selectedTheme && <p className="text-xs text-secondary">
-      当日涨停 {themeDay?.limit_up ?? '未记录'} 只 / 完整成员 {typeof selectedTheme.member_count === 'number' ? selectedTheme.member_count : '未记录'} 只
-      {' · '}近5日强度 {typeof selectedTheme.strength === 'number' ? Number(selectedTheme.strength.toFixed(2)) : '未记录'}
-      {' · '}{typeof selectedTheme.missing_count === 'number'
-        ? `近5日缺少 ${selectedTheme.missing_count} 条成员日行情` : '近5日缺数未记录'}
-    </p>}
+    <ol className="flex flex-wrap gap-2" aria-label="入围分支">{branches.map(b => <li key={b.id} className="rounded border border-border px-3 py-2 text-xs">
+      <strong>{b.rank} · {b.name}</strong>　{b.score.toFixed(1)} 分 · {b.is_persistent ? '持续主线' : '新晋分支'} · {b.selected_count === 0 ? '已入围，0只入选' : `入选 ${b.selected_count} 只`}
+      <div className="mt-1 text-muted">{([["W", "爆发宽度"], ["H", "空间高度"], ["P6", "持续性"], ["V", "量能"]] as const).map(([key, label]) => label + " " + (b.dims[key]?.toFixed(1) ?? "—")).join(" · ")}</div>
+    </li>)}</ol>
     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-secondary"><span role="status">当前显示 {visible.length} / 本报告 {selected.length} 只</span><button className={eveningControl} disabled={!sort.sort} onClick={sort.reset}>恢复原报告顺序</button></div>
     {selected.length === 0 ? <div className="rounded-lg border border-border bg-surface px-5 py-6">
       <p className="font-medium text-foreground">暂无符合条件的观察股票</p>
       <p className="mt-2 text-sm leading-6 text-secondary">{emptyReasons.length ? emptyReasons.join('；') : '本期观察名单为空，具体原因未记录。'}</p>
-    </div> : visible.length === 0 ? <div className="rounded-lg border border-border bg-surface px-5 py-8 text-center"><p>没有符合当前筛选的股票</p><p className="mt-2 text-xs text-secondary">本报告仍有 {selected.length} 只观察股票，清除筛选可恢复显示。</p></div> : <StockDataTable columns={columns} rows={visible} renderCell={renderCell} sort={sort.sort} onSortToggle={sort.toggle} sortableColumnIds={sortableColumns} minWidth={1580} className="overflow-x-auto rounded-lg border border-border bg-surface [&_th:first-child]:sticky [&_th:first-child]:left-0 [&_th:first-child]:z-[2] [&_th:first-child]:bg-elevated [&_th:last-child]:sticky [&_th:last-child]:right-0 [&_th:last-child]:z-[2] [&_th:last-child]:bg-elevated" />}
+    </div> : visible.length === 0 ? <div className="rounded-lg border border-border bg-surface px-5 py-8 text-center"><p>没有符合当前筛选的股票</p><p className="mt-2 text-xs text-secondary">本报告仍有 {selected.length} 只观察股票，清除筛选可恢复显示。</p></div> : (Object.keys(poolLabels) as (keyof typeof poolLabels)[]).filter(id => {
+      if (id === 'A' || id === 'B' || id === 'C') return true
+      if (filters.pool === id || visible.some(r => r.observation.pool?.id === id)) return true
+      return id === 'W' ? Boolean(route?.open_tracks?.gem_washout) : Boolean(route?.open_tracks?.slow_climb?.length)
+    }).map(id => {
+      const rows = visible.filter(r => r.observation.pool?.id === id)
+      return <section key={id} aria-label={poolLabels[id]}><h3 className="mb-2 font-semibold">{poolLabels[id]} · {rows.length} 只</h3>{rows.length ? <StockDataTable columns={columns} rows={rows} renderCell={renderCell} sort={sort.sort} onSortToggle={sort.toggle} sortableColumnIds={sortableColumns} minWidth={1580} className="overflow-x-auto rounded-lg border border-border bg-surface [&_th:first-child]:sticky [&_th:first-child]:left-0 [&_th:first-child]:z-[2] [&_th:first-child]:bg-elevated [&_th:last-child]:sticky [&_th:last-child]:right-0 [&_th:last-child]:z-[2] [&_th:last-child]:bg-elevated" /> : <p className="text-xs text-muted">当日无匹配股票</p>}</section>
+    })}
     {detailRow && createPortal(<Modal key={detailRow.symbol} onClose={closeDetails} labelledBy={detailTitleId}
       panelClassName="flex max-h-[85dvh] w-[calc(100vw-2rem)] max-w-4xl flex-col overflow-hidden break-words rounded-xl border border-border bg-surface text-foreground shadow-xl">
       <header className="flex shrink-0 items-start justify-between gap-4 border-b border-border p-4 sm:px-6 sm:py-5">

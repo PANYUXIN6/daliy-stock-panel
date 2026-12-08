@@ -27,8 +27,8 @@ def dates(request: Request):
 
 
 @router.get("/overview")
-def overview(request: Request, date: date_cls | None = None):
-    return auction_board.overview(request.app.state.repo.store.data_dir, date or cn_today())
+def overview(request: Request, date: date_cls | None = None, include_observation: bool = False):
+    return auction_board.overview(request.app.state.repo.store.data_dir, date or cn_today(), include_observation)
 
 
 @router.get("/status")

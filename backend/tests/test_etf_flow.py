@@ -19,7 +19,7 @@ from app.data_providers.etf_public import EtfPublicSource, category_from_name
 from app.market_time import CN_TZ
 from app.services import etf_flow as flow
 from app.services import etf_flow_sync as sync
-from app.services import index_sync, kline_sync, ordinary_minute, trading_day
+from app.services import index_sync, kline_sync, ordinary_minute, szse_etf_shares, trading_day
 from app.services.auth import AuthStore
 from app.services.auth_access import install_auth_middleware
 from app.services.collector_proxy import collector_owns
@@ -162,6 +162,29 @@ def test_catalog_pagination_index_names_and_listing_dates(monkeypatch):
         source.close()
 
 
+def test_szse_workbook_shares_preserve_units_and_validate_date(monkeypatch):
+    day = date(2026, 11, 4)
+    source = EtfPublicSource()
+    source.close()
+
+    def respond(request):
+        assert request.url.path == "/api/report/ShowReport"
+        assert request.url.params["SHOWTYPE"] == "xlsx"
+        assert request.url.params["txtStart"] == request.url.params["txtEnd"]
+        return httpx.Response(200, content=b"workbook")
+
+    sheet = pl.DataFrame({"日期": [str(day)] * 2, "基金代码": ["159919", "159915"],
+                          "基金简称": ["沪深300ETF嘉实", "创业板ETF易方达"],
+                          "基金规模(份)": ["14,059,116,676.00", "44909454936.00"]})
+    monkeypatch.setattr(pl, "read_excel", lambda _: sheet)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as source.client:
+        assert source.szse_share_report(day, day).rows() == [
+            (day, "159919.SZ", "沪深300ETF嘉实", 14059116676),
+            (day, "159915.SZ", "创业板ETF易方达", 44909454936)]
+        with pytest.raises(ValueError, match="日期"):
+            source.szse_share_report(date(2026, 11, 5), date(2026, 11, 5))
+
+
 def test_board_get_reads_local_snapshot_and_no_future_comparison_samples(tmp_path, monkeypatch):
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), get_minute_batch=lambda *a, **k: pl.DataFrame(),
                            get_minute=lambda *a, **k: pl.DataFrame())
@@ -188,9 +211,15 @@ def sync_env(tmp_path, monkeypatch):
     monkeypatch.setattr(sync.preferences, "get_fund_nav_provider", lambda: "test-nav")
     monkeypatch.setattr(sync.preferences, "get_daily_data_provider", lambda: "test-daily")
     monkeypatch.setattr(sync.preferences, "get_minute_data_provider", lambda: "test-minute")
+    def share_report(start, end):
+        symbols = (*[s for s in FOCUS_SYMBOLS if s.endswith(".SZ")], "159001.SZ")
+        return (pl.DataFrame(values("shares", symbols))
+                .with_columns(pl.col("date").str.to_date(), pl.col("symbol").alias("name"))
+                .filter(pl.col("date").is_between(start, end)))
+
     source = SimpleNamespace(catalog=lambda: [fund(symbol) for symbol in FOCUS_SYMBOLS],
                              sse_shares=lambda day, symbols, **k: [r for r in values("shares", symbols) if r["date"] == str(day)],
-                             szse_shares=lambda start, end, symbol: values("shares", (symbol,)))
+                             szse_share_report=share_report)
     nav = SimpleNamespace(get_fund_nav=lambda symbols, start, end: pl.DataFrame(values("unit_nav", symbols, (2, 2, 2)))
                           .with_columns(pl.col("date").str.to_date()))
     daily = SimpleNamespace(get_daily=lambda *args: pl.DataFrame())
@@ -206,6 +235,34 @@ def test_sync_persists_partial_results_and_refreshes_snapshot(sync_env):
     assert snapshot["daily"][0]["net_flow_yuan"] == 800
     assert "分钟数据能力不可用" in result["stage_errors"]
     assert len(flow.enabled_symbols(repo.store.data_dir)) == 20
+
+
+def test_szse_sync_imports_entire_report_once_and_retries_missing_fund(sync_env):
+    repo, source, nav, daily = sync_env
+    fetch = source.szse_share_report
+    calls = []
+    missing_symbol = "159919.SZ"
+
+    def fetch_range(start, end):
+        calls.append((str(start), str(end)))
+        data = fetch(start, end)
+        if len(calls) == 1:
+            return data.filter((pl.col("date") != date.fromisoformat(DAYS[-1])) | (pl.col("symbol") != missing_symbol))
+        return data.filter(pl.col("symbol") != "159001.SZ")
+
+    source.szse_share_report = fetch_range
+    result = sync.sync_board(repo, None, source=source, nav_provider=nav, daily_provider=daily)
+    assert calls == [(DAYS[0], DAYS[-1])]
+    assert result["flow_as_of"] == DAYS[-2]
+    assert flow.read_snapshot(repo.store.data_dir)["daily"][-1]["net_flow_yuan"] is None
+    result = sync.sync_board(repo, None, source=source, nav_provider=nav, daily_provider=daily)
+    assert result["flow_as_of"] == DAYS[-1]
+    assert calls[1:] == [(DAYS[-2], DAYS[-1])]
+    archive = pl.read_parquet(szse_etf_shares.partition_path(repo.store.data_dir, DAYS[-1]))
+    assert archive.filter(pl.col("symbol") == "159001.SZ").select("name", "shares").rows() == [("159001.SZ", 120)]
+    assert archive["symbol"].n_unique() == archive.height == 10
+    assert not any(r["symbol"] == "159001.SZ" for r in flow.read_snapshot(repo.store.data_dir)["funds"])
+    assert not list(repo.store.data_dir.rglob("*.xlsx"))
 
 
 @pytest.mark.parametrize("factor_state", ["updated", "failed", "unavailable"])
@@ -470,7 +527,7 @@ def test_history_resume_does_not_refetch_complete_share_and_nav_inputs(sync_env)
     def unexpected(*a, **k):
         pytest.fail('completed historical input must not be requested again')
 
-    source.sse_shares = source.szse_shares = unexpected
+    source.sse_shares = source.szse_share_report = unexpected
     nav.get_fund_nav = unexpected
     result = sync.sync_board(repo, None, full_history=True, source=source, nav_provider=nav, daily_provider=daily)
     assert result['flow_as_of'] == DAYS[-1]

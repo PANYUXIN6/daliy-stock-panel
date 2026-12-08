@@ -86,7 +86,6 @@ def market_batch(private_owner, tmp_path, monkeypatch):
             "symbol", "date", *[k for k in columns if k in cached.columns])
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), refresh_cache=lambda: None,
                            get_enriched_history_span=lambda: (calendar[0], day), get_enriched_range=shared_range)
-    monkeypatch.setattr("app.services.evening_report_events.fetch_disclosures", lambda *a: ([], []))
     return SimpleNamespace(root=tmp_path, day=day, calendar=calendar, raw=raw, symbols=symbols,
                            metadata=metadata, observations=observations, coverage=coverage, repo=repo, now=now,
                            market={'phase': 'repair', 'state': 'range', 'promo_rate': .3, 'seal_rate': .8})
@@ -638,14 +637,12 @@ def test_ready_replacement_requires_current_generation_and_uses_only_latest_conc
     state = accepted
     first, second = state.observations
     revised = {**first, 'memberships': [], 'id': 'latest'}
-    event = {'symbol': state.symbols[0], 'date': str(state.day), 'id': 'notice', 'title': '严重异常波动'}
-    monkeypatch.setattr('app.services.evening_report_events.fetch_disclosures', lambda *_: ([event], []))
     last = inputs.save_ready(state.root, state.day, state.coverage, [revised], state.market)
     assert last['industry_status'] == 'missing'
     assert inputs.require_ready(state.root, state.day)['classifications'] == [revised]
     data = inputs.load_inputs(state.repo, state.day, last)
     assert data.memberships.is_empty() and data.provenance['industry_status'] == 'missing'
-    assert data.provenance['severe_events']['events'][state.symbols[0]]['e2']['announcement_id'] == 'notice'
+    assert 'severe_events' not in last and 'severe_events' not in data.provenance
     assert list((state.root / 'evening_report' / 'ready').iterdir()) == [
         state.root / 'evening_report' / 'ready' / f'{state.day}.json']
     bump_enriched_generation(state.root, 'stock')
@@ -803,27 +800,27 @@ def test_sandbox_replays_engine_after_cache_window_without_publishing(accepted):
     assert failed['days'] == 0 and '正式日线覆盖不足' in failed['unavailable'][day]
     assert live.get(day) == original
 
-    first_dates = state.calendar[:8]
-    partition = state.root / 'kline_daily_enriched' / f'date={first_dates[5]}'
+    first_dates = state.calendar[:30]
+    partition = state.root / 'kline_daily_enriched' / f'date={first_dates[27]}'
     backup = state.root / 'repair-source'
     partition.rename(backup)
-    result = replay(repo, first_dates[0], first_dates[7], lambda *a, **k: None)
-    assert set(result['unavailable']) == {str(d) for d in [*first_dates[:4], first_dates[5]]}
+    result = replay(repo, first_dates[0], first_dates[29], lambda *a, **k: None)
+    assert set(result['unavailable']) == {str(d) for d in [*first_dates[:26], first_dates[27]]}
     assert result['days'] == 3
-    valid = read_json(sandbox_path(state.root, str(first_dates[7])))
-    assert str(first_dates[5]) in valid['history_gaps']
-    assert str(first_dates[5]) in valid['price_gaps']
-    assert replay(repo, first_dates[7], first_dates[7], lambda *a, **k: None)['days'] == 1
+    valid = read_json(sandbox_path(state.root, str(first_dates[29])))
+    assert str(first_dates[27]) in valid['history_gaps']
+    assert str(first_dates[27]) in valid['price_gaps']
+    assert replay(repo, first_dates[29], first_dates[29], lambda *a, **k: None)['days'] == 1
 
-    later = state.calendar[11]  # 缺口日在五个预热日之前，只重跑目标日。
+    later = state.calendar[54]  # 缺口日在分支预热窗口之前，只重跑目标日。
     assert replay(repo, later, later, lambda *a, **k: None)['days'] == 1
     later_report = read_json(sandbox_path(state.root, str(later)))
-    assert str(first_dates[5]) in later_report['price_gaps']
-    assert str(first_dates[5]) not in later_report['history_gaps']
+    assert str(first_dates[27]) in later_report['price_gaps']
+    assert str(first_dates[27]) not in later_report['history_gaps']
     backup.rename(partition)
     assert replay(repo, later, later, lambda *a, **k: None)['days'] == 1
-    assert str(first_dates[5]) not in read_json(sandbox_path(state.root, str(later)))['price_gaps']
-    assert read_json(sandbox_path(state.root, str(first_dates[5])))['status'] == 'unavailable'
+    assert str(first_dates[27]) not in read_json(sandbox_path(state.root, str(later)))['price_gaps']
+    assert read_json(sandbox_path(state.root, str(first_dates[27])))['status'] == 'unavailable'
 
 
 def test_wave_adjustment_requires_a_formal_bar_of_the_selected_index(tmp_path):

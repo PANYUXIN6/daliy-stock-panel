@@ -1,3 +1,4 @@
+import { windowLabels } from '@/components/AbnormalMove'
 import { useCurrentUser } from '@/lib/auth'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
@@ -188,7 +189,7 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
         d.name = d.type === 'sector' && d.sector_targets?.length
           ? `${base} · ${d.sector_targets[0].name}${d.sector_targets.length > 1 ? ` 等${d.sector_targets.length}个` : ''}`
           : d.type === 'abnormal'
-          ? `${base} · 接近度≥${d.threshold_pct ?? 70}%${d.abnormal_window && d.abnormal_window !== 'any' ? ` (${d.abnormal_window.toUpperCase()})` : ''}`
+          ? `${base} · 接近度≥${d.threshold_pct ?? 70}%${d.abnormal_window && d.abnormal_window !== 'any' ? ` (${windowLabels[d.abnormal_window] ?? d.abnormal_window})` : ''}`
           : d.scope === 'watchlist_group' && selectedGroup
           ? `${base} · 分组「${selectedGroup.name}」`
           : d.scope === 'symbols' && d.symbols.length > 0
@@ -878,7 +879,7 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
                 <span className="absolute right-3 top-2.5 text-xs text-muted">%</span>
               </span>
               <span className="block text-[10px] text-muted/70">
-                接近度 = |偏离值| ÷ 交易所阈值。70=边缘预警, 100=已触发
+                接近度按所选窗口计算。70% 可提前预警，100% 表示达到规则阈值。
               </span>
             </label>
             <div className="space-y-1.5">
@@ -892,9 +893,10 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
                   <button
                     key={key}
                     type="button"
+                    disabled={draft.abnormal_window === 'turnover_3d' && key !== 'both'}
                     aria-pressed={(draft.direction ?? 'both') === key}
                     onClick={() => setDraft(d => ({ ...d, direction: key }))}
-                    className={`text-[11px] font-medium transition-colors cursor-pointer ${
+                    className={`text-[11px] font-medium transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 ${
                       (draft.direction ?? 'both') === key ? 'bg-accent/10 text-accent' : 'text-muted hover:text-foreground'
                     }`}
                   >
@@ -906,10 +908,12 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
           </div>
           <div className="space-y-1.5">
             <span className="text-[11px] text-muted">关注窗口</span>
-            <div className="grid h-9 grid-cols-4 overflow-hidden rounded-btn border border-border bg-base">
+            <div className="grid grid-cols-3 gap-px rounded-btn border border-border bg-base sm:grid-cols-6">
               {([
                 ['any', '全部'],
-                ['3d', '3日 (异常波动)'],
+                ['3d', '3日偏离'],
+                ['turnover_3d', '主板换手'],
+                ['same_dir_10d', '10日同向'],
                 ['10d', '10日 (严重)'],
                 ['30d', '30日 (严重)'],
               ] as const).map(([key, label]) => (
@@ -917,7 +921,9 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
                   key={key}
                   type="button"
                   aria-pressed={(draft.abnormal_window ?? 'any') === key}
-                  onClick={() => setDraft(d => ({ ...d, abnormal_window: key }))}
+                  onClick={() => setDraft(d => ({
+                    ...d, abnormal_window: key, direction: key === 'turnover_3d' ? 'both' : d.direction,
+                  }))}
                   className={`text-[11px] font-medium transition-colors cursor-pointer ${
                     (draft.abnormal_window ?? 'any') === key ? 'bg-accent/10 text-accent' : 'text-muted hover:text-foreground'
                   }`}
@@ -928,8 +934,10 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
             </div>
           </div>
           <div className="rounded-btn bg-base px-3 py-2 text-[10px] leading-relaxed text-muted">
-            按交易所异动规则口径 (3日±20%/30%… 10日+100%、30日+200% 等按板块) 计算
-            个股涨跌幅偏离值的接近度, 上穿阈值时告警; 冷却期内同一标的不重复提醒。
+            <p>非 ST 股票在 1～3 个交易日内累计偏离达到沪深主板 ±20%、创业板 ±30%，触发价格异常波动。</p>
+            <p>主板同期日均换手率达到此前 5 个有效交易日日均值的 30 倍，且累计换手率达到 20%，触发换手异常波动。</p>
+            <p>10 日累计偏离达到 +100% 或 −50%，或 30 日累计偏离达到 +200% 或 −70%，触发严重异常波动。10 个交易日内同向价格异常波动达到主板 4 次、创业板 3 次，也触发严重异常波动。</p>
+            <p>接近度上穿所设阈值时告警，冷却期内同一标的只提醒一次。</p>
           </div>
         </div>
       )}

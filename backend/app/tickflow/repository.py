@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -721,6 +722,8 @@ class KlineRepository:
                             self._enriched_history_cache = df_full
                             self._enriched_cache = repaired_today
                             df_today = repaired_today
+                            if self._live_agg_cache_date == latest:
+                                self._build_live_agg(latest)
                         logger.info("enriched 缓存已计算: %d 只, 日期 %s (即时计算)", len(df_today), latest)
                         logger.info("enriched refresh done (%.2fs)", time.perf_counter() - started)
                         return
@@ -762,7 +765,12 @@ class KlineRepository:
             return df_today
 
         try:
-            from app.indicators.pipeline import compute_enriched_today, filter_halt_days
+            from app.indicators.pipeline import (
+                attach_deviation_columns,
+                compute_enriched_today,
+                filter_halt_days,
+                load_adjustment_factors,
+            )
 
             daily = filter_halt_days(pl.read_parquet(daily_path))
             missing = daily.join(
@@ -781,14 +789,17 @@ class KlineRepository:
             )
             if not previous.is_empty():
                 previous = _last_available_rows(previous, latest)
+            instruments = self.get_instruments()
             recovered = compute_enriched_today(
                 self._live_agg_cache,
                 previous,
                 missing,
-                self.get_instruments(),
+                instruments,
+                factors=load_adjustment_factors(self.store.data_dir / "adj_factor" / "all.parquet"),
             )
             if recovered.is_empty():
                 return df_today
+            recovered = attach_deviation_columns(recovered, self.store.data_dir, instruments)
             recovered = self._with_instrument_metadata("stock", recovered)
             result = pl.concat(
                 [df_today, recovered],
@@ -811,7 +822,7 @@ class KlineRepository:
         """
         from datetime import timedelta
 
-        from app.indicators.pipeline import _ema_alpha
+        from app.indicators.pipeline import DEVIATION_WINDOWS, _ema_alpha, formal_close_date
 
         started = time.perf_counter()
         logger.info("live agg build start: latest=%s", latest)
@@ -825,7 +836,7 @@ class KlineRepository:
             if "date" in hist_all.columns and hist_all["date"].min() <= start_60d:
                 # 从历史缓存中提取所需列 (历史缓存已有指标列)
                 base_cols = [
-                    "symbol", "date", "open", "high", "low", "close", "volume",
+                    "symbol", "date", "open", "high", "low", "close", "volume", "quote_ts",
                     "raw_close", "raw_high", "raw_low",
                     "consecutive_limit_ups", "consecutive_limit_downs",
                 ]
@@ -978,6 +989,7 @@ class KlineRepository:
         # B类: 按 symbol 分组聚合 — 窗口统计
         step = time.perf_counter()
         logger.info("live agg step start: rolling windows")
+        formal_date = formal_close_date(df_hist.columns)
         agg_b = (
             df_hist.sort(["symbol", "date"])
             .group_by("symbol")
@@ -1002,6 +1014,8 @@ class KlineRepository:
                 pl.col("close").tail(20).first().alias("_close_20d_ago"),
                 pl.col("close").tail(30).first().alias("_close_30d_ago"),
                 pl.col("close").tail(60).first().alias("_close_60d_ago"),
+                *[formal_date.get(-n, null_on_oob=True).alias(f"_date_{n}d_ago")
+                  for n in DEVIATION_WINDOWS],
 
                 pl.col("volume").tail(4).sum().alias("_vol_ma5_partial_sum"),
                 pl.col("volume").tail(9).sum().alias("_vol_ma10_partial_sum"),
@@ -1052,7 +1066,7 @@ class KlineRepository:
             .sort(["symbol", "date"])
         )
 
-        read_cols = [c for c in ["symbol", "date", "open", "high", "low", "close", "volume",
+        read_cols = [c for c in ["symbol", "date", "open", "high", "low", "close", "volume", "quote_ts",
                                  "raw_close", "raw_high", "raw_low",
                                  "consecutive_limit_ups", "consecutive_limit_downs"]
                      if c in lf.collect_schema().names()]
@@ -2155,6 +2169,7 @@ class KlineRepository:
         if df.is_empty():
             return
         self._write_daily_partition(df, "kline_index_daily")
+        os.utime(self.store.data_dir / "kline_index_daily", None)
 
     def append_index_enriched(self, df: pl.DataFrame) -> None:
         """按日分区写入指数 enriched 数据。磁盘仅写入通用基础行情窄表。"""
@@ -2240,6 +2255,8 @@ class KlineRepository:
             for path in paths:
                 if path != out:
                     path.unlink()
+            if asset_type == "index":
+                os.utime(part.parent, None)
 
     def validate_daily_repair_target(self, asset_type: str, day: date) -> None:
         self._validate_repair_path(self.store.data_dir / daily_dirname(asset_type) / f"date={day}")

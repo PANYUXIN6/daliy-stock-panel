@@ -46,7 +46,7 @@ SECTOR_TRIGGERS = {"change_pct", "momentum"}
 SECTOR_WINDOWS = {1, 3, 5, 10, 15}
 # abnormal 规则 (异动边缘): 接近度方向 / 关注窗口
 ABNORMAL_DIRECTIONS = {"up", "down", "both"}
-ABNORMAL_WINDOWS = {"any", "3d", "10d", "30d"}
+ABNORMAL_WINDOWS = {"any", "3d", "turnover_3d", "same_dir_10d", "10d", "30d"}
 # volume_delta 规则 (轮询放量): 阈值口径 (手数 / 成交额)
 VD_METRICS = {"volume", "amount"}
 # volume_delta 基础过滤默认值 (与策略 DEFAULT_BASIC_FILTER 核心子集对齐:
@@ -62,7 +62,7 @@ VD_BASIC_FILTER_DEFAULTS: dict = {
 }
 
 # 布尔信号列前缀 (op=truth 时 field 取这些)
-_SIGNAL_PREFIXES = ("signal_", "csg_")
+_SIGNAL_PREFIXES = ("signal_", "csg_", "csgi_")
 
 
 def runtime_rule_allowed(_rule: dict, role: str) -> bool:
@@ -87,7 +87,7 @@ def load_all(data_dir: Path) -> list[dict]:
     out: list[dict] = []
     for f in sorted(d.glob("*.json")):
         try:
-            out.append(normalize(json.loads(f.read_text(encoding="utf-8"))))
+            out.append(normalize(json.loads(f.read_text(encoding="utf-8")), stored=True))
         except Exception as e:  # noqa: BLE001 - 损坏的单条用户规则按文件隔离, 继续加载其余规则。
             logger.warning("monitor rule load failed %s: %s", f.name, e, exc_info=True)
     return out
@@ -98,7 +98,7 @@ def load_one(data_dir: Path, rule_id: str) -> dict | None:
     if not p.exists():
         return None
     try:
-        return normalize(json.loads(p.read_text(encoding="utf-8")))
+        return normalize(json.loads(p.read_text(encoding="utf-8")), stored=True)
     except Exception as e:  # noqa: BLE001 - 单条用户规则损坏保持读取失败返回 None 契约。
         logger.warning("monitor rule load failed %s: %s", rule_id, e, exc_info=True)
         return None
@@ -223,6 +223,8 @@ def validate(rule: dict) -> None:
             raise ValueError(f"异动监控 direction 必须是 {ABNORMAL_DIRECTIONS} 之一")
         if rule.get("abnormal_window", "any") not in ABNORMAL_WINDOWS:
             raise ValueError(f"异动监控窗口必须是 {sorted(ABNORMAL_WINDOWS)} 之一")
+        if rule.get("abnormal_window") == "turnover_3d" and rule.get("direction", "both") != "both":
+            raise ValueError("主板换手窗口的方向必须为全部（both）")
         threshold_pct = rule.get("threshold_pct")
         if not isinstance(threshold_pct, (int, float)) or not 1 <= threshold_pct <= 150:
             raise ValueError("异动接近度阈值必须是 1 到 150 之间的百分比数字")
@@ -288,9 +290,9 @@ def validate(rule: dict) -> None:
             field = c.get("field", "")
             op = c.get("op", "")
             if op == "truth":
-                # 布尔信号: field 必须是 signal_/csg_ 前缀
+                # 布尔信号: field 必须是 signal_/csg_/csgi_ 前缀
                 if not _is_signal_field(field):
-                    raise ValueError(f"第 {i+1} 个条件: op=truth 时 field 必须是信号列 (signal_/csg_ 前缀): {field!r}")
+                    raise ValueError(f"第 {i+1} 个条件: op=truth 时 field 必须是信号列 (signal_/csg_/csgi_ 前缀): {field!r}")
             elif op in OPS:
                 # 阈值比较: field 必须在白名单, 需要 value
                 if field not in ALLOWED_FIELDS:
@@ -305,7 +307,9 @@ def validate(rule: dict) -> None:
         raise ValueError(f"scope 必须是 {SCOPES} 之一")
     if rule.get("scope") == "symbols":
         syms = rule.get("symbols")
-        if not isinstance(syms, list) or len(syms) == 0:
+        paused_attack = (rule.get("id") == "evening_a_attack" and rule.get("managed_by") == "evening_report"
+                         and rule.get("enabled") is False)
+        if not isinstance(syms, list) or (not syms and not paused_attack):
             raise ValueError("scope=symbols 时 symbols 不能为空")
     if rule.get("scope") == "watchlist_group":
         # 动态绑定自选分组: 评估时实时解析成员 (分组后续增删自动生效)。
@@ -331,7 +335,7 @@ def validate(rule: dict) -> None:
         raise ValueError("cooldown_seconds 必须是非负整数")
 
 
-def normalize(rule: dict) -> dict:
+def normalize(rule: dict, *, stored: bool = False) -> dict:
     """补全默认字段,返回规范化后的规则 (不校验)。"""
     r = dict(rule)
     r.setdefault("enabled", True)
@@ -394,6 +398,8 @@ def normalize(rule: dict) -> dict:
         r["cooldown_seconds"] = 86400
     # abnormal 专属默认字段 (异动边缘监控)
     r.setdefault("abnormal_window", "any")
+    if stored and r.get("type") == "abnormal" and r["abnormal_window"] == "turnover_3d":
+        r["direction"] = "both"
     r.setdefault("logic", "and")
     r.setdefault("cooldown_seconds", 3600)
     r.setdefault("severity", "info")

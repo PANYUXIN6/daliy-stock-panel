@@ -24,11 +24,17 @@ def test_scheduler_registers_beijing_postmarket_and_keeps_maintenance(tmp_path, 
         try:
             ids = {job.id for job in scheduler.get_jobs()}
             assert ids == {"trading_calendar", "pre_market_instruments", "reprobe_capabilities",
-                           "daily_pipeline", "post_market_retry", "csi300_etf_reference", "etf_flow", "evening_retention", "auction_snapshot_925"}
+                           "daily_pipeline", "post_market_retry", "csi300_etf_reference", "etf_flow",
+                           "evening_retention", "auction_snapshot_925", "evening_slot_1430"}
             auction = scheduler.get_job("auction_snapshot_925")
             assert str(auction.trigger).endswith("hour='9', minute='25', second='20']")
             assert str(auction.trigger.timezone) == "Asia/Shanghai"
             assert auction.misfire_grace_time == 200
+            slot_1430 = scheduler.get_job("evening_slot_1430")
+            assert "day_of_week='mon-fri'" in str(slot_1430.trigger)
+            assert str(slot_1430.trigger).endswith("hour='14', minute='30', second='5']")
+            assert str(slot_1430.trigger.timezone) == "Asia/Shanghai"
+            assert slot_1430.coalesce and slot_1430.max_instances == 1
             reference = scheduler.get_job("csi300_etf_reference")
             assert str(reference.trigger).endswith("hour='16-23', minute='0']")
             assert str(reference.trigger.timezone) == "Asia/Shanghai"

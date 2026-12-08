@@ -19,8 +19,12 @@ import polars as pl
 from app.enriched_generation import EnrichedPublication, enriched_publication_incomplete
 from app.indicators.pipeline import ENRICHED_STORAGE_COLS, compute_enriched
 from app.market_time import cn_now
-from app.services import kline_sync, preferences
+from app.services import data_integrity, kline_sync, preferences
 from app.services.daily_coverage import DailyCoverage
+from app.services.index_const import (
+    ABNORMAL_BENCHMARK_NAMES,
+    CORE_INDEX_SYMBOLS,
+)
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
 from app.tickflow.rate_limits import chunked, min_batch, resolve_limit, sleep_between_batches
@@ -33,7 +37,7 @@ _EXCHANGES = ["SH", "SZ", "BJ"]
 
 # 只预取短窗口的少量核心指数，首次历史回填继续逐批取数、加工和落盘。
 INDEX_PREFETCH_MAX_DAYS = 14
-INDEX_PREFETCH_MAX_SYMBOLS = 4
+INDEX_PREFETCH_MAX_SYMBOLS = len(CORE_INDEX_SYMBOLS)
 
 
 def daily_source_available(capset: CapabilitySet) -> bool:
@@ -45,7 +49,7 @@ def daily_source_available(capset: CapabilitySet) -> bool:
     return custom.provider_has_dataset(name, "daily")
 
 
-def _custom_daily_frames(symbols, capset, *, asset_type, start_time, end_time, on_chunk_done=None):
+def _asset_daily_frames(symbols, capset, *, asset_type, start_time, end_time, on_chunk_done=None):
     found = False
     for raw in kline_sync.iter_daily_frames(
         symbols, capset, asset_type=asset_type, start_time=start_time,
@@ -103,12 +107,12 @@ def prepare_index_daily(
     if end_date < start_date or end_date - start_date > timedelta(days=INDEX_PREFETCH_MAX_DAYS):
         raise ValueError("指数预取仅支持不超过 14 天的有效窗口；历史回填应使用流式同步")
     if len(symbols) > INDEX_PREFETCH_MAX_SYMBOLS:
-        raise ValueError("指数预取最多包含 4 个核心指数")
+        raise ValueError(f"指数预取最多包含 {INDEX_PREFETCH_MAX_SYMBOLS} 个指数")
     coverage = DailyCoverage(coverage_day) if coverage_day is not None else None
     if not symbols:
         return PreparedIndexDaily((), coverage)
     if preferences.get_daily_data_provider() != "tickflow":
-        frames = tuple(_custom_daily_frames(
+        frames = tuple(_asset_daily_frames(
             symbols, capset, asset_type="index", start_time=start_date,
             end_time=end_date, on_chunk_done=on_chunk_done,
         ))
@@ -367,7 +371,7 @@ def sync_and_persist_index_daily(
             if coverage is not None:
                 coverage.observe(raw)
             return _commit_index_daily_batch(raw, repo)
-        return _persist_custom_daily(_custom_daily_frames(
+        return _persist_custom_daily(_asset_daily_frames(
             symbols, capset, asset_type="index", start_time=start_time,
             end_time=end_time, on_chunk_done=on_chunk_done,
         ), repo, commit, on_chunk_done)
@@ -399,6 +403,54 @@ def sync_and_persist_index_daily(
         gc.collect()
     repo.refresh_index_views()
     return total_rows
+
+
+def _sync_abnormal_benchmark(repo, capset, symbol, start, end, *, check_older, coverage, on_chunk_done):
+    start_date = datetime.combine(start, datetime.min.time(), tzinfo=end.tzinfo)
+    if check_older:
+        # 先确认源能提供近期数据，长期缺席的可选代码不会触发全历史扫描。
+        frames = tuple(_asset_daily_frames(
+            [symbol], capset, asset_type="index", start_time=start_date, end_time=end,
+            on_chunk_done=on_chunk_done,
+        ))
+        older = data_integrity.latest_index_closes(repo.store.data_dir, start - timedelta(days=1), [symbol])
+        if symbol not in older:
+            for frame in frames:
+                coverage.observe(frame)
+            return commit_prepared_index_daily(PreparedIndexDaily(frames), repo, on_chunk_done=on_chunk_done)
+        # 长期中断后恢复供数，从真实锚点同步。成功之前不发布较新的试取窗口。
+        start_date = datetime.combine(older[symbol], datetime.min.time(), tzinfo=end.tzinfo)
+    return sync_and_persist_index_daily(
+        repo, capset, symbols_override=[symbol], coverage=coverage,
+        start_date=start_date, end_date=end, on_chunk_done=on_chunk_done,
+    )
+
+
+def sync_abnormal_benchmarks(repo, capset, *, end_date, override_start=None, issues=(), on_chunk_done=None):
+    day = end_date.date()
+    recent = day - timedelta(days=150)
+    latest = {} if override_start else data_integrity.latest_index_closes(
+        repo.store.data_dir, day, ABNORMAL_BENCHMARK_NAMES, since=recent,
+    )
+    total = 0
+    for symbol in ABNORMAL_BENCHMARK_NAMES:
+        start = override_start or latest.get(symbol, recent)
+        if override_start is None:
+            stale = data_integrity.earliest_issue_day(issues, ("kline_index_daily",), symbols=[symbol])
+            if stale:
+                start = min(start, stale)
+        coverage = DailyCoverage(day)
+        try:
+            total += _sync_abnormal_benchmark(
+                repo, capset, symbol, start, end_date, coverage=coverage, on_chunk_done=on_chunk_done,
+                check_older=symbol not in latest and override_start is None,
+            )
+        except Exception as exc:  # noqa: BLE001 - 每只可选基准独立同步，取消信号仍向上传播。
+            logger.warning("异动基准 %s 同步失败 (%s): %s", symbol, day, exc)
+            continue
+        if symbol not in coverage.active:
+            logger.warning("异动基准 %s 缺少 %s 正式日线", symbol, day)
+    return total
 
 
 def _load_etf_factors(repo: KlineRepository) -> pl.DataFrame:
@@ -586,7 +638,7 @@ def sync_and_persist_etf_daily(
         def commit(raw):
             persist_etf_daily(raw, repo, factors=factors)
             return raw.height
-        return _persist_custom_daily(_custom_daily_frames(
+        return _persist_custom_daily(_asset_daily_frames(
             symbols, capset, asset_type="etf", start_time=start_time,
             end_time=end_time, on_chunk_done=on_chunk_done,
         ), repo, commit, on_chunk_done)

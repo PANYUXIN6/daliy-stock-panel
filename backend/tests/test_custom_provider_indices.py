@@ -9,13 +9,15 @@ get_realtime_indices(symbols) 补拉指数 — A 股快照普遍不含指数
 from __future__ import annotations
 
 import time
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import ClassVar
 
 import polars as pl
 import pytest
 
-from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS
+from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS, current_benchmark_returns
+from app.market_time import CN_TZ
 from app.services import quote_service as qs
 from app.services.index_const import CORE_INDEX_SYMBOLS
 
@@ -166,13 +168,27 @@ def _disable_record_processing_side_effects(monkeypatch, service: qs.QuoteServic
     monkeypatch.setattr(service, "_evaluate_monitors", lambda daily, extra: None)
 
 
-def test_failed_index_refresh_keeps_last_known_good_cache(monkeypatch):
+@pytest.mark.parametrize("with_old_quote", [False, True], ids=["timestamp_omitted", "mixed_timestamps"])
+def test_untimestamped_index_is_usable_only_on_its_fetch_day(monkeypatch, with_old_quote):
     service = qs.QuoteService()
     _disable_record_processing_side_effects(monkeypatch, service)
-    cached = service._build_index_quotes([_index_rec("000001.SH")])
-    service._index_quotes_cache = cached
-    service._index_symbol_count = cached.height
+    now = datetime(2026, 10, 15, 10, tzinfo=CN_TZ)
+    monkeypatch.setattr(qs, "cn_today", lambda: now.date())
+    monkeypatch.setattr(time, "time", lambda: now.timestamp())
+    fetched_ms = int(now.timestamp() * 1000)
+    indices = [_index_rec("000002.SH")]
+    expected_timestamps = {"000002.SH": fetched_ms}
+    if with_old_quote:
+        old_ms = int((now - timedelta(days=1)).timestamp() * 1000)
+        indices.append({**_index_rec("399107.SZ"), "timestamp": old_ms})
+        expected_timestamps["399107.SZ"] = old_ms
 
+    service._process_full_market_records([_stock_rec(), *indices], t0=0, now_ts=0)
+    cached = service.get_index_quotes()
+    assert current_benchmark_returns(cached, now.date()) == {"000002.SH": pytest.approx(0.0086)}
+    assert dict(cached.select("symbol", "timestamp").iter_rows()) == expected_timestamps
+
+    now += timedelta(days=1)
     service._process_full_market_records(
         [_stock_rec()],
         t0=time.perf_counter(),
@@ -180,8 +196,9 @@ def test_failed_index_refresh_keeps_last_known_good_cache(monkeypatch):
         replace_index_cache=False,
     )
 
-    assert service._index_symbol_count == 1
+    assert service._index_symbol_count == len(indices)
     assert service.get_index_quotes().to_dicts() == cached.to_dicts()
+    assert current_benchmark_returns(service.get_index_quotes(), now.date()) == {}
 
 
 def test_successful_empty_index_refresh_clears_cache(monkeypatch):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 
@@ -178,6 +179,18 @@ def polars_price_limit_pct(
 def polars_is_risk_warning_name(name: pl.Expr) -> pl.Expr:
     """Return whether an instrument name contains the ST risk-warning marker."""
     return name.fill_null("").str.to_uppercase().str.contains("ST", literal=True)
+
+
+def limit_price(previous: float | None, limit_pct: float | None, *, up: bool = True) -> float | None:
+    """Scalar counterpart of :func:`polars_limit_price` using integer-cent half-up."""
+    if not (isinstance(previous, (int, float)) and math.isfinite(previous) and previous > 0):
+        return None
+    if not (isinstance(limit_pct, (int, float)) and math.isfinite(limit_pct) and limit_pct >= 0):
+        return None
+    sign = 1 if up else -1
+    numerator = round((1.0 + sign * limit_pct) * 100.0)
+    cents = math.floor(previous * 100.0 + 0.5)
+    return ((cents * numerator + 50) // 100) / 100.0
 
 
 def polars_limit_price(previous: pl.Expr, limit_pct: pl.Expr, *, up: bool) -> pl.Expr:

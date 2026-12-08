@@ -25,6 +25,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
+from functools import lru_cache
 from pathlib import Path
 
 import polars as pl
@@ -339,6 +340,47 @@ def _partition_is_snapshot(day: date, part_dir: Path, quote_ts_max_ms: int | Non
     return defects is None or bool(defects)
 
 
+@lru_cache(maxsize=512)
+def _formal_index_symbols(files: tuple[tuple[Path, int, int], ...], symbols: tuple[str, ...]) -> frozenset[str]:
+    """按实际分区文件缓存，历史补数或盘中行被正式收盘替换后重新读取。"""
+    from app.parquet import scan_daily_parquet
+
+    rows = scan_daily_parquet([path for path, _, _ in files]).filter(
+        pl.col("symbol").is_in(symbols) & pl.col("quote_ts").is_null() & pl.col("close").is_finite() & (pl.col("close") > 0)
+    )
+    return frozenset(rows.select("symbol").collect()["symbol"])
+
+
+def latest_index_closes(
+    data_dir: Path, today: date, symbols: Iterable[str], *, since: date | None = None,
+) -> dict[str, date]:
+    tracked = tuple(sorted(set(symbols)))
+    remaining = set(tracked)
+    latest = {}
+    for directory in sorted((data_dir / "kline_index_daily").glob("date=*"), reverse=True):
+        day = date.fromisoformat(directory.name[5:])
+        if since is not None and day < since:
+            break
+        if day > today:
+            continue
+        try:
+            files = []
+            for path in sorted(directory.glob("*.parquet")):
+                stat = path.stat()
+                files.append((path, stat.st_mtime_ns, stat.st_size))
+            if not files:
+                continue
+            found = remaining.intersection(_formal_index_symbols(tuple(files), tracked))
+        except (OSError, pl.exceptions.PolarsError) as exc:
+            logger.warning("跳过无法读取的指数分区 %s: %s", day, exc)
+            continue
+        latest.update(dict.fromkeys(found, day))
+        remaining -= found
+        if not remaining:
+            break
+    return latest
+
+
 def inspect_daily_partition(data_dir: Path, table: str, day: date, *, deep: bool = True) -> IntegrityIssue | None:
     if table not in TABLE_FAMILY:
         raise ValueError("不支持的日K资产类型")
@@ -506,14 +548,16 @@ def scan_recent_integrity(
 
 
 def earliest_issue_day(
-    issues: list[IntegrityIssue],
+    issues: Iterable[IntegrityIssue],
     tables: Iterable[str] | None = None,
+    *, symbols: Iterable[str] | None = None,
 ) -> date | None:
-    """坏分区中最早的一天; tables 限定参与的表族 (None=全部)。"""
+    """按表及已定位的标的取最早缺口；整分区问题影响该表的全部标的。"""
     scoped = (
         [i for i in issues if i.table in tables] if tables is not None else issues
     )
-    return min((i.day for i in scoped), default=None)
+    wanted = set(symbols) if symbols is not None else None
+    return min((i.day for i in scoped if wanted is None or not i.symbols or wanted.intersection(i.symbols)), default=None)
 
 
 def prune_enriched_partitions(

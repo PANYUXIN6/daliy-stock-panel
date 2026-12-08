@@ -1,3 +1,4 @@
+import { windowLabels } from '@/components/AbnormalMove'
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react'
 import { useNavigate, useSearchParams, Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
@@ -904,7 +905,7 @@ function RulesList({ rulesQuery, onEdit }: {
                     接近度 ≥ {r.threshold_pct ?? 70}%
                   </span>
                   <span className="rounded bg-elevated px-1.5 py-0.5 text-[9px] text-secondary">
-                    {r.abnormal_window && r.abnormal_window !== 'any' ? `${r.abnormal_window.toUpperCase()} 窗口` : '全部窗口'}
+                    {r.abnormal_window && r.abnormal_window !== 'any' ? `${windowLabels[r.abnormal_window] ?? r.abnormal_window} 窗口` : '全部窗口'}
                   </span>
                   <span className="rounded bg-elevated px-1.5 py-0.5 text-[9px] text-secondary">
                     {r.direction === 'up' ? '涨势偏离' : r.direction === 'down' ? '跌势偏离' : '涨跌双向'}

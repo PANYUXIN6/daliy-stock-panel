@@ -220,6 +220,12 @@ def commit_dragon_tiger(prepared: dict, data_dir: Path) -> dict:
     day = date_cls.fromisoformat(prepared["requested_date"])
     payload = prepared
     _store_cache(_cache_path(data_dir, day), payload)
+    try:
+        from app.services.dragon_tiger_seats import update_seat_profiles
+
+        update_seat_profiles(data_dir, day.isoformat())
+    except Exception as exc:  # noqa: BLE001 - 席位画像回填失败不阻断龙虎榜提交
+        logger.warning("龙虎榜席位画像增量回填失败(%s): %s", day, exc)
     publish_data_update(data_dir, ["dragon_tiger"])
     return payload
 

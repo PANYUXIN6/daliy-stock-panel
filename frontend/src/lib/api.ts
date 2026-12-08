@@ -1106,8 +1106,13 @@ export interface AuctionRow {
   watchlisted: boolean
   group_ids: string[]
   evening_selected: boolean
-  theme_name: string | null
-  wave_phase: NonNullable<EveningObservation['wave']>['pullback_phase_at_time']
+  branch_name?: string | null
+  evening_pool?: string | null
+  evening_niche?: string | null
+  reference_price?: number | null
+  stop_price?: number | null
+  theme_name?: string | null
+  wave_phase?: NonNullable<EveningObservation['wave']>['pullback_phase_at_time']
   dip_status: EveningDipStatus | null
 }
 
@@ -1296,32 +1301,57 @@ export interface SectorMonitorTarget {
 }
 
 export interface AbnormalWindowInfo {
-  /** 实时偏离值 (小数) */
   value: number
-  /** 该窗口阈值 (小数) — 后端已按偏离方向取对应侧 (严重异动负向更严) */
   threshold: number
-  /** 接近度 |value|/threshold */
   closeness: number
+  span?: number
+  ratio?: number
+  total?: number
+  up?: number
+  down?: number
 }
 
-export type AbnormalStatus = 'triggered' | 'edge' | 'watch'
+export type AbnormalStatus = 'ordinary_triggered' | 'severe_triggered' | 'intraday_triggered' | 'edge' | 'watch' | 'normal' | 'pending_benchmark' | 'data_gap'
 
-export interface AbnormalRow {
+export interface AbnormalHeadroom {
+  status: 'known' | 'unknown'
+  d1_limit_triggers_severe: boolean | null
+  severe_headroom_pct: number | null
+  binding_window: '10d' | '30d' | 'same_dir_10d' | null
+  severe_reasons?: string[]
+  est_limit_up_price?: number | null
+}
+
+export interface AbnormalMoveSummary {
+  status: AbnormalStatus
+  rule_version: string
+  benchmark: string
+  as_of: string
+  windows: Record<string, AbnormalWindowInfo>
+  is_intraday_estimate: boolean
+  max_closeness: number
+  price_gap?: 'pending_benchmark' | 'data_gap' | null
+  history_complete?: boolean
+  turnover_status: 'available' | 'data_gap' | 'not_applicable'
+  key_monitoring: { active: boolean; triggered_on: string; monitoring_start: string; day_count: number; total_days: number } | null
+  recent_events: { date: string; level: 'ordinary' | 'severe'; reasons: string[]; direction?: 'up' | 'down' | null }[]
+  next_day_headroom?: AbnormalHeadroom
+}
+
+export interface AbnormalRow extends AbnormalMoveSummary {
   symbol: string
   name: string | null
   board: string
   st: boolean
   close: number | null
   rt_pct: number | null
-  windows: Record<string, AbnormalWindowInfo>
-  max_closeness: number
-  status: AbnormalStatus
 }
 
 export interface AbnormalOverview {
   asof: number
   cache_date: string | null
-  bench_rt_pct: number
+  is_intraday_estimate: boolean
+  rule_version: string
   includes_today: boolean
   rules: Array<{
     board: string
@@ -1330,7 +1360,7 @@ export interface AbnormalOverview {
     thresholds: Record<string, { up: number; down: number }>
     note: string
   }>
-  counts: { triggered: number; edge: number; watch: number }
+  counts: Partial<Record<AbnormalStatus | 'triggered', number>>
   rows: AbnormalRow[]
 }
 
@@ -1373,7 +1403,7 @@ export interface MonitorRule {
   threshold_pct?: number
   window_minutes?: 1 | 3 | 5 | 10 | 15
   /** abnormal 专属: 关注窗口 (any=全部) */
-  abnormal_window?: 'any' | '3d' | '10d' | '30d'
+  abnormal_window?: 'any' | '3d' | '10d' | '30d' | 'turnover_3d' | 'same_dir_10d'
   strategy_id?: string | null
   direction: 'entry' | 'exit' | 'both' | 'up' | 'down'
   notify_events?: StrategyNotifyEvent[]
@@ -2342,7 +2372,6 @@ export interface EveningRecord {
   wait_conditions?: string[]
   observation: EveningObservation
 }
-export type EveningRole = 'historical_leader' | 'true_leader' | 'fallback_leader' | 'emotion' | 'other'
 export type EveningDipStatus = 'full' | 'partial' | 'none'
 export interface EveningDipCheck {
   check_id: string
@@ -2367,46 +2396,61 @@ export interface EveningVariable {
   rule_version?: string
   missing_reason?: string | null
 }
-interface EveningEventPath {
-  [key: string]: unknown
-  checks?: EveningDipCheck[]
-  event_applicable?: boolean | null
-  event?: { source?: string; title?: string; disclosed_on?: string; count?: number; threshold?: number; disclosure_days?: string[] }
+export interface EveningBranch {
+  id: string; name: string; rank: number; score: number; is_persistent: boolean
+}
+export interface RankedEveningBranch extends EveningBranch {
+  selected_count: number; member_count: number; missing_count: number
+  dims: Record<'W' | 'H' | 'P6' | 'V' | 'vol_ratio' | 'n_cap', number | null>
+}
+export type TrackId = 'mainline' | 'gem_washout' | 'slow_climb'
+export type PoolId = 'A' | 'B' | 'C' | 'W' | 'S'
+export interface MindsetDecision {
+  tier: string
+  cycle_tier?: string
+  reason: string
+  no_open: boolean
+  phase: string
+  state: string
+  sentiment_state: string | null
+  pre_ok?: boolean | null
+  pre_ok_reasons?: string[]
+  position_cap?: number
+  position_cap_deductions?: string[]
+  loss_effect_trend?: string
+  open_tracks?: { mainline_A: string[]; mainline_B: string[]; gem_washout: boolean; slow_climb: string[] }
+  pools: { A: string[]; B: string[]; C: boolean }
+  a_min_grade: 'A1' | 'A2'
 }
 export interface EveningObservation {
-  role: EveningRole | null
-  role_status: 'qualified' | 'review_pending'
+  track?: TrackId
+  primary_branch?: EveningBranch
+  related_branches?: EveningBranch[]
+  liquidity?: { a_base: number | null; threshold: number; passed: boolean | null }
+  niche?: { id: string; label: string; rank: number; evidence: { divergence?: number | null; first?: string | null; excess?: number | null } }
+  quota?: { decision: string; slot_limit: number; branch_limit: number }
+  pool?: { id: PoolId; reason: string; reason_code: string }
+  attack?: { grade: 'A1' | 'A2' | null; position: string; checks: Record<string, string>; minute_coverage: { bars: number; coverage: number } }
+  gem_washout?: { rule_version?: string; purity_score: number; vol_ratio_d1: number; dist_ma5: number; micro_available?: boolean }
+  slow_climb?: { rule_version?: string; grade: 'P1' | 'P2' | 'P3'; slope: number; r2: number; max_drawdown_20d: number; contrarian_bonus?: number | null; rank_score?: number }
+  next_day_plan?: { reference_prices: { reference: number | null; close: number }; support_price: number | null; stop_price: number; stop_basis: string; trigger: string }
+  dragon_watch?: { tag: string; ma5: number; low_ref?: number | null; headroom_pct?: number | null } | null
+
   board: string | null
-  primary_theme: { id: string; name: string; strength: number | null } | null
-  related_themes: { id: string; name: string; strength?: number | null }[]
   values: Record<string, number | boolean | string | null>
-  variables: Record<string, EveningVariable>
-  daily_role?: EveningRole
-  role_by_history_tracking?: EveningRole | null
-  role_condition_completeness?: { status: 'complete' | 'partial' | 'unknown'; missing_fields: string[] }
-  data_completeness?: { status: 'complete' | 'partial'; missing_fields: string[] }
-  related_theme_ids_all?: string[]
-  related_theme_count_all?: number
-  related_theme_count_in_top5?: number
-  snapshot?: { as_of: string; data_cutoff: string; schema_version: string; rule_version: string }
-  verification?: Record<string, { status: 'unknown' | 'verified' | 'not_applicable'; value: unknown; reason_code: string }>
+  variables?: Record<string, EveningVariable>
+  data_completeness?: { status: 'complete' | 'partial' | 'unknown'; missing_fields: string[] }
+  eligibility?: { value: boolean | null; inputs: Record<string, boolean | null> }
   decision?: {
     steps: { step: string; status: 'passed' | 'failed' | 'unknown' | 'not_executed'; failed_reason_codes: string[]; unknown_reason_codes: string[] }[]
-    first_blocking_step: string | null; blocking_reason_code: string | null; all_reason_codes: string[]
-    selected: boolean; comparison_eligible: boolean; comparison_group: unknown[] | null
-    competed_quota_type: 'leader' | 'emotion' | null; occupied_quota_type: 'leader' | 'emotion' | null
-    quota_fallback_allowed: boolean; rank_within_theme_role: number | null; rank_global_role: number | null
-    quota_limit: number | null
-    sorting_rule_version: string; competed_themes: string[]; final_theme: string | null
-    dedup_rule_version: string; dedup_decision_basis: string; merged_into_row_id: string | null
+    all_reason_codes: string[]; comparison_eligible: boolean; comparison_group: [string, string, string] | null
+    rank_within_niche: number | null; quota_limit: number | null
   }
-  dip: { status: EveningDipStatus; reasons: string[]; rule_version?: string; primary_reason?: string | null; primary_reason_code?: string | null
-    checks?: EveningDipCheck[]
-    gates: Record<string, unknown>
-    e1: EveningEventPath
-    e2: EveningEventPath
+  dip?: { status: EveningDipStatus; rule_version?: string; primary_reason?: string | null
+    primary_reason_code?: string | null; reason_codes?: string[]; checks?: EveningDipCheck[]
   }
   wave?: {
+    wave_quality?: { required_checks: Record<string, boolean | null> }
     data_status: 'known' | 'warming_up' | 'data_gap' | 'rebuilding'
     missing_from: string | null
     pullback_volume?: { start_exclusive: string; end: string; sessions: number; mean: number | null } | null
@@ -2417,11 +2461,9 @@ export interface EveningObservation {
     pullback_phase_at_time: 'pullback_ge_5pct' | 'recovered_lt_5pct' | 'window_closed' | null
     window_close_reason_codes: ('closed_by_start' | 'closed_by_new_high' | 'closed_by_stale')[]
   } | null
-  reason: string
-  rank?: number | null
   risks?: string[]
   price_gaps?: { status: 'known' | 'unknown'; as_of: string; intervals: { date: string; direction: string; lower: number; upper: number }[]; reason?: string }
-  abnormal_move?: { status: 'approximate' | 'unknown'; benchmark?: string; windows?: Record<string, { value: number | null; threshold: number | null; closeness: number | null }>; as_of: string; limitation: string }
+  abnormal_move?: AbnormalMoveSummary
 }
 export interface EveningFeedback {
   starred: boolean
@@ -2488,9 +2530,15 @@ export interface EveningPersonalHistory {
 export interface EveningFeedbackOverview {
   user_id: string; episode_count: number; recommendation_count: number
   starred: number; unstarred: number; profit: number; loss: number; unmarked: number
+  performance_by_pool?: Partial<Record<PoolId, EveningFeedbackOverview['performance']>>
   performance: Record<'1' | '3' | '5', { total: number; evaluated: number; not_due: number; overdue_pending_review: number; unavailable: number; mean_return: number | null }>
 }
 export interface EveningReport {
+  regime_route?: MindsetDecision
+  mindset_decision?: MindsetDecision
+  market_eye_ref?: { slot: string; trade_date: string; version: string } | null
+  branches?: RankedEveningBranch[]
+  attack_rule_version?: string
   industry_status?: string
   variable_definitions?: Record<string, EveningVariable>
   date: string
@@ -2515,11 +2563,12 @@ export interface EveningReport {
   records: EveningRecord[]
   selected: string[]
   limitations?: string[]
-  sectors: { id: string; name: string; observation: Record<string, unknown>; membership_change?: Record<string, unknown> }[]
   statistics: {
     scope_count: number
     eligible_count: number
-    report_count: number
+    branch_count: number
+    pool_counts: Partial<Record<PoolId, number>> & Record<'A' | 'B' | 'C', number>
+    track_counts?: Partial<Record<TrackId, number>>
     selected_count: number
     zero_selection_reasons: string[]
   }
@@ -2535,6 +2584,16 @@ export interface EveningReportStatus {
   job_id?: string | null
   last_attempt_at?: string | null
   missing_dependencies?: string[]
+}
+export type EveningIntradaySlotName = '0925' | '1430'
+export interface EveningIntradaySlot {
+  date: string
+  slot: EveningIntradaySlotName
+  status: 'ready' | 'waiting'
+  generated_at?: string | null
+  market_eye: Record<string, unknown> | null
+  decision: Record<string, unknown> | null
+  payload: Record<string, unknown> | null
 }
 export type WaveMode = 'causal' | 'retrospective'
 export type IndexCode = '000001.SH' | '399006.SZ'
@@ -2555,7 +2614,9 @@ export interface EveningBacktest {
   diagnostics: { day: string; reason: string }[]
   groups: { group: string; count: number; touch: number | null; touch_count: number; windows: BacktestMetric[] }[]
   samples: { day: string; symbol: string; name: string; group: string; status: string; access: string
-    entry: number | null; entry_date: string | null; gap: number | null
+    track?: PoolId; strategy_track?: TrackId; attack_grade?: "A1" | "A2" | null; slow_climb_grade?: "P1" | "P2" | "P3" | null
+    entry_basis?: "next_open" | "support_touch" | "report_close" | "intraday_5m_confirm"
+    entry: number | null; entry_date: string | null; gap: number | null; stopped_on?: string | null
     windows: { n: number; date: string | null; status: string; net: number | null; hit: boolean | null; broken: boolean | null }[] }[]
 }
 export const api = {
@@ -2574,6 +2635,8 @@ export const api = {
   eveningReport: (date: string, version = '', signal?: AbortSignal) => request<EveningReport | EveningReportStatus>(`/api/evening-report?${new URLSearchParams({ date, mode: 'live', ...(version ? { version } : {}) })}`, { signal, quiet: true }),
   // 未指定日期时返回本地日历中截至北京时间今日的最近交易日状态。
   eveningReportStatus: (date = '', signal?: AbortSignal) => request<EveningReportStatus>(`/api/evening-report/status${date ? `?date=${encodeURIComponent(date)}` : ''}`, { signal, quiet: true }),
+  eveningIntradaySlot: (date: string, slot: EveningIntradaySlotName, signal?: AbortSignal) =>
+    request<EveningIntradaySlot>(`/api/evening-report/intraday-slot?${new URLSearchParams({ date, slot })}`, { signal, quiet: true }),
   eveningReportRebuild: (date: string) => request<{ job_id?: string; status: string; version?: string }>('/api/evening-report/rebuild', { method: 'POST', body: JSON.stringify({ date }), quiet: true }),
   sectorReviewAvailability: (signal?: AbortSignal) => request<SectorReviewAvailability>('/api/sector-review/availability', { signal, quiet: true }),
   sectorReview: (mode: SectorReviewMode, params: SectorReviewParams, signal?: AbortSignal) => request<SectorReviewResult>(`/api/sector-review/${mode}?${sectorReviewQuery(params)}`, { signal, quiet: true }),
@@ -3869,8 +3932,8 @@ export const api = {
   /** 盘前风向标 (fuyao 专有; 同花顺竞价筛选名单, 含当日/次日真实收益) */
   auctionDates: () => request<{ dates: string[] }>('/api/auction-board/dates'),
   auctionStatus: () => request<AuctionStatus>('/api/auction-board/status'),
-  auctionOverview: (date: string, signal?: AbortSignal) =>
-    request<AuctionOverview>(`/api/auction-board/overview?date=${encodeURIComponent(date)}`, { signal }),
+  auctionOverview: (date: string, signal?: AbortSignal, includeObservation = false) =>
+    request<AuctionOverview>(`/api/auction-board/overview?date=${encodeURIComponent(date)}&include_observation=${includeObservation}`, { signal }),
   auctionCollect: () => request<AuctionStatus>('/api/auction-board/collect', { method: 'POST' }),
   auctionSchedule: (enabled: boolean) => request<AuctionStatus>('/api/auction-board/schedule', {
     method: 'PUT', body: JSON.stringify({ enabled }),

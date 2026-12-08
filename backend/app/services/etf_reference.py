@@ -11,6 +11,7 @@ import polars as pl
 
 from app.data_providers.csi300_reference import FUNDS, Csi300ReferenceSource
 from app.market_time import CN_TZ, cn_now, cn_today
+from app.services import szse_etf_shares
 from app.services.fs_utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -153,7 +154,20 @@ def sync_reference(data_dir: Path, *, force: bool = False,
             sz_days = sorted(day for symbol, day in missing if symbol.endswith(".SZ"))
             if sz_days:
                 stage = "深交所ETF历史份额"
-                shares.extend(source.szse_shares(date.fromisoformat(sz_days[0]), date.fromisoformat(sz_days[-1])))
+                sz_symbols = tuple(symbol for symbol in FUNDS if symbol.endswith(".SZ"))
+                missing_days = []
+                for day in sz_days:
+                    check()
+                    rows = szse_etf_shares.read_shares(data_dir, day, sz_symbols)
+                    if len(rows) == len(sz_symbols):
+                        shares.extend(rows)
+                    else:
+                        missing_days.append(day)
+                for first, last_day in szse_etf_shares.report_windows(missing_days):
+                    szse_etf_shares.import_report(data_dir, source, first, last_day, check)
+                    for day in missing_days:
+                        if first.isoformat() <= day <= last_day.isoformat():
+                            shares.extend(szse_etf_shares.read_shares(data_dir, day, sz_symbols))
             for row in shares:
                 key = (row["symbol"], row["date"])
                 if key not in wanted:

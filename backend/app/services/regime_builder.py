@@ -441,9 +441,10 @@ def _compute_batch(repo, enriched_dir, instruments, historical_shares,
     # 保证每批首日的 _prev_consec 来自 warmup 的最后一个交易日而非 null。
     from app.services.market_phase import with_prev_consecutive
     df = with_prev_consecutive(df)
-    # 保留前一交易日供昨日集合左连接；聚合后再裁到本批目标区间。
-    previous = df.filter(pl.col("date") < batch_start)["date"].max()
-    return df.filter((pl.col("date") >= (previous or batch_start)) & (pl.col("date") <= batch_end))
+    # 保留批前最多 3 个交易日(D-3..D-1)供昨日集合及近 3 日核按钮窗口计算；聚合后再裁回本批目标区间。
+    prior_dates = sorted(df.filter(pl.col("date") < batch_start)["date"].unique().to_list())
+    keep_start = prior_dates[-3] if len(prior_dates) >= 3 else (prior_dates[0] if prior_dates else batch_start)
+    return df.filter((pl.col("date") >= keep_start) & (pl.col("date") <= batch_end))
 
 
 def _aggregate_with_cohorts(df, repo, start, end, index_pct_map):
@@ -590,14 +591,15 @@ def run_regime_batch(repo, start: date, end: date) -> pl.DataFrame:
 
     # enriched 多日数据(优先缓存)。慢路径在每批内部完成过滤和日级聚合,
     # 避免把所有批次的个股明细同时保留到最终 group_by。
-    # 单日增量也必须携带前一交易日，否则缓存路径的晋级率会丢失昨日连板池。
+    # 单日增量与分批须回溯 start 前第 3 个市场交易日(D-3..D-1)，保障晋级率与近 3 日二板核按钮口径一致。
     from app.services.trading_day import calendar_status
 
     calendar = [date.fromisoformat(day) for day in calendar_status(repo.store.data_dir).get("days", [])]
-    previous = max((d for d in calendar if d < start), default=None)
-    if previous is None:
-        previous = max((d for d in enriched_date_set(repo) if d < start), default=start)
-    df = repo.get_enriched_range(previous, end)
+    prior_dates = sorted(d for d in calendar if d < start)
+    if not prior_dates:
+        prior_dates = sorted(d for d in enriched_date_set(repo) if d < start)
+    lookback_start = prior_dates[-3] if len(prior_dates) >= 3 else (prior_dates[0] if prior_dates else start)
+    df = repo.get_enriched_range(lookback_start, end)
     if df is None or df.is_empty():
         logger.info("regime batch: enriched cache miss [%s~%s], fallback to scan", start, end)
         result = _scan_enriched_fallback(
@@ -782,13 +784,31 @@ def detect_stale_dates(data_dir: Path, repo) -> list[date]:
     existing_dates = set(existing["date"].to_list())
     if not {"method_version", "exclude_st", "is_complete_day"}.issubset(existing.columns):
         return sorted(existing_dates)
+    tail_cols = {"prev_lu_red_rate", "prev_lu_big_loss_rate", "nuclear_button_count"}
+    has_sentiment_schema = bool(
+        ({"sentiment_inputs_version", "previous_limit_up_valid"} | tail_cols) & set(existing.columns)
+    )
+    if has_sentiment_schema and not tail_cols.issubset(existing.columns):
+        return sorted(existing_dates)
     from app.services import preferences
     exclude_st = preferences.get_sentiment_exclude_st()
-    stale.extend(existing.filter(
+    stale_expr = (
         (pl.col("method_version") != VERSION).fill_null(True)
         | (pl.col("exclude_st") != exclude_st).fill_null(True)
         | pl.col("is_complete_day").is_null()
-    )["date"].to_list())
+    )
+    if has_sentiment_schema:
+        complete_mask = pl.col("is_complete_day").fill_null(False)
+        if "previous_trade_date" in existing.columns:
+            complete_mask = complete_mask & pl.col("previous_trade_date").is_not_null()
+        tail_missing = complete_mask & pl.col("nuclear_button_count").is_null()
+        if "previous_limit_up_valid" in existing.columns:
+            has_prev_lu = complete_mask & (pl.col("previous_limit_up_valid").fill_null(0) > 0)
+            tail_missing = tail_missing | (
+                has_prev_lu & (pl.col("prev_lu_red_rate").is_null() | pl.col("prev_lu_big_loss_rate").is_null())
+            )
+        stale_expr = stale_expr | tail_missing
+    stale.extend(existing.filter(stale_expr)["date"].to_list())
     for part in enriched_dir.glob("date=*/part.parquet"):
         try:
             ds = part.parent.name.replace("date=", "")

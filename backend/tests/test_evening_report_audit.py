@@ -21,26 +21,16 @@ def test_selection_audit_preserves_quota_ranks_and_same_features_for_unselected(
     samples = report['records']
     excluded = [row for row in samples if not row['selected']]
     assert len(excluded) == 5
-    assert report['audit']['sample_counts'] == {'selected': 15, 'comparable_unselected': 5}
-    assert {theme['ranking_rule_version'] for theme in report['audit']['themes']} == {'valid-member-days-v2'}
-    assert report['audit']['sorting_rule_version'] == 'theme-role-order-v2'
     for row in excluded:
         obs = row['observation']
         decision = obs['decision']
-        assert decision['first_blocking_step'] == 'allocation'
-        assert decision['blocking_reason_code'] == 'quota_exhausted'
-        assert decision['all_reason_codes'] == ['quota_exhausted']
-        assert decision['competed_quota_type'] == 'leader'
-        assert decision['occupied_quota_type'] is None
-        assert decision['rank_within_theme_role'] == 3
-        assert decision['rank_global_role'] is not None
-        assert decision['comparison_eligible'] and not decision['quota_fallback_allowed']
-        assert obs['price_gaps']['status'] == 'known'
-        assert obs['values']['return_20d'] == pytest.approx(.20)
+        assert decision['comparison_eligible']
+        assert decision['comparison_group'] == [inputs.trade_date, obs['primary_branch']['id'], obs['niche']['id']]
+        assert decision['rank_within_niche'] == obs['niche']['rank']
+        assert obs['quota']['decision'] in {'slot_full', 'branch_full', 'global_full'}
+        assert decision['all_reason_codes'] == [obs['quota']['decision']]
+        assert 'return_20d' in obs['values']
         assert report['variable_definitions']['return_20d']['unit'] == '小数'
-        assert obs['snapshot']['as_of'] == inputs.trade_date
-    assert report['audit']['missingness']['price_gaps']['missing_rate_difference'] == 0
-    assert report['audit']['non_independent_notice']
 
 
 def test_unknown_failed_and_skipped_steps_are_distinct_and_theme_flags_stay_on_themes():
@@ -59,23 +49,12 @@ def test_unknown_failed_and_skipped_steps_are_distinct_and_theme_flags_stay_on_t
     for symbol, status in [('000000.SZ', 'unknown'), ('000001.SZ', 'failed')]:
         decision = rows[symbol]['decision']
         steps = {item['step']: item['status'] for item in decision['steps']}
-        assert steps['hard_validation'] == status
-        assert steps['role'] == 'passed'  # It really was evaluated independently.
-        assert steps['allocation'] == steps['quota_eligibility'] == 'not_executed'
-        assert decision['first_blocking_step'] == 'hard_validation'
-        assert decision['blocking_reason_code'] == 'not_trading'
+        assert steps['scope'] == status
+        assert steps['liquidity'] == steps['niche'] == steps['quota'] == 'not_executed'
         assert not decision['comparison_eligible']
     obs = rows['000003.SZ']
-    assert obs['decision']['selected']
-    assert obs['related_theme_count_all'] == 4 and obs['related_theme_count_in_top5'] == 2
-    assert obs['decision']['merged_into_row_id'] == '000003.SZ'
-    assert len(obs['decision']['competed_themes']) == 2
-    assert 'exclude_flag' not in obs
-    themes = {theme['id']: theme for theme in report['audit']['themes']}
-    assert themes['concept:broad']['theme_member_count'] == 122
-    assert themes['concept:broad']['is_broad_concept']
-    assert themes['concept:新疆振兴']['is_region_theme']
-    assert themes['concept:broad']['ranking_status'] == 'not_executed'
+    assert len(obs['related_branches']) == 1
+    assert {b['id'] for b in report['branches']}.isdisjoint({'broad', '新疆振兴'})
 
 
 def test_full_audit_and_recommendations_share_outcomes_without_sharing_identity(tmp_path, private_owner):
@@ -141,11 +120,11 @@ def test_audit_registers_role_rejections_from_complete_calculations(tmp_path, pr
         for key, value in {'close': 10., 'open': 10., 'high': 10.1, 'low': 9.8,
                            'raw_close': 10., 'raw_open': 10., 'raw_high': 10.1, 'raw_low': 9.8,
                            'ma5': 10., 'ma10': 10., 'ma20': 10., 'bull_bear_line': 10.,
-                           'high_60d': 10.1}.items()])
+                           'signal_limit_up': False, 'consecutive_limit_ups': 0, 'high_60d': 10.1}.items()])
     report = build_report(inputs)
     assert len(report['calculations']) == 20 and len(report['records']) == 19
     assert rejected not in {row['symbol'] for row in report['records']}
-    assert report['audit']['sample_counts'] == {'selected': 15, 'comparable_unselected': 4, 'audit_only': 1}
+    assert len(report['selected']) == 15
     saved = EveningReportStore(tmp_path).save(inputs.trade_date, report, {})
     tracking.refresh_tracking(tmp_path, inputs)
     tracking.refresh_tracking(tmp_path, inputs)
@@ -164,7 +143,7 @@ def test_audit_registers_role_rejections_from_complete_calculations(tmp_path, pr
 
 def test_registered_audit_only_report_is_analysed_when_market_recovers(tmp_path, private_owner):
     inputs = observation_inputs()
-    inputs.memberships = inputs.memberships.clear()
+    inputs.prices = inputs.prices.with_columns(pl.lit(1e6).alias("amount"))
     report = build_report(inputs)
     assert not report['selected'] and report['audit']['same_cycle_sample_count'] > 0
     saved = EveningReportStore(tmp_path).save(inputs.trade_date, report, {})
@@ -190,9 +169,9 @@ def test_missingness_reports_selection_proxy_without_false_significance():
 def test_not_due_keeps_dated_constraints_but_never_reuses_the_old_adjusted_price(tmp_path, private_owner, monkeypatch):
     symbol, days = '300001.SZ', ['2026-11-02', '2026-11-03']
     store = EveningReportStore(tmp_path)
-    report = store.save(days[0], {'audit': {}, 'records': [{'symbol': symbol, 'selected': True, 'observation': {'decision': {
+    report = store.save(days[0], {'audit': {}, 'records': [{'symbol': symbol, 'selected': True, 'observation': {'pool': {'id':'A'}, 'niche': {'id':'relay'}, 'eligibility': {'inputs':{}}, 'data_completeness': {'missing_fields':[]}, 'decision': {
         'steps': [], 'all_reason_codes': [], 'comparison_eligible': True, 'comparison_group': None,
-        'rank_within_theme_role': 1, 'rank_global_role': 1}}}]}, {})
+        'rank_within_niche': 1, 'rank_global_role': 1}}}]}, {})
     inputs = SimpleNamespace(calendar=days, trade_date=days[0], cutoff=days[0], provenance={},
                              prices=pl.DataFrame({'symbol': [symbol, symbol], 'date': days,
                                                   'close': [10., 6.], 'formal': [True, True],

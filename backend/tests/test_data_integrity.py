@@ -232,18 +232,18 @@ def test_realtime_daily_builder_drops_stale_snapshot_rows():
 
 
 def test_realtime_daily_builder_keeps_rows_without_timestamp():
-    """无时间戳的源无法判断快照新旧, 维持原行为保留 (不因缺列误删)。"""
     from app.services.quote_service import QuoteService
 
+    stock = {"symbol": "600003.SH", "last_price": 8.0, "open": 7.9, "high": 8.1,
+             "low": 7.8, "volume": 500.0, "amount": 4000.0}
+    fetched = _ts_ms(cn_today(), time(10, 1))
+    timestamp = _ts_ms(cn_today(), time(10, 0))
+    assert QuoteService._build_daily([stock], fetched)["quote_ts"].to_list() == [fetched]
     result = QuoteService._build_daily([
-        {
-            "symbol": "600003.SH", "last_price": 8.0,
-            "open": 7.9, "high": 8.1, "low": 7.8,
-            "volume": 500.0, "amount": 4000.0,
-        },
-    ])
-
-    assert result["symbol"].to_list() == ["600003.SH"]
+        stock, {**stock, "timestamp": None}, {**stock, "timestamp": timestamp},
+        {**stock, "timestamp": timestamp - 86_400_000},
+    ], fetched)
+    assert result["quote_ts"].to_list() == [fetched, fetched, timestamp]
 
 
 def test_halt_filter_drops_legacy_zero_volume_row_after_ohlc_fill():

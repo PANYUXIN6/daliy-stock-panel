@@ -96,3 +96,64 @@ def test_failed_compute_batch_publishes_no_partial_new_dates(sample, tmp_path, m
         pipeline.run_pipeline(tmp_path, new_dates_only=True)
     assert not list((tmp_path / "kline_daily_enriched").rglob("*.parquet"))
     assert get_enriched_generation(tmp_path) == generation
+
+
+def test_postmarket_incremental_ex_date_matches_full_rebuild_and_next_ladder(tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.screener import router
+    from app.services.depth_service import DepthService
+    from app.tickflow.repository import DataStore, KlineRepository
+
+    repo = KlineRepository(DataStore(tmp_path))
+    symbols = ["600001.SH", "600002.SH"]
+    ex_date = date(2024, 7, 8)
+    flat_day = ex_date + timedelta(days=1)
+    existing_day = ex_date + timedelta(days=2)
+    last_day = ex_date + timedelta(days=3)
+
+    def append(day, prices):
+        bars = pl.DataFrame({"symbol": symbols, "date": day, "close": prices}).with_columns(
+            *[pl.col("close").alias(c) for c in ("open", "high", "low")],
+            pl.lit(1000.).alias("volume"), (pl.col("close") * 1000).alias("amount"),
+        )
+        repo.append_daily(bars)
+
+    def stored(day):
+        return pl.read_parquet(tmp_path / "kline_daily_enriched" / f"date={day}" / "part.parquet").sort("symbol")
+
+    # 独立同步已经发布过因子及前复权历史，此次盘后只补日线。维表不提供权威涨跌停价。
+    pl.DataFrame({"symbol": symbols, "trade_date": ex_date, "ex_factor": 1.1}).write_parquet(
+        tmp_path / "adj_factor" / "all.parquet"
+    )
+    pl.DataFrame({"symbol": symbols, "name": ["A", "B"]}).write_parquet(tmp_path / "instruments" / "instruments.parquet")
+    prior = ex_date - timedelta(days=3)
+    append(prior, [11., 11.])
+    append(existing_day, [11., 9.5])
+    pipeline.run_pipeline(tmp_path)
+    assert stored(prior).select("raw_close", "close").row(0) == pytest.approx((11., 10.))
+
+    append(ex_date, [10.6, 9.])
+    append(flat_day, [10.6, 9.])
+    append(last_day, [12.1, 8.55])
+    assert pipeline.run_pipeline(tmp_path, new_dates_only=True) == 6
+    incremental = pl.concat([stored(day) for day in (ex_date, flat_day, last_day)])
+    counts = incremental.select("consecutive_limit_ups", "consecutive_limit_downs")
+    assert counts.rows() == [(0, 0), (0, 1), (0, 0), (0, 0), (1, 0), (0, 1)]
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.repo = repo
+    app.state.depth_service = DepthService()
+    app.state.depth_service.set_repo(repo)
+    with TestClient(app) as client:
+        for direction, expected in (("up", []), ("down", [(symbols[1], "failed", 2)])):
+            response = client.get("/api/screener/limit-ladder", params={"as_of": str(flat_day), "direction": direction})
+            assert response.status_code == 200, response.text
+            stocks = [stock for tier in response.json()["tiers"] for stock in tier["stocks"]]
+            assert [(s["symbol"], s["status"], s["boards"]) for s in stocks] == expected
+
+    pipeline.run_pipeline(tmp_path)
+    rebuilt = pl.concat([stored(day) for day in (ex_date, flat_day, last_day)])
+    assert_frame_equal(incremental, rebuilt, check_exact=True)

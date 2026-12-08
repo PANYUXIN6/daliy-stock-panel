@@ -50,10 +50,10 @@ def test_evening_archive_selection_competition_and_rejection(tmp_path, monkeypat
     summary = evening_report.get_evening_report({}, ctx)
     assert summary["actual_report_date"] == inputs.trade_date
     assert summary["today_status"]["status"] == "waiting"
-    assert len(summary["themes"]) == 5
+    assert len(summary["branches"]) == 5
     assert {r["symbol"] for r in summary["records"]} == set(report["selected"])
-    assert [t["rank"] for t in summary["themes"]] == list(range(1, 6))
-    assert all(len(t["daily"]) == 5 and "members" not in t for t in summary["themes"])
+    assert [t["rank"] for t in summary["branches"]] == list(range(1, 6))
+    assert all("P6" in t["dims"] and "members" not in t for t in summary["branches"])
     for selected in (True, False):
         row = next(row for row in report["records"] if row["selected"] == selected)
         evidence = evening_report.explain_evening_stock({"symbol": row["symbol"]}, ctx)
@@ -61,24 +61,14 @@ def test_evening_archive_selection_competition_and_rejection(tmp_path, monkeypat
         assert evidence["selected"] == selected
         if not selected:
             holders = evidence["quota_holders"]
-            assert [(r["rank_within_theme_role"], r["role"]) for r in holders] == [
-                (1, "true_leader"),
-                (2, "fallback_leader"),
-            ]
-            assert all(
-                r["selected"] and r["primary_theme"] == evidence["primary_theme"] for r in holders
-            )
-            assert all(r["occupied_quota_type"] == "leader" for r in holders)
-            assert (
-                holders[0]["sorting"]["competition_group"]
-                != holders[1]["sorting"]["competition_group"]
-            )
-            assert 0 < len(evidence["competitors"]) <= 3
+            assert all(r["primary_branch"] == evidence["primary_branch"] and
+                       r["niche"]["id"] == evidence["niche"]["id"] for r in holders)
+            assert len(evidence["competitors"]) <= 3
             assert all(r["symbol"] != row["symbol"] for r in evidence["competitors"])
     audit = evening_report.explain_evening_stock({"symbol": "000003.SZ"}, ctx)
-    assert audit["record"]["decision"]["first_blocking_step"] == "hard_validation"
+    assert audit["record"]["decision"]["steps"][0]["status"] == "failed"
     assert audit["record"]["hard_checks"]["正常交易"] is False
-    assert audit["themes"] and "theme_strength_5d" in audit["themes"][0]
+    assert audit["branches"] and "dims" in audit["branches"][0]
     for args, context in [
         ({"date": str(tomorrow)}, ctx),
         ({}, ToolContext(data_dir=tmp_path, report_date=str(tomorrow))),
@@ -115,12 +105,8 @@ def test_v1_archive_only_summarizes_confirmed_entries_in_rank_order(tmp_path):
         json.dumps({"date": day, "rule_version": "evening-v1", "sectors": sectors, "records": []})
     )
     result = evening_report.get_evening_report({"date": day}, ToolContext(data_dir=tmp_path))
-    assert result["theme_count"] == 3
-    assert [(t["name"], t["ecology_rank"]) for t in result["themes"]] == [
-        ("8", 2),
-        ("7", 3),
-        ("6", None),
-    ]
+    assert result["actual_report_date"] is None
+    assert "records" not in result
     assert len(json.dumps(result, ensure_ascii=False)) < 3000
 
 

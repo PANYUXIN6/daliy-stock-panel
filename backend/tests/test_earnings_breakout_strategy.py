@@ -216,7 +216,7 @@ def test_builtin_registry_and_backtest_dependencies_have_no_extra_selection_rule
     assert not set(SIGNAL_COLUMNS) & set(plan.signal_columns)
 
 
-def test_manual_strategy_metadata_and_monitor_save_rejection(monkeypatch, tmp_path):
+def test_manual_strategy_metadata_and_monitor_save_rejection(monkeypatch, tmp_path, private_owner):
     from fastapi import HTTPException
 
     from app.api import monitor_rules as rules_api

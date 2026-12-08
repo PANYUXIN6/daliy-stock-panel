@@ -5,7 +5,7 @@ import logging
 import threading
 from datetime import date, datetime, time
 
-from app.market_time import cn_now, in_continuous_session
+from app.market_time import cn_now, cn_today, in_continuous_session
 from app.services import kline_sync, minute_adjust, preferences, trading_day, watchlist
 from app.services.index_const import CORE_INDEX_SYMBOLS
 from app.strategy import monitor_rules
@@ -31,11 +31,15 @@ def collection_pool(repo) -> dict[str, list[str]]:
 
     symbols = set(CORE_INDEX_SYMBOLS)
     from app.services.auth import AuthError, get_store
+    from app.services.evening_report_monitor import active_on
     from app.services.user_context import UserContext, user_scope
+    today = cn_today().isoformat()
     for user in get_store().list_active_users():
         with suppress(AuthError), user_scope(UserContext(user['id'], user['role'], repo.store.data_dir)):
             symbols.update(row["symbol"] for row in watchlist.list_symbols())
             for rule in monitor_rules.load_all(repo.store.data_dir):
+                if rule.get("managed_by") and not active_on(rule, repo.store.data_dir, today):
+                    continue
                 if rule.get("enabled", True) and monitor_rules.runtime_rule_allowed(rule, user['role']):
                     symbols.update(rule.get("symbols", []))
     from app.services.etf_flow import enabled_symbols

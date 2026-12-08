@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 
-SCHEMA_VERSION = 'evening-storage-v3'
+SCHEMA_VERSION = 'evening-storage-v5'
 AUDIT_RETENTION_DAYS = 730
 INPUT_RETENTION_DAYS = 30
 DIAGNOSTIC_RETENTION_DAYS = 30
@@ -14,44 +14,18 @@ _REPORT_FIELDS = (
     'kind', 'mode', 'status', 'rule_version',
     'scope_version', 'selection_policy_version', 'storage_version', 'disclaimer', 'summary', 'market',
     'selected', 'limitations', 'late_generation', 'recovery_note',
-    'wave_rule', 'dip_rule_version', 'wave_starts', 'role_state', 'variable_definitions', 'industry_status',
+    'wave_rule', 'dip_rule_version', 'wave_starts', 'regime_route', 'mindset_decision', 'market_eye_ref',
+    'branches', 'attack_rule_version', 'variable_definitions', 'industry_status',
 )
 _RECORD_FIELDS = ('symbol', 'name', 'purpose', 'regime', 'risk', 'position', 'qualification',
                   'limitations', 'selected', 'wait_conditions', 'observation')
 _LARGE_STATISTICS = {'selection_path_audit', 'identity_continuity_audit', 'legacy_confirmation_audit'}
-_ROLE_VARIABLES = ('return_20d', 'identity_score', 'high_proximity', 'return_5d', 'acceleration_5_20')
-
-
-def _audit_row(row: dict) -> dict:
-    obs = row['observation']
-    decision = obs['decision']
-    reasons = set(decision['all_reason_codes'])
-    keys = set(_ROLE_VARIABLES) if reasons & {'role_not_qualified'} else set()
-    if 'untrusted_current_price' in reasons:
-        keys.add('raw_close')
-    variables = obs.get('variables', {})
-    values = {key: {'value': obs.get('values', {}).get(key),
-                    'unknown_reason': variables.get(key, {}).get('missing_reason')}
-              for key in sorted(keys)}
-    # Hard checks and role conditions are decision evidence, not another copy
-    # of every feature. Missing-feature names preserve the full audit denominator.
-    return {
-        'symbol': row['symbol'], 'selected': row['selected'],
-        'tier': 'selected' if row['selected'] else 'comparable_unselected'
-        if decision['comparison_eligible'] else 'audit_only',
-        'decision': decision,
-        'daily_role': obs.get('daily_role'),
-        'role_by_history_tracking': obs.get('role_by_history_tracking'),
-        'role_status': obs.get('role_status'),
-        'role_condition_completeness': obs.get('role_condition_completeness'),
-        'related_theme_ids_all': obs.get('related_theme_ids_all', []),
-        'missing_features': obs.get('data_completeness', {}).get('missing_fields', []),
-        'not_computed_features': [key for key in ('price_gaps', 'abnormal_move') if key not in obs],
-        'reason_values': values,
-        'hard_checks': obs.get('eligibility', {}).get('inputs', {}),
-        'role_conditions': obs.get('conditions', {}),
-        'board': obs.get('board'),
-    }
+def _audit_row(row):
+    obs = row["observation"]
+    return {"symbol": row["symbol"], "name": row.get("name"), "selected": row["selected"],
+            "decision": obs["decision"], "board": obs.get("board"), "primary_branch": obs.get("primary_branch"),
+            "liquidity": obs.get("liquidity"), "niche": obs.get("niche"), "quota": obs.get("quota"), "pool": obs.get("pool"),
+            "hard_checks": obs["eligibility"]["inputs"], "missing_features": obs["data_completeness"]["missing_fields"]}
 
 
 def retained_observation_rows(report: dict):
@@ -96,16 +70,6 @@ securities or features outside the frozen allocation pool.
                           if key != 'excluded'},
         'suspension_evidence_count': len(provenance.get('suspensions', [])),
     }
-    themes = report['audit'].get('themes', [])
-    selected_themes = report.get('observation_themes')
-    if selected_themes is None:
-        selected_themes = [sector['observation'] for sector in report.get('sectors', [])
-                           if sector.get('observation', {}).get('selected_theme')]
-    sector_changes = {sector['id']: sector['membership_change'] for sector in report.get('sectors', [])
-                      if 'membership_change' in sector}
-    permanent['sectors'] = [{'id': theme['id'], 'name': theme['name'], 'observation': theme,
-                             **({'membership_change': sector_changes[theme['id']]} if theme['id'] in sector_changes else {})}
-                             for theme in selected_themes]
     step_counts = defaultdict(Counter)
     for row in audit_rows:
         for step in row['decision']['steps']:
@@ -114,7 +78,7 @@ securities or features outside the frozen allocation pool.
     permanent['audit'].update(
         audit_scope='actually_evaluated_securities',
         step_counts={key: dict(value) for key, value in step_counts.items()},
-        themes=[theme for theme in themes if theme.get('selected_theme')],
+
     )
     permanent['retention'] = {'audit_days': AUDIT_RETENTION_DAYS,
                               'candidate_boundary_days': AUDIT_RETENTION_DAYS,
@@ -123,17 +87,15 @@ securities or features outside the frozen allocation pool.
     header = {key: permanent.get(key) for key in (
         'storage_version', 'version', 'trade_date', 'as_of', 'cutoff', 'generated_at', 'rule_version',
         'scope_version', 'selection_policy_version', 'data_version')}
-    audit = {**header, 'themes': themes, 'records': audit_rows}
+    audit = {**header, 'records': audit_rows}
     boundary = {**header, 'definition_version': report['audit'].get('cohort_definition_version'),
                 'sorting_rule_version': report['audit'].get('sorting_rule_version'),
                 'dedup_rule_version': report['audit'].get('dedup_rule_version'),
-                'scope': 'passed_hard_theme_role_and_quota_eligibility_before_allocation',
+                'scope': 'niche_qualified_before_quota',
                 'records': [{'symbol': row['symbol'],
                              'snapshot_ref': f"{report['version']}:{row['symbol']}",
                              'comparison_group': row['decision']['comparison_group'],
-                             'competition_group': row['decision'].get('competition_group'),
-                             'rank_within_theme_role': row['decision']['rank_within_theme_role'],
-                             'rank_global_role': row['decision']['rank_global_role'],
+                             'rank_within_niche': row['decision']['rank_within_niche'],
                              'quota_limit': row['decision'].get('quota_limit')}
                             for row in audit_rows if row['decision']['comparison_eligible']]}
     return permanent, audit, boundary

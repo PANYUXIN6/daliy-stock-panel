@@ -2,8 +2,6 @@ from datetime import date, timedelta
 
 import pytest
 
-from app.services.evening_report_dip import dip_labels
-from app.services.evening_report_rules import any_of
 from app.services.evening_report_wave import compute_wave
 
 SYMBOL = "000993.SZ"
@@ -36,14 +34,6 @@ def at(rows, calendar, halted=()):
     return compute_wave(SYMBOL, rows, calendar, set(halted), listing_date=calendar[0])
 
 
-def dip(wave, events, **override):
-    values = {"space_score": 60, "identity_score": 54, "high_proximity": .90, "amount_day": 550e6,
-              "return_20d": .50, "return_3d": .03, "volume_ratio_2_10": .5, "low_vs_previous": 0,
-              "distance_bull_bear": .01, "amplitude_ratio_2_10": .7, "distance_ma10": .01, **override}
-    return dip_labels(values, {}, {"phase": "rise", "classification": {"sentiment_state": "warm"},
-                                   "ge2_count": 1}, "10%", wave=wave, events=events, day=wave["as_of"])
-
-
 def test_unconfirmed_shallow_pullback_can_be_full_without_starting_second_wave():
     rows, days = bars([(11.9, 11.2, 11.35, 50), (11.5, 11.2, 11.30, 60)])
     earlier, _ = at(rows, days[:-1])  # rows also contain tomorrow
@@ -59,37 +49,6 @@ def test_unconfirmed_shallow_pullback_can_be_full_without_starting_second_wave()
     assert wave["retrace_pct"] == pytest.approx(.4)
     assert wave["pullback_volume"] == {"sessions": 2, "mean": 55, "start_exclusive": days[-3], "end": days[-1]}
     assert wave["required_checks"]["first_impulse_evidence"] is True
-    wave["required_checks"]["support"] = True
-    assert dip(wave, {"e2": True, "e1": False})["status"] == "full"
-    earlier["required_checks"]["support"] = True
-    assert dip(earlier, {"e2": True, "e1": False})["status"] == "partial"
-
-
-@pytest.mark.parametrize(("delta", "expected"), [(0, True), (.01, True), (-.001, False), (None, None)])
-def test_e2_two_session_lows_independent_of_three_session_support(delta, expected):
-    rows, days = bars([(11.9, 11.2, 11.35, 50), (11.5, 11.2, 11.3, 60)])
-    wave, _ = at(rows, days)
-    wave["required_checks"]["support"] = True
-    result = dip(wave, {"e1": False, "e2": True}, low_vs_previous=delta, rising_lows_3d=False)
-    assert result["e2"]["inputs"]["low_vs_previous"] is expected
-    assert result["status"] == ("full" if expected is True else "partial")
-
-
-def test_event_absent_unknown_or_applied_and_cold_environment():
-    rows, days = bars([(11.9, 11.2, 11.35, 50), (11.5, 11.2, 11.3, 60)])
-    wave, _ = at(rows, days)
-    wave["required_checks"]["support"] = True
-    for events, reason in [(None, "t4_unverified"), ({"e1": False, "e2": False}, "no_applicable_event")]:
-        result = dip(wave, events)
-        assert result["status"] == "none"
-        assert result["primary_reason_code"] == reason
-    assert dip(wave, {"e1": True, "e2": False})["status"] == "full"
-    no_shape = dip(wave, {"e1": True, "e2": False}, volume_ratio_2_10=None,
-                   return_3d=None, distance_ma10=None, amplitude_ratio_2_10=None)
-    assert no_shape["status"] == "none"
-    assert any_of(*no_shape["e1"]["inputs"].values()) is None
-    result = dip_labels({}, {}, {"phase": "ebb"}, "10%", wave=wave, events={"e1": True}, day=days[-1])
-    assert result["status"] == "none" and result["primary_reason_code"] == "phase_ebb"
 
 
 def test_halts_keep_extreme_and_do_not_count_as_pullback_or_idle_days():

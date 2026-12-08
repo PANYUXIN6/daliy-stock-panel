@@ -4,7 +4,6 @@ import polars as pl
 
 from app.services.evening_report_replay_coverage import (
     history_price_gaps,
-    theme_member_coverage,
     valid_prices,
 )
 
@@ -34,16 +33,12 @@ def test_theme_ranking_includes_unranked_missing_members_and_ignores_exclusions(
         how="diagonal",
     )
     report = build_report(inputs)
-    assert "concept:未入围的独立题材" not in [t["id"] for t in report["observation_themes"]]
-    audited = [
-        t for t in report["audit"]["themes"] if t["name"] in ("未入围的独立题材", "融资融券")
-    ]
-    assert theme_member_coverage(audited) == {
-        "theme_count": 1,
-        "affected_themes": 1,
-        "expected_member_days": 5,
-        "missing_member_days": 5,
-    }
+    assert "未入围的独立题材" not in {b["id"] for b in report["branches"]}
+    # 未达到分支最小成分数的概念不进入成员覆盖分母。
+    assert report["audit"]["branch_coverage"]["theme_count"] == 5
+    inputs.memberships = pl.concat([inputs.memberships, pl.DataFrame([
+        {"symbol": symbol, "sector_id": "t0", "sector_name": "产业0", "source": "concept"}]).select(inputs.memberships.columns)])
+    assert build_report(inputs)["audit"]["branch_coverage"]["missing_member_days"] == 27
 
 
 def test_sparse_history_rechecks_expected_symbols_halts_and_listing_dates():

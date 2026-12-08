@@ -12,12 +12,15 @@
 from __future__ import annotations
 
 import logging
+import math
 import shutil
 import time
 import uuid
 from collections.abc import Callable
-from datetime import date
+from dataclasses import dataclass, field
+from datetime import date, datetime
 from datetime import timedelta as _timedelta
+from functools import lru_cache
 from pathlib import Path
 
 import polars as pl
@@ -27,8 +30,9 @@ from app.enriched_generation import (
     EnrichedPublication,
     enriched_publication_incomplete,
 )
+from app.indicators.abnormal_rules import BENCHMARKS, PATTERNS
 from app.indicators.volume_ratio import volume_time_factor
-from app.market_time import cn_today
+from app.market_time import CN_TZ, cn_today
 from app.parquet import scan_daily_parquet, scan_enriched_parquet, scan_parquet_compat
 from app.price_limits import (
     NO_PRICE_LIMIT_SENTINEL,
@@ -215,33 +219,14 @@ def validated_factor_events(factors: pl.DataFrame, *, through=None) -> pl.DataFr
     return factors.with_columns(pl.when(~invalid.any().over('symbol')).then('ex_factor').alias('ex_factor'))
 
 
-def _apply_adj_factor(raw: pl.DataFrame, factors: pl.DataFrame) -> pl.DataFrame:
-    """对 raw K 线应用前复权 (forward adjustment)。
-
-    adj_factor 结构: symbol, trade_date, ex_factor
-    ex_factor 含义: 每次除权事件的 pre/post 比值(个股级,非累积)。
-
-    前复权原理:
-      - 保持最新价格不变,将历史价格向下调整以消除除权缺口
-      - adjusted = raw × cumprod_at_D / total_cumprod
-      - 等价于: adjusted = raw / (该日期之后所有事件的 ex_factor 乘积)
-    """
-    if factors.is_empty():
-        return raw
-
+def _with_adjustment_ratio(raw: pl.DataFrame, factors: pl.DataFrame) -> pl.DataFrame:
+    """按行情日期取截至当日的累计因子 / 全部事件的累计因子，无效因子序列返回空比例。"""
     factors = validated_factor_events(factors.filter(pl.col("symbol").is_in(raw["symbol"].unique().implode())))
     unavailable = factors.filter(pl.col("ex_factor").is_null())["symbol"].unique()
-    if not unavailable.is_empty():
-        raw = raw.with_columns(pl.when(~pl.col("symbol").is_in(unavailable.implode())).then(pl.col(c)).alias(c)
-                               for c in ("open", "high", "low", "close") if c in raw.columns)
-        factors = factors.drop_nulls()
-
-    if factors.is_empty():
-        return raw.with_columns(pl.lit(None, dtype=pl.Boolean).alias("ex_rights"))
 
     # 去重 + 排序 + 累积乘积 (一趟完成)
     factors_sorted = (
-        factors.sort(["symbol", "trade_date"])
+        factors.drop_nulls().sort(["symbol", "trade_date"])
         .with_columns(
             pl.col("ex_factor").cum_prod().over("symbol").alias("cum_factor"),
         )
@@ -266,21 +251,42 @@ def _apply_adj_factor(raw: pl.DataFrame, factors: pl.DataFrame) -> pl.DataFrame:
         strategy="backward",
     )
 
-    # 补充 total_factor + 前复权 + 除权标记,一次 with_columns 完成
     df = df.join(total_factors, on="symbol", how="left")
-
-    is_ex = pl.col("trade_date") == pl.col("date")
     ratio = pl.col("cum_factor").fill_null(1.0) / pl.col("total_factor").fill_null(1.0)
-    price_cols = [c for c in ("open", "high", "low", "close") if c in df.columns]
+    is_ex_date = (pl.col("trade_date") == pl.col("date")).fill_null(False)
+    if not unavailable.is_empty():
+        valid = ~pl.col("symbol").is_in(unavailable.implode())
+        ratio = pl.when(valid).then(ratio)
+        is_ex_date = pl.when(valid).then(is_ex_date)
+    return df.with_columns(
+        ratio.alias("_adj_factor"),
+        is_ex_date.alias("ex_rights"),
+    ).drop("trade_date", "cum_factor", "total_factor")
 
-    df = df.with_columns(
-        [pl.col(c) * ratio for c in price_cols]
-        + [
-            is_ex.alias("ex_rights"),
-        ]
-    ).drop(["trade_date", "cum_factor", "total_factor"])
 
-    return df
+def _apply_adj_factor(raw: pl.DataFrame, factors: pl.DataFrame) -> pl.DataFrame:
+    """对原始 OHLC 应用前复权，保留原始价字段。"""
+    if factors.is_empty():
+        return raw
+    df = _with_adjustment_ratio(raw, factors)
+    prices = [c for c in ("open", "high", "low", "close") if c in df.columns]
+    return df.with_columns(pl.col(prices) * pl.col("_adj_factor")).drop("_adj_factor")
+
+
+@dataclass(eq=False)
+class AdjustmentFactors:
+    events: pl.DataFrame
+    _daily: tuple[date, pl.DataFrame] | None = field(default=None, init=False, repr=False)
+
+    def ratios_on(self, day: date) -> pl.DataFrame:
+        """同一文件版本复用最近交易日的比例，轮询时只关联当天的小表。"""
+        cached = self._daily
+        if cached is not None and cached[0] == day:
+            return cached[1]
+        keys = self.events.select("symbol").unique().with_columns(pl.lit(day).alias("date"))
+        ratios = _with_adjustment_ratio(keys, self.events).with_columns(pl.lit(True).alias("_has_events"))
+        self._daily = (day, ratios)
+        return ratios
 
 
 # ================================================================
@@ -1076,6 +1082,8 @@ def compute_enriched(
     # 应用前复权（只改 open/high/low/close，raw_close 不受影响）
     if factors is not None and not factors.is_empty():
         raw = _apply_adj_factor(raw, factors)
+    else:
+        raw = raw.with_columns(pl.lit(False).alias("ex_rights"))
 
     # 排序
     df = raw.sort(["symbol", "date"])
@@ -1106,38 +1114,19 @@ def _select_storage_cols(df: pl.DataFrame) -> pl.DataFrame:
 # ================================================================
 
 DEVIATION_WINDOWS: tuple[int, ...] = (3, 10, 30)
+DEVIATION_BASE_DATES = tuple(f"_date_{n}d_ago" for n in DEVIATION_WINDOWS)
 
-# 各板块基准指数 (偏离值规则的「对应指数」, 按交易所官方口径): 优先首选, 缺失时回退
-# - 沪主板:   上证A指 → 上证指数 (两者差异可忽略)
-# - 科创板:   科创50 (上交所《交易规则》2026修订 6.12 指定基准) → 上证A指
-# - 深主板:   深证A指 → 深证成指 (深交所投教口径)
-# - 创业板:   创业板综合指数 → 深证A指 (深交所投教口径)
-# - 北交所:   北证50 → 上证指数 (北交所《交易规则》5.4.4)
-_BENCHMARK_PREFERENCE: dict[str, list[str]] = {
-    "SH": ["000002.SH", "000001.SH"],
-    "STAR": ["000688.SH", "000002.SH"],
-    "SZ": ["399107.SZ", "399001.SZ"],
-    "GEM": ["399102.SZ", "399107.SZ"],
-    "BJ": ["899050.BJ", "000001.SH"],
-}
+BENCHMARK_INDEX_SYMBOLS = frozenset(BENCHMARKS.values())
 
-# 偏离值计算需要的全部基准指数 (quote_service 并入实时显式拉取, 不依赖监控规则)
-BENCHMARK_INDEX_SYMBOLS: frozenset[str] = frozenset(
-    sym for cands in _BENCHMARK_PREFERENCE.values() for sym in cands
-)
-
-# 全部板块基准键 (SH/STAR/SZ/GEM/BJ)
-BENCH_KEYS: tuple[str, ...] = tuple(_BENCHMARK_PREFERENCE)
-
-_benchmark_cache: dict[str, tuple[float, pl.DataFrame | None]] = {}
+_benchmark_cache: dict[str, tuple[float, tuple, pl.DataFrame | None]] = {}
 _BENCHMARK_CACHE_TTL = 600.0
 
 
 def load_benchmark_momentum(data_dir: Path) -> pl.DataFrame | None:
     """读取指数日K, 计算各基准指数的滚动 N 日涨跌幅。
 
-    返回长表: date, bench_key, bench_close, bench_mom3d, bench_mom10d, bench_mom30d。
-    bench_key 为板块基准键 (SH/STAR/SZ/GEM/BJ, 见 _BENCHMARK_PREFERENCE)。
+    返回交易日、板块、基准收盘及各窗口的动量和基期交易日。
+    bench_key 为沪市主板、深市主板或创业板。
     bench_close 供盘中路径外推今日基准动量 (benchmark_momentum_today)。
     无可用指数数据时返回 None (偏离列置 null, 不阻塞主流程)。
     进程内按 data_dir 缓存 (TTL 10 分钟)。
@@ -1146,87 +1135,122 @@ def load_benchmark_momentum(data_dir: Path) -> pl.DataFrame | None:
 
     now = _time.monotonic()
     key = str(Path(data_dir).resolve())
+    root = Path(data_dir)
+    sources = (root / "kline_index_daily", root / "calendar/trading_days.json")
+    signature = tuple(path.stat().st_mtime_ns if path.exists() else None for path in sources)
     cached = _benchmark_cache.get(key)
-    if cached is not None and now - cached[0] < _BENCHMARK_CACHE_TTL:
-        return cached[1]
+    if cached is not None and now - cached[0] < _BENCHMARK_CACHE_TTL and cached[1] == signature:
+        return cached[2]
 
     frame: pl.DataFrame | None = None
     try:
         index_glob = str(Path(data_dir) / "kline_index_daily" / "**" / "*.parquet")
-        wanted: list[str] = []
-        bench_of: dict[str, str] = {}
-        for bench_key, candidates in _BENCHMARK_PREFERENCE.items():
-            for sym in candidates:
-                if sym not in bench_of:
-                    wanted.append(sym)
-                    bench_of[sym] = bench_key
         lf = scan_daily_parquet(
             index_glob, cast_options=pl.ScanCastOptions(integer_cast="allow-float")
         )
         df_idx = (
-            lf.filter(pl.col("symbol").is_in(wanted))
+            lf.filter(pl.col("symbol").is_in(BENCHMARK_INDEX_SYMBOLS) & pl.col("quote_ts").is_null())
             .select(["symbol", "date", "close"])
             .sort(["symbol", "date"])
             .collect()
         )
         if not df_idx.is_empty():
-            available = set(df_idx["symbol"].to_list())
-            picked = [s for s in wanted if s in available]
-            # 每个板块取优先级最高的可用基准; 全缺时回退到任一可用基准。
-            # 同一基准可服务多个板块 (如科创50 缺失时科创板回退上证A指)。
-            pairs: list[tuple[str, str]] = []
-            for bench_key, candidates in _BENCHMARK_PREFERENCE.items():
-                hit = next((s for s in candidates if s in available), None)
-                if hit is None and picked:
-                    hit = picked[0]
-                if hit is not None:
-                    pairs.append((hit, bench_key))
-            df_bench = df_idx.filter(pl.col("symbol").is_in([p[0] for p in pairs]))
-            if not df_bench.is_empty():
-                df_bench = df_bench.with_columns(
-                    pl.col("close").cast(pl.Float64, strict=False)
-                ).with_columns([
-                    (pl.col("close") / pl.col("close").shift(n).over("symbol") - 1).alias(f"_bm{n}")
-                    for n in DEVIATION_WINDOWS
-                ]).rename({f"_bm{n}": f"bench_mom{n}d" for n in DEVIATION_WINDOWS})
-                key_map = pl.DataFrame({
-                    "symbol": [p[0] for p in pairs],
-                    "bench_key": [p[1] for p in pairs],
-                })
-                frame = (
-                    df_bench.join(key_map, on="symbol", how="inner")
-                    .select(["date", "bench_key", "close",
-                             *[f"bench_mom{n}d" for n in DEVIATION_WINDOWS]])
-                    .rename({"close": "bench_close"})
-                    .unique(subset=["date", "bench_key"])
-                )
+            from app.services.trading_day import calendar_status
+
+            dates = df_idx.select("date").unique()
+            sessions = calendar_status(root).get("days", [])
+            if sessions:
+                market_days = pl.DataFrame({"date": sessions}).with_columns(pl.col("date").str.to_date())
+                dates = pl.concat([dates, market_days]).unique()
+            closes = (dates.join(df_idx.select("symbol").unique(), how="cross")
+                      .join(df_idx.unique(["symbol", "date"], keep="last"), on=["symbol", "date"], how="left")
+                      .sort("symbol", "date")
+                      .with_columns(pl.when(pl.col("close").is_finite() & (pl.col("close") > 0)).then("close").alias("close")))
+            frame = closes.with_columns(
+                pl.col("symbol").replace_strict({v: k for k, v in BENCHMARKS.items()}).alias("bench_key"),
+                *[pl.col("date").shift(n).over("symbol").alias(f"bench_base_date_{n}d")
+                  for n in DEVIATION_WINDOWS],
+                *[pl.when(pl.col("close").rolling_min(n + 1).over("symbol").is_not_null())
+                  .then(pl.col("close") / pl.col("close").shift(n).over("symbol") - 1)
+                  .alias(f"bench_mom{n}d") for n in DEVIATION_WINDOWS],
+            ).drop("symbol").rename({"close": "bench_close"})
     except Exception as exc:  # noqa: BLE001
         logger.warning("基准指数偏离数据加载失败: %s", exc)
         frame = None
 
-    _benchmark_cache[key] = (now, frame)
+    _benchmark_cache[key] = (now, signature, frame)
     return frame
 
 
-def _bench_key_expr() -> pl.Expr:
-    """symbol → 板块基准键 (SH/STAR/SZ/GEM/BJ), 无法识别时 null。
+def _risk_warning_mask(columns: list[str]) -> pl.Expr:
+    flagged = pl.col("is_st").fill_null(False) if "is_st" in columns else pl.lit(False)
+    if "name" in columns:
+        flagged |= polars_is_risk_warning_name(pl.col("name"))
+    return flagged
 
-    北交所按后缀; 沪市按 68 前缀区分科创板; 深市按 30 前缀区分创业板。
-    与 abnormal_moves.board_of 的板块判定同口径。
-    """
-    code = pl.col("symbol").str.slice(0, 6)
-    suffix = pl.col("symbol").str.slice(-2).str.to_uppercase()
-    return (
-        pl.when(suffix == "BJ").then(pl.lit("BJ"))
-        .when((suffix == "SH") & code.str.starts_with("68")).then(pl.lit("STAR"))
-        .when(suffix == "SH").then(pl.lit("SH"))
-        .when((suffix == "SZ") & code.str.starts_with("30")).then(pl.lit("GEM"))
-        .when(suffix == "SZ").then(pl.lit("SZ"))
-        .otherwise(pl.lit(None, dtype=pl.Utf8))
+
+def _deviation_metadata(columns: list[str], data_dir: Path) -> pl.DataFrame:
+    """窄行情帧没有风险标记时，从维表只读取代码、名称和 ST 标记。"""
+    path = data_dir / "instruments" / "instruments.parquet"
+    if {"name", "is_st"}.intersection(columns) or not path.is_file():
+        return pl.DataFrame()
+    return pl.scan_parquet(path).select(
+        pl.selectors.by_name("symbol", "name", "is_st", require_all=False)
+    ).collect()
+
+
+def _bench_key_expr(columns: list[str], data_dir: Path, instruments: pl.DataFrame | None) -> pl.Expr:
+    if instruments is None:
+        instruments = _deviation_metadata(columns, data_dir)
+    risk = _risk_warning_mask(columns)
+    if not instruments.is_empty():
+        flagged = instruments.select(pl.col("symbol").filter(_risk_warning_mask(instruments.columns)))
+        risk |= pl.col("symbol").is_in(flagged["symbol"].to_list())
+    board = pl.coalesce(
+        pl.when(pl.col("symbol").str.contains(pattern)).then(pl.lit(key)) for key, pattern in PATTERNS.items()
+    )
+    return pl.when(~risk).then(board)
+
+
+def formal_close_date(columns: list[str]) -> pl.Expr:
+    """带行情时间戳的行是盘中快照，只有正式日线才能提供收盘日期。"""
+    day = pl.col("date")
+    return pl.when(pl.col("quote_ts").is_null()).then(day) if "quote_ts" in columns else day
+
+
+def prepare_deviation_history(df: pl.DataFrame) -> pl.DataFrame:
+    """在裁剪单日行情前，取出各窗口个股基期日期并补算缺失的收盘动量。"""
+    formal_date = formal_close_date(df.columns)
+    return df.sort("symbol", "date").with_columns(
+        *[formal_date.shift(n).over("symbol").alias(f"_date_{n}d_ago")
+          for n in DEVIATION_WINDOWS if f"_date_{n}d_ago" not in df.columns],
+        *[(pl.col("close") / pl.col("close").shift(n).over("symbol") - 1).alias(f"momentum_{n}d")
+          for n in DEVIATION_WINDOWS if f"momentum_{n}d" not in df.columns],
     )
 
 
-def attach_deviation_columns(df: pl.DataFrame, data_dir: Path) -> pl.DataFrame:
+def _aligned_deviations(joined: pl.DataFrame) -> pl.DataFrame:
+    """个股与市场基期相同才有连续 N + 1 根日 K，停牌缺日只影响跨过它的窗口。"""
+    values = []
+    helpers = ["_bench_ex", "bench_close"]
+    for n in DEVIATION_WINDOWS:
+        momentum = f"momentum_{n}d"
+        base_date = f"_date_{n}d_ago"
+        bench_date = f"bench_base_date_{n}d"
+        bench_momentum = f"bench_mom{n}d"
+        value = pl.lit(None, dtype=pl.Float64)
+        if momentum in joined.columns:
+            value = pl.col(momentum) - pl.col(bench_momentum)
+            if base_date in joined.columns:
+                value = pl.when(pl.col(base_date) == pl.col(bench_date)).then(value)
+        values.append(value.alias(f"deviate_{n}d"))
+        helpers.extend((base_date, bench_date, bench_momentum))
+    return joined.with_columns(values).drop(helpers, strict=False)
+
+
+def attach_deviation_columns(
+    df: pl.DataFrame, data_dir: Path, instruments: pl.DataFrame | None = None,
+) -> pl.DataFrame:
     """为已含 momentum_Nd 的 enriched 帧附着 deviate_Nd 偏离列 (全量/冷路径)。
 
     缺失的动量列 (如 momentum_3d 不在指标全集里) 就地按 close 补算,
@@ -1234,62 +1258,49 @@ def attach_deviation_columns(df: pl.DataFrame, data_dir: Path) -> pl.DataFrame:
     基准按 symbol 后缀分交易所匹配, join 不上的行 (新上市/基准缺失) 置 null。
     """
     if df.is_empty():
-        return df
+        return df.drop(DEVIATION_BASE_DATES, strict=False)
     bench = load_benchmark_momentum(data_dir)
-    dev_cols = [f"deviate_{n}d" for n in DEVIATION_WINDOWS]
-    if bench is None or bench.is_empty():
-        return df.with_columns([pl.lit(None, dtype=pl.Float64).alias(c) for c in dev_cols])
     if "close" not in df.columns:
         logger.warning("偏离列附着跳过: 缺少 close 列")
-        return df.with_columns([pl.lit(None, dtype=pl.Float64).alias(c) for c in dev_cols])
-    missing = [n for n in DEVIATION_WINDOWS if f"momentum_{n}d" not in df.columns]
-    if missing:
-        df = df.sort(["symbol", "date"]).with_columns([
-            (pl.col("close") / pl.col("close").shift(n).over("symbol") - 1).alias(f"momentum_{n}d")
-            for n in missing
-        ])
-    out = (
-        df.with_columns(_bench_key_expr().alias("_bench_ex"))
-        .join(bench, left_on=["_bench_ex", "date"], right_on=["bench_key", "date"], how="left")
-        .with_columns([
-            (pl.col(f"momentum_{n}d") - pl.col(f"bench_mom{n}d")).alias(f"deviate_{n}d")
-            for n in DEVIATION_WINDOWS
-        ])
-        .drop(["_bench_ex", "bench_close", *[f"bench_mom{n}d" for n in DEVIATION_WINDOWS]])
+    if bench is None or bench.is_empty() or "close" not in df.columns:
+        return df.drop(DEVIATION_BASE_DATES, strict=False).with_columns(
+            pl.lit(None, dtype=pl.Float64).alias(f"deviate_{n}d") for n in DEVIATION_WINDOWS
+        )
+    return _aligned_deviations(
+        prepare_deviation_history(df)
+        .with_columns(
+            _bench_key_expr(df.columns, data_dir, instruments).alias("_bench_ex"),
+            formal_close_date(df.columns).alias("_close_date"),
+        )
+        .join(bench, left_on=["_bench_ex", "_close_date"], right_on=["bench_key", "date"], how="left")
+        .drop("_close_date")
     )
-    return out
 
 
-def _bench_rt_pct_of(index_quotes: pl.DataFrame | None, candidates: list[str]) -> float:
-    """从实时指数行情取某交易所首选基准的今日涨跌 (小数制), 缺数据时 0。
-
-    入参 index_quotes 来自 quote_service 的指数展示缓存, 其 change_pct/pct/pct_change
-    列为百分数口径 (CONTRIBUTING §3.1), 消费前必须显式 /100 (#232);
-    close/prev_close 兜底路径本身就是小数, 不转换。
-    """
-    if index_quotes is None or index_quotes.is_empty():
-        return 0.0
-    df = index_quotes.filter(pl.col("symbol").is_in(candidates))
-    if df.is_empty():
-        return 0.0
-    # 候选按优先级排序, 取第一个有有效涨跌的
-    by_sym = {r["symbol"]: r for r in df.iter_rows(named=True)}
-    for sym in candidates:
-        row = by_sym.get(sym)
-        if row is None:
-            continue
-        for col in ("change_pct", "pct", "pct_change"):
-            v = row.get(col)
-            if v is not None:
-                return float(v) / 100.0
-        if row.get("close") is not None and row.get("prev_close") is not None and row["prev_close"]:
-            return float(row["close"] / row["prev_close"] - 1)
-    return 0.0
+def benchmark_return(row):
+    """指数展示缓存使用百分数，收盘点位比值使用小数。"""
+    for col in ("change_pct", "pct", "pct_change"):
+        value = row.get(col)
+        if value is not None and math.isfinite(value):
+            return float(value) / 100
+    close, previous = row.get("close"), row.get("prev_close")
+    if close and previous and math.isfinite(close) and math.isfinite(previous) and close > 0 and previous > 0:
+        return close / previous - 1
+    return None
 
 
-def bench_rt_pct_for(index_quotes: pl.DataFrame | None, bench_key: str) -> float:
-    """板块基准键的指数今日实时涨跌 (小数制), 供异动总览实时叠加等外部消费。"""
-    return _bench_rt_pct_of(index_quotes, _BENCHMARK_PREFERENCE.get(bench_key, []))
+def current_benchmark_returns(quotes: pl.DataFrame | None, day: date) -> dict[str, float]:
+    """只返回当日可计算涨跌幅的官方基准，平盘也算就绪。"""
+    if quotes is None:
+        return {}
+    midnight = datetime.combine(day, datetime.min.time(), CN_TZ).timestamp() * 1000
+    return {
+        row["symbol"]: change
+        for row in quotes.iter_rows(named=True)
+        if row["symbol"] in BENCHMARK_INDEX_SYMBOLS and row.get("timestamp") is not None
+        and midnight <= row["timestamp"] < midnight + 86_400_000
+        and (change := benchmark_return(row)) is not None
+    }
 
 
 def benchmark_momentum_today(
@@ -1301,7 +1312,7 @@ def benchmark_momentum_today(
     基准日K parquet 盘中不含今日, 今日基准收盘 = 昨收 × (1 + 实时涨跌)。
     N 日动量 = 今日基准收盘 / N 个交易日前的收盘 - 1; 板块与
     load_benchmark_momentum 的选基逻辑一致 (同一 TTL 缓存帧)。
-    返回小表: bench_key, bench_mom3d, bench_mom10d, bench_mom30d。
+    每个板块返回各窗口的基准动量及对应基期交易日。
     无基准数据时 None。
     """
     bench = load_benchmark_momentum(data_dir)
@@ -1313,28 +1324,34 @@ def benchmark_momentum_today(
     bench = bench.filter(pl.col("date") < today)
     if bench.is_empty():
         return None
-    rows: list[dict[str, float | str]] = []
+    returns = current_benchmark_returns(index_quotes, today)
+    rows: list[dict[str, float | str | date | None]] = []
     for k in sorted(bench["bench_key"].unique().to_list()):
         sub = bench.filter(pl.col("bench_key") == k).sort("date")
         closes = sub["bench_close"]
         if closes.len() == 0:
             continue
         yesterday_close = closes[-1]
-        rt = _bench_rt_pct_of(index_quotes, _BENCHMARK_PREFERENCE.get(k, []))
-        row: dict[str, float | str] = {
+        rt = returns.get(BENCHMARKS[k])
+        row: dict[str, float | str | date | None] = {
             "bench_key": k,
         }
         for n in DEVIATION_WINDOWS:
-            base = closes[-n] if closes.len() >= n else None  # N 个交易日前 (不含今日)
+            row[f"bench_base_date_{n}d"] = sub["date"][-n] if len(sub) >= n else None
+            base = closes[-n] if closes.len() >= n and closes.tail(n).null_count() == 0 else None  # N 个交易日前 (不含今日)
             row[f"bench_mom{n}d"] = (
                 (yesterday_close * (1.0 + rt)) / base - 1.0
-                if base is not None and yesterday_close is not None and base > 0
+                if rt is not None and base is not None and yesterday_close is not None and base > 0
                 else None
             )
         rows.append(row)
     if not rows:
         return None
-    schema = {"bench_key": pl.Utf8, **{f"bench_mom{n}d": pl.Float64 for n in DEVIATION_WINDOWS}}
+    schema = {
+        "bench_key": pl.Utf8,
+        **{f"bench_mom{n}d": pl.Float64 for n in DEVIATION_WINDOWS},
+        **{f"bench_base_date_{n}d": pl.Date for n in DEVIATION_WINDOWS},
+    }
     return pl.DataFrame(rows, schema=schema)
 
 
@@ -1342,33 +1359,25 @@ def attach_deviation_columns_today(
     df: pl.DataFrame,
     data_dir: Path,
     index_quotes: pl.DataFrame | None = None,
+    instruments: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """为盘中单日 enriched 帧附着 deviate_Nd 偏离列 (增量热路径)。
 
     与 attach_deviation_columns 的区别: 入参是「仅今日」的单日帧, 无法用
     shift 补算动量, 直接使用帧上已有的 momentum_Nd (compute_enriched_today
-    产出); 基准动量用 benchmark_momentum_today 的实时外推值。
-    缺失动量的窗口 (如全量回退路径无 momentum_3d) 置 null, 不阻塞主流程。
+    产出); 用基期日期核对连续性，再减去实时外推的基准动量。
     """
     dev_cols = [f"deviate_{n}d" for n in DEVIATION_WINDOWS]
     if df.is_empty():
-        return df
+        return df.drop(DEVIATION_BASE_DATES, strict=False)
     bench = benchmark_momentum_today(data_dir, index_quotes)
     if bench is None or bench.is_empty():
-        return df.with_columns([
-            pl.lit(None, dtype=pl.Float64).alias(c) for c in dev_cols if c not in df.columns
+        return df.drop(DEVIATION_BASE_DATES, strict=False).with_columns([
+            pl.lit(None, dtype=pl.Float64).alias(c) for c in dev_cols
         ])
-    exprs = [
-        (pl.col(f"momentum_{n}d") - pl.col(f"bench_mom{n}d")).alias(f"deviate_{n}d")
-        if f"momentum_{n}d" in df.columns
-        else pl.lit(None, dtype=pl.Float64).alias(f"deviate_{n}d")
-        for n in DEVIATION_WINDOWS
-    ]
-    return (
-        df.with_columns(_bench_key_expr().alias("_bench_ex"))
+    return _aligned_deviations(
+        df.with_columns(_bench_key_expr(df.columns, data_dir, instruments).alias("_bench_ex"))
         .join(bench, left_on="_bench_ex", right_on="bench_key", how="left")
-        .with_columns(exprs)
-        .drop(["_bench_ex", *[f"bench_mom{n}d" for n in DEVIATION_WINDOWS]])
     )
 
 
@@ -1454,15 +1463,17 @@ def compute_enriched_history_window(
     if sym_batch is None:
         rows_per_sym = max(1, df_hist.height // max(len(symbols), 1))
         sym_batch = _adaptive_sym_batch(2000, rows_per_sym)
+    has_instruments = instruments is not None and not instruments.is_empty()
+    metadata = instruments if has_instruments else _deviation_metadata(df_hist.columns, data_dir)
     parts: list[pl.DataFrame] = []
     for bs in range(0, len(symbols), sym_batch):
         batch = symbols[bs:bs + sym_batch]
         part = df_hist.filter(pl.col("symbol").is_in(batch)).sort(["symbol", "date"])
         part = compute_indicators(part)
-        part = attach_deviation_columns(part, data_dir)
+        inst_batch = metadata.filter(pl.col("symbol").is_in(batch)) if not metadata.is_empty() else metadata
+        part = attach_deviation_columns(part, data_dir, instruments=inst_batch)
         part = compute_signals(part)
-        if instruments is not None and not instruments.is_empty():
-            inst_batch = instruments.filter(pl.col("symbol").is_in(batch))
+        if has_instruments:
             shares_batch = (
                 historical_shares.filter(pl.col("symbol").is_in(batch))
                 if historical_shares is not None and not historical_shares.is_empty()
@@ -1537,7 +1548,10 @@ def recompute_daily_symbols(
     selected = sorted(set(symbols)) if symbols is not None else raw_scan.select("symbol").unique().collect()["symbol"].to_list()
     if not selected:
         raise ValueError("没有可用于重算的股票")
-    factors = _load_factors(root / ("adj_factor_etf" if asset_type == "etf" else "adj_factor") / "all.parquet") if asset_type != "index" else pl.DataFrame()
+    factors = pl.DataFrame()
+    if asset_type != "index":
+        factor_dir = "adj_factor_etf" if asset_type == "etf" else "adj_factor"
+        factors = load_adjustment_factors(root / factor_dir / "all.parquet").events
     instruments = repo.get_instruments_asset("stock") if asset_type == "stock" else pl.DataFrame()
     shares = load_share_history(root) if asset_type == "stock" else pl.DataFrame()
     batch_size = max(1, min(preferences.get_enriched_batch_size(), 200))
@@ -1669,7 +1683,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
             return 0
 
         # 加载复权因子 (全量,因为所有标的都可能需要)
-        factors = _load_factors(factor_path)
+        factors = load_adjustment_factors(factor_path).events
 
         # 2. 为新日期计算 enriched (所有标的)
         if new_date_dirs:
@@ -1678,20 +1692,11 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                 raw_new = pl.concat([raw_new, scan_daily_parquet(nd / "*.parquet", cast_options=_cast)], how="diagonal_relaxed")
             raw_new = raw_new.sort(["symbol", "date"]).collect(streaming=True)
 
-            # 增量模式: 只算新日期, 但指标需要历史窗口
-            # 读已有 enriched 最近 60 天作为历史前缀
+            # 历史和新增行情都用原始日线，在同一批计算中统一前复权。
+            new_dates = [date.fromisoformat(nd.name.removeprefix("date=")) for nd in new_date_dirs]
             sym_list = raw_new["symbol"].unique().to_list()
-            hist_df = _load_recent_history(enriched_base, sym_list, days=60)
-
-            # 合并历史 + 新数据
-            if not hist_df.is_empty():
-                # 只取基础行情列做历史前缀
-                hist_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
-                                         "volume", "amount", "raw_close", "raw_high", "raw_low"]
-                             if c in hist_df.columns]
-                raw_full = pl.concat([hist_df.select(hist_cols), raw_new], how="diagonal_relaxed")
-            else:
-                raw_full = raw_new
+            hist_df = _load_recent_history(daily_dir, sym_list, new_dates)
+            raw_full = pl.concat([hist_df, raw_new], how="diagonal_relaxed") if not hist_df.is_empty() else raw_new
 
             enriched_new = _compute_storage_batches(
                 raw_full,
@@ -1701,13 +1706,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
             )
 
             # 只保留新日期的行
-            new_date_set = set()
-            for nd in new_date_dirs:
-                ds = nd.stem.split("=")[1]
-                new_date_set.add(ds)
-            enriched_new = enriched_new.filter(
-                pl.col("date").map_elements(lambda x: x.isoformat(), return_dtype=pl.Utf8).is_in(list(new_date_set))
-            )
+            enriched_new = enriched_new.filter(pl.col("date").is_in(new_dates))
 
             t_new = _t.perf_counter()
             logger.info("增量计算: %d 个新日期, %d 行, 耗时 %.2fs",
@@ -1769,7 +1768,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     base = d / "kline_daily_enriched"
 
     # 加载复权因子 (全量加载一次,每批复用)
-    factors = _load_factors(factor_path)
+    factors = load_adjustment_factors(factor_path).events
 
     # 局部模式: 过滤 instruments
     inst_use = instruments
@@ -1956,45 +1955,36 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     return written
 
 
-def _load_factors(factor_path: Path) -> pl.DataFrame:
-    """加载复权因子文件。"""
-    if not factor_path.exists():
-        return pl.DataFrame()
+@lru_cache(maxsize=4)
+def _read_factor_events(path: Path, mtime_ns: int) -> AdjustmentFactors:
+    return AdjustmentFactors(pl.read_parquet(path, columns=["symbol", "trade_date", "ex_factor"]))
+
+
+def load_adjustment_factors(factor_path: Path) -> AdjustmentFactors:
+    """同一版本只读一次，因子同步原子替换文件后重新加载。"""
     try:
-        return pl.read_parquet(factor_path)
-    except Exception as e:  # noqa: BLE001
+        return _read_factor_events(factor_path, factor_path.stat().st_mtime_ns)
+    except FileNotFoundError:
+        return AdjustmentFactors(pl.DataFrame())
+    except (OSError, pl.exceptions.PolarsError) as e:
         logger.warning("复权因子读取失败: %s", e)
+        return AdjustmentFactors(pl.DataFrame())
+
+
+def _load_recent_history(daily_dir: Path, symbols: list[str], new_dates: list[date]) -> pl.DataFrame:
+    """取各补算日期之前的原始日线，重叠窗口和本轮新增日期均只参与一次计算。"""
+    from app.tickflow.repository import _partition_files_in_range
+
+    # 沿用 90 个自然日的暖机范围，按待补日期选择分区。
+    offsets = [_timedelta(days=n) for n in range(1, 91)]
+    history_dates = sorted({day - offset for day in new_dates for offset in offsets}.difference(new_dates))
+    files = _partition_files_in_range(daily_dir, history_dates[0], history_dates[-1], symbols=symbols, dates=history_dates)
+    if not files:
         return pl.DataFrame()
-
-
-def _load_recent_history(enriched_base: Path, symbols: list[str], days: int) -> pl.DataFrame:
-    """从已有 enriched parquet 加载最近 N 天的历史数据(用于增量模式的指标计算窗口)。
-
-    只读基础行情列, 作为指标计算的历史前缀。
-    """
-    from datetime import date, timedelta
-    cutoff = date.today() - timedelta(days=days + 30)  # 多读 30 天余量
-
-    cast_options = pl.ScanCastOptions(integer_cast="allow-float")
-    try:
-        lf = (
-            scan_enriched_parquet(
-                str(enriched_base / "**" / "*.parquet"),
-                cast_options=cast_options,
-            )
-            .filter(
-                (pl.col("symbol").is_in(symbols))
-                & (pl.col("date") >= cutoff)
-            )
-            .sort(["symbol", "date"])
-        )
-        hist_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
-                                 "volume", "amount", "raw_close", "raw_high", "raw_low"]
-                    if c in lf.schema]
-        return lf.select(hist_cols).collect()
-    except Exception as e:  # noqa: BLE001
-        logger.warning("历史数据加载失败: %s", e)
-        return pl.DataFrame()
+    return scan_daily_parquet(files).filter(
+        pl.col("date").is_in(history_dates),
+        pl.col("symbol").is_in(symbols),
+    ).collect()
 
 
 # ================================================================
@@ -2007,6 +1997,7 @@ def compute_enriched_today(
     today_ohlcv: pl.DataFrame,
     instruments: pl.DataFrame | None = None,
     elapsed_minutes: float | None = None,
+    factors: pl.DataFrame | AdjustmentFactors | None = None,
 ) -> pl.DataFrame:
     """用昨天的递推状态 + 今天的 OHLCV 增量计算今天的 enriched 数据。
 
@@ -2019,6 +2010,7 @@ def compute_enriched_today(
         instruments:    维表 (涨跌停/换手率需要)
         elapsed_minutes: quote_ts 缺失时的已交易分钟数；优先按各行行情时刻折算。
             无有效时间依据时不折算。
+        factors: 除权事件表。可用时按行情日期计算前复权比例。
 
     返回:
         今天的 enriched DataFrame (~5500 行, 64 列)
@@ -2040,20 +2032,24 @@ def compute_enriched_today(
         pl.col("high").alias("raw_high"),
         pl.col("low").alias("raw_low"),
     ])
-    if "_adj_factor" in df.columns:
-        af = pl.col("_adj_factor").fill_null(1.0)
-        df = df.with_columns([
-            (pl.col("open") * af).alias("open"),
-            (pl.col("high") * af).alias("high"),
-            (pl.col("low") * af).alias("low"),
-            (pl.col("close") * af).alias("close"),
-        ])
+    if isinstance(factors, pl.DataFrame):
+        factors = AdjustmentFactors(factors)
+    if factors is not None and not factors.events.is_empty():
+        ratios = pl.concat([factors.ratios_on(day) for day in today_ohlcv["date"].unique()])
+        df = df.drop("_adj_factor", strict=False).join(ratios, on=["symbol", "date"], how="left")
+        # 无事件的股票比例为 1；有事件但因子序列无效的股票保留空比例。
+        no_events = pl.col("_has_events").is_null()
+        df = df.with_columns(
+            pl.when(no_events).then(1.0).otherwise("_adj_factor").alias("_adj_factor"),
+            pl.when(no_events).then(False).otherwise("ex_rights").alias("ex_rights"),
+        ).drop("_has_events")
+    else:
+        previous_ratio = pl.col("_adj_factor").fill_null(1.0) if "_adj_factor" in df.columns else pl.lit(1.0)
+        df = df.with_columns(previous_ratio.alias("_adj_factor"), pl.lit(False).alias("ex_rights"))
+    df = df.with_columns(pl.col("open", "high", "low", "close") * pl.col("_adj_factor"))
 
     # ---- volume 统一 Float64 ----
     df = df.with_columns(pl.col("volume").cast(pl.Float64))
-
-    # ---- ex_rights: 盘中除权极罕见, 直接 false ----
-    df = df.with_columns(pl.lit(False).alias("ex_rights"))
 
     # ---- 基础涨跌 ----
     # prev_close: 有则直接用 (来自 API quote_extra, raw), 需要乘 adj_factor 对齐复权价
@@ -2064,8 +2060,7 @@ def compute_enriched_today(
         # 保存 API 原始前收盘价 (用于涨跌停价计算)
         df = df.with_columns(pl.col("prev_close").alias("_prev_close_raw"))
         # API 返回的 prev_close 是原始价, 乘复权因子对齐复权价 (用于 change_pct)
-        if "_adj_factor" in df.columns:
-            df = df.with_columns((pl.col("prev_close") * pl.col("_adj_factor").fill_null(1.0)).alias("prev_close"))
+        df = df.with_columns(pl.col("prev_close") * pl.col("_adj_factor"))
 
     # change_pct / change_amount / amplitude: 有则直接用, 无则计算
     if "change_pct" not in df.columns:

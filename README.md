@@ -33,7 +33,7 @@
 | [架构说明](docs/ARCHITECTURE.md) | 数据流、状态归属与进程边界 |
 | [策略指南](docs/strategy.md) | 声明式信号和受信任 Python 策略 |
 | [策略迭代](docs/strategy-iteration.md) | 研究假设、回测证据与候选判定 |
-| [晚报回测工作台](docs/evening-report-optimization-plan.md#晚报回测工作台) | 双指数波段、沙盒覆盖和 T+1～T+5 统计 |
+| [晚报回测工作台](docs/evening-report.md#晚报回测工作台) | 双指数波段、沙盒覆盖和 T+1～T+5 统计 |
 | [市场阶段](docs/market-phase.md) | 情绪周期和主线计算口径 |
 | [自定义数据源](docs/custom-data-source.md) | YAML 配置与数据集契约 |
 | [数据源插件](docs/plugin-development.md) | Provider 接口、单位和能力声明 |

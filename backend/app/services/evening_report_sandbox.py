@@ -13,9 +13,9 @@ from app.services.evening_report_engine import build_report
 from app.services.evening_report_inputs import _scope, load_inputs
 from app.services.evening_report_replay_coverage import (
     history_price_gaps,
-    theme_member_coverage,
     valid_prices,
 )
+from app.services.evening_report_rules import SELECTION_POLICY_VERSION
 from app.services.evening_report_store import EveningReportStore, atomic_json, read_json
 from app.services.evening_report_wave import WINDOW
 from app.services.ext_presets import get_preset
@@ -32,6 +32,7 @@ def sandbox_path(root, day):
         root.resolve()
         / "evening_report"
         / "backtest_sandbox"
+        / SELECTION_POLICY_VERSION
         / (date.fromisoformat(day).isoformat() + ".json.gz")
     )
     if path.resolve() != path:
@@ -111,12 +112,10 @@ def replay(repo, start: date, end: date, progress):
     markets = {str(r["date"]): r for r in regime_builder.load_regime_history(root).to_dicts()}
     store = EveningReportStore(root)
     first = days.index(selected[0])
-    roles = {}
     issues = {}
-    warm_start = max(0, first - 5)
     # 旧失败记录仅定位需要按逐股口径复验的日期。原始行情、停牌和复权指标均取本轮数据。
     rechecked: dict[str, set[str] | None] = {}
-    for day in days[max(4, warm_start - WINDOW + 1) : warm_start]:
+    for day in days[max(26, first - WINDOW + 1) : first]:
         prior = read_json(sandbox_path(root, day))
         if prior and prior.get("status") == "unavailable":
             progress("evening_sandbox", 0, f"复核历史行情 {day}", skip_log=True)
@@ -129,19 +128,18 @@ def replay(repo, start: date, end: date, progress):
             except DailyCoverageError:
                 rechecked[day] = None
     completed = 0
-    sessions = days[warm_start:first] + selected
-    for i, day in enumerate(sessions):
-        pos = warm_start + i
+    for i, day in enumerate(selected):
+        pos = first + i
 
         def check(i=i, day=day):
-            progress("evening_sandbox", int(i * 100 / len(sessions)), f"回放 {day}", skip_log=True)
+            progress("evening_sandbox", int(i * 100 / len(selected)), f"回放 {day}", skip_log=True)
 
         check()
         target = date.fromisoformat(day)
-        snapshot = {"trade_date": day, "mode": "sandbox", "notice": NOTICE}
+        snapshot = {"trade_date": day, "mode": "sandbox", "notice": NOTICE, "selection_policy_version": SELECTION_POLICY_VERSION}
         try:
-            if pos < 4:
-                raise DailyCoverageError("题材强度所需市场交易日历不足 5 日")
+            if pos < 26:
+                raise DailyCoverageError("题材强度所需市场交易日历不足 27 日")
             original = store.readiness(day) or {}
             members = original.get("metadata") or metadata
             active, halted, coverage, proofs = _day_coverage(root, reader, target, members, original)
@@ -171,7 +169,6 @@ def replay(repo, start: date, end: date, progress):
                 raise DailyCoverageError(
                     f"正式复权日线或涨跌停指标缺少 {len(missing)} / {len(active)} 只"
                 )
-            history_gaps = [d for d in days[max(0, pos - 4) : pos] if d in issues]
             lookback = days[max(0, pos - WINDOW + 1) : pos]
             price_gaps = history_price_gaps(
                 lookback,
@@ -180,33 +177,35 @@ def replay(repo, start: date, end: date, progress):
                 inputs.provenance.get("suspensions", []),
                 rechecked,
             )
-            report = build_report(
-                inputs,
-                previous={"trade_date": days[pos - 1], "role_state": roles},
-                cancel_check=check,
-            )
-            coverage["theme_members"] = theme_member_coverage(report["audit"]["themes"])
-            roles = report["role_state"]
+            recent = set(days[max(0, pos - 26):pos])
+            history_gaps = sorted(recent.intersection(issues.keys() | set(price_gaps)))
+            report = build_report(inputs, cancel_check=check)
+            coverage["theme_members"] = report["audit"]["branch_coverage"]
             snapshot.update(
                 status="complete",
                 coverage=coverage,
                 history_gaps=history_gaps,
                 price_gaps=price_gaps,
-                market={"phase": market.get("phase")},
-                role_state=roles,
+                market={"phase": market.get("phase"), "state": market.get("state")},
+                selection_policy_version=SELECTION_POLICY_VERSION,
+                regime_route=report["regime_route"],
+                statistics=report["statistics"],
+                capacity_exclusions=[
+                    {"symbol": row["symbol"], "branch": row["observation"]["primary_branch"]["id"],
+                     "reason": row["observation"]["quota"]["decision"]}
+                    for row in report["records"]
+                    if not row["selected"] and (row["observation"].get("niche") or {}).get("id") == "core_cap"
+                ],
                 records=[compact_sample(r) for r in report["records"] if r["selected"]],
             )
-            if day >= selected[0]:
-                completed += 1
+            completed += 1
             del report, inputs
         except DailyCoverageError as exc:
-            roles = {}
             issues[day] = str(exc)
-            if pos >= 4:
+            if pos >= 26:
                 rechecked[day] = None
             snapshot.update(status="unavailable", reason=str(exc))
-        if day >= selected[0]:
-            atomic_json(sandbox_path(root, day), snapshot, before_commit=check)
+        atomic_json(sandbox_path(root, day), snapshot, before_commit=check)
     return {
         "days": completed,
         "start": selected[0],

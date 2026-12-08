@@ -19,7 +19,7 @@ const status: AuctionStatus = { date, enabled: true, provider: 'test', usable: t
 const record: AuctionRow = { symbol: '600000.SH', name: '甲公司', trade_date: date, prev_close: 10,
   auction_price: 10.3, open_gap_pct: .03, auction_volume: 900, auction_amount: 927000, vol_ma5_prev: 18000,
   auction_vol_ratio: 12, quote_ts: null, collected_at: date, day0_oc_pct: .021, day0_pct: .052,
-  watchlisted: false, group_ids: [], evening_selected: true, theme_name: '科技', wave_phase: 'pullback_ge_5pct', dip_status: 'partial' }
+  watchlisted: false, group_ids: [], evening_selected: true, theme_name: '科技', branch_name: '科技', evening_pool: 'B', evening_niche: '容量中军', wave_phase: 'pullback_ge_5pct', dip_status: 'partial' }
 let host: HTMLDivElement
 let root: ReturnType<typeof createRoot>
 let client: QueryClient
@@ -52,7 +52,7 @@ async function click(label: string) {
 it('普通用户按归档日读取：风向标缺源不影响雷达，观察标签中文显示，导航与筛选同步', async () => {
   await mount('guest')
   expect(host.textContent).toContain('盘前风向标需要配置')
-  expect(host.textContent).toContain('回撤达到5% · 部分符合')
+  expect(host.textContent).toContain('科技 · B池 · 容量中军')
   expect(host.textContent).not.toContain('立即采集')
   expect(host.textContent).not.toContain('乙公司')
   await click('全量浏览')

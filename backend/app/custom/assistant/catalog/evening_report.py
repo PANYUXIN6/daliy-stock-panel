@@ -14,13 +14,9 @@ SKILLS = (
     SkillSpec(
         "evening_report",
         "晚报名单、波次与低吸",
-        "按定稿还原题材、角色和五道门。",
-        "历史查询以该期定稿的规则版本、入围状态与排名为准。当前版五日题材强度按 2^(−k/2.5) 衰减，累加收盘涨停数及未封板涨幅至少7%的半数。取正强度前五，每股归属排名最高的入围题材。"
-        "每题材最多两名龙头和一名创业板情绪股。真龙需20日收益≥50%、辨识度≥45、高点接近度≥85%；兜底龙需20日收益≥30%或辨识度≥30。"
-        "近五日真龙可列历史待复核。情绪股需5日收益≥12%、加速比≥0.45、20日收益<55%。同档领先分按20日与5日相对收益百分位、高点接近度取50/30/20权重。"
-        "比较组不足六只或同档证据不可比，整档回退到20日收益排名。真龙、兜底龙和历史待复核共用两个龙头名额，归因时按归档核对实际占位者。名额与低吸分别判定。五道门核对环境、地位、成交承接、市场连板及首波回调。"
-        "首波高点确认后核验回撤、缩量及支撑；新成立第二段以当日突破与量能证据为准。E1要求即将严重异动、3日涨幅≤15%、2/10日量比≤0.65、距MA10为−2%至+6%、振幅比≤1.2；"
-        "E2要求已发生严重异动、2/10日量比≤0.55、今日低点不低于上一交易日、距多空线绝对值≤5%。缺少正式事件证据须标待核验，按归档主因解释。",
+        "查阅盘后分支、生态位、配额、三池与次日预案。",
+        "周期路由决定开放的池。按宽度、梯队、6日持续性和容量选四维强度前五分支。证券唯一归属排名最高的分支，按流动性、五个生态位和配额筛选。"
+        "每分支最多一只容量中军，20日涨幅至少15%或10日涨幅至少8%。A 池关注总龙、接力及活跃期20cm情绪，按板块核对放量、驻留及分钟证据。B 池核对多波回撤、趋势、缩量与支撑，C 池记录观察原因。引用归档中的参考价和止损价。",
     ),
 )
 
@@ -35,6 +31,9 @@ def _report(args, ctx):
         day = next((entry["date"] for entry in dates if entry["date"] <= today), today)
     day = date.fromisoformat(day).isoformat()
     report = store.get(day)
+    if report:
+        from app.services.abnormal_moves import refresh_report_moves
+        refresh_report_moves(ctx.data_dir, day, report.get("records", []))
     status = current if day == today else evening_report_jobs.status(ctx.data_dir, day)
     meta = {
         "requested_date": day,
@@ -57,90 +56,8 @@ def _pick(row, keys):
 
 def _candidate(row):
     obs = row.get("observation", {})
-    return {
-        **_pick(row, ("symbol", "name", "selected")),
-        **_pick(
-            obs,
-            (
-                "primary_theme",
-                "role",
-                "daily_role",
-                "role_status",
-                "rank_within_theme_role",
-                "reason",
-            ),
-        ),
-        "dip": _pick(obs.get("dip", {}), ("status", "primary_reason", "grade")),
-        "values": _pick(
-            obs.get("values", {}),
-            (
-                "return_5d",
-                "return_20d",
-                "identity_score",
-                "space_score",
-                "high_proximity",
-                "acceleration_5_20",
-            ),
-        ),
-        "sorting": _pick(
-            obs.get("theme_lead_evidence", {}),
-            ("score", "metric", "sorting_value", "competition_group", "fallback_reason"),
-        ),
-    }
-
-
-def _theme_summary(report):
-    sectors = report.get("sectors", [])
-    if report.get("rule_version") == "evening-v1":
-        # 旧版入围由情绪或趋势入口决定。生态排名按分类计算，数据不足时留空。
-        eligible = [s for s in sectors if s["entry"]["value"] is True]
-        eligible.sort(
-            key=lambda s: (
-                s["ecology"]["rank"] is None,
-                s["ecology"]["rank"],
-                s["id"],
-            )
-        )
-        return {
-            "theme_count": len(eligible),
-            "theme_note": "最多展示5个通过旧版入口的板块；生态排名按分类记录，缺失时按板块ID展示。",
-            "themes": [
-                {
-                    "id": s["id"],
-                    "name": s["sector_name"],
-                    "source": s["source"],
-                    "entry": True,
-                    "ecology_rank": s["ecology"]["rank"],
-                    **_pick(s, ("member_count", "emotion_entry", "trend_entry", "today_top5")),
-                }
-                for s in eligible[:5]
-            ],
-        }
-    themes = [
-        s["observation"] for s in sectors if s.get("observation", {}).get("selected_theme") is True
-    ]
-    themes.sort(key=lambda theme: theme["rank"])
-    return {
-        "theme_count": len(themes),
-        "themes": [
-            _pick(
-                theme,
-                (
-                    "id",
-                    "name",
-                    "rank",
-                    "strength",
-                    "daily",
-                    "selected_theme",
-                    "member_count",
-                    "selected_count",
-                    "missing_count",
-                    "complete",
-                ),
-            )
-            for theme in themes[:5]
-        ],
-    }
+    return {**_pick(row, ("symbol", "name", "selected")), **_pick(obs, (
+        "primary_branch", "niche", "pool", "quota", "attack", "dip", "next_day_plan", "risks"))}
 
 
 def get_evening_report(args, ctx):
@@ -150,7 +67,7 @@ def get_evening_report(args, ctx):
     return {
         **meta,
         **_pick(report, ("summary", "market", "wave_starts", "version", "rule_version")),
-        **_theme_summary(report),
+        **_pick(report, ("branches", "regime_route", "statistics")),
         "records": [_candidate(row) for row in report["records"] if row.get("selected")],
     }
 
@@ -165,33 +82,10 @@ def explain_evening_stock(args, ctx):
         obs = row.get("observation", {})
         decision = obs.get("decision", {})
         group = decision.get("competition_group") or decision.get("comparison_group")
-        quota = decision.get("competed_quota_type")
-        theme = decision.get("final_theme")
-        quota_holders = []
-        peers = []
-        for other in report["records"]:
-            evidence = other.get("observation", {}).get("decision", {})
-            if (
-                quota
-                and theme
-                and other["selected"]
-                and evidence.get("final_theme") == theme
-                and evidence.get("occupied_quota_type") == quota
-            ):
-                holder = _candidate(other)
-                if not holder["sorting"].get("competition_group"):
-                    holder["sorting"].update(
-                        _pick(evidence, ("competition_group", "comparison_group"))
-                    )
-                quota_holders.append({**holder, "occupied_quota_type": quota})
-            if (
-                group
-                and (evidence.get("competition_group") or evidence.get("comparison_group")) == group
-                and other["symbol"] != symbol
-            ):
-                peers.append(_candidate(other))
-        peers.sort(key=lambda r: (r.get("rank_within_theme_role") or 10000, r["symbol"]))
-        quota_holders.sort(key=lambda r: r["rank_within_theme_role"])
+        peers = [_candidate(other) for other in report["records"] if group and other["symbol"] != symbol
+                 and other["observation"]["decision"]["comparison_group"] == group]
+        peers.sort(key=lambda r: r["niche"]["rank"])
+        quota_holders = [r for r in peers if r["selected"]]
         return {
             **meta,
             **_candidate(row),
@@ -208,18 +102,12 @@ def explain_evening_stock(args, ctx):
             "audit_status": "retention_expired" if expired else "unavailable",
         }
     record = next((r for r in audit["records"] if r["symbol"] == symbol), None)
-    ids = set((record or {}).get("related_theme_ids_all", []))
-    themes = [
-        _pick(t, ("id", "name", "rank", "theme_strength_5d", "selected_theme"))
-        for t in audit.get("themes", [])
-        if t["id"] in ids
-    ]
     return {
         **meta,
         "symbol": symbol,
         "audit_status": "evaluated" if record else "not_evaluated",
         "record": record,
-        "themes": themes,
+        "branches": report.get("branches", []),
     }
 
 

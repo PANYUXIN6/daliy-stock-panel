@@ -186,6 +186,7 @@ def test_apply_adj_factor_tolerates_detail_columns():
                     dividend=2.0, bonus=0.0, allot=0.0, allot_price=0.0, prev_close=10.0)
     ])
     out = _apply_adj_factor(raw, factors)
+    assert out["ex_rights"].to_list() == [False, True, False]
     assert out["close"][0] == pytest.approx(10.0 / 1.25)  # 事件前按因子折算
     assert out["close"][1] == pytest.approx(9.0)          # 事件起锚定原始价
     assert out["close"][2] == pytest.approx(9.9)

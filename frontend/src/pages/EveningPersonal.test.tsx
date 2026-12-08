@@ -88,25 +88,17 @@ it('无反馈时概览不制造负样本或盈亏，价格表现有独立分母'
 
 it('观察历史按归档决定展示题材内名次和名额，名次随对应记录一起排序', async () => {
   const [current, other] = history.records
-  current.observation = {
-    role: 'fallback_leader', role_status: 'review_pending', role_by_history_tracking: 'true_leader', board: 'main',
-    primary_theme: { id: 'theme', name: '示例题材', strength: 50 }, related_themes: [], values: {}, variables: {},
-    dip: { status: 'none', reasons: [], gates: {}, e1: {}, e2: {} }, reason: '辨识度32分达标',
-    decision: {
-      steps: [], first_blocking_step: null, blocking_reason_code: null, all_reason_codes: [],
-      selected: true, comparison_eligible: true, comparison_group: [], competed_quota_type: 'leader',
-      occupied_quota_type: 'leader', quota_fallback_allowed: false, rank_within_theme_role: 2, rank_global_role: 5,
-      quota_limit: 2, sorting_rule_version: 'v2', competed_themes: ['theme'], final_theme: 'theme',
-      dedup_rule_version: 'v2', dedup_decision_basis: 'theme_strength', merged_into_row_id: null,
-    },
-  }
-  const { decision, ...observation } = current.observation
-  other.observation = { ...observation, decision: { ...decision!, rank_within_theme_role: 1, quota_limit: 1 } }
+  current.observation = { board: 'main', values: {}, pool: { id: 'B', reason: '首波回踩到位', reason_code: 'dip_full' } }
+  const obs = current.observation
+  obs.primary_branch = { id: 'branch', name: '分支', rank: 1, score: 50, is_persistent: true }
+  obs.niche = { id: 'relay', label: '接力', rank: 2, evidence: {} }
+  obs.quota = { decision: 'selected', slot_limit: 2, branch_limit: 5 }
+  other.observation = { ...obs, niche: { ...obs.niche, rank: 1 } }
   await render()
-  const ranks = () => [...host.querySelectorAll('tbody tr')].map(row => row.textContent?.match(/分配前第\d+名（\d+个名额）/)?.[0])
-  expect(ranks()).toEqual(['分配前第2名（2个名额）', '分配前第1名（1个名额）'])
+  const ranks = () => [...host.querySelectorAll('tbody tr')].map(row => row.textContent?.match(/接力第\d+名 · 槽位\d+只/)?.[0])
+  expect(ranks()).toEqual(['接力第2名 · 槽位2只', '接力第1名 · 槽位2只'])
   await act(async () => host.querySelector<HTMLElement>('th[aria-sort]')!.click())
-  expect(ranks()).toEqual(['分配前第1名（1个名额）', '分配前第2名（2个名额）'])
+  expect(ranks()).toEqual(['接力第1名 · 槽位2只', '接力第2名 · 槽位2只'])
 })
 
 it('端点完成后才补齐期间路径时分别展示两次评价日期', async () => {
@@ -226,4 +218,13 @@ it('覆盖不足日期单列于工作台，报告数和样本数保持为零', a
   await render('overview')
   expect(host.textContent).toContain('0 / 1 个交易日有报告 · 0 笔样本')
   expect(host.textContent).toContain('2026-11-03 · 正式日线覆盖不足')
+})
+
+it('逐笔池子按最终分池展示，同为 A2 的降级股保留 B 或 C', async () => {
+  mocks.backtest.mockResolvedValue({ pool: 'live', reports: 1, sessions: 1, groups: [],
+    samples: ['A', 'B', 'C'].map(track => ({ track, symbol: track, name: track, day: '2026-12-03',
+      attack_grade: 'A2', entry: null, access: '可买', windows: [] })) })
+  await render('overview')
+  const rows = host.querySelectorAll('details tbody tr')
+  expect([...rows].map(row => row.children[2].textContent)).toEqual(['A2', 'B', 'C'])
 })

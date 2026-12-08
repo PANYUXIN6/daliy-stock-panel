@@ -2,8 +2,8 @@
 
 import math
 
-RULE_VERSION = "evening-v3"
-SELECTION_POLICY_VERSION = "theme-observation-v2"
+RULE_VERSION = "evening-v4"
+SELECTION_POLICY_VERSION = "mainline-track-v3"
 Tri = bool | None
 
 

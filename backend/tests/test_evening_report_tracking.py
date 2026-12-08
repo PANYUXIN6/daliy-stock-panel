@@ -45,8 +45,8 @@ def history(private_owner, tmp_path, monkeypatch):
             return store.save(day, {'trade_date': day, 'cutoff': day + 'T16:00:00+08:00', 'audit': {}, 'records': [
                 {'symbol': SYMBOL, 'name': '观察股', 'selected': selected,
                  'observation': {**({'wave': wave} if wave else {}), 'decision': {'all_reason_codes': [], 'steps': [], 'comparison_eligible': selected,
-                                              'comparison_group': None, 'rank_global_role': 1, 'rank_within_theme_role': 1},
-                                 'role': 'fallback_leader', 'primary_theme': {'name': theme},
+                                              'comparison_group': None, 'rank_global_role': 1, 'rank_within_niche': 1},
+                                 'pool': {'id':'A'}, 'niche': {'id':'relay'}, 'eligibility': {'inputs':{}}, 'data_completeness': {'missing_fields':[]}, 'primary_branch': {'name': theme},
                                  'variables': {'return_20d': {'value': .35}}}}]}, {})
 
     return SimpleNamespace(root=tmp_path, days=days, inputs=inputs, store=store, publish=publish)
@@ -110,7 +110,7 @@ def test_episode_continues_through_theme_change_and_closes_after_five_valid_abse
     assert rows[2]['absence_count_at_recommendation'] == rows[1]['absence_count_at_recommendation'] == 0
     assert (rows[2]['appearance_seq'], rows[1]['appearance_seq'], rows[0]['appearance_seq']) == (1, 2, 1)
     assert 'ended_at' not in rows[2]['observation']
-    assert rows[1]['observation']['primary_theme']['name'] == '题材乙'
+    assert rows[1]['observation']['primary_branch']['name'] == '题材乙'
     mark(history, first)
     assert not tracking.personal_report(history.root, renewed['date'], renewed['version'])['records'][0]['feedback']['starred']
     overview = tracking.personal_overview(history.root)

@@ -9,19 +9,6 @@ from app.price_limits import parse_listing_date
 from app.services.evening_report_inputs import _scope
 
 
-def theme_member_coverage(audit_themes):
-    # 审计包含全部题材，含因缺行情而无强度、无法进入前五的题材。
-    eligible = [theme for theme in audit_themes if not theme["exclusion_reason_codes"]]
-    return {
-        "theme_count": len(eligible),
-        "affected_themes": sum(t["missing_count"] > 0 for t in eligible),
-        "expected_member_days": sum(
-            t["theme_member_count"] * t["strength_window_trade_days"] for t in eligible
-        ),
-        "missing_member_days": sum(t["missing_count"] for t in eligible),
-    }
-
-
 def valid_prices(prices):
     return prices.filter(
         pl.col("formal")

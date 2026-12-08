@@ -74,7 +74,7 @@ def test_complete_history_repairs_sparse_partitions_before_analysis(app_env, mon
 
     from app.market_time import CN_TZ
     from app.services import history_completion, kline_sync, regime_builder
-    from app.services.index_const import CORE_INDEX_SYMBOLS
+    from app.services.index_const import PIPELINE_INDEX_SYMBOLS
 
     app, store, root, paused = app_env
     repo = app.state.repo
@@ -105,9 +105,9 @@ def test_complete_history_repairs_sparse_partitions_before_analysis(app_env, mon
     repo.append_daily(rows(recent, [a, b]))
     repo.append_daily(rows(recent, [a], ts=int(datetime(2026, 11, 6, 11, tzinfo=CN_TZ).timestamp() * 1000)))
     repo.append_daily(rows(today, [a, b]))
-    repo.append_index_daily(rows(first, CORE_INDEX_SYMBOLS))
-    repo.append_index_daily(rows(old, CORE_INDEX_SYMBOLS))
-    repo.append_index_daily(rows(recent, CORE_INDEX_SYMBOLS))
+    repo.append_index_daily(rows(first, PIPELINE_INDEX_SYMBOLS))
+    repo.append_index_daily(rows(old, PIPELINE_INDEX_SYMBOLS))
+    repo.append_index_daily(rows(recent, PIPELINE_INDEX_SYMBOLS))
     today_path = root / f"kline_daily/date={today}/part.parquet"
     before_today = today_path.read_bytes()
     requests = []

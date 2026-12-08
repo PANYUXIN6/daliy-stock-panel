@@ -53,7 +53,7 @@ def collection_context(request_key: str | None, repo) -> dict | None:
         return None
     kind = request_key.split(":", 1)[0]
     if kind == "pipeline":
-        from app.services.index_const import CORE_INDEX_SYMBOLS
+        from app.services.index_const import PIPELINE_INDEX_SYMBOLS
 
         return {
             "daily_provider": preferences.get_daily_data_provider(),
@@ -61,7 +61,7 @@ def collection_context(request_key: str | None, repo) -> dict | None:
             "pipeline_pull_a_share": True,
             "pipeline_pull_index": True,
             "pipeline_pull_etf": preferences.get_pipeline_pull_etf(),
-            "index_symbols": list(CORE_INDEX_SYMBOLS),
+            "index_symbols": list(PIPELINE_INDEX_SYMBOLS),
             "minute_enabled": False,
             "regime_enabled": True,
             "classifications_enabled": True,

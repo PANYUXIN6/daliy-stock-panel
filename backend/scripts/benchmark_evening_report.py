@@ -51,7 +51,7 @@ prices = prices.with_columns(
     (pl.col("close") * 1.01).alias("raw_high"),
     (pl.col("close") * 0.98).alias("raw_low"),
     pl.col("close").alias("raw_close"),
-    pl.lit(200_000_000.0).alias("amount"),
+    (pl.lit(200_000_000.) + (pl.col("n") % 21) * 150_000_000.).alias("amount"),
     pl.lit(True).alias("formal"),
     (pl.col("n") % 20 == 0).alias("signal_limit_up"),
     pl.lit(False).alias("signal_limit_down"),
@@ -102,17 +102,18 @@ if args.storage:
 
     temporary = TemporaryDirectory(prefix="evening-storage-benchmark-")
     store = EveningReportStore(Path(temporary.name))
-previous = None
 elapsed = []
+write_times = []
 for index in range(len(calendar) - args.history_days, len(calendar)):
     current = replace(inputs, trade_date=calendar[index], calendar=calendar[: index + 1],
                       cutoff=calendar[index] + "T16:00:00+08:00")
     started = time.perf_counter()
-    result = build_report(current, previous)
+    result = build_report(current)
     elapsed.append(time.perf_counter() - started)
     if args.storage:
+        write_start = time.perf_counter()
         store.save(current.trade_date, result, {"stock_generation": "benchmark"})
-    previous = {"trade_date": result["trade_date"], "role_state": result["role_state"]}
+        write_times.append(round(time.perf_counter() - write_start, 3))
 storage_result = None
 if args.storage:
     from collections import defaultdict
@@ -133,17 +134,16 @@ print(
         {
             "stocks": 5000,
             "price_rows": prices.height,
-            "sectors": len(result["sectors"]),
+            "sectors": len(result["branches"]),
             "membership_rows": members.height,
             "history_days": args.history_days,
             "storage": storage_result,
             "seconds": [round(value, 3) for value in elapsed],
+            "selected": len(result["selected"]),
+            "archive_seconds": write_times,
             "report_objects": len(result["records"]),
             "eligible_stocks": result["statistics"]["eligible_count"],
             "json_mb": round(len(json.dumps(result, ensure_ascii=False).encode()) / 1024**2, 2),
-            "retained_state_mb": round(
-                len(json.dumps(previous, ensure_ascii=False).encode()) / 1024**2, 2
-            ),
             "peak_rss_mb": round(
                 resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
                 / (1024**2 if platform.system() == "Darwin" else 1024),

@@ -342,11 +342,11 @@ def update_settings(request: Request, body: SettingsModel, account: str = Query(
 # ===== 自动跟单规则 (V2) =====
 class AutoRuleModel(BaseModel):
     name: str
-    match_kind: str                 # strategy / rule
+    match_kind: str                 # strategy / rule / evening_plan
     match_id: str
     side: str = "buy"
-    size_mode: str = "fixed_amount" # fixed_amount / pct_equity
-    size_value: float
+    size_mode: str = "fixed_amount" # fixed_amount / pct_equity / evening_cap
+    size_value: float = 15.0
     order_type: str = "next_open"
     cooldown_days: int = 5
     max_positions: int = 0             # 最大同时持仓标的数, 0 不限 (对齐回测口径)

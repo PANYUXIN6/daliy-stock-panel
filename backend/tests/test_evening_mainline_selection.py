@@ -114,7 +114,7 @@ def test_pool_gate_minute_and_stop(inputs):
     assign_pools([record], route({"phase":"rally"}), load, day)
     obs = record["observation"]
     assert (obs["pool"]["id"], obs["attack"]["grade"], obs["attack"]["minute_coverage"]["bars"]) == ("A", "A2", 0)
-    assert obs["next_day_plan"]["stop_price"] == pytest.approx(9.3)
+    assert obs["next_day_plan"]["stop_price"] == pytest.approx(9.8 * 0.985)
     record = row()
     record["observation"]["abnormal_move"] = {"key_monitoring": {"active": True}}
     assign_pools([record], route({"phase":"rally"}), lambda *_: pytest.fail("unexpected minute read"), day)
@@ -648,3 +648,78 @@ def test_publication_syncs_monitor_before_sse_and_notifies_on_retry_recovery(tmp
     events.clear()
     jobs.generate(repo, day, progress=lambda *_a, **_kw: None)
     assert events == ["sync"]
+
+
+def test_rank_branches_lhb_strictly_causal_ignores_future_day_file(tmp_path):
+    import json
+
+    from test_evening_report_observation import observation_inputs
+
+    from app.services.evening_report_branch import (
+        branch_scores,
+        load_dragon_tiger_net_buys,
+        member_facts,
+    )
+
+    inputs = observation_inputs()
+    cal = inputs.calendar
+    day = inputs.trade_date
+    prev_day = cal[-2]
+    # 让 D-1 同样存在活跃涨停分支，以便同时验证 D-1 分支评分、previous_top_ids 与 is_persistent
+    inputs.prices = inputs.prices.with_columns(
+        pl.when((pl.col("date") == prev_day) & ~pl.col("symbol").str.starts_with("300"))
+        .then(True)
+        .otherwise(pl.col("signal_limit_up"))
+        .alias("signal_limit_up"),
+    )
+    dt_dir = tmp_path / "dragon_tiger"
+    dt_dir.mkdir(parents=True)
+
+    days = cal[-27:]
+    members = inputs.memberships.filter(pl.col("source") == "concept").select("sector_id", "sector_name", "symbol")
+    facts = member_facts(values_frame(inputs.prices, cal, days, {}), members, inputs.metadata, days)
+
+    # 1) 仅有 D 日缓存时，D-1 仍保持无龙虎榜重归一（50%/50%），绝不可受未来 date=D.json 影响
+    lhb_none = load_dragon_tiger_net_buys(tmp_path, cal[-11:])
+    inputs.lhb_net_buy_symbols = lhb_none
+    base_res = rank_branches(inputs, cal, {})
+    base_prev_scores = branch_scores(facts, prev_day, cal, members=members, lhb_net_buy_symbols=lhb_none)
+
+    (dt_dir / f"date={day}.json").write_text(json.dumps({"boards": {"all": {"stock_items": [
+        {"thscode": f"000{8 + i:03d}.SZ", "net_value": 5e7} for i in range(4)
+    ]}}}))
+    lhb_only_d = load_dragon_tiger_net_buys(tmp_path, cal[-11:])
+    inputs.lhb_net_buy_symbols = lhb_only_d
+    after_only_d = rank_branches(inputs, cal, {})
+    prev_scores_only_d = branch_scores(facts, prev_day, cal, members=members, lhb_net_buy_symbols=lhb_only_d)
+    assert prev_scores_only_d == base_prev_scores
+    assert all(r["dims"]["lhb_net_buy_count"] is None for r in prev_scores_only_d)
+    assert after_only_d["previous_top_ids"] == base_res["previous_top_ids"]
+
+    # 2) 补入 D-10 与 D-1 缓存，再修改 D 日缓存：D-1 纳入 D-10..D-1（2只净买），且修改 D 日不改变 D-1 评分/previous_top_ids/is_persistent
+    (dt_dir / f"date={cal[-11]}.json").write_text(json.dumps({"boards": {"all": {"stock_items": [
+        {"thscode": "000004.SZ", "net_value": 1e7},
+    ]}}}))
+    (dt_dir / f"date={prev_day}.json").write_text(json.dumps({"boards": {"all": {"stock_items": [
+        {"thscode": "000005.SZ", "net_value": 1e7},
+    ]}}}))
+    lhb_before = load_dragon_tiger_net_buys(tmp_path, cal[-11:])
+    inputs.lhb_net_buy_symbols = lhb_before
+    res_before = rank_branches(inputs, cal, {})
+    prev_before = branch_scores(facts, prev_day, cal, members=members, lhb_net_buy_symbols=lhb_before)
+
+    (dt_dir / f"date={day}.json").write_text(json.dumps({"boards": {"all": {"stock_items": [
+        {"thscode": f"000{12 + i:03d}.SZ", "net_value": 9e7} for i in range(4)
+    ]}}}))
+    lhb_after = load_dragon_tiger_net_buys(tmp_path, cal[-11:])
+    inputs.lhb_net_buy_symbols = lhb_after
+    res_after = rank_branches(inputs, cal, {})
+    prev_after = branch_scores(facts, prev_day, cal, members=members, lhb_net_buy_symbols=lhb_after)
+
+    assert prev_after == prev_before
+    assert {r["id"]: r["dims"]["lhb_net_buy_count"] for r in prev_after}["t1"] == 2.0
+    assert res_after["previous_top_ids"] == res_before["previous_top_ids"]
+    assert all(
+        r["is_persistent"] == (r["c_top10"] >= 2 or r["id"] in res_before["previous_top_ids"])
+        for r in res_after["top"]
+    )

@@ -5,7 +5,14 @@ from types import SimpleNamespace
 import polars as pl
 import pytest
 
-from app.indicators.abnormal_rules import LOOKBACK, DailyState, advance, benchmark_key, replay
+from app.indicators.abnormal_rules import (
+    LOOKBACK,
+    DailyState,
+    advance,
+    benchmark_key,
+    project_next_day_headroom,
+    replay,
+)
 from app.market_time import CN_TZ
 from app.services import abnormal_moves
 from app.services.evening_report_rules import SELECTION_POLICY_VERSION
@@ -345,3 +352,108 @@ def test_turnover_trigger_and_reset_when_benchmark_unavailable():
     for day in DAYS[6:17]:
         row = advance(state, day, 100, 100, 1)
     assert row["windows"]["same_dir_10d"]["up"] == row["windows"]["same_dir_10d"]["down"] == 0
+
+
+def test_project_next_day_headroom_10d_30d_and_chain_upgrade():
+    # 1) 10日累计接近 +100%：主板次日涨停即触发严重异动，且不修改 state
+    state = DailyState(INDEX, prev_stock=10.0, prev_index=100.0)
+    for d, c in zip(DAYS[:5], [11.0, 12.1, 13.31, 16.0, 19.2], strict=True):
+        advance(state, d, c, 100.0, 1.0)
+    before = deepcopy(state)
+    headroom = project_next_day_headroom(state, DAYS[5], qfq_close=19.2, raw_close=19.2, symbol=SH)
+    assert state == before
+    assert headroom["status"] == "known"
+    assert headroom["d1_limit_triggers_severe"] is True
+    assert headroom["binding_window"] == "10d"
+    assert headroom["severe_headroom_pct"] == pytest.approx(20.0 / 19.2 - 1.0)
+
+    # 2) 30日累计接近 +200%（日均温和上涨，3日<20%、10日<100% 不触一般异动与10日严重异动）：精确绑定 30d 窗口
+    state30 = DailyState(INDEX, prev_stock=10.0, prev_index=100.0)
+    price30 = 10.0
+    factor = (29.0 / 10.0) ** (1 / 25)
+    for i in range(25):
+        price30 *= factor
+        advance(state30, DAYS[i], price30, 100.0, 1.0)
+    h30 = project_next_day_headroom(state30, DAYS[25], qfq_close=price30, raw_close=price30, symbol=SH)
+    assert h30["status"] == "known"
+    assert h30["binding_window"] == "30d"
+    assert h30["d1_limit_triggers_severe"] is True
+    assert h30["severe_headroom_pct"] == pytest.approx(30.0 / price30 - 1.0)
+
+    # 3) 创业板已累计 2 次向上一般异动，次日再触 30% 一般异动将连环升级 same_dir_10d 严重异动
+    gem_state = DailyState("399102.SZ", prev_stock=10.0, prev_index=100.0)
+    price = 10.0
+    idx = 0
+    for _ in range(2):
+        for _ in range(2):
+            price *= 1.15
+            advance(gem_state, DAYS[idx], price, 100.0, 1.0)
+            idx += 1
+        price *= 0.90
+        advance(gem_state, DAYS[idx], price, 100.0, 1.0)
+        idx += 1
+    # 再走 1 天 +15%，此时 2 日内距前低已有 +15%，次日再涨 13.04% 即触 +30% 连环升级
+    base_before = price
+    price *= 1.15
+    advance(gem_state, DAYS[idx], price, 100.0, 1.0)
+    h_chain = project_next_day_headroom(
+        gem_state, DAYS[idx + 1], qfq_close=price, raw_close=price, symbol="300001.SZ"
+    )
+    assert h_chain["status"] == "known"
+    assert h_chain["binding_window"] == "same_dir_10d"
+    assert h_chain["d1_limit_triggers_severe"] is True
+    assert h_chain["severe_headroom_pct"] == pytest.approx((base_before * 1.30) / price - 1.0)
+
+
+def test_project_next_day_headroom_unknown_on_price_gap_and_scales_ex_dividend():
+    # 存在未恢复的 30d 缺口时按三态返回 unknown
+    state = DailyState(INDEX, prev_stock=10.0, prev_index=100.0)
+    advance(state, DAYS[0], None, 100.0, 1.0)
+    advance(state, DAYS[1], 10.0, 100.0, 1.0)
+    advance(state, DAYS[2], 11.0, 100.0, 1.0)
+    unknown = project_next_day_headroom(state, DAYS[3], qfq_close=11.0, raw_close=11.0, symbol=SH)
+    assert unknown["status"] == "unknown" and unknown["d1_limit_triggers_severe"] is None
+
+    # 复权基准与原始价成比例时正确换算涨停价
+    clean = DailyState(INDEX, prev_stock=5.0, prev_index=100.0)
+    advance(clean, DAYS[0], 9.6, 100.0, 1.0)
+    scaled = project_next_day_headroom(clean, DAYS[1], qfq_close=9.6, raw_close=19.2, symbol=SH)
+    assert scaled["status"] == "known"
+    assert scaled["est_limit_up_price"] == pytest.approx(21.12)
+    assert scaled["d1_limit_triggers_severe"] is True
+    assert scaled["severe_headroom_pct"] == pytest.approx(10.0 / 9.6 - 1.0)
+
+
+def test_assign_pools_blocks_tight_headroom_from_a_but_allows_b_dip():
+    from app.services.evening_report_tracks import assign_pools
+
+    route = {"tier": "active_rotation", "no_open": False, "a_min_grade": "A2",
+             "pools": {"A": ["dragon", "relay"], "B": ["dragon", "relay"], "C": True}}
+    base_values = {
+        "close": 19.2, "raw_close": 19.2, "raw_high": 19.2, "raw_low": 17.5, "low": 17.5,
+        "bull_bear_line": 18.0, "ma10": 18.2, "ma20": 17.0, "low_5d": 17.5,
+        "amount_ratio_20d": 2.0, "close_position": 0.9, "upper_shadow": 0.0,
+        "signal_limit_up": True, "consecutive_limit_ups": 3, "limit_up_price": 19.2,
+    }
+    tight = {"status": "known", "d1_limit_triggers_severe": True, "severe_headroom_pct": 0.04}
+    a_blocked = {
+        "symbol": "600001.SH", "selected": True,
+        "observation": {
+            "board": "main", "values": base_values, "niche": {"id": "dragon"},
+            "dip": {"status": "none"}, "wave": {},
+            "abnormal_move": {"status": "edge", "next_day_headroom": tight},
+        },
+    }
+    b_allowed = {
+        "symbol": "600002.SH", "selected": True,
+        "observation": {
+            "board": "main", "values": {**base_values, "signal_limit_up": False, "consecutive_limit_ups": 0},
+            "niche": {"id": "dragon"}, "dip": {"status": "full"}, "wave": {},
+            "abnormal_move": {"status": "edge", "next_day_headroom": tight},
+        },
+    }
+    assign_pools([a_blocked, b_allowed], route, None, DAYS[5])
+    assert a_blocked["observation"]["pool"]["id"] == "C"
+    assert a_blocked["observation"]["pool"]["reason_code"] == "abnormal_headroom_tight"
+    assert b_allowed["observation"]["pool"]["id"] == "B"
+    assert b_allowed["observation"]["pool"]["reason_code"] == "dip_full"

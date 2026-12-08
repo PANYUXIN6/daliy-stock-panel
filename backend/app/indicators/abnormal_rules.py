@@ -9,7 +9,15 @@ from dataclasses import dataclass
 from datetime import date
 from math import isfinite
 
-from app.price_limits import is_no_limit_day, is_risk_warning_name, parse_listing_date
+from app.price_limits import (
+    GROWTH_BOARD_LIMIT,
+    MAIN_BOARD_LIMIT,
+    is_no_limit_day,
+    is_risk_warning_name,
+    limit_price,
+    parse_listing_date,
+    price_limit_pct,
+)
 
 VERSION = "abnormal-rule-v1"
 LOOKBACK = 90
@@ -268,3 +276,87 @@ def replay(symbol, calendar, bars, indices, halted, listing=None):
     if result is not None:
         result["history_complete"] = history_complete
     return state, result
+
+
+def project_next_day_headroom(
+    state: DailyState,
+    next_day: str | None,
+    qfq_close: float | None,
+    raw_close: float | None,
+    limit_up_price: float | None = None,
+    *,
+    symbol: str | None = None,
+    est_index: float | None = None,
+    is_risk_warning: bool = False,
+) -> dict:
+    """无副作用推演次日(D+1)涨停是否触发严重异动，并反解精确安全涨幅空间。"""
+    gem = state.benchmark == BENCHMARKS["GEM"]
+    if limit_up_price is None and positive(raw_close):
+        if symbol and next_day:
+            pct = price_limit_pct(symbol, date.fromisoformat(next_day), is_risk_warning=is_risk_warning)
+        else:
+            pct = GROWTH_BOARD_LIMIT if gem else MAIN_BOARD_LIMIT
+        limit_up_price = limit_price(raw_close, pct, up=True)
+    index_target = est_index if est_index is not None else state.prev_index
+    unknown = {
+        "status": "unknown",
+        "d1_limit_triggers_severe": None,
+        "severe_headroom_pct": None,
+        "binding_window": None,
+        "severe_reasons": [],
+        "est_limit_up_price": limit_up_price if positive(limit_up_price) else None,
+    }
+    if not all(
+        positive(v) for v in (state.prev_stock, state.prev_index, index_target, qfq_close, raw_close, limit_up_price)
+    ):
+        return unknown
+    est_limit_qfq = limit_up_price * (qfq_close / raw_close)
+    projected = advance(state, next_day or "", est_limit_qfq, index_target, turnover=None, estimate=True)
+    windows = projected["windows"]
+    next_bases = (*state.bases[-29:], (state.prev_stock, state.prev_index))
+    next_session = state.session + 1
+    next_ordinary_age = state.ordinary_age + 1
+    next_severe_age = state.severe_age + 1
+    same_dir_threshold = 3 if gem else 4
+    prior_up = sum(
+        1
+        for e in state.events
+        if e["level"] == "ordinary"
+        and e["session"] > next_session - 10
+        and e["session"] > next_session - next_severe_age
+        and e["direction"] == "up"
+    )
+    need_3d = prior_up == same_dir_threshold - 1
+    if "10d" not in windows or "30d" not in windows or (need_3d and "3d" not in windows):
+        return unknown
+    severe_reasons = [
+        key for key in ("same_dir_10d", "10d", "30d") if key in windows and windows[key]["closeness"] >= 1
+    ]
+    candidates: list[tuple[float, str]] = []
+    for key, span_limit, up_dev in (
+        ("10d", min(10, next_severe_age, len(next_bases)), 1.0),
+        ("30d", min(30, next_severe_age, len(next_bases)), 2.0),
+    ):
+        for span in range(1, span_limit + 1):
+            sb, ib = next_bases[-span]
+            candidates.append((sb * (index_target / ib + up_dev), key))
+    if prior_up >= same_dir_threshold:
+        candidates.append((0.0, "same_dir_10d"))
+    elif need_3d:
+        ordinary_up = 0.30 if gem else 0.20
+        for span in range(1, min(3, next_ordinary_age, len(next_bases)) + 1):
+            sb, ib = next_bases[-span]
+            candidates.append((sb * (index_target / ib + ordinary_up), "same_dir_10d"))
+    if not candidates:
+        return unknown
+    best_qfq, binding = min(candidates, key=lambda pair: pair[0])
+    return {
+        "status": "known",
+        "d1_limit_triggers_severe": bool(severe_reasons),
+        "severe_headroom_pct": round(best_qfq / qfq_close - 1.0, 12),
+        "binding_window": binding,
+        "severe_reasons": severe_reasons,
+        "est_limit_up_price": limit_up_price,
+        "prior_same_dir_up": prior_up,
+        "same_dir_threshold": same_dir_threshold,
+    }

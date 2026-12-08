@@ -74,7 +74,7 @@ def selection_coverage(root, segments):
             capacity += snapshot["statistics"]["niche_counts"].get("core_cap", 0)
             truncated.extend((day, row) for row in snapshot["capacity_exclusions"])
             for row in snapshot["records"]:
-                coverage = row["observation"]["attack"].get("minute_coverage")
+                coverage = (row["observation"].get("attack") or {}).get("minute_coverage")
                 if coverage:
                     attacks += 1
                     known_minutes += coverage["status"] in ("pass", "fail")
@@ -102,7 +102,7 @@ def main():
     from app.services.evening_report_sandbox import replay
     from app.tickflow.repository import DataStore, KlineRepository
 
-    expected = {"baseline": "theme-observation-v2", "current": "mainline-track-v2"}[args.selection]
+    expected = {"baseline": "theme-observation-v2", "current": "mainline-track-v3"}[args.selection]
     if expected != SELECTION_POLICY_VERSION:
         parser.error(f"所选引擎 {SELECTION_POLICY_VERSION} 与 {expected} 不符")
 

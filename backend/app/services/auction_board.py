@@ -141,6 +141,22 @@ def collect(repo) -> None:
             },
         )
         publish_data_update(root, ["auction_snapshot"])
+        try:
+            from app.services import evening_report_intraday
+
+            extra_indices = auction_quotes.fetch_index_quotes(source)
+            raw_indices = [
+                r for r in (records or [])
+                if isinstance(r, dict) and r.get("symbol") in auction_quotes.AUCTION_INDEX_SYMBOLS
+            ]
+            index_quotes = auction_quotes.extract_index_gaps(
+                [*raw_indices, *(extra_indices or [])], captured,
+            )
+            evening_report_intraday.build_0925_slot(
+                repo, captured.date(), frame, index_quotes=index_quotes,
+            )
+        except Exception:  # noqa: BLE001 - 09:25 盘前网关异常不得阻断竞价快照落盘
+            logger.warning("09:25 晚报盘前网关生成失败", exc_info=True)
     except AuctionError as exc:
         _save_status(root, {**_last(root), "last_error": str(exc)})
         publish_data_update(root, ["auction_snapshot"])
@@ -194,10 +210,16 @@ def overview(root: Path, day: date, include_observation: bool = False) -> dict:
         else None
     )
     report = EveningReportStore(root).get(previous, view=True) if previous else None
+    def _is_tradable(obs: dict) -> bool:
+        pool_id = (obs.get("pool") or {}).get("id")
+        if pool_id in ("A", "B", "W"):
+            return True
+        return pool_id == "S" and (obs.get("slow_climb") or {}).get("grade") == "P1"
+
     selected = {
         r["symbol"]: r.get("observation") or {}
         for r in (report or {}).get("records", [])
-        if r.get("selected") and (include_observation or (r["observation"].get("pool") or {}).get("id") in ("A", "B"))
+        if r.get("selected") and (include_observation or _is_tradable(r.get("observation") or {}))
     }
     watched = {r["symbol"]: r["group_ids"] for r in watchlist.list_symbols()}
     result = {

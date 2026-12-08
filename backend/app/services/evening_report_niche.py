@@ -132,6 +132,8 @@ def allocate(records, branches, calendar, route):
     selected = []
     for b in branches["top"]:
         ref = {k: b[k] for k in ("id", "name", "rank", "score", "is_persistent")}
+        if "intraday_climax_divergence" in b:
+            ref["intraday_climax_divergence"] = b["intraday_climax_divergence"]
         candidates = []
         for symbol in memberships[b["id"]]:
             if symbol not in records:

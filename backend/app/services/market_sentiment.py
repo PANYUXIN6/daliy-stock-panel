@@ -117,6 +117,31 @@ def classify_sentiment(row: dict, prior_rows: list[dict]) -> dict:
         "unknown" if None in ballots else "improving" if ballots.count(1) >= 2
         else "deteriorating" if ballots.count(-1) >= 2 else "mixed"
     )
+    red_rate = _number(row.get("prev_lu_red_rate")) if complete and premium["usable"] else None
+    big_loss = _number(row.get("prev_lu_big_loss_rate")) if complete and premium["usable"] else None
+    nuclear = _number(row.get("nuclear_button_count")) if complete else None
+    loss_votes = []
+    for key, val, thresh in (
+        ("limit_down", _number(row.get("limit_down")) if complete else None, 3.0),
+        ("prev_lu_big_loss_rate", big_loss, 0.05),
+    ):
+        p_vals = [
+            _number(r.get(key)) if key != "prev_lu_big_loss_rate"
+            or _sample(r, "previous_limit_up", "previous_limit_up_premium")["usable"] else None
+            for r in prior
+        ]
+        p_mean = sum(p_vals) / 5 if comparable and all(v is not None for v in p_vals) else None
+        diff = val - p_mean if val is not None and p_mean is not None else None
+        lv = None if diff is None else (1 if diff >= thresh - 1e-12 else -1 if diff <= -thresh + 1e-12 else 0)
+        loss_votes.append(lv)
+    if None in loss_votes:
+        loss_effect_trend = "unknown"
+    elif sum(loss_votes) >= 1 and -1 not in loss_votes:
+        loss_effect_trend = "expanding"
+    elif sum(loss_votes) <= -1:
+        loss_effect_trend = "converging"
+    else:
+        loss_effect_trend = "neutral"
     heat = "unknown" if n is None else "high" if n >= 60 else "medium" if n >= 40 else "low"
     quality = "unknown" if b is None else "good" if b < .25 else "divergent" if b < .35 else "fragile"
     hot = _test(n, lambda v: v >= 60)
@@ -148,6 +173,10 @@ def classify_sentiment(row: dict, prior_rows: list[dict]) -> dict:
             "ge2_count": row.get("ge2_count"), "promo_rate": j, "promo_pool": pool,
             "limit_up_amount": _number(row.get("limit_up_amount")),
             "previous_limit_up_premium": premium, "previous_broken_performance": broken,
+            "prev_lu_red_rate": red_rate,
+            "prev_lu_big_loss_rate": big_loss,
+            "nuclear_button_count": int(nuclear) if nuclear is not None else None,
+            "loss_effect_trend": loss_effect_trend,
         },
         "unknown_reasons": (["收盘口径尚未确认"] if not complete else [])
         + (["涨停家数或炸板率不可计算"] if n is None or b is None else [])
@@ -166,8 +195,14 @@ def cohort_performance(frame: pl.DataFrame, calendar: list[date]) -> pl.DataFram
     if frame.is_empty() or "date" not in frame.columns:
         return pl.DataFrame()
     dates = frame.select(pl.col("date").cast(pl.Date)).unique().sort("date")
-    columns = {"date": pl.Date, "previous_trade_date": pl.String,
-               "sentiment_inputs_version": pl.String}
+    columns = {
+        "date": pl.Date,
+        "previous_trade_date": pl.String,
+        "sentiment_inputs_version": pl.String,
+        "prev_lu_red_rate": pl.Float64,
+        "prev_lu_big_loss_rate": pl.Float64,
+        "nuclear_button_count": pl.Int64,
+    }
     for prefix, (_, value_key) in COHORTS.items():
         columns[value_key] = pl.Float64
         columns.update({f"{prefix}_{suffix}": pl.Int64
@@ -182,7 +217,8 @@ def cohort_performance(frame: pl.DataFrame, calendar: list[date]) -> pl.DataFram
     pairs = pl.DataFrame({"date": days[1:], "previous_trade_date": days[:-1]},
                          schema={"date": pl.Date, "previous_trade_date": pl.Date})
     defaults = {"volume": pl.Float64, "change_pct": pl.Float64, "quote_ts": pl.Int64,
-                "raw_high": pl.Float64, "raw_low": pl.Float64,
+                "high": pl.Float64, "raw_high": pl.Float64, "raw_low": pl.Float64,
+                "consecutive_limit_ups": pl.Int64,
                 "signal_limit_up": pl.Boolean, "signal_limit_down": pl.Boolean,
                 "signal_broken_limit_up": pl.Boolean}
     df = frame.with_columns([pl.lit(None, dtype=dtype).alias(key)
@@ -215,10 +251,22 @@ def cohort_performance(frame: pl.DataFrame, calendar: list[date]) -> pl.DataFram
                            pl.col("_valid").alias("_previous_valid"),
                            pl.col("_limited").alias("_previous_limited"))
         pool = pool.join(pairs, on="previous_trade_date", how="inner")
-        pool = pool.join(df.select("symbol", "date", "close", "_suspended", "_valid",
+        pool = pool.join(df.select("symbol", "date", "close", "high", "_suspended", "_valid",
                                    "_formal", "_limited"), on=["symbol", "date"], how="left")
         halted = (pl.col("_suspended") & pl.col("_formal")).fill_null(False)
         evaluable = (pl.col("_previous_valid") & pl.col("_valid") & ~halted).fill_null(False)
+        ret = pl.col("close") / pl.col("_previous_close") - 1
+        extra_aggs = []
+        if prefix == "previous_limit_up":
+            intraday_drop = (
+                pl.col("high").is_finite() & pl.col("high").gt(0)
+                & ((1 - pl.col("close") / pl.col("high")) >= 0.12)
+            ).fill_null(False)
+            big_loss = (ret <= -0.07) | intraday_drop
+            extra_aggs = [
+                (pl.col("close") > pl.col("_previous_close")).cast(pl.Float64).filter(evaluable).mean().alias("prev_lu_red_rate"),
+                big_loss.cast(pl.Float64).filter(evaluable).mean().alias("prev_lu_big_loss_rate"),
+            ]
         samples = pool.group_by("date").agg(
             pl.len().cast(pl.Int64).alias(f"{prefix}_pool"),
             evaluable.sum().cast(pl.Int64).alias(f"{prefix}_valid"),
@@ -226,7 +274,8 @@ def cohort_performance(frame: pl.DataFrame, calendar: list[date]) -> pl.DataFram
             (~halted & ~evaluable).sum().cast(pl.Int64).alias(f"{prefix}_missing"),
             (evaluable & (pl.col("_limited") | pl.col("_previous_limited")))
             .sum().cast(pl.Int64).alias(f"{prefix}_limited"),
-            (pl.col("close") / pl.col("_previous_close") - 1).filter(evaluable).mean().alias(value_key),
+            ret.filter(evaluable).mean().alias(value_key),
+            *extra_aggs,
         )
         result = result.join(samples, on="date", how="left")
         known_source = pl.col(f"{prefix}_source_complete").is_not_null()
@@ -238,7 +287,115 @@ def cohort_performance(frame: pl.DataFrame, calendar: list[date]) -> pl.DataFram
         result = result.with_columns(
             (pl.col(f"{prefix}_source_complete") & pl.col(f"{prefix}_missing").eq(0))
             .alias(f"{prefix}_complete"))
+    # 核按钮家数：昨日涨停或近3日(D-3..D-1)曾二板以上，今日非停牌收盘跌停
+    prev_lu_set = (
+        df.filter(pl.col("signal_limit_up").eq(True) & ~pl.col("_suspended"))
+        .select("symbol", pl.col("date").alias("previous_trade_date"))
+        .join(pairs, on="previous_trade_date", how="inner")
+        .select("symbol", "date")
+    )
+    lookback_rows = [
+        (days[i], days[i - k]) for i in range(len(days)) for k in (1, 2, 3) if i - k >= 0
+    ]
+    if lookback_rows:
+        lb_df = pl.DataFrame(lookback_rows, schema={"date": pl.Date, "_src": pl.Date}, orient="row")
+        recent_ge2 = (
+            df.filter(pl.col("consecutive_limit_ups").ge(2).fill_null(False) & ~pl.col("_suspended"))
+            .select("symbol", pl.col("date").alias("_src"))
+            .join(lb_df, on="_src", how="inner")
+            .select("symbol", "date")
+        )
+        watch_set = pl.concat([prev_lu_set, recent_ge2]).unique()
+    else:
+        watch_set = prev_lu_set.unique()
+    limit_down_today = df.filter(
+        pl.col("signal_limit_down").eq(True) & pl.col("_formal") & ~pl.col("_suspended")
+    ).select("symbol", "date")
+    nuclear = (
+        watch_set.join(limit_down_today, on=["symbol", "date"], how="inner")
+        .group_by("date")
+        .agg(pl.len().cast(pl.Int64).alias("nuclear_button_count"))
+    )
+    lb_status = df.group_by("date").agg(
+        ((pl.col("consecutive_limit_ups").is_not_null() | pl.col("_suspended")) & pl.col("_formal"))
+        .all().alias("_lb_ok")
+    )
+    today_ld_status = df.group_by("date").agg(
+        (pl.col("_formal").all() & (pl.col("signal_limit_down").is_not_null().any() | pl.col("_suspended").all()))
+        .alias("_today_ld_ok")
+    )
+    req_ge2_rows = [
+        (days[i], days[i - k]) for i in range(len(days)) for k in (2, 3) if i - k >= 0
+    ]
+    if req_ge2_rows:
+        req_df = pl.DataFrame(req_ge2_rows, schema={"date": pl.Date, "_src": pl.Date}, orient="row")
+        req_agg = (
+            req_df.join(lb_status.rename({"date": "_src"}), on="_src", how="left")
+            .group_by("date")
+            .agg(pl.col("_lb_ok").fill_null(False).all().alias("_nuclear_lookback_ok"))
+        )
+        result = result.join(req_agg, on="date", how="left")
+    else:
+        result = result.with_columns(pl.lit(True).alias("_nuclear_lookback_ok"))
+    result = result.join(today_ld_status, on="date", how="left").join(nuclear, on="date", how="left").with_columns(
+        pl.when(
+            pl.col("previous_limit_up_source_complete").eq(True)
+            & pl.col("_nuclear_lookback_ok").fill_null(True)
+            & pl.col("_today_ld_ok").fill_null(False)
+        )
+        .then(pl.col("nuclear_button_count").fill_null(0))
+        .otherwise(None)
+        .alias("nuclear_button_count")
+    )
     return result.with_columns(
         pl.col("previous_trade_date").cast(pl.String),
         pl.lit(INPUT_VERSION).alias("sentiment_inputs_version"),
     ).select(list(columns))
+
+
+def compute_style_spread(frame: pl.DataFrame, calendar: list[date], target_day: date | None = None) -> dict:
+    """计算近5日三池(20cm弹性/10cm连板/20亿+大容量)等权累计收益与领涨风格。"""
+    days = sorted(set(calendar))
+    if target_day is not None:
+        days = [d for d in days if d <= target_day]
+    if frame.is_empty() or len(days) < 6 or not {"symbol", "date", "close"}.issubset(frame.columns):
+        return {"as_of": days[-1].isoformat() if days else None, "pools": {}, "leading_style": None}
+    as_of_day = days[-1]
+    start_day = days[-6]
+    win_days = days[-5:]
+    sub = frame.with_columns(pl.col("date").cast(pl.Date)).filter(pl.col("date").is_in([start_day, *win_days]))
+    if "quote_ts" in sub.columns:
+        sub = sub.filter(pl.col("quote_ts").is_null())
+    if sub.is_empty():
+        return {"as_of": as_of_day.isoformat(), "pools": {}, "leading_style": None}
+    for col, dtype in (("change_pct", pl.Float64), ("consecutive_limit_ups", pl.Int64), ("amount", pl.Float64)):
+        if col not in sub.columns:
+            sub = sub.with_columns(pl.lit(None, dtype=dtype).alias(col))
+    c_start = sub.filter(pl.col("date") == start_day).select("symbol", pl.col("close").alias("_c0"))
+    c_end = sub.filter(pl.col("date") == as_of_day).select("symbol", pl.col("close").alias("_c1"))
+    ret_df = c_start.join(c_end, on="symbol", how="inner").filter(
+        pl.col("_c0").is_finite() & (pl.col("_c0") > 0) & pl.col("_c1").is_finite() & (pl.col("_c1") > 0)
+    ).with_columns((pl.col("_c1") / pl.col("_c0") - 1).alias("_ret5"))
+    win = sub.filter(pl.col("date").is_in(win_days))
+    agg = win.group_by("symbol").agg(
+        (pl.col("change_pct") >= 0.07).any().fill_null(False).alias("_hit_7pct"),
+        (pl.col("consecutive_limit_ups") >= 2).any().fill_null(False).alias("_hit_ge2"),
+        pl.col("amount").mean().alias("_amt_mean_5d"),
+    ).join(ret_df.select("symbol", "_ret5"), on="symbol", how="inner")
+    is_gem = pl.col("symbol").str.contains(r"^30[01]\d{3}\.SZ$")
+    is_main = pl.col("symbol").str.contains(r"^(60|00)\d{4}\.(SH|SZ)$")
+    pools_spec = {
+        "chinext_20cm": is_gem & pl.col("_hit_7pct"),
+        "main_boards": is_main & pl.col("_hit_ge2"),
+        "large_cap_20b": pl.col("_amt_mean_5d") >= 2e9,
+    }
+    pools = {}
+    for key, cond in pools_spec.items():
+        matched = agg.filter(cond)
+        pools[key] = {
+            "count": matched.height,
+            "return_5d": round(float(matched["_ret5"].mean()), 6) if matched.height > 0 else None,
+        }
+    ranked = [(k, v["return_5d"]) for k, v in pools.items() if v["return_5d"] is not None]
+    leading = max(ranked, key=lambda item: item[1])[0] if ranked else None
+    return {"as_of": as_of_day.isoformat(), "pools": pools, "leading_style": leading}

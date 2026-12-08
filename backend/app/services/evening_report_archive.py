@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 
-SCHEMA_VERSION = 'evening-storage-v4'
+SCHEMA_VERSION = 'evening-storage-v5'
 AUDIT_RETENTION_DAYS = 730
 INPUT_RETENTION_DAYS = 30
 DIAGNOSTIC_RETENTION_DAYS = 30
@@ -14,7 +14,8 @@ _REPORT_FIELDS = (
     'kind', 'mode', 'status', 'rule_version',
     'scope_version', 'selection_policy_version', 'storage_version', 'disclaimer', 'summary', 'market',
     'selected', 'limitations', 'late_generation', 'recovery_note',
-    'wave_rule', 'dip_rule_version', 'wave_starts', 'regime_route', 'branches', 'attack_rule_version', 'variable_definitions', 'industry_status',
+    'wave_rule', 'dip_rule_version', 'wave_starts', 'regime_route', 'mindset_decision', 'market_eye_ref',
+    'branches', 'attack_rule_version', 'variable_definitions', 'industry_status',
 )
 _RECORD_FIELDS = ('symbol', 'name', 'purpose', 'regime', 'risk', 'position', 'qualification',
                   'limitations', 'selected', 'wait_conditions', 'observation')

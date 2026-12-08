@@ -61,6 +61,28 @@ def save_ready(data_dir: Path, day: date, coverage, observations: list[dict], ma
     }
     evidence['classification_comparisons'] = _classification_comparisons(
         evidence, previous if previous and previous.get('classifications') else None)
+    try:
+        from app.services.market_eye import (
+            build_close_snapshot_for_ready,
+            extract_index_waves_for_day,
+            save_snapshot,
+        )
+        index_waves = extract_index_waves_for_day(data_dir, day.isoformat())
+        snapshot = build_close_snapshot_for_ready(
+            data_dir,
+            day,
+            market=evidence['market'],
+            metadata=metadata,
+            classifications=evidence['classifications'],
+            sessions=sessions,
+            index_waves=index_waves,
+        )
+        save_snapshot(data_dir, snapshot, before_commit=before_commit)
+        evidence['market_eye_ref'] = {'slot': 'close', 'trade_date': day.isoformat(), 'version': snapshot['version']}
+        evidence['index_waves'] = index_waves
+    except Exception as exc:  # noqa: BLE001 - 盘眼快照失败不阻断晚报就绪验收
+        import logging
+        logging.getLogger(__name__).warning('盘眼收盘快照构建跳过(%s): %s', day, exc, exc_info=True)
     store.save_readiness(day.isoformat(), evidence, before_commit=before_commit)
     return evidence
 
@@ -170,7 +192,7 @@ def _factor_events(data_dir, day, symbols=None):
     return validated_factor_events(guarded_collect(source), through=day)
 
 
-def _history(repo, day, calendar, check, *, replay=False):
+def _history(repo, day, calendar, check, *, replay=False, instruments=None):
     reader = SectorReviewReader(repo.store.data_dir)
     start = date.fromisoformat(calendar[-WINDOW:][0])
     paths = reader.files('kline_daily_enriched', start, day)
@@ -225,10 +247,14 @@ def _history(repo, day, calendar, check, *, replay=False):
         if len(invalid):
             frame = frame.with_columns(pl.when(~pl.col('symbol').is_in(invalid.implode())).then(c).alias(c)
                                        for c in ['open', 'high', 'low', 'close', *indicators])
-    frame = frame.with_columns(
+    from app.services.limit_up_micro import _load_instruments_frame, attach_limit_up_signals
+
+    frame = frame.sort('symbol', 'date').with_columns(
         (pl.col('raw_close').is_finite() & (pl.col('raw_close') > 0)).fill_null(False).alias('formal'),
         (pl.col('consecutive_limit_ups') > 0).alias('signal_limit_up'),
         (pl.col('consecutive_limit_downs') > 0).alias('signal_limit_down'))
+    inst = instruments if instruments is not None else _load_instruments_frame(repo)
+    frame = attach_limit_up_signals(frame, instruments=inst, calendar=calendar)
     return frame.sort('symbol', 'date'), halts
 
 
@@ -241,7 +267,8 @@ def load_inputs(repo, day: date, evidence: dict, cancel_check=None, *, replay=Fa
     today = day.isoformat()
     calendar = [d for d in sessions if d <= today]
     window = calendar[-WINDOW:]
-    prices, raw_halts = _history(repo, day, calendar, check, replay=replay)
+    inst_df = pl.DataFrame(evidence['metadata'], infer_schema_length=None) if evidence.get('metadata') else None
+    prices, raw_halts = _history(repo, day, calendar, check, replay=replay, instruments=inst_df)
     suspensions = {(r['symbol'], str(r['date'])): {**r, 'source': 'formal_daily_history', 'confirmed': True}
                    for r in raw_halts}
     data_dir = repo.store.data_dir
@@ -258,11 +285,36 @@ def load_inputs(repo, day: date, evidence: dict, cancel_check=None, *, replay=Fa
                           & pl.col('quote_ts').is_null())
                   .select('symbol', 'date', 'close', (pl.col('close').is_finite() & (pl.col('close') > 0)).alias('formal'))))
                   if paths else pl.DataFrame())
+    from app.services.dragon_tiger_seats import high_dump_symbols_for_day
+    from app.services.evening_report_branch import load_dragon_tiger_net_buys
+    from app.services.evening_report_risk_screen import screen_financial_risks
+    from app.services.limit_up_micro import load_limit_up_micro
+    from app.services.market_eye import extract_index_waves_for_day
+
     check()
+    index_waves = evidence.get('index_waves') or extract_index_waves_for_day(data_dir, today)
+    lhb_net_buys = load_dragon_tiger_net_buys(data_dir, calendar[-11:])
+    micro_days = calendar[-2:] if len(calendar) >= 2 else calendar[-1:]
+    limit_up_micro = load_limit_up_micro(data_dir, micro_days)
+    prev_day = calendar[-2] if len(calendar) >= 2 else None
+    high_dump_d1, _ = (
+        high_dump_symbols_for_day(data_dir, prev_day, as_of=today, calendar=calendar)
+        if prev_day else (set(), {})
+    )
+    _, high_dump_today = high_dump_symbols_for_day(data_dir, today, as_of=today, calendar=calendar)
+    scoped_secs = [
+        {'symbol': r['symbol'], 'name': r.get('name'), 'board': r.get('board')}
+        for r in metadata.filter(pl.col('in_scope').eq(True)).iter_rows(named=True)
+    ]
+    financial_risks = screen_financial_risks(data_dir, today, scoped_secs)
     return EveningInputs(
         trade_date=today, next_trade_date=next((d for d in sessions if d > today), None), cutoff=evidence['cutoff'],
         calendar=calendar, prices=prices, memberships=memberships, metadata=metadata, market=evidence['market'],
-        abnormal_benchmarks=benchmarks, minute_loader=lambda symbols, d: repo.get_minute_by_dates(symbols, [date.fromisoformat(d)]),
+        abnormal_benchmarks=benchmarks, index_waves=index_waves, lhb_net_buy_symbols=lhb_net_buys,
+        market_eye_ref=evidence.get('market_eye_ref'), limit_up_micro=limit_up_micro,
+        high_dump_symbols_d1=high_dump_d1, high_dump_seats_today=high_dump_today,
+        financial_risks=financial_risks,
+        minute_loader=lambda symbols, d: repo.get_minute_by_dates(symbols, [date.fromisoformat(d)]),
         provenance={'industry_status': evidence['industry_status'], 'suspensions': list(suspensions.values()),
                     'classifications': observations, 'membership_changes': evidence['classification_comparisons'],
                     'stock_generation': evidence['stock_generation']})

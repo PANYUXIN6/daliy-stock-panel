@@ -70,6 +70,21 @@ def status(request: Request, date: _date | None = None) -> dict:
     return evening_report_jobs.status(request.app.state.repo.store.data_dir, date.isoformat() if date else None)
 
 
+@router.get('/intraday-slot')
+def intraday_slot(
+    request: Request,
+    date: _date,
+    slot: Literal['0925', '1430'] = Query(...),
+) -> dict:
+    from app.services import evening_report_intraday
+
+    return evening_report_intraday.get_intraday_slot_view(
+        request.app.state.repo.store.data_dir,
+        date.isoformat(),
+        slot,
+    )
+
+
 @router.get('')
 def report(request: Request, date: _date | None = None,
            version: str | None = Query(default=None, pattern=r'^[a-f0-9]{32}$'),
@@ -183,10 +198,13 @@ def backtest(request: Request, start: _date, end: _date, pool: Literal['live', '
              support: Literal['either', 'ma10', 'bull_bear_line'] = 'either',
              gap_min: float = Query(-.04, ge=-1, allow_inf_nan=False),
              gap_max: float = Query(.02, ge=-1, allow_inf_nan=False),
-             dimension: Literal['wave', 'dip', 'pool', 'niche', 'emotion', 'appearance', 'star'] = 'wave',
+             dimension: Literal['wave', 'dip', 'pool', 'track', 'niche', 'emotion', 'appearance', 'star'] = 'wave',
              benchmark: Literal['auto', '000001.SH', '399006.SZ', 'resonance'] = 'auto',
              mode: Literal['causal', 'retrospective'] = 'causal',
-             segment_start: _date | None = None, segment_end: _date | None = None):
+             segment_start: _date | None = None, segment_end: _date | None = None,
+             stop_exit: bool = False,
+             a_entry: Literal['next_open', 'intraday_5m_confirm'] = 'next_open',
+             track: Literal['all', 'mainline', 'gem_washout', 'slow_climb'] = 'all'):
     from app.services.evening_report_backtest import analyze
     _interval(start, end)
     if gap_min > gap_max or (dimension == 'star' and pool == 'sandbox'):
@@ -195,4 +213,5 @@ def backtest(request: Request, start: _date, end: _date, pool: Literal['live', '
                    pool=pool, basis=basis, support=support, gap_min=gap_min, gap_max=gap_max,
                    dimension=dimension, benchmark=benchmark, mode=mode,
                    segment_start=str(segment_start) if segment_start else None,
-                   segment_end=str(segment_end) if segment_end else None)
+                   segment_end=str(segment_end) if segment_end else None,
+                   stop_exit=stop_exit, a_entry=a_entry, track=track)

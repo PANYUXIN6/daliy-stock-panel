@@ -52,6 +52,9 @@ export function EveningBacktestWorkbench() {
   const [pool, setPool] = useState('live')
   const [mode, setMode] = useState<WaveMode>('causal')
   const [basis, setBasis] = useState('auto')
+  const [aEntry, setAEntry] = useState<'next_open' | 'intraday_5m_confirm'>('next_open')
+  const [stopExit, setStopExit] = useState(false)
+  const [track, setTrack] = useState<'all' | 'mainline' | 'gem_washout' | 'slow_climb'>('all')
   const [dimension, setDimension] = useState('wave')
   const [benchmark, setBenchmark] = useState('auto')
   const [support, setSupport] = useState('either')
@@ -62,6 +65,7 @@ export function EveningBacktestWorkbench() {
   const validDates = !!start && !!end && end >= start
   const validGap = basis !== 'next_open' || (min.trim() && max.trim() && Number(min) >= -100 && Number(max) >= Number(min))
   const params = { start, end, pool, basis, support, benchmark, dimension, mode,
+    a_entry: aEntry, stop_exit: String(stopExit), track,
     gap_min: basis === 'next_open' ? String(Number(min) / 100) : '-0.04',
     gap_max: basis === 'next_open' ? String(Number(max) / 100) : '0.02',
     ...(segment ? { segment_start: segment.start, segment_end: segment.end } : {}) }
@@ -75,7 +79,7 @@ export function EveningBacktestWorkbench() {
   const busy = job.running
   const replayResult = job.data?.result
   const warmupIssues = Object.entries(replayResult?.warmup_unavailable ?? {})
-  const dimensions: Record<string, string> = { wave: '指数周期与浪号', dip: '低吸档位', pool: '观察池', niche: '生态位', emotion: '波浪 × 情绪', appearance: '上榜连续性 × 个股波次' }
+  const dimensions: Record<string, string> = { wave: '指数周期与浪号', track: '战术轨道', dip: '低吸档位', pool: '观察池', niche: '生态位', emotion: '波浪 × 情绪', appearance: '上榜连续性 × 个股波次' }
   if (pool === 'live') dimensions.star = '事前星标'
   return <section aria-label="晚报回测工作台" className="space-y-4 rounded-lg border border-border bg-surface p-4 sm:p-5">
     <div className="flex flex-wrap items-end gap-3">
@@ -101,11 +105,14 @@ export function EveningBacktestWorkbench() {
       {mode === 'retrospective' && user?.role === 'admin' && <AdjustWave initial={segment} onSaved={() => setSegment(null)} />}</div>}
     <div className="flex flex-wrap items-end gap-3 border-t border-border pt-4">
       <Select label="买入基准" value={basis} change={setBasis} options={{ auto: '按池自动选择', next_open: '次日开盘', support_touch: '触及支撑', report_close: '报告日收盘（观察）' }} />
+      {basis === 'auto' && <Select label="A 池入场" value={aEntry} change={v => setAEntry(v as 'next_open' | 'intraday_5m_confirm')} options={{ next_open: '次日开盘', intraday_5m_confirm: '5分钟弱转强确认' }} />}
       {basis === 'next_open' && <><label className="grid gap-1 text-xs">开盘下限 %<input className={eveningControl + ' w-20'} type="number" value={min} onChange={e => setMin(e.target.value)} /></label>
         <label className="grid gap-1 text-xs">开盘上限 %<input className={eveningControl + ' w-20'} type="number" value={max} onChange={e => setMax(e.target.value)} /></label></>}
       {basis === 'support_touch' && <Select label="D 日支撑" options={{ either: '任一可用支撑先触达', ma10: 'MA10', bull_bear_line: '多空线' }} value={support} change={setSupport} />}
+      <Select label="战术轨道" options={{ all: '全部轨道', mainline: '主线生态位轨', gem_washout: '创业板洗盘轨', slow_climb: '趋势慢爬轨' }} value={track} change={v => setTrack(v as 'all' | 'mainline' | 'gem_washout' | 'slow_climb')} />
       <Select label="指数对齐" options={{ auto: '按个股板块', ...indexNames, resonance: '双指数同向共振' }} value={benchmark} change={setBenchmark} />
       <Select label="切分维度" options={dimensions} value={dimension} change={setDimension} />
+      <label className="flex min-h-10 items-center gap-2 text-xs text-secondary"><input type="checkbox" checked={stopExit} onChange={e => setStopExit(e.target.checked)} />T+1 路径止损对照</label>
     </div>
     {!validGap && <p role="alert">请核对开盘上下限。</p>}
     {result.isLoading && <p role="status">正在对齐交易日和行情…</p>}

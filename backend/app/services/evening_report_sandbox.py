@@ -193,7 +193,8 @@ def replay(repo, start: date, end: date, progress):
                 capacity_exclusions=[
                     {"symbol": row["symbol"], "branch": row["observation"]["primary_branch"]["id"],
                      "reason": row["observation"]["quota"]["decision"]}
-                    for row in report["records"] if not row["selected"] and row["observation"]["niche"]["id"] == "core_cap"
+                    for row in report["records"]
+                    if not row["selected"] and (row["observation"].get("niche") or {}).get("id") == "core_cap"
                 ],
                 records=[compact_sample(r) for r in report["records"] if r["selected"]],
             )

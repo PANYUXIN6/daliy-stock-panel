@@ -94,6 +94,7 @@ def stock_values(rows: dict[str, dict], calendar: list[str], halted: set[str], *
     previous_day = _previous_trading_day(calendar, len(calendar) - 1, halted)
     previous_close = point(previous_day, "close", True)
     raw_close = values["raw_close"]
+    raw_open = point(today, "raw_open", True)
     raw_high = point(today, "raw_high", True)
     raw_low = point(today, "raw_low", True)
     sealed = flags[-1] if today not in halted else None
@@ -122,7 +123,7 @@ def stock_values(rows: dict[str, dict], calendar: list[str], halted: set[str], *
         low_5d=extrema("low", calendar[-5:], min),
         volume_ratio_5d=ratio(point(today, "volume", True), fmean(prior_volumes)) if len(prior_volumes) >= 3 else None,
         amount_ratio_fallback_5d=ratio(values["amount_day"], fallback),
-        close=close, low=low, raw_high=raw_high, raw_low=raw_low, signal_limit_up=sealed,
+        close=close, low=low, raw_open=raw_open, raw_high=raw_high, raw_low=raw_low, signal_limit_up=sealed,
         amount_mean_5d=fmean(amounts_5) if amounts_5 else None,
         amount_max_5d=max(amounts_5, default=None), amount_median_20d_prior=prior_median,
         amount_ratio_20d=ratio(values["amount_day"], prior_median),

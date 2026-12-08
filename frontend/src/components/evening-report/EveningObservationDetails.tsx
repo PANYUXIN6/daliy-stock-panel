@@ -68,6 +68,9 @@ export function EveningObservationDetails({ observation, definitions = {} }: { o
     <EveningAllocationRank observation={observation} />
     {observation.niche && <p>分歧日超额 {fmtPct(observation.niche.evidence?.divergence)} · 首次涨停或突破 {observation.niche.evidence?.first ?? '—'}</p>}
     {observation.attack && <p>进攻等级 {observation.attack.grade ?? '未确认'} · 量能 {attackStatus[observation.attack.checks.amount_ratio]} · 驻留 {attackStatus[observation.attack.checks.residency]} · 分钟验证 {attackStatus[observation.attack.checks.minute]}（{observation.attack.minute_coverage.bars}/240 根）</p>}
+    {observation.gem_washout && <p>创业板首板洗盘 · 纯度分 {observation.gem_washout.purity_score.toFixed(2)} · 较首板量比 {(observation.gem_washout.vol_ratio_d1 * 100).toFixed(0)}% · 距5日均线 {fmtPct(observation.gem_washout.dist_ma5)}</p>}
+    {observation.slow_climb && <p>趋势慢爬 · 等级 {observation.slow_climb.grade} · 20日对数斜率 {(observation.slow_climb.slope * 100).toFixed(2)}% · R² {observation.slow_climb.r2.toFixed(3)} · 20日最大回撤 {fmtPct(observation.slow_climb.max_drawdown_20d)}</p>}
+    {abnormal?.next_day_headroom?.status === 'known' && <p className={abnormal.next_day_headroom.d1_limit_triggers_severe ? 'text-warning' : 'text-secondary'}>次日异动空间：{abnormal.next_day_headroom.d1_limit_triggers_severe ? '次日涨停将触发严重异动' : '次日涨停未触严重异动'} · 安全涨幅空间 {fmtPct(abnormal.next_day_headroom.severe_headroom_pct)}（约束窗口 {abnormal.next_day_headroom.binding_window ?? '—'}）</p>}
     {observation.next_day_plan && <p>{observation.next_day_plan.trigger} · 参考 {fmtPrice(observation.next_day_plan.reference_prices.reference)} · 止损 {fmtPrice(observation.next_day_plan.stop_price)}（{observation.next_day_plan.stop_basis}，按报告日价位）</p>}
     {wave ? <div className="rounded-md border border-border p-3">
       <h4 className="font-medium">波次与首波回调</h4>

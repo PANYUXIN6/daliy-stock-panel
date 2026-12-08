@@ -46,21 +46,30 @@ def validate_rule(rule: dict) -> None:
     """校验规则字段, 非法抛 ValueError (中文信息)。"""
     if (rule.get("name") or "").strip() == "":
         raise ValueError("规则名称不能为空")
-    if rule.get("match_kind") not in ("strategy", "rule"):
-        raise ValueError(f"match_kind 非法: {rule.get('match_kind')!r} (应为 strategy / rule)")
+    if rule.get("match_kind") not in ("strategy", "rule", "evening_plan"):
+        raise ValueError(f"match_kind 非法: {rule.get('match_kind')!r} (应为 strategy / rule / evening_plan)")
     if not (rule.get("match_id") or "").strip():
         raise ValueError("match_id 不能为空")
+    if rule.get("match_kind") == "evening_plan":
+        tokens = {t.strip().upper() for t in str(rule.get("match_id")).split(",") if t.strip()}
+        if tokens != {"ALL"} and not (tokens and tokens <= {"A", "B", "W", "S"}):
+            raise ValueError("evening_plan 的 match_id 应为 all 或 A/B/W/S 组合")
     if rule.get("side") not in ("buy", "sell", "auto"):
         raise ValueError(f"side 非法: {rule.get('side')!r}")
-    if rule.get("side") == "auto" and rule.get("match_kind") != "strategy":
-        raise ValueError("side=auto (跟信号方向) 仅支持匹配策略 — 监控规则事件无方向语义")
-    if rule.get("size_mode") not in ("fixed_amount", "pct_equity"):
+    if rule.get("match_kind") == "evening_plan" and rule.get("side") not in ("buy", "auto"):
+        raise ValueError("evening_plan 仅支持 side=buy 或 side=auto（买入跟单并自动止损）")
+    if rule.get("side") == "auto" and rule.get("match_kind") not in ("strategy", "evening_plan"):
+        raise ValueError("side=auto 仅支持 strategy 或 evening_plan")
+    if rule.get("size_mode") not in ("fixed_amount", "pct_equity", "evening_cap"):
         raise ValueError(f"size_mode 非法: {rule.get('size_mode')!r}")
+    if rule.get("size_mode") == "evening_cap" and rule.get("match_kind") != "evening_plan":
+        raise ValueError("size_mode=evening_cap 仅支持 evening_plan")
     value = rule.get("size_value")
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-        raise ValueError("size_value 必须是正数")
-    if rule.get("size_mode") == "pct_equity" and value > 100:
-        raise ValueError("pct_equity 的 size_value 不能超过 100 (%)")
+    if rule.get("size_mode") != "evening_cap":
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            raise ValueError("size_value 必须是正数")
+        if rule.get("size_mode") == "pct_equity" and value > 100:
+            raise ValueError("pct_equity 的 size_value 不能超过 100 (%)")
     if rule.get("order_type") not in ("market", "next_open", "close"):
         raise ValueError(f"order_type 非法: {rule.get('order_type')!r}")
     cooldown = rule.get("cooldown_days", 0)
@@ -131,6 +140,8 @@ def set_enabled(data_dir: Path, rule_id: str, enabled: bool, account_id: str = p
 def _matches(rule: dict, ev: dict) -> bool:
     if rule["match_kind"] == "strategy":
         return ev.get("source") == "strategy" and ev.get("strategy_id") == rule["match_id"]
+    if rule["match_kind"] == "evening_plan":
+        return rule.get("side") == "auto" and str(ev.get("rule_id") or "").startswith("evening_stop_")
     return ev.get("rule_id") == rule["match_id"]
 
 
@@ -212,6 +223,8 @@ def _resolve_side(rule: dict, ev: dict) -> str | None:
     side = rule.get("side", "buy")
     if side != "auto":
         return side
+    if rule.get("match_kind") == "evening_plan":
+        return "sell" if str(ev.get("rule_id") or "").startswith("evening_stop_") else None
     etype = str(ev.get("type") or "")
     if etype in _AUTO_BUY_TYPES:
         return "buy"
@@ -339,3 +352,174 @@ def auto_order_events(created: list[dict], account_id: str = paper.DEFAULT_ACCOU
             "message": f"自动跟单触发{side_label}下单 ({type_label}) {o['qty']}股",
         })
     return events
+
+
+def _evening_plan_pools(match_id: str) -> set[str]:
+    tokens = {t.strip().upper() for t in str(match_id or "all").split(",") if t.strip()}
+    return {"A", "B", "W", "S"} if not tokens or "ALL" in tokens else tokens
+
+
+def _pending_buy_notional(data_dir: Path, account_id: str, prices: dict[str, float]) -> float:
+    total = 0.0
+    for order in paper.load_orders(data_dir, account_id):
+        if order.get("status") == "pending" and order.get("side") == "buy":
+            px = float(prices.get(order["symbol"]) or order.get("ref_price") or 0.0)
+            total += max(0.0, px * int(order.get("qty") or 0))
+    return total
+
+
+def execute_evening_plan_orders(
+    data_dir: Path,
+    day: _date | str,
+    prices: dict[str, float],
+    *,
+    account_id: str = paper.DEFAULT_ACCOUNT_ID,
+    slot_0925: dict | None = None,
+    report: dict | None = None,
+) -> dict:
+    """按前日晚报可交易计划与当日 09:25 盘前网关执行模拟盘晚报跟单。
+
+    单票上限：min(equity * 0.15, equity * position_cap / max(N, 2))，向下取整为 100 股；
+    总持仓 + 待成交买单不超过 equity * position_cap；pre_ok=False 或 position_cap<=0 时跳过全部买入。
+    """
+    from app.services import evening_report_intraday
+    from app.services.evening_report_store import EveningReportStore
+
+    day_str = day.isoformat() if isinstance(day, _date) else _date.fromisoformat(str(day)).isoformat()
+    acc = paper.get_account(data_dir, account_id)
+    if acc is None or acc.get("status") != "active":
+        return {"orders": [], "skipped_reason": "账户不存在或已冻结"}
+    rules = [
+        r for r in load_auto_rules(data_dir, account_id, enabled_only=True)
+        if r.get("match_kind") == "evening_plan" and r.get("side") in ("buy", "auto")
+    ]
+    if not rules:
+        return {"orders": [], "skipped_reason": "未启用晚报计划跟单规则"}
+
+    if slot_0925 is None:
+        slot_0925 = evening_report_intraday.load_intraday_slot(data_dir, day_str, "0925")
+    if report is None:
+        prev = (slot_0925 or {}).get("previous_trade_date") or evening_report_intraday._previous_trade_date(data_dir, day_str)
+        report = EveningReportStore(data_dir).get(prev, view=True) if prev else None
+    if not report:
+        return {"orders": [], "skipped_reason": "缺少前一日正式晚报"}
+
+    decision = (slot_0925 or {}).get("decision") or report.get("mindset_decision") or {}
+    pre_ok = decision.get("pre_ok")
+    position_cap = float(decision.get("position_cap") or 0.0)
+    if pre_ok is False or decision.get("no_open") or position_cap <= 0:
+        return {
+            "orders": [],
+            "skipped_reason": "盘前网关禁止开仓或仓位上限为0",
+            "pre_ok": pre_ok,
+            "position_cap": position_cap,
+        }
+
+    blocked_symbols = {
+        item["symbol"]
+        for item in ((slot_0925 or {}).get("payload") or {}).get("items", [])
+        if item.get("action") in ("abandon", "skip")
+    }
+    created: list[dict] = []
+    per_stock_cap_last = 0.0
+    with paper.PAPER_LOCK:
+        ov = paper.overview(data_dir, prices, account_id=account_id)
+        equity = float(ov.get("total") or acc.get("cash") or 0.0)
+        if equity <= 0:
+            return {"orders": [], "skipped_reason": "账户总权益不足", "pre_ok": pre_ok, "position_cap": position_cap}
+        used_notional = float(ov.get("market_value") or 0.0) + _pending_buy_notional(data_dir, account_id, prices)
+        remaining = max(0.0, equity * position_cap - used_notional)
+        for rule in rules:
+            allowed_pools = _evening_plan_pools(rule.get("match_id", "all"))
+            tradable = [
+                row for row in report.get("records", [])
+                if evening_report_intraday._is_tradable_record(row)
+                and ((row.get("observation") or {}).get("pool") or {}).get("id") in allowed_pools
+                and row["symbol"] not in blocked_symbols
+            ]
+            if not tradable:
+                continue
+            per_stock_cap = min(equity * 0.15, equity * position_cap / max(len(tradable), 2))
+            per_stock_cap_last = per_stock_cap
+            max_positions = int(rule.get("max_positions", 0))
+            for row in tradable:
+                if remaining <= 0:
+                    break
+                sym = row["symbol"]
+                px = float(prices.get(sym) or 0.0)
+                if px <= 0:
+                    continue
+                if _in_cooldown(data_dir, rule, sym, int(rule.get("cooldown_days", 0)), account_id):
+                    continue
+                if max_positions > 0:
+                    used = _position_slots_used(data_dir, account_id)
+                    if len(used) >= max_positions and sym not in used:
+                        continue
+                budget = min(per_stock_cap, remaining)
+                if rule["size_mode"] == "fixed_amount":
+                    budget = min(budget, float(rule["size_value"]))
+                elif rule["size_mode"] == "pct_equity":
+                    budget = min(budget, equity * float(rule["size_value"]) / 100.0)
+                qty = paper.qty_from_amount(budget, px)
+                if qty <= 0:
+                    continue
+                order, err = paper.create_order(
+                    data_dir, sym, "buy",
+                    account_id=account_id,
+                    qty=qty,
+                    order_type=rule["order_type"],
+                    ref_price=px,
+                    source=f"auto:{rule['id']}",
+                )
+                if err:
+                    logger.info("paper evening_plan %s: %s 下单被拒: %s", rule["name"], sym, err)
+                    continue
+                created.append(order)
+                remaining = max(0.0, remaining - qty * px)
+    return {
+        "orders": created,
+        "skipped_reason": None,
+        "pre_ok": pre_ok,
+        "position_cap": position_cap,
+        "per_stock_cap": round(per_stock_cap_last, 2),
+    }
+
+
+def execute_evening_plan_for_all_accounts(
+    data_dir: Path,
+    day: _date | str,
+    prices: dict[str, float],
+    *,
+    slot_0925: dict | None = None,
+    report: dict | None = None,
+) -> dict[str, list[dict]]:
+    """为所有启用 evening_plan 规则的活跃模拟盘账户执行当日跟单。
+
+    若调用方已处于 user_scope 内则处理当前用户；后台定时任务无用户上下文时，
+    按活跃用户逐个进入 user_scope 执行，严格保持多用户个人数据隔离。
+    """
+    from app.services import auth
+    from app.services.user_context import UserContext, current_user, user_scope
+
+    results: dict[str, list[dict]] = {}
+
+    def _run_current(prefix: str = "") -> None:
+        for account_id in paper.list_account_ids(data_dir):
+            res = execute_evening_plan_orders(
+                data_dir, day, prices, account_id=account_id, slot_0925=slot_0925, report=report,
+            )
+            if res["orders"]:
+                results[f"{prefix}{account_id}"] = res["orders"]
+
+    if current_user(required=False) is not None:
+        _run_current()
+        return results
+
+    for account in auth.get_store(data_dir).list_active_users():
+        user = UserContext(account["id"], account["role"], data_dir)
+        try:
+            with user_scope(user):
+                _run_current(prefix=f"{account['id']}:")
+        except Exception:
+            logger.exception("用户 %s 晚报模拟盘跟单失败", account["id"])
+    return results

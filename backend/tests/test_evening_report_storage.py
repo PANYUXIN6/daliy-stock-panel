@@ -38,7 +38,7 @@ def test_three_tiers_keep_comparable_snapshots_and_audit_denominators(tmp_path, 
     saved = store.save(inputs.trade_date, payload, {'stock_generation': 'current'})
     assert payload == original  # Projection cannot mutate the live continuation state.
     assert saved['storage_version'] == SCHEMA_VERSION
-    assert saved['selection_policy_version'] == 'mainline-track-v2'
+    assert saved['selection_policy_version'] == 'mainline-track-v3'
     assert saved == store.get(inputs.trade_date)
     expected = {r['symbol']: r for r in payload['calculations']
                 if r['selected'] or r['observation']['decision']['comparison_eligible']}

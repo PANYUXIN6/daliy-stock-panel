@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from datetime import date, datetime, time
 from pathlib import Path
@@ -16,6 +17,8 @@ from app.parquet import scan_daily_parquet
 from app.services import preferences
 from app.tickflow.policy import base_tier_name
 
+logger = logging.getLogger(__name__)
+AUCTION_INDEX_SYMBOLS = ("000001.SH", "399006.SZ")
 _A_SHARE = r"^(?:(?:60[0135]|688)\d{3}\.SH|(?:00[0-3]|30[0-2])\d{3}\.SZ|(?:43|83|87|92)\d{4}\.BJ)$"
 
 
@@ -32,6 +35,89 @@ def fetch_quotes(source: str) -> list[dict]:
     if source == "tickflow":
         return get_provider(source).get_realtime(universes=["CN_Equity_A"]).to_dicts()
     return custom.get_provider(source).get_realtime()
+
+
+def fetch_index_quotes(
+    source: str, symbols: tuple[str, ...] | list[str] = AUCTION_INDEX_SYMBOLS
+) -> list[dict] | None:
+    """按生效数据源补拉指数竞价快照；源不支持或失败时返回 None/空列表，不阻断主流程。"""
+    wanted = [str(s) for s in symbols if s]
+    if not wanted:
+        return []
+    if source == "tickflow":
+        try:
+            frame = get_provider(source).get_realtime(symbols=wanted)
+            return frame.to_dicts() if isinstance(frame, pl.DataFrame) else list(frame or [])
+        except Exception as exc:  # noqa: BLE001 - 指数快照失败不阻断竞价板落盘
+            logger.warning("竞价指数快照获取失败 source=%s: %s", source, exc)
+            return None
+    if not custom.is_custom_provider(source):
+        return None
+    try:
+        provider = custom.get_provider(source)
+        fetch_indices = getattr(provider, "get_realtime_indices", None)
+        if not callable(fetch_indices):
+            return []
+        rows = fetch_indices(wanted)
+        return None if rows is None else list(rows)
+    except Exception as exc:  # noqa: BLE001 - 自定义源指数补拉失败降级，不阻断竞价板落盘
+        logger.warning("自定义源竞价指数快照失败 source=%s: %s", source, exc)
+        return None
+
+
+def extract_index_gaps(
+    rows: list[dict] | None,
+    captured: datetime,
+    *,
+    symbols: tuple[str, ...] = AUCTION_INDEX_SYMBOLS,
+) -> dict[str, float] | None:
+    """从指数实时/竞价快照提取当日 09:25 窗口内的开盘涨跌幅（小数制）。"""
+    if not rows:
+        return None
+    day = captured.date()
+    earliest, until = (
+        int(datetime.combine(day, t, CN_TZ).timestamp() * 1000)
+        for t in (time(9, 24, 55), time(9, 30))
+    )
+    target = set(symbols)
+    gaps: dict[str, float] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        sym = row.get("symbol")
+        if sym not in target:
+            continue
+        stamp = row.get("timestamp") if row.get("timestamp") is not None else row.get("quote_ts")
+        if stamp is not None:
+            try:
+                ts = int(float(stamp))
+            except (TypeError, ValueError):
+                continue
+            if not (earliest <= ts < until):
+                continue
+        open_px = row.get("open")
+        last_px = row.get("last_price")
+        prev_close = row.get("prev_close")
+        px = (
+            float(open_px)
+            if isinstance(open_px, (int, float)) and not isinstance(open_px, bool) and math.isfinite(open_px) and open_px > 0
+            else float(last_px)
+            if isinstance(last_px, (int, float)) and not isinstance(last_px, bool) and math.isfinite(last_px) and last_px > 0
+            else None
+        )
+        pc = (
+            float(prev_close)
+            if isinstance(prev_close, (int, float)) and not isinstance(prev_close, bool) and math.isfinite(prev_close) and prev_close > 0
+            else None
+        )
+        if px is not None and pc is not None:
+            gaps[sym] = px / pc - 1.0
+            continue
+        ext = row.get("ext") if isinstance(row.get("ext"), dict) else {}
+        chg = row.get("change_pct") if row.get("change_pct") is not None else ext.get("change_pct")
+        if isinstance(chg, (int, float)) and not isinstance(chg, bool) and math.isfinite(chg):
+            gaps[sym] = float(chg)
+    return gaps or None
 
 
 def normalize_quotes(

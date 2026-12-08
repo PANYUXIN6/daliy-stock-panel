@@ -1,7 +1,7 @@
 import type { EveningDipStatus, EveningFeedback, EveningObservation } from '@/lib/api'
 
 export const nicheLabels = { dragon: '总龙', core_cap: '容量中军', relay: '接力', catch_up: '补涨', chinext_elastic: '20cm 情绪' }
-export const poolLabels = { A: 'A 进攻池', B: 'B 低吸池', C: 'C 观察池' }
+export const poolLabels = { A: 'A 进攻池', B: 'B 低吸池', C: 'C 观察池', W: 'W 创业板洗盘', S: 'S 趋势慢爬' }
 export const phaseLabels = { pullback_ge_5pct: '回撤达到5%', recovered_lt_5pct: '当前回撤不足5%', window_closed: '首波回调窗口已关闭' }
 export const dipLabels: Record<EveningDipStatus, string> = { full: '完全符合', partial: '部分符合', none: '无低吸点' }
 export function dipLabel(dip: EveningObservation['dip']): string { return dip ? dipLabels[dip.status] : '—' }

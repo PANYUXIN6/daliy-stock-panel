@@ -61,8 +61,8 @@ def _prepare_tracking(path):
     with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as previous:
         if previous.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
             policy = previous.execute("SELECT value FROM meta WHERE key='selection_policy'").fetchone()
-            if policy == ("mainline-track-v1",):
-                legacy = path.with_name("tracking.mainline-track-v1.sqlite3")
+            if policy and isinstance(policy[0], str) and policy[0].startswith("mainline-track-"):
+                legacy = path.with_name(f"tracking.{policy[0]}.sqlite3")
     if legacy.exists() or legacy.is_symlink():
         raise ValueError("历史跟踪库已存在，保留两份文件")
     os.rename(path, legacy)
@@ -194,7 +194,7 @@ def _register(db, report: dict, calendar: list[str], *, audit_rows: list[dict] |
                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
                    (reference, version, day, day[:7], symbol, row.get('name'), episode,
                     json.dumps(observation, ensure_ascii=False, allow_nan=False), appearance, 0,
-                    observation["pool"]["id"], observation["niche"]["id"]))
+                    observation["pool"]["id"], (observation.get("niche") or {}).get("id")))
     # Selected and comparable features live in the permanent snapshot. Audit-only
     # securities have compact decisions and never acquire a personal identity.
     if report.get('audit'):
@@ -645,7 +645,7 @@ def personal_overview(data_dir: Path) -> dict:
     states = [row['feedback'] for row in episodes.values()]
     forward = [row for row in episodes.values() if row['forward_sample']]
     performance = _pool_performance(forward)
-    by_pool = {pool: _pool_performance([r for r in forward if r["pool"] == pool]) for pool in "ABC"}
+    by_pool = {pool: _pool_performance([r for r in forward if r["pool"] == pool]) for pool in "ABCWS"}
     return {'user_id': user.id, 'episode_count': len(episodes),
             'recommendation_count': len(rows),
             'starred': sum(row['starred'] for row in states),

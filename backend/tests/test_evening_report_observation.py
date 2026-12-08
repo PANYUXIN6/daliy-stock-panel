@@ -42,7 +42,7 @@ def test_liquidity_and_no_open_are_independent():
     report = build_report(inputs)
     assert len(report["branches"]) == 5
     assert 0 < len(report["selected"]) <= 15
-    assert report["statistics"]["pool_counts"] == {"A": 0, "B": 0, "C": len(report["selected"])}
+    assert report["statistics"]["pool_counts"] == {"A": 0, "B": 0, "C": len(report["selected"]), "W": 0, "S": 0}
     inputs.prices = inputs.prices.with_columns(pl.lit(2.9e8).alias("amount"))
     filtered = build_report(inputs)
     assert filtered["selected"] == []

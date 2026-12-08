@@ -283,7 +283,7 @@ it('恢复计算保留真实生成说明，不展示历史审计长页', async (
 
 it('观察名单保留未归类、过热与成交限制提示，不从完整记录补位', async () => {
   const report = fixture()
-  report.selection_policy_version = 'mainline-track-v2'
+  report.selection_policy_version = 'mainline-track-v3'
   report.market = { state: 'neutral', phase: 'unclassified', phase_reason: 'no_rule_match' }
   const row = report.records[0]
   row.observation.risks = ['价格位置过热', '当日一字涨停，存在成交限制']
@@ -518,4 +518,29 @@ it('晚报并列展示低吸、收盘异动和重点监控期，详情读取当�
   await click('查看详情')
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('深证A指')
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('累计24.0%')
+})
+
+it('总龙关注按正负零及缺失数值正确格式化异动空间', async () => {
+  const cases = [
+    { symbol: '000000.SZ', tag: '控异动总龙', headroom_pct: 0.08, expected: '控异动总龙 · MA5 10.09 · 异动+8.0%' },
+    { symbol: '000001.SZ', tag: '控异动总龙', headroom_pct: -0.0774, expected: '控异动总龙 · MA5 10.09 · 异动-7.7%' },
+    { symbol: '000002.SZ', tag: '控异动总龙', headroom_pct: 0, expected: '控异动总龙 · MA5 10.09 · 异动0.0%' },
+    { symbol: '000003.SZ', tag: '总龙深水关注', headroom_pct: null, expected: '总龙深水关注 · MA5 10.09' },
+    { symbol: '000004.SZ', tag: '总龙深水关注', headroom_pct: Number.NaN, expected: '总龙深水关注 · MA5 10.09' },
+    { symbol: '000005.SZ', tag: '总龙深水关注', headroom_pct: Number.POSITIVE_INFINITY, expected: '总龙深水关注 · MA5 10.09' },
+  ]
+  const report = newFixture(cases.length)
+  cases.forEach(({ tag, headroom_pct }, idx) => {
+    report.records[idx].observation.dragon_watch = { tag, ma5: 10.09, low_ref: 9.22, headroom_pct }
+  })
+  await act(async () => root.render(<EveningReportContent report={report} reportNotes={[]} />))
+  expect(host.textContent).not.toContain('异动+-')
+  for (const item of cases) {
+    const row = host.querySelector(`[data-report-stock="${item.symbol}"]`)?.closest('tr')
+    const watchText = row?.querySelector('p.text-accent')?.textContent
+    expect(watchText).toBe(item.expected)
+    if (item.headroom_pct === null || !Number.isFinite(item.headroom_pct)) {
+      expect(watchText).not.toContain('异动')
+    }
+  }
 })

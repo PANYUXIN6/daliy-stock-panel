@@ -3,14 +3,28 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime, time
 from itertools import groupby, pairwise
 from math import isfinite
 from statistics import median
 
+import polars as pl
+
 from app.market_time import CN_TZ
 
 FEE = 0.0005
+TRACK_LABELS = {
+    "mainline": "主线生态位轨",
+    "gem_washout": "创业板首板洗盘轨",
+    "slow_climb": "趋势慢爬轨",
+}
+POOL_LABELS = {
+    "A": "A 进攻",
+    "B": "B 低吸",
+    "C": "C 观察",
+    "W": "W 创业板洗盘",
+    "S": "S 趋势慢爬",
+}
 SUPPORT_RATIOS = {
     "ma10": "distance_ma10",
     "bull_bear_line": "distance_bull_bear",
@@ -27,8 +41,11 @@ def compact_sample(record):
     wave = obs.get("wave") or {}
     return {key: record.get(key) for key in ("symbol", "name", "regime", "selected")} | {
         "observation": {
+            "track": obs.get("track") or "mainline",
             "pool": obs.get("pool"), "niche": obs.get("niche"), "next_day_plan": obs.get("next_day_plan"),
             "attack": {k: value for k, value in (obs.get("attack") or {}).items() if k in ("grade", "minute_coverage")},
+            "slow_climb": {k: value for k, value in (obs.get("slow_climb") or {}).items() if k in ("grade", "slope", "r2")} if obs.get("slow_climb") else None,
+            "gem_washout": {k: value for k, value in (obs.get("gem_washout") or {}).items() if k in ("purity_score", "vol_ratio_d1")} if obs.get("gem_washout") else None,
             "board": obs.get("board"),
             "values": {key: values.get(key) for key in (*SUPPORT_RATIOS, *SUPPORT_RATIOS.values())},
             "dip": {"status": dip.get("status")},
@@ -68,17 +85,96 @@ def price(row, key):
     return value if isinstance(value, (float, int)) and isfinite(value) and value > 0 else None
 
 
+def _is_observation_only(obs: dict) -> bool:
+    pool_id = (obs.get("pool") or {}).get("id")
+    if pool_id == "C":
+        return True
+    if pool_id == "S":
+        return (obs.get("slow_climb") or {}).get("grade") != "P1"
+    return False
+
+
+def confirm_intraday_5m_entry(
+    minute_frame: pl.DataFrame | None,
+    symbol: str,
+    buy_day: str,
+    day_close: float,
+    buy_close: float | None,
+) -> tuple[str, float | None]:
+    """按 evening_attack_5m 契约在 D+1 分钟K 中匹配首次 5 分钟弱转强触发价。"""
+    from app.strategy.intraday_features import build_feature_frame
+
+    required = {"datetime", "open", "high", "low", "close", "volume", "amount"}
+    if minute_frame is None or minute_frame.is_empty() or not required <= set(minute_frame.columns):
+        return "分钟数据不足", None
+    dt = pl.col("datetime")
+    if minute_frame.schema["datetime"].time_zone:
+        dt = dt.dt.convert_time_zone("Asia/Shanghai").dt.replace_time_zone(None)
+    frame = minute_frame.with_columns(dt.alias("datetime"))
+    clock = pl.col("datetime").dt.time()
+    session = clock.is_between(time(9, 30), time(11, 30)) | clock.is_between(time(13, 0), time(15, 0))
+    frame = frame.filter(
+        (pl.col("datetime").dt.date().cast(pl.String) == buy_day)
+        & session
+        & pl.all_horizontal(
+            pl.col(c).is_finite() & (pl.col(c) >= (0 if c in ("amount", "volume") else 1e-6))
+            for c in required - {"datetime"}
+        )
+    ).unique("datetime").sort("datetime")
+    if len(frame) < 216:
+        return "分钟数据不足", None
+    last_min_close = frame["close"][-1]
+    scale = (buy_close / last_min_close) if (buy_close and last_min_close and last_min_close > 0) else 1.0
+    prev_close_minute_basis = day_close / scale
+    if "symbol" not in frame.columns:
+        frame = frame.with_columns(pl.lit(symbol).alias("symbol"))
+    feats = build_feature_frame(frame, prev_close={symbol: prev_close_minute_basis})
+    hits = feats.with_row_index("_idx").filter(
+        (pl.col("_idx") >= 4)
+        & (pl.col("vol_ratio_5m_today") >= 2.0)
+        & (pl.col("price") > pl.col("vwap"))
+        & (pl.col("pct_vs_prev_close") > 0.0)
+    )
+    if hits.is_empty():
+        return "盘中未确认过滤", None
+    trigger_price = hits["price"][0]
+    if not isinstance(trigger_price, (int, float)) or not isfinite(trigger_price) or trigger_price <= 0:
+        return "盘中未确认过滤", None
+    return "已成交", float(trigger_price) * scale
+
+
 def evaluate_sample(
-    record, days, prices, halts, *, basis, support, gap_min, gap_max, as_of, published_at=None
+    record,
+    days,
+    prices,
+    halts,
+    *,
+    basis,
+    support,
+    gap_min,
+    gap_max,
+    as_of,
+    published_at=None,
+    stop_exit=False,
+    a_entry="next_open",
+    minute_frame=None,
 ):
     """days[0] is D. Missing bars never advance the target or substitute another fill."""
     obs = record.get("observation") or {}
     values = obs.get("values") or {}
     wave = obs.get("wave") or {}
-    track = (obs.get("pool") or {}).get("id")
+    pool_id = (obs.get("pool") or {}).get("id")
+    observation_only = _is_observation_only(obs)
     use_plan_support = basis == "auto" or support == "either"
-    if track == "C" or basis == "auto":
-        basis = {"A": "next_open", "B": "support_touch", "C": "report_close"}[track]
+    if observation_only or basis == "auto":
+        if observation_only:
+            basis = "report_close"
+        elif pool_id == "A":
+            basis = a_entry
+        elif pool_id in ("B", "W", "S"):
+            basis = "support_touch"
+        else:
+            basis = "report_close"
     symbol = record["symbol"]
     bars = [prices.get((symbol, d), {}) for d in days]
     day_close = price(bars[0], "close")
@@ -125,6 +221,11 @@ def evaluate_sample(
     plan = obs.get("next_day_plan") or {}
     if use_plan_support and day_close and price(plan, "support_price") and price(plan, "basis_close"):
         line = day_close * (plan["support_price"] / plan["basis_close"])
+    adj_stop = (
+        day_close * (plan["stop_price"] / plan["basis_close"])
+        if day_close and price(plan, "stop_price") and price(plan, "basis_close")
+        else None
+    )
     archived_close = next(
         (
             values[key] * (1 + values[ratio])
@@ -138,7 +239,7 @@ def evaluate_sample(
 
     if basis == "report_close":
         fill = day_close
-        status = ("观察样本" if track == "C" else "收盘观察") if fill else "行情待核实"
+        status = ("观察样本" if observation_only else "收盘观察") if fill else "行情待核实"
     elif access != "可买":
         status = access
     elif published_at and published_at >= buy_day + "T09:30:00":
@@ -148,38 +249,85 @@ def evaluate_sample(
             fill = opening
         else:
             status = "开盘过滤"
-    elif line and price(buy, "low"):
-        touched = buy["low"] <= line
-        if touched:
-            fill = min(opening, line)
+    elif basis == "intraday_5m_confirm":
+        if gap_min - 1e-10 <= gap <= gap_max + 1e-10:
+            status, fill = confirm_intraday_5m_entry(minute_frame, symbol, buy_day, day_close, price(buy, "close"))
         else:
-            status = "未触达"
+            status = "开盘过滤"
+    elif line and price(buy, "low"):
+        if locked and buy.get("signal_limit_down"):
+            status = "一字跌停过滤"
+        elif adj_stop is not None and opening < adj_stop - 1e-10:
+            status = "低开破止损过滤"
+        else:
+            touched = buy["low"] <= line
+            if touched:
+                fill = min(opening, line)
+            else:
+                status = "未触达"
     else:
         status = "支撑待核实"
 
     outcomes = []
     peak = None
     missing_high = False
+    stopped_net = None
+    stopped_on = None
+    use_stop_exit = bool(stop_exit and fill and adj_stop is not None and basis != "report_close")
     for n in range(1, 6):
         idx = n + 1
         target = days[idx] if idx < len(days) else None
         bar = bars[idx] if idx < len(bars) else {}
         close, high = price(bar, "close"), price(bar, "high")
+        bar_open, bar_low = price(bar, "open"), price(bar, "low")
         halted = (symbol, target) in halts
-        missing_high |= (not high or not close) and not halted
-        if high and close:
-            peak = max(peak or high, high)
         net = hit = broken = None
         state = "未到期"
-        if fill and target and target <= as_of:
-            state = "停牌" if halted else "可评价" if close else "行情待核实"
-            if close and not halted:
-                net = close * (1 - FEE) / (fill * (1 + FEE)) - 1
-                broken = close < defense if defense else None
-            if peak and peak >= fill * 1.05 - 1e-10:
-                hit = True
-            elif not missing_high:
-                hit = False
+        if stopped_net is not None:
+            if fill and target and target <= as_of:
+                state = "已止损"
+                net = stopped_net
+                if peak and peak >= fill * 1.05 - 1e-10:
+                    hit = True
+                elif not missing_high:
+                    hit = False
+        else:
+            triggered_stop = (
+                use_stop_exit
+                and target
+                and target <= as_of
+                and not halted
+                and bar_open is not None
+                and bar_low is not None
+                and bar_low < adj_stop - 1e-10
+            )
+            if triggered_stop:
+                exit_price = min(bar_open, adj_stop)
+                stopped_net = exit_price * (1 - FEE) / (fill * (1 + FEE)) - 1
+                stopped_on = target
+                state = "止损离场"
+                net = stopped_net
+                broken = exit_price < defense if defense else None
+                if peak and peak >= fill * 1.05 - 1e-10:
+                    hit = True
+                elif not missing_high:
+                    hit = False
+            else:
+                missing_high |= (not high or not close) and not halted
+                if high and close:
+                    peak = max(peak or high, high)
+                if fill and target and target <= as_of:
+                    if use_stop_exit and not halted and close and (bar_low is None or bar_open is None):
+                        state = "行情待核实"
+                    else:
+                        state = "停牌" if halted else "可评价" if close else "行情待核实"
+                        if close and not halted:
+                            net = close * (1 - FEE) / (fill * (1 + FEE)) - 1
+                            broken = close < defense if defense else None
+                    if peak and peak >= fill * 1.05 - 1e-10:
+                        hit = True
+                    elif not missing_high:
+                        hit = False
         outcomes.append(
             {
                 "n": n,
@@ -198,6 +346,7 @@ def evaluate_sample(
         "status": status,
         "gap": gap,
         "touch": touched,
+        "stopped_on": stopped_on,
         "windows": outcomes,
     }
 
@@ -268,7 +417,12 @@ def sample_group(dimension, record, market, state, appearance, star):
     if dimension == "dip":
         return {"none": "无低吸点", "partial": "部分符合", "full": "完全符合"}.get(dip.get("status"), "未知")
     if dimension == "pool":
-        return {"A": "A 进攻", "B": "B 低吸", "C": "C 观察"}.get((obs.get("pool") or {}).get("id"), "未知")
+        pool_id = (obs.get("pool") or {}).get("id")
+        if pool_id == "S":
+            return "S 趋势慢爬(P1)" if (obs.get("slow_climb") or {}).get("grade") == "P1" else "S 观察(P2/P3)"
+        return POOL_LABELS.get(pool_id, "未知")
+    if dimension == "track":
+        return TRACK_LABELS.get(obs.get("track") or "mainline", "未知")
     if dimension == "niche":
         return (obs.get("niche") or {}).get("label", "未知")
     if dimension == "appearance":
@@ -303,6 +457,9 @@ def analyze(
     mode,
     segment_start=None,
     segment_end=None,
+    stop_exit=False,
+    a_entry="next_open",
+    track="all",
 ):
     from app.services.evening_report_inputs import load_evaluation_inputs
     from app.services.evening_report_sandbox import NOTICE, sandbox_path
@@ -389,6 +546,9 @@ def analyze(
             for row in item.get("records", []):
                 if not row.get("selected"):
                     continue
+                row_track = (row.get("observation") or {}).get("track") or "mainline"
+                if track != "all" and row_track != track:
+                    continue
                 symbol = row["symbol"]
                 label = benchmark_label(
                     indexed, benchmark, day, (row.get("observation") or {}).get("board")
@@ -427,7 +587,30 @@ def analyze(
             if r["formal"]
         }
         halts = {(r["symbol"], str(r["date"])) for r in market.provenance["suspensions"]}
+        minute_map: dict[tuple[str, str], pl.DataFrame] = {}
+        need_minutes = [
+            (row["symbol"], days[1])
+            for row, days, _, _ in month
+            if len(days) > 1
+            and days[1] <= as_of.isoformat()
+            and (
+                basis == "intraday_5m_confirm"
+                or (basis == "auto" and a_entry == "intraday_5m_confirm" and (row["observation"].get("pool") or {}).get("id") == "A")
+            )
+        ]
+        if need_minutes:
+            from app.tickflow.repository import DataStore, KlineRepository
+
+            repo = KlineRepository(DataStore(root))
+            m_symbols = sorted({s for s, _ in need_minutes})
+            m_dates = sorted({date.fromisoformat(d) for _, d in need_minutes})
+            m_frame = repo.get_minute_by_dates(m_symbols, m_dates)
+            if not m_frame.is_empty() and {"symbol", "datetime"} <= set(m_frame.columns):
+                with_day = m_frame.with_columns(pl.col("datetime").dt.date().cast(pl.String).alias("_day"))
+                for (sym, d_str), sub in with_day.partition_by(["symbol", "_day"], as_dict=True).items():
+                    minute_map[(sym, d_str)] = sub.drop("_day")
         for row, days, group, published_at in month:
+            buy_day = days[1] if len(days) > 1 else None
             result = evaluate_sample(
                 row,
                 days,
@@ -439,20 +622,27 @@ def analyze(
                 gap_max=gap_max,
                 as_of=as_of.isoformat(),
                 published_at=published_at,
+                stop_exit=stop_exit,
+                a_entry=a_entry,
+                minute_frame=minute_map.get((row["symbol"], buy_day)) if buy_day else None,
             )
+            obs = row["observation"]
             samples.append(
                 {
                     "day": days[0],
                     "symbol": row["symbol"],
                     "name": row.get("name"),
                     "group": group,
-                    "track": (row["observation"].get("pool") or {}).get("id"),
-                    "attack_grade": (row["observation"].get("attack") or {}).get("grade"),
+                    "track": (obs.get("pool") or {}).get("id"),
+                    "strategy_track": obs.get("track") or "mainline",
+                    "attack_grade": (obs.get("attack") or {}).get("grade"),
+                    "slow_climb_grade": (obs.get("slow_climb") or {}).get("grade"),
+                    "observation_only": _is_observation_only(obs),
                     **result,
                 }
             )
     include_observations = dimension == "pool" or basis == "report_close"
-    grouped_samples = samples if include_observations else [s for s in samples if s["track"] != "C"]
+    grouped_samples = samples if include_observations else [s for s in samples if not s["observation_only"]]
     return {
         "pool": pool,
         "notice": NOTICE if pool == "sandbox" else "",

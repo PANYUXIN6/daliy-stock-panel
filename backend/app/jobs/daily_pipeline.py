@@ -994,6 +994,25 @@ def _run_now(
             emit.finish("failed", "; ".join(mainline_errors))
 
     if postmarket and "mainline" not in skipped:
+        # 可选增强（软降级，不阻断晚报就绪）：1) 触板股 1m 微观特征落盘；2) 当日候选缺失财报小批量按需预热
+        try:
+            from app.services.limit_up_micro import collect_daily_limit_up_micro
+            emit("limit_up_micro", 94, "提取当日触板股微观特征…", skip_log=True)
+            collect_daily_limit_up_micro(repo, capset, today, cancel_check=lambda: emit("limit_up_micro", 94, "检查取消", skip_log=True))
+        except Exception as exc:  # noqa: BLE001 - 涨停微观可选步骤失败只记日志，不阻断晚报
+            logger.warning("涨停微观特征提取跳过(%s): %s", today, exc)
+
+        try:
+            from app.services.evening_report_risk_screen import prewarm_missing_financials
+            from app.services.limit_up_micro import identify_touched_limit_up
+
+            touched_df = identify_touched_limit_up(repo, today)
+            cand_syms = sorted(set(touched_df["symbol"].to_list())) if not touched_df.is_empty() else []
+            if cand_syms:
+                prewarm_missing_financials(repo, capset, cand_syms, max_batch=50)
+        except Exception as exc:  # noqa: BLE001 - 财报预热失败只记日志，晚报标财务待核验
+            logger.warning("晚报候选财报预热跳过(%s): %s", today, exc)
+
         # Readiness belongs to steps 1–8, not to optional minute/book/list stages.
         # Evening calculation runs later as its own job after this writer exits.
         from app.services.evening_report_inputs import save_ready
@@ -1675,13 +1694,20 @@ def start_scheduler(repo: KlineRepository) -> AsyncIOScheduler:
     inst_sched = preferences.get_instruments_schedule()
 
     scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
-    from app.services import auction_board, evening_report_jobs
+    from app.services import auction_board, evening_report_intraday, evening_report_jobs
 
     scheduler.add_job(
         auction_board.run_scheduled, args=[repo, scheduler],
         trigger=CronTrigger(day_of_week="mon-fri", hour=9, minute=25, second=20, timezone="Asia/Shanghai"),
         id=auction_board.JOB_ID, replace_existing=True, coalesce=True, max_instances=1,
         misfire_grace_time=200,
+    )
+
+    scheduler.add_job(
+        evening_report_intraday.run_scheduled_1430, args=[repo],
+        trigger=CronTrigger(day_of_week="mon-fri", hour=14, minute=30, second=5, timezone="Asia/Shanghai"),
+        id=evening_report_intraday.JOB_ID_1430, replace_existing=True, coalesce=True, max_instances=1,
+        misfire_grace_time=300,
     )
 
     scheduler.add_job(

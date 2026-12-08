@@ -61,15 +61,25 @@ def desired_rules(report):
 
     for row in report["records"]:
         obs = row["observation"]
-        if not row["selected"] or obs["pool"]["id"] == "C":
+        pool_id = (obs.get("pool") or {}).get("id")
+        if not row["selected"] or pool_id == "C":
+            continue
+        if pool_id == "S" and (obs.get("slow_climb") or {}).get("grade") != "P1":
+            continue
+        plan = obs.get("next_day_plan")
+        if not plan:
             continue
         symbol = row["symbol"]
         key = symbol.lower().replace(".", "_")
-        plan = obs["next_day_plan"]
-        if obs["pool"]["id"] == "A":
+        if pool_id == "A":
             attacks.append(symbol)
-        else:
+        elif pool_id == "B":
             rules.append(rule("evening_b_" + key, f"{symbol} B池回踩到位（按D日价位）", [symbol], [
+                {"field": "close", "op": "<=", "value": plan["support_price"] * 1.01},
+                {"field": "close", "op": ">=", "value": plan["stop_price"]}], "info", 3600))
+        elif pool_id in ("W", "S"):
+            label = "创业板洗盘" if pool_id == "W" else "趋势慢爬P1"
+            rules.append(rule("evening_dip_" + key, f"{symbol} {label}回踩到位（按D日价位）", [symbol], [
                 {"field": "close", "op": "<=", "value": plan["support_price"] * 1.01},
                 {"field": "close", "op": ">=", "value": plan["stop_price"]}], "info", 3600))
         rules.append(rule("evening_stop_" + key, f"{symbol} 跌破止损参考（按D日价位）", [symbol],
@@ -138,4 +148,39 @@ def sync_after_publication(root, report) -> bool:
                         changed = _sync_user(root, user, rules) or changed
                 except Exception:
                     logger.exception("管理员晚报托管监控刷新失败")
+        return changed
+
+
+def _suspend_user_attack(root, user, today: str, reason: str) -> bool:
+    existing = {r["id"]: r for r in monitor_rules.load_all(root)}
+    rule = existing.get("evening_a_attack")
+    if not rule or rule.get("managed_by") != MANAGED_BY:
+        return False
+    if not active_on(rule, root, today):
+        return False
+    # 尊重用户手动关闭（enabled=False 且无 paused_reason），不覆盖手工状态。
+    if rule.get("enabled") is False and not rule.get("paused_reason"):
+        return False
+    if rule.get("enabled") is False and rule.get("paused_reason") == reason:
+        return False
+    updated = monitor_rules.normalize({**rule, "enabled": False, "paused_reason": reason})
+    monitor_rules.validate(updated)
+    monitor_rules.save_one(root, updated)
+    if _registry:
+        _registry.get(user).monitor_engine.set_rules(monitor_rules.load_all(root))
+    return True
+
+
+def suspend_attack_for_pre_ok(root, today: str, reason: str = "09:25盘前网关熔断暂停") -> bool:
+    """09:25 pre_ok=False 时仅暂停托管 A 池进攻监控，保留所有止损规则不受影响。"""
+    with _lock:
+        changed = False
+        for account in auth.get_store(root).list_active_users():
+            if account["role"] == "admin":
+                user = UserContext(account["id"], "admin", root)
+                try:
+                    with user_scope(user):
+                        changed = _suspend_user_attack(root, user, today, reason) or changed
+                except Exception:
+                    logger.exception("管理员 09:25 托管进攻监控熔断暂停失败")
         return changed

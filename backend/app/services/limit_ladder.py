@@ -294,8 +294,7 @@ def _join_ext_columns(df: pl.DataFrame, repo: Any, ext_columns: str | None) -> t
 
     db = repo.store.db
     data_dir = repo.store.data_dir
-    from app.api.ext_data import _read_ext_dataframe
-    from app.services.ext_data import ExtConfigStore
+    from app.services.ext_data import ExtConfigStore, read_ext_dataframe
 
     ext_store = ExtConfigStore(data_dir)
     configs = {c.id: c for c in ext_store.load_all()}
@@ -315,7 +314,7 @@ def _join_ext_columns(df: pl.DataFrame, repo: Any, ext_columns: str | None) -> t
         try:
             cfg = configs.get(config_id)
             if cfg:
-                ext_df, _ = _read_ext_dataframe(cfg, data_dir)
+                ext_df, _ = read_ext_dataframe(cfg, data_dir)
             else:
                 ext_df = pl.from_arrow(db.query(
                     f"SELECT symbol, {quote_ident(field_name)} FROM {view_name}"

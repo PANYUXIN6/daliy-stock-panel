@@ -463,10 +463,12 @@ def _query_ext_table(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """读取一张扩展数据表的行: 支持等值过滤、排序、日期范围, limit 封顶 100。"""
     if ctx.data_dir is None:
         raise ValueError("数据目录不可用")
-    from fastapi import HTTPException
-
-    from app.api.ext_data import _apply_row_filters, _apply_row_sort, _read_ext_dataframe
-    from app.services.ext_data import ExtConfigStore
+    from app.services.ext_data import (
+        ExtConfigStore,
+        apply_row_filters,
+        apply_row_sort,
+        read_ext_dataframe,
+    )
 
     table = str(args.get("table") or "").strip()
     if not table:
@@ -475,20 +477,17 @@ def _query_ext_table(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     if config is None:
         raise ValueError(f"扩展表不存在: {table} (可先用 list_ext_tables 查看全部表)")
 
-    try:
-        df, active_date = _read_ext_dataframe(
-            config,
-            Path(ctx.data_dir),
-            str(args["date"]) if args.get("date") else None,
-            str(args["start_date"]) if args.get("start_date") else None,
-            str(args["end_date"]) if args.get("end_date") else None,
-        )
-        if args.get("filter"):
-            df = _apply_row_filters(df, [str(args["filter"])])
-        if args.get("sort"):
-            df = _apply_row_sort(df, str(args["sort"]))
-    except HTTPException as exc:  # 复用的过滤/排序/日期校验按契约转错误文案
-        raise ValueError(str(exc.detail)) from exc
+    df, active_date = read_ext_dataframe(
+        config,
+        Path(ctx.data_dir),
+        str(args["date"]) if args.get("date") else None,
+        str(args["start_date"]) if args.get("start_date") else None,
+        str(args["end_date"]) if args.get("end_date") else None,
+    )
+    if args.get("filter"):
+        df = apply_row_filters(df, [str(args["filter"])])
+    if args.get("sort"):
+        df = apply_row_sort(df, str(args["sort"]))
 
     total = df.height
     limit = max(1, min(100, int(args.get("limit") or 20)))

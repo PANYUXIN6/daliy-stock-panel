@@ -5,14 +5,10 @@ import numpy as np
 from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
-    make_signal_matrix,
+    cross_above,
+    cross_below,
     matrix_feature,
-)
-from app.strategy.matrix import (
-    valid_ewm_adjust_false as ewm_adjust_false,
-)
-from app.strategy.matrix import (
-    valid_shift as shift,
+    single_signal_matrix,
 )
 
 META = {
@@ -61,16 +57,10 @@ class MACDGoldenMatrixStrategy:
         market: MarketDataMatrix,
         params: dict,
     ) -> SignalMatrix:
-        valid = np.isfinite(market.close)
-        ema12 = ewm_adjust_false(market.close, valid, span=12)
-        ema26 = ewm_adjust_false(market.close, valid, span=26)
-        dif = ema12 - ema26
-        dif_valid = np.isfinite(dif)
-        dea = ewm_adjust_false(dif, dif_valid, span=9)
-        previous_dif = shift(dif, 1, dif_valid)
-        previous_dea = shift(dea, 1, np.isfinite(dea))
-        golden = (dif > dea) & (previous_dif <= previous_dea)
-        dead = (dif < dea) & (previous_dif >= previous_dea)
+        dif = matrix_feature(market, "macd_dif")
+        dea = matrix_feature(market, "macd_dea")
+        golden = cross_above(dif, dea)
+        dead = cross_below(dif, dea)
 
         entry = (
             golden
@@ -85,14 +75,12 @@ class MACDGoldenMatrixStrategy:
                 params.get("vol_ratio_min", 1.5)
             )
 
-        return make_signal_matrix(
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=dead.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(dead, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_macd_golden",),
-            exit_signal_ids=("signal_macd_dead",),
+            entry,
+            dead,
+            entry_id="signal_macd_golden",
+            exit_id="signal_macd_dead",
         )
 
 

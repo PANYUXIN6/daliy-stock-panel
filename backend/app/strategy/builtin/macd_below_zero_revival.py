@@ -5,9 +5,9 @@ import numpy as np
 from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
-    make_signal_matrix,
     matrix_feature,
-    valid_rolling_min,
+    prior_rolling_min,
+    single_signal_matrix,
 )
 from app.strategy.matrix import (
     valid_shift as shift,
@@ -67,7 +67,7 @@ class MACDBelowZeroRevivalMatrixStrategy:
 
         # 阶段新低: 今日收盘 <= 前 win 日 (不含今日) 的最低收盘; 严格传播 NaN, 防止新股绕过窗口
         valid_close = np.isfinite(market.close)
-        prior_min = shift(valid_rolling_min(market.close, valid_close, win), 1, valid_close)
+        prior_min = prior_rolling_min(market.close, win, valid_close)
         new_low = market.close <= prior_min
 
         # 零下 + DIF 较 revive 日前抬升 (动能拒绝新低)
@@ -75,14 +75,12 @@ class MACDBelowZeroRevivalMatrixStrategy:
 
         # 出场: DIF 上穿零轴 (修复完成)
         exit_ = (dif > 0) & (shift(dif, 1, valid_close) <= 0)
-        return make_signal_matrix(
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=exit_.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_macd_below_zero_revival",),
-            exit_signal_ids=("signal_macd_golden_above_zero",),
+            entry,
+            exit_,
+            entry_id="signal_macd_below_zero_revival",
+            exit_id="signal_macd_golden_above_zero",
         )
 
 

@@ -13,9 +13,12 @@
 from __future__ import annotations
 
 import logging
+from datetime import date, timedelta
 from typing import Any
 
 import polars as pl
+
+from app.indicators.price_gaps import compute_price_gaps
 
 logger = logging.getLogger(__name__)
 
@@ -423,15 +426,10 @@ def _atr_stops(df: pl.DataFrame) -> list[dict]:
 # ================================================================
 
 def _gap_levels(df: pl.DataFrame, lookback: int = 120) -> list[dict]:
-    """近期未回补的向上/向下跳空缺口。
+    """近期未完全回补的向上/向下跳空缺口，直接复用 ``compute_price_gaps`` 统一回补口径。
 
-    向上缺口:当日 low > 前日 high(开盘跳空高开,全天未回补)
-    向下缺口:当日 high < 前日 low(开盘跳空低开,全天未回补)
-
-    缺口是天然的支撑/阻力位。只保留"未回补"的:缺口形成后,后续任何一根 K 线的
-    价格(low/high)只要回到缺口区间内,就算已回补(支撑/阻力已被测试消化),过滤掉。
-    这与"当前价是否在缺口内"无关 —— 即使价格后来远离,只要曾经回补过就不算有效缺口。
-    最后按价格聚合相近缺口(±0.5%),每方向只取距当前价最近的 2~3 个。
+    部分回补时按剩余未回补区间 [lower, upper] 取中点；触及远端边界即完全回补移除。
+    最后按价格聚合相近缺口(±0.5%)，每方向取距当前价最近的至多 3 个。
     """
     if df.is_empty() or df.height < 5:
         return []
@@ -440,47 +438,38 @@ def _gap_levels(df: pl.DataFrame, lookback: int = 120) -> list[dict]:
     if not _ok(close_raw):
         return []
     close = float(close_raw)
-    highs = sub["high"].to_list()
-    lows = sub["low"].to_list()
 
-    # 收集缺口: (形成位置 i, 缺口下沿, 缺口上沿)
-    # 向上缺口: 第 i 日 low > 第 i-1 日 high, 缺口区间 = (highs[i-1], lows[i])
-    # 向下缺口: 第 i 日 high < 第 i-1 日 low, 缺口区间 = (highs[i], lows[i-1])
-    up_gaps: list[tuple[int, float, float]] = []
-    dn_gaps: list[tuple[int, float, float]] = []
-    for i in range(1, len(highs)):
-        if _ok(highs[i]) and _ok(lows[i]) and _ok(highs[i - 1]) and _ok(lows[i - 1]):
-            if lows[i] > highs[i - 1]:
-                up_gaps.append((i, float(highs[i - 1]), float(lows[i])))
-            elif highs[i] < lows[i - 1]:
-                dn_gaps.append((i, float(highs[i]), float(lows[i - 1])))
+    if "date" not in sub.columns:
+        start_day = date(2000, 1, 1)
+        sub = sub.with_columns(
+            pl.date_range(
+                start_day,
+                start_day + timedelta(days=sub.height - 1),
+                eager=True,
+            ).alias("date")
+        )
+    elif sub.schema["date"] == pl.String:
+        sub = sub.with_columns(pl.col("date").str.to_date())
+    elif sub.schema["date"] != pl.Date:
+        sub = sub.with_columns(pl.col("date").cast(pl.Date))
 
-    def _filter_unfilled(gaps: list[tuple[int, float, float]]) -> list[float]:
-        """过滤掉已被回补的缺口。
+    _, gaps = compute_price_gaps(sub)
 
-        回补判定: 缺口在位置 i 形成, 向后扫描 i+1..end, 只要任意一根 K 线的价格区间
-        完全覆盖缺口真空带(low <= g_hi 且 high >= g_lo), 即价格真正穿越了缺口 → 已回补。
-        仅"触及缺口边缘"(如 low 跌到上沿)不算回补, 因为缺口是价格真空带, 必须整个
-        被某根 K 线的高低区间覆盖才算填补了真空。
-        """
-        mids: list[float] = []
-        for i, g_lo, g_hi in gaps:
-            filled = False
-            for j in range(i + 1, len(highs)):
-                if _ok(lows[j]) and _ok(highs[j]) and float(lows[j]) <= g_hi and float(highs[j]) >= g_lo:
-                    filled = True
-                    break
-            if not filled:
-                mids.append((g_lo + g_hi) / 2)
+    def _select_mids(direction: str) -> list[float]:
+        mids = [
+            (float(g["lower"]) + float(g["upper"])) / 2.0
+            for g in gaps
+            if g.get("direction") == direction
+        ]
         agg = _aggregate_levels(mids, 0.005)
         agg.sort(key=lambda v: abs(v - close))
         return agg[:3]
 
     out: list[dict] = []
-    for mid in _filter_unfilled(up_gaps):
+    for mid in _select_mids("up"):
         out.append({"value": round(mid, 2), "label": "向上缺口",
                     "type": "gap", "side": _side(mid, close), "strength": "medium"})
-    for mid in _filter_unfilled(dn_gaps):
+    for mid in _select_mids("down"):
         out.append({"value": round(mid, 2), "label": "向下缺口",
                     "type": "gap", "side": _side(mid, close), "strength": "medium"})
     return out

@@ -6,7 +6,9 @@ import threading
 import time
 from bisect import bisect_left
 from collections import Counter, OrderedDict, defaultdict
+from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
+from dataclasses import dataclass
 from datetime import date
 from math import isfinite
 from pathlib import Path
@@ -100,38 +102,172 @@ def daily_states(root, calendar, securities, *, background=False):
     return future.result()
 
 
+@dataclass(frozen=True)
+class AbnormalReplayInputs:
+    """异动状态机回放所需的标准化输入集合（个股日线、停牌日与基准指数）。"""
+
+    bars_by_sym: dict[str, dict[str, tuple[float | None, float | None]]]
+    raw_closes_by_sym: dict[str, dict[str, float | None]]
+    halts: dict[str, set[str]]
+    replay_halts: dict[str, set[str]]
+    indices: dict[str, dict[str, float]]
+    has_stock_files: bool
+
+
+def load_abnormal_replay_inputs(
+    data_dir: Path | str,
+    as_of: date | str,
+    window_days: Sequence[str],
+    symbols: Sequence[str],
+    *,
+    include_raw_close: bool = False,
+    stock_files: Sequence[Path] | None = None,
+    index_files: Sequence[Path] | None = None,
+    raw_files: Sequence[Path] | None = None,
+    confirmed_halts: Mapping[str, set[str]] | None = None,
+) -> AbnormalReplayInputs:
+    """窄列加载异动回放所需的个股日线、复权缺失标记、停牌集合与基准指数收盘。"""
+    root = Path(data_dir)
+    as_of_date = date.fromisoformat(as_of) if isinstance(as_of, str) else as_of
+    days_list = list(window_days)
+    cand_list = list(symbols)
+    cand_set = set(cand_list)
+
+    resolved_stock = (
+        tuple(_paths(root, "kline_daily_enriched", days_list))
+        if stock_files is None
+        else tuple(stock_files)
+    )
+    resolved_index = (
+        tuple(_paths(root, "kline_index_daily", days_list))
+        if index_files is None
+        else tuple(index_files)
+    )
+    resolved_raw = (
+        tuple(_paths(root, "kline_daily", days_list))
+        if raw_files is None
+        else tuple(raw_files)
+    )
+
+    select_cols: list[Any] = ["symbol", pl.col("date").cast(pl.String), "close", "turnover_rate"]
+    if include_raw_close:
+        select_cols.append("raw_close")
+
+    stocks_df = (
+        scan_enriched_parquet(resolved_stock)
+        .filter(pl.col("symbol").is_in(cand_list) & pl.col("quote_ts").is_null())
+        .select(*select_cols)
+        .collect()
+        if resolved_stock and cand_list
+        else pl.DataFrame()
+    )
+    factors = _factor_events(root, as_of_date, cand_list) if cand_list else None
+    invalid_syms = (
+        set(factors.filter(pl.col("ex_factor").is_null())["symbol"])
+        if factors is not None
+        else set()
+    )
+
+    halts: dict[str, set[str]] = defaultdict(set)
+    if confirmed_halts is not None:
+        for sym, hdays in confirmed_halts.items():
+            sym_up = str(sym).upper()
+            if sym_up in cand_set:
+                halts[sym_up].update(hdays)
+    else:
+        for item in read_suspensions(root, days_list):
+            sym_up = str(item["symbol"]).upper()
+            if sym_up in cand_set:
+                halts[sym_up].add(str(item["date"])[:10])
+
+    if resolved_raw and cand_list:
+        formal_raw = (
+            scan_daily_parquet(resolved_raw)
+            .filter(pl.col("symbol").is_in(cand_list) & pl.col("quote_ts").is_null())
+            .select("symbol", pl.col("date").cast(pl.String), _raw_halt().fill_null(False).alias("halted"))
+            .collect()
+        )
+        if not stocks_df.is_empty():
+            stocks_df = stocks_df.join(
+                formal_raw.filter(~pl.col("halted")), on=["symbol", "date"], how="semi"
+            )
+        for s, d in formal_raw.filter(pl.col("halted")).select("symbol", "date").iter_rows():
+            halts[str(s).upper()].add(str(d)[:10])
+
+    groups = (
+        stocks_df.partition_by("symbol", as_dict=True, include_key=False)
+        if not stocks_df.is_empty()
+        else {}
+    )
+    indices: dict[str, dict[str, float]] = defaultdict(dict)
+    if resolved_index:
+        idx_df = (
+            scan_daily_parquet(resolved_index)
+            .filter(pl.col("symbol").is_in(list(BENCHMARKS.values())) & pl.col("quote_ts").is_null())
+            .select("symbol", pl.col("date").cast(pl.String), "close")
+            .collect()
+        )
+        for s, d, c in idx_df.iter_rows():
+            if c is not None:
+                indices[str(s)][str(d)[:10]] = float(c)
+
+    bars_by_sym: dict[str, dict[str, tuple[float | None, float | None]]] = {}
+    raw_closes_by_sym: dict[str, dict[str, float | None]] = {}
+    replay_halts: dict[str, set[str]] = {}
+    for sym in cand_list:
+        group = groups.get((sym,))
+        bars: dict[str, tuple[float | None, float | None]] = {}
+        raw_closes: dict[str, float | None] = {}
+        if group is not None:
+            if include_raw_close:
+                for d, c, tr, rc in group.iter_rows():
+                    bars[d] = (None if sym in invalid_syms else c, tr)
+                    rc_val = float(rc) if rc is not None and isfinite(rc) else None
+                    c_val = float(c) if c is not None and isfinite(c) else None
+                    raw_closes[d] = rc_val or c_val
+            else:
+                for d, c, tr in group.iter_rows():
+                    bars[d] = (None if sym in invalid_syms else c, tr)
+        sym_halts = set(halts.get(sym, ()))
+        sym_halts.difference_update(bars)
+        bars_by_sym[sym] = bars
+        replay_halts[sym] = sym_halts
+        if include_raw_close:
+            raw_closes_by_sym[sym] = raw_closes
+
+    return AbnormalReplayInputs(
+        bars_by_sym=bars_by_sym,
+        raw_closes_by_sym=raw_closes_by_sym,
+        halts=halts,
+        replay_halts=replay_halts,
+        indices=indices,
+        has_stock_files=bool(resolved_stock),
+    )
+
+
 def _daily_states(root, days, securities, stock_files, index_files, raw_files):
     # Securities contain (symbol, ISO listing date or ""). Names and membership are supplied as-of the caller's day.
     symbols = [s for s, _ in securities]
-    stocks = (scan_enriched_parquet(stock_files).filter(pl.col("symbol").is_in(symbols) & pl.col("quote_ts").is_null())
-              .select("symbol", pl.col("date").cast(pl.String), "close", "turnover_rate").collect())
-    factors = _factor_events(root, date.fromisoformat(days[-1]), symbols)
-    invalid = set(factors.filter(pl.col("ex_factor").is_null())["symbol"]) if factors is not None else set()
-    halts = defaultdict(set)
-    for item in read_suspensions(root, list(days)):
-        halts[item["symbol"]].add(item["date"])
-    if raw_files:
-        formal = (scan_daily_parquet(raw_files).filter(pl.col("symbol").is_in(symbols) & pl.col("quote_ts").is_null())
-                  .select("symbol", pl.col("date").cast(pl.String), _raw_halt().fill_null(False).alias("halted")).collect())
-        stocks = stocks.join(formal.filter(~pl.col("halted")), on=["symbol", "date"], how="semi")
-        for s, d in formal.filter(pl.col("halted")).select("symbol", "date").iter_rows():
-            halts[s].add(d)
-    groups = stocks.partition_by("symbol", as_dict=True, include_key=False)
-    indices = defaultdict(dict)
-    if index_files:
-        frame = (scan_daily_parquet(index_files).filter(pl.col("symbol").is_in(list(BENCHMARKS.values()))
-                                                        & pl.col("quote_ts").is_null())
-                 .select("symbol", pl.col("date").cast(pl.String), "close").collect())
-        for s, d, c in frame.iter_rows():
-            indices[s][d] = c
+    inputs = load_abnormal_replay_inputs(
+        root,
+        days[-1],
+        days,
+        symbols,
+        stock_files=stock_files,
+        index_files=index_files,
+        raw_files=raw_files,
+    )
     results = {}
     for symbol, listing in securities:
-        group = groups.get((symbol,))
-        bars = {day: (None if symbol in invalid else close, turnover)
-                for day, close, turnover in group.iter_rows()} if group is not None else {}
-        halts[symbol].difference_update(bars)
         benchmark = BENCHMARKS[benchmark_key(symbol)]
-        results[symbol] = replay(symbol, days, bars, indices[benchmark], halts[symbol], listing)
+        results[symbol] = replay(
+            symbol,
+            days,
+            inputs.bars_by_sym.get(symbol, {}),
+            inputs.indices[benchmark],
+            inputs.replay_halts.get(symbol, set()),
+            listing,
+        )
     return results
 
 

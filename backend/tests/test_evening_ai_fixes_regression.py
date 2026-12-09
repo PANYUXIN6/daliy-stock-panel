@@ -135,10 +135,11 @@ async def test_assistant_streaming_masks_secret_and_html_errors(monkeypatch):
 
     from app import secrets_store
     from app.custom.assistant import streaming
+    from app.services import ai_provider
 
     monkeypatch.setattr(secrets_store, "get_ai_key", lambda: "sk-super-secret-token")
-    monkeypatch.setattr(streaming, "metering_active", lambda: False)
-    monkeypatch.setattr(streaming, "prepare_metered_call", lambda **kwargs: None)
+    monkeypatch.setattr(ai_provider, "metering_active", lambda: False)
+    monkeypatch.setattr(ai_provider, "prepare_metered_call", lambda **kwargs: None)
 
     class _FakeCompletions:
         async def create(self, **_kwargs):
@@ -152,7 +153,7 @@ async def test_assistant_streaming_masks_secret_and_html_errors(monkeypatch):
             raise httpx.HTTPStatusError("err sk-super-secret-token", request=req, response=resp)
 
     fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
-    monkeypatch.setattr(streaming, "_client", lambda *a, **k: fake_client)
+    monkeypatch.setattr(ai_provider, "_openai_client", lambda *a, **k: fake_client)
 
     with pytest.raises(RuntimeError) as exc_info:
         async for _ in streaming.stream_openai_round([{"role": "user", "content": "hi"}], []):

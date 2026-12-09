@@ -36,6 +36,9 @@ import polars as pl
 from app.market_time import trading_minutes_elapsed_from_dt
 from app.services.ext_data import ExtConfigStore
 from app.services.rps_rotation import _load_concept_map_df
+from app.services.sector_filter import (
+    ROTATION_DEFAULT_EXCLUDE_SECTORS as _DEFAULT_EXCLUDE_SECTORS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,17 +57,6 @@ _ACTIVITY_WINDOW_MIN = 30
 # 自定义展示板块上限 / 活跃默认行数
 _MAX_SERIES_ROWS = 20
 _DEFAULT_SERIES_ROWS = 10
-# 自动活跃榜默认排除的属性类板块 (名称子串匹配): 交易属性/指数成分/持仓/事件类
-# "标签桶"成员数动辄数百上千, 成交额合计天然占优, 会挤出真实题材。用户可通过
-# exclude_sectors 参数整体替换该名单; 传空数组 = 关闭名称过滤 (成员数上限仍生效)。
-_DEFAULT_EXCLUDE_SECTORS = (
-    '融资融券', '转融券', '转债标的', '含可转债', '沪股通', '深股通',
-    'AH股', 'B股', 'GDR', 'MSCI', '富时罗素', '标普道琼斯',
-    '上证50', '上证180', '沪深300', '中证500', '中证800', '中证1000', '科创50',
-    '重仓', '证金持股', '汇金概念',
-    '预盈预增', '预亏预减', '昨日涨停', '昨日连板', '昨日触涨停', '昨日曾涨停',
-    '次新', 'ST板块', 'ST股', '破净', '壳资源', '股权激励', '员工持股', '并购重组',
-)
 # 自动活跃榜成员数上限: 成员数超过该值的板块不参与自动选取 (仍出现在 universe 与自定义清单)
 _MAX_AUTO_MEMBERS = 300
 # 自动榜排序维度: activity=近30分钟成交额合计, score=涨幅+资金流综合分,

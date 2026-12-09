@@ -5,11 +5,10 @@ import numpy as np
 from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
+    cross_below,
+    ma_breakdown_exit,
     make_signal_matrix,
     matrix_feature,
-)
-from app.strategy.matrix import (
-    valid_shift as shift,
 )
 
 META = {
@@ -64,8 +63,8 @@ class BullishAlignmentMatrixStrategy:
             entry &= (ma5 > ma10) & (ma10 > ma20) & (ma20 > ma60)
         if params.get("require_positive_momentum", True):
             entry &= matrix_feature(market, "momentum_20d") > 0
-        ma_dead = (ma5 < ma20) & (shift(ma5, 1) >= shift(ma20, 1))
-        ma20_breakdown = (market.close < ma20) & (shift(market.close, 1) >= shift(ma20, 1))
+        ma_dead = cross_below(ma5, ma20)
+        ma20_breakdown = ma_breakdown_exit(market, ma_values=ma20)
         exit_ = ma_dead | ma20_breakdown
         return make_signal_matrix(
             market.shape,

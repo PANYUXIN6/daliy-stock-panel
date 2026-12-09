@@ -1558,19 +1558,10 @@ class MonitorRuleEngine:
 
         metric = rule.get("metric", "sealed_vol")
         threshold = rule.get("threshold", 0)
-        direction = rule.get("direction", "up")
         cooldown = rule.get("cooldown_seconds", 600)
-        severity = rule.get("severity", "warn")
 
-        # 比较值: sealed_vol 直接用 (手), sealed_amount = 手 × 100股 × close
-        if metric == "sealed_amount":
-            cmp_expr = pl.col("_sealed_vol") * 100 * pl.col("close")
-            unit = "元"
-        else:
-            cmp_expr = pl.col("_sealed_vol")
-            unit = "手"
-
-        # 命中: 封单 > 0 (有数据) 且 比较值 <= 阈值
+        # 向量化预筛: 仅将候选命中行送入共享 evaluate_ladder_entry
+        cmp_expr = pl.col("_sealed_vol") * 100 * pl.col("close") if metric == "sealed_amount" else pl.col("_sealed_vol")
         hit = scoped.filter(
             pl.col("_sealed_vol").is_not_null()
             & (pl.col("_sealed_vol") > 0)
@@ -1579,7 +1570,6 @@ class MonitorRuleEngine:
         if hit.is_empty():
             return []
 
-        warn_label = "炸板预警" if direction == "up" else "翘板预警"
         events: list[dict] = []
         for row in hit.iter_rows(named=True):
             sym = row.get("symbol", "")
@@ -1587,42 +1577,19 @@ class MonitorRuleEngine:
             last = self._last_fire.get(key)
             if last is not None and (now - last) < cooldown:
                 continue
+            event, _ = evaluate_ladder_entry(
+                rule,
+                symbol=sym,
+                sealed_vol=row.get("_sealed_vol"),
+                price=row.get("close"),
+                change_pct=row.get("change_pct"),
+                name=row.get("name") or self._name_map.get(sym) or sym,
+                now=now,
+            )
+            if event is None:
+                continue
             self._last_fire[key] = now
-
-            name = row.get("name") or self._name_map.get(sym) or sym
-            price = row.get("close")
-            pct = row.get("change_pct")
-            sealed_vol = row.get("_sealed_vol")
-            # 预警封单值 (展示用)
-            sealed_value = sealed_vol * 100 * (price or 0) if metric == "sealed_amount" else sealed_vol
-
-            # message 体现预警封单量 + 阈值
-            if metric == "sealed_amount":
-                sv_text = f"{sealed_value / 1e4:.0f}万{unit}"
-                th_text = f"{threshold / 1e4:.0f}万{unit}"
-            else:
-                sv_text = f"{sealed_value:,.0f} {unit}"
-                th_text = f"{threshold:,.0f} {unit}"
-            message = f"{warn_label} · 封单 {sv_text} ≤ {th_text}"
-
-            events.append({
-                "ts": int(now * 1000),
-                "rule_id": rule["id"],
-                "rule_name": rule.get("name", ""),
-                "source": "ladder",
-                "type": warn_label,
-                "symbol": sym,
-                "name": name,
-                "message": message,
-                "price": price,
-                "change_pct": pct,
-                "signals": [],
-                "severity": severity,
-                "conditions": [],
-                "logic": "and",
-                "sealed_value": sealed_value,   # 预警封单量/额 (飞书+记录展示)
-                "sealed_metric": metric,
-            })
+            events.append(event)
         return events
 
     def _default_message(self, rule: dict, ev_type: str = "", sym: str = "",
@@ -1714,3 +1681,69 @@ class MonitorRuleEngine:
                 op_map = {"gte": "≥", "lte": "≤", "gt": ">", "lt": "<", "eq": "="}
                 parts.append(f"{label}{op_map.get(op, op)}{value}")
         return f" {logic_word} ".join(parts)
+
+
+def evaluate_ladder_entry(
+    rule: dict,
+    *,
+    symbol: str,
+    sealed_vol: float | int | None,
+    price: float | None,
+    change_pct: float | None = None,
+    name: str | None = None,
+    now: float | None = None,
+) -> tuple[dict | None, dict[str, Any]]:
+    """评估单条连板梯队封单规则（实时引擎、模拟测试与手动触发的单一权威实现）。"""
+    metric = rule.get("metric", "sealed_vol")
+    threshold = rule.get("threshold", 0)
+    direction = rule.get("direction", "up")
+    warn_label = "炸板预警" if direction == "up" else "翘板预警"
+
+    cur_amt = (sealed_vol * 100 * price) if (sealed_vol and price) else None
+    cur_val = cur_amt if metric == "sealed_amount" else sealed_vol
+    diagnostics: dict[str, Any] = {
+        "metric": metric,
+        "threshold": threshold,
+        "current_value": cur_val,
+        "current_sealed_vol": sealed_vol,
+        "current_sealed_amount": cur_amt,
+    }
+    if cur_val is None or cur_val <= 0 or cur_val > threshold:
+        diagnostics["reason"] = (
+            "封单数据缺失"
+            if cur_val is None
+            else (
+                f"封单 {cur_val:,.0f} > 阈值 {threshold:,.0f}"
+                if cur_val > threshold
+                else "封单为 0"
+            )
+        )
+        return None, diagnostics
+
+    if metric == "sealed_amount":
+        sv_text = f"{cur_val / 1e4:.0f}万元"
+        th_text = f"{threshold / 1e4:.0f}万元"
+    else:
+        sv_text = f"{cur_val:,.0f} 手"
+        th_text = f"{threshold:,.0f} 手"
+
+    event = {
+        "ts": int((time.time() if now is None else now) * 1000),
+        "rule_id": rule["id"],
+        "rule_name": rule.get("name", ""),
+        "source": "ladder",
+        "type": warn_label,
+        "symbol": symbol,
+        "name": name or symbol,
+        "message": f"{warn_label} · 封单 {sv_text} ≤ {th_text}",
+        "price": price,
+        "change_pct": change_pct,
+        "signals": [],
+        "severity": rule.get("severity", "warn"),
+        "conditions": [],
+        "logic": "and",
+        "sealed_value": cur_val,
+        "sealed_metric": metric,
+    }
+    diagnostics["reason"] = ""
+    return event, diagnostics

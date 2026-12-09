@@ -79,7 +79,6 @@ def model_boundary(monkeypatch):
 def _model_client(monkeypatch, responses):
     client = ModelClient(responses)
     monkeypatch.setattr(ai_provider, "_openai_client", lambda *args, **kwargs: client)
-    monkeypatch.setattr(streaming, "_client", lambda *args, **kwargs: client)
     return client
 
 
@@ -259,12 +258,11 @@ async def test_required_metering_parameters_cannot_be_removed_on_retry(
 
 
 async def test_metered_sdk_clients_disable_hidden_retries(model_boundary):
-    clients = [ai_provider._openai_client("test-key", 1), streaming._client(1)]
+    client = ai_provider._openai_client("test-key", 1)
     try:
-        assert all(client.max_retries == 0 for client in clients)
+        assert client.max_retries == 0
     finally:
-        for client in clients:
-            await client.close()
+        await client.close()
 
 
 @pytest.mark.parametrize("assistant", [False, True])
@@ -282,8 +280,7 @@ async def test_request_uses_the_priced_endpoint_even_if_configuration_changes(
         config["ai_base_url"] = "https://unpriced.example/v1"
         return permit
 
-    adapter = streaming if assistant else ai_provider
-    monkeypatch.setattr(adapter, "prepare_metered_call", prepare_and_change_configuration)
+    monkeypatch.setattr(ai_provider, "prepare_metered_call", prepare_and_change_configuration)
     requests = []
 
     async def respond(request):
@@ -305,7 +302,6 @@ async def test_request_uses_the_priced_endpoint_even_if_configuration_changes(
         return client
 
     monkeypatch.setattr(openai, "AsyncOpenAI", make_client)
-    monkeypatch.setattr(streaming, "AsyncOpenAI", make_client)
     try:
         _ = [item async for item in _stream(assistant)]
     finally:

@@ -26,6 +26,7 @@ from app.custom.assistant.permissions import require_tool_access
 from app.custom.assistant.prompt import build_system_prompt
 from app.custom.assistant.streaming import stream_openai_round
 from app.services.ai_provider import (
+    _check_input_budget,
     ai_configured,
     current_ai_context_window,
     current_ai_max_output_tokens,
@@ -104,28 +105,14 @@ def _truncate_history(
     return clean[start:], True
 
 
-def _estimate_input_tokens(messages: list[dict[str, Any]]) -> int:
-    """与核心 ai_provider 相同口径的粗估: 中文 1 字 1 token, 其余 4 字符 1 token。"""
-    total = 0
-    for message in messages:
-        text = str(message.get("content") or "") + str(message.get("reasoning_content") or "")
-        cjk = sum(1 for ch in text if "一" <= ch <= "鿿")
-        total += cjk + (len(text) - cjk) // 4 + 1
-    return max(1, total)
-
-
 def _guard_input_budget(messages: list[dict[str, Any]]) -> None:
-    """输入估算超出上下文窗口时提前报错(口径同核心 _check_input_budget)。"""
-    window = current_ai_context_window()
-    if window <= 0:
-        return
-    reserve = current_ai_max_output_tokens()
-    estimated = _estimate_input_tokens(messages)
-    if estimated + reserve > window:
-        raise ValueError(
-            f"输入过长: 估算输入约 {estimated} tokens, 加上输出预算 {reserve} tokens, "
-            f"超过上下文窗口 {window}。请缩短输入, 或在 AI 设置中调大『上下文窗口』。"
-        )
+    """输入估算超出上下文窗口时提前报错（复用 ai_provider._check_input_budget 统一口径）。"""
+    _check_input_budget(
+        messages,
+        max_tokens=None,
+        context_window=current_ai_context_window(),
+        output_reserve=current_ai_max_output_tokens(),
+    )
 
 
 def _parse_tool_arguments(raw: str) -> dict[str, Any]:

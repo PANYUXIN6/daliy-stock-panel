@@ -5,11 +5,9 @@ import numpy as np
 from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
-    make_signal_matrix,
     matrix_feature,
-)
-from app.strategy.matrix import (
-    valid_shift as shift,
+    prior_any_true,
+    single_signal_matrix,
 )
 
 META = {
@@ -78,20 +76,15 @@ class RSIMidlinePullbackMatrixStrategy:
         entry &= (rsi >= lo) & (rsi <= hi)
 
         # 回踩而非走坏: 近5日内出现过 RSI > hi+5 (强势记忆), 且今日未破中轴下沿
-        was_strong = shift(rsi, 1) > hi + 5
-        for k in range(2, 6):
-            was_strong |= shift(rsi, k) > hi + 5
-        entry &= was_strong
+        entry &= prior_any_true(rsi > hi + 5, 5, np.isfinite(rsi))
 
         exit_ = market.close < matrix_feature(market, "ma20")
-        return make_signal_matrix(
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=exit_.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_rsi_midline_pullback",),
-            exit_signal_ids=("signal_rsi_midline_fail",),
+            entry,
+            exit_,
+            entry_id="signal_rsi_midline_pullback",
+            exit_id="signal_rsi_midline_fail",
         )
 
 

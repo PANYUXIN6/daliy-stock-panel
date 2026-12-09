@@ -5,11 +5,9 @@ import numpy as np
 from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
-    make_signal_matrix,
+    ma_breakdown_exit,
     matrix_feature,
-)
-from app.strategy.matrix import (
-    valid_shift as shift,
+    single_signal_matrix,
 )
 
 META = {
@@ -77,16 +75,13 @@ class TrendBreakoutMatrixStrategy:
             entry &= matrix_feature(market, "vol_ratio_5d") >= float(
                 params.get("vol_ratio_min", 2.0)
             )
-        ma20 = matrix_feature(market, "ma20")
-        exit_ = (market.close < ma20) & (shift(market.close, 1) >= shift(ma20, 1))
-        return make_signal_matrix(
+        exit_ = ma_breakdown_exit(market, "ma20")
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=exit_.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_n_day_high",),
-            exit_signal_ids=("signal_ma20_breakdown",),
+            entry,
+            exit_,
+            entry_id="signal_n_day_high",
+            exit_id="signal_ma20_breakdown",
         )
 
 

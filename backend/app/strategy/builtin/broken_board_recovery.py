@@ -5,8 +5,9 @@ import numpy as np
 from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
-    make_signal_matrix,
+    ma_breakdown_exit,
     matrix_feature,
+    single_signal_matrix,
 )
 from app.strategy.matrix import (
     valid_shift as shift,
@@ -83,16 +84,13 @@ class BrokenBoardRecoveryMatrixStrategy:
             entry &= matrix_feature(market, "change_pct") > float(
                 params.get("change_pct_min", 0.03)
             )
-        ma20 = matrix_feature(market, "ma20")
-        exit_ = (market.close < ma20) & (shift(market.close, 1, valid_close) >= shift(ma20, 1, valid_close))
-        return make_signal_matrix(
+        exit_ = ma_breakdown_exit(market, "ma20")
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=exit_.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_limit_up",),
-            exit_signal_ids=("signal_ma20_breakdown",),
+            entry,
+            exit_,
+            entry_id="signal_limit_up",
+            exit_id="signal_ma20_breakdown",
         )
 
 

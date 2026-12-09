@@ -20,7 +20,9 @@ import hmac
 import json
 import logging
 import time
-from urllib.parse import urlparse
+from collections.abc import Callable
+from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +39,18 @@ _WECOM_MD_MAX_BYTES = 4000
 # 截断提示行: 正文超长被截断时追加, 引导用户回应用内查看完整内容。
 _WECOM_TRUNCATED_HINT = "\n\n…内容较长已截断，更多详情请回到 TickFlow 应用内查看。"
 
-# 飞书自定义机器人 Webhook 前缀 (用于 URL 合法性校验)
+# 飞书自定义机器人 Webhook 前缀 (用于文档与对外兼容引用)
 FEISHU_HOOK_PREFIX = "https://open.feishu.cn/open-apis/bot/v2/hook/"
+_FEISHU_HOST = "open.feishu.cn"
+_FEISHU_PATH_PREFIX = "/open-apis/bot/v2/hook/"
+
+_WECOM_HOST = "qyapi.weixin.qq.com"
+_WECOM_PATH = "/cgi-bin/webhook/send"
+
+_DEFAULT_MAX_ATTEMPTS = 3
+_FEISHU_MAX_ATTEMPTS = _DEFAULT_MAX_ATTEMPTS
+_WECOM_MAX_ATTEMPTS = _DEFAULT_MAX_ATTEMPTS
+_CUSTOM_MAX_ATTEMPTS = _DEFAULT_MAX_ATTEMPTS
 
 
 def _truncate(text: str) -> str:
@@ -49,7 +61,26 @@ def _truncate(text: str) -> str:
 
 def is_valid_feishu_url(url: str) -> bool:
     """校验是否为合法的飞书自定义机器人 Webhook 地址。"""
-    return bool(url) and url.startswith(FEISHU_HOOK_PREFIX)
+    raw = (url or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return False
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return False
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != _FEISHU_HOST
+        or parsed.port is not None
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        return False
+    if not parsed.path.startswith(_FEISHU_PATH_PREFIX):
+        return False
+    hook_id = parsed.path[len(_FEISHU_PATH_PREFIX):]
+    return bool(hook_id) and "/" not in hook_id and hook_id not in {".", ".."}
 
 
 def _gen_sign(timestamp: str, secret: str) -> str:
@@ -92,60 +123,76 @@ def _truncate_to_bytes(text: str, max_bytes: int, suffix: str = "…") -> str:
     return cut.decode("utf-8", errors="ignore") + suffix
 
 
-_FEISHU_MAX_ATTEMPTS = 3
+def _post_json_with_retry(
+    webhook_url: str,
+    *,
+    channel: str,
+    prepare_request: Callable[[], dict[str, Any]],
+    check_business_ok: Callable[[Any], bool] | None = None,
+    accept_2xx: bool = False,
+    max_attempts: int = _DEFAULT_MAX_ATTEMPTS,
+    timeout: float = 5.0,
+) -> bool:
+    """共享 Webhook POST + 指数退避重试 + 复用 httpx.Client。
 
-
-def _post_feishu(webhook_url: str, payload: dict, secret: str, max_attempts: int = _FEISHU_MAX_ATTEMPTS) -> bool:
-    """发送飞书 webhook 请求并判定成败 (供 text / card 共用)。
-
-    成功响应: HTTP 200 且业务 code=0 (或非 JSON/非 dict 的 200)。
-
-    瞬时失败 (网络/超时/HTTP 5xx) 会**带退避重试** —— 告警冷却在事件生成时即打戳,
-    一次瞬时 5xx/timeout 若不重试, 该告警会被冷却窗口(默认 1h)压掉, 离屏用户彻底
-    收不到推送。永久失败 (4xx / 业务 code≠0, 如签名错、URL 失效) 不重试。最终失败
-    记 WARNING (而非之前的 debug), 保证「推送丢了」在日志里可见。
-
-    max_attempts: 尝试次数, 默认 3 (生产推送语义)。诊断用途(如手动测试配置)可传 1,
-    避免失败时等满退避重试。
+    永久失败 (HTTP 4xx 或业务错误码非 0) 直接返回 False 不重试；
+    瞬时失败 (网络异常 / 超时 / HTTP 5xx) 按 1s, 2s 退避重试。
     """
     import httpx
 
+    attempts = max(1, int(max_attempts))
     last_err = ""
-    for attempt in range(1, max_attempts + 1):
-        try:
-            # 启用签名校验时, 请求体须带 timestamp + sign (每次重试都重算, 防时间戳过期)
-            if secret:
-                timestamp = str(int(time.time()))
-                payload["timestamp"] = timestamp
-                payload["sign"] = _gen_sign(timestamp, secret)
-
-            resp = httpx.post(webhook_url, json=payload, timeout=5.0)
-            if resp.status_code == 200:
-                try:
-                    data = resp.json()
-                except ValueError:
-                    return True  # 非 JSON 的 200, 视为成功
-                if isinstance(data, dict):
-                    code = data.get("code", data.get("StatusCode", 0))
-                    if code == 0:
+    with httpx.Client(timeout=timeout) as client:
+        for attempt in range(1, attempts + 1):
+            try:
+                req_kwargs = prepare_request()
+                resp = client.post(webhook_url, **req_kwargs)
+                status_ok = (200 <= resp.status_code < 300) if accept_2xx else (resp.status_code == 200)
+                if status_ok:
+                    if check_business_ok is None:
                         return True
-                    # 业务失败(签名错/格式错等): 重试无益, 直接失败
-                    logger.warning("飞书推送业务失败(不重试): %s", data)
+                    try:
+                        data = resp.json()
+                    except ValueError:
+                        return True
+                    if isinstance(data, dict):
+                        if check_business_ok(data):
+                            return True
+                        logger.warning("%s推送业务失败(不重试): %s", channel, data)
+                        return False
+                    return True
+                last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                if resp.status_code < 500:
+                    logger.warning("%s推送失败(不重试, 客户端错误): %s", channel, last_err)
                     return False
-                return True  # 200 且 JSON 非 dict, 视为成功
-            # 4xx 客户端错误(URL 失效等): 不重试; 5xx: 落入重试
-            last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
-            if resp.status_code < 500:
-                logger.warning("飞书推送失败(不重试, 客户端错误): %s", last_err)
-                return False
-        except Exception as e:  # noqa: BLE001 — 网络/超时, 可重试
-            last_err = str(e)
+            except Exception as exc:  # noqa: BLE001 — 网络/超时瞬时失败可重试，绝不阻断告警主流程
+                logger.debug("%s推送尝试失败", channel, exc_info=True)
+                last_err = str(exc)
 
-        if attempt < max_attempts:
-            time.sleep(min(2 ** (attempt - 1), 3))  # 退避: 1s, 2s
+            if attempt < attempts:
+                time.sleep(min(2 ** (attempt - 1), 3))
 
-    logger.warning("飞书 Webhook 推送最终失败(已重试 %d 次): %s", max_attempts, last_err)
+    logger.warning("%s Webhook 推送最终失败(已重试 %d 次): %s", channel, attempts, last_err)
     return False
+
+
+def _post_feishu(webhook_url: str, payload: dict, secret: str, max_attempts: int = _FEISHU_MAX_ATTEMPTS) -> bool:
+    """发送飞书 webhook 请求并判定成败 (供 text / card 共用)。"""
+    def _prepare() -> dict[str, Any]:
+        body = dict(payload)
+        if secret:
+            timestamp = str(int(time.time()))
+            body["timestamp"] = timestamp
+            body["sign"] = _gen_sign(timestamp, secret)
+        return {"json": body}
+
+    return _post_json_with_retry(
+        webhook_url,
+        channel="飞书",
+        prepare_request=_prepare,
+        check_business_ok=lambda data: data.get("code", data.get("StatusCode", 0)) == 0,
+        max_attempts=max_attempts,
+    )
 
 
 def send_feishu(webhook_url: str, title: str, body: str, secret: str = "", max_attempts: int = _FEISHU_MAX_ATTEMPTS) -> bool:
@@ -238,6 +285,33 @@ def send_feishu_card(webhook_url: str, title: str, subtitle: str, body_md: str, 
 WECOM_HOOK_PREFIX = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send"
 
 
+def _is_valid_wecom_key(key: str, *, min_len: int = 1) -> bool:
+    if len(key) < min_len:
+        return False
+    return not any(ch.isspace() or ch in "/?@#:" for ch in key)
+
+
+def _is_valid_wecom_full_url(raw: str) -> bool:
+    if any(ch.isspace() for ch in raw):
+        return False
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return False
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != _WECOM_HOST
+        or parsed.port is not None
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path != _WECOM_PATH
+        or parsed.fragment
+    ):
+        return False
+    keys = parse_qs(parsed.query, keep_blank_values=True).get("key") or []
+    return len(keys) == 1 and _is_valid_wecom_key(keys[0])
+
+
 def is_valid_wecom_url(url: str) -> bool:
     """校验是否为合法的企业微信群推送 Webhook 地址。
 
@@ -245,62 +319,55 @@ def is_valid_wecom_url(url: str) -> bool:
       - 完整: https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx
       - 仅 key: xxx (企业微信群推送 Webhook 的 key 为 36 位 UUID 样式, 保存时自动补全)
     """
-    if not url:
+    raw = (url or "").strip()
+    if not raw:
         return False
-    if url.startswith(WECOM_HOOK_PREFIX):
-        return True
-    # 纯 key: 企业微信 key 形如 12345678-1234-1234-1234-1234567890ab (36 位),
-    # 但用户可能截断, 放宽到 >= 20 位的无空格无斜杠字符串。
-    url = url.strip()
-    if " " in url or "/" in url or "?" in url:
-        return False
-    return len(url) >= 20
+    if "://" in raw:
+        return _is_valid_wecom_full_url(raw)
+    return _is_valid_wecom_key(raw, min_len=20)
 
 
 def normalize_wecom_url(url: str) -> str:
-    """把纯 key 补全为完整 Webhook URL。已是完整 URL 则原样返回。"""
-    url = (url or "").strip()
-    if not url:
+    """把纯 key 补全为完整 Webhook URL。已是带协议的 URL 则原样返回。"""
+    raw = (url or "").strip()
+    if not raw:
         return ""
-    if url.startswith(WECOM_HOOK_PREFIX):
-        return url
-    return f"{WECOM_HOOK_PREFIX}?key={url}"
+    if "://" in raw:
+        return raw
+    return f"{WECOM_HOOK_PREFIX}?key={raw}"
 
 
-def _post_wecom(webhook_url: str, payload: dict) -> bool:
-    """发送一次企业微信 webhook 请求并判定成败。
+def _post_wecom(
+    webhook_url: str,
+    payload: dict,
+    max_attempts: int = _WECOM_MAX_ATTEMPTS,
+) -> bool:
+    """发送企业微信 webhook 请求 (带指数退避重试) 并判定成败。
 
     成功响应: HTTP 200 且 errcode=0。失败静默返回 False。
     """
-    try:
-        import httpx
-
-        resp = httpx.post(webhook_url, json=payload, timeout=5.0)
-        if resp.status_code == 200:
-            try:
-                data = resp.json()
-                if isinstance(data, dict):
-                    # errcode=0 表示成功; 45009=频率限制, 其它非零=业务失败
-                    if data.get("errcode") == 0:
-                        return True
-                    logger.warning("企业微信推送业务失败: %s", data)
-                    return False
-            except ValueError:
-                return True
-        logger.warning("企业微信推送 HTTP %s: %s", resp.status_code, resp.text[:200])
-        return False
-    except Exception as e:  # noqa: BLE001
-        logger.warning("企业微信 Webhook 推送失败: %s", e)
-        return False
+    return _post_json_with_retry(
+        webhook_url,
+        channel="企业微信",
+        prepare_request=lambda: {"json": payload},
+        check_business_ok=lambda data: data.get("errcode") == 0,
+        max_attempts=max_attempts,
+    )
 
 
-def send_wecom(webhook_url: str, title: str, body: str) -> bool:
+def send_wecom(
+    webhook_url: str,
+    title: str,
+    body: str,
+    max_attempts: int = _WECOM_MAX_ATTEMPTS,
+) -> bool:
     """推送一条文本消息到企业微信群推送 Webhook。
 
     Args:
         webhook_url: 企业微信群推送 Webhook 地址 (或纯 key, 会自动补全)
         title:       消息标题 (与正文拼接为一条文本)
         body:        消息正文
+        max_attempts: 尝试次数 (默认 3, 与飞书/自定义通道一致)
 
     Returns:
         True=成功送达, False=失败或 URL 非法。
@@ -315,23 +382,16 @@ def send_wecom(webhook_url: str, title: str, body: str) -> bool:
         return False
 
     payload: dict = {"msgtype": "text", "text": {"content": text}}
-    return _post_wecom(webhook_url, payload)
+    return _post_wecom(webhook_url, payload, max_attempts=max_attempts)
 
 
-def send_wecom_markdown(webhook_url: str, title: str, body_md: str) -> bool:
-    """推送一条 Markdown 消息到企业微信群推送 Webhook —— 承载完整复盘报告。
-
-    企业微信群推送 Webhook 原生支持 markdown 类型 (比飞书 interactive 卡片简单),
-    支持 # ## **粗体** >引用 - 列表 等基础语法, 单条上限 4096 字节。
-
-    Args:
-        webhook_url: 企业微信群推送 Webhook 地址 (或纯 key)
-        title:       标题 (作为一级标题 ## 拼到正文前)
-        body_md:     markdown 正文
-
-    Returns:
-        True=成功送达, False=失败或 URL 非法。
-    """
+def send_wecom_markdown(
+    webhook_url: str,
+    title: str,
+    body_md: str,
+    max_attempts: int = _WECOM_MAX_ATTEMPTS,
+) -> bool:
+    """推送一条 Markdown 消息到企业微信群推送 Webhook —— 承载完整复盘报告。"""
     webhook_url = normalize_wecom_url(webhook_url)
     if not is_valid_wecom_url(webhook_url):
         return False
@@ -344,15 +404,12 @@ def send_wecom_markdown(webhook_url: str, title: str, body_md: str) -> bool:
         return False
 
     payload: dict = {"msgtype": "markdown", "markdown": {"content": content}}
-    return _post_wecom(webhook_url, payload)
+    return _post_wecom(webhook_url, payload, max_attempts=max_attempts)
 
 
 # ================================================================
 # 通用第三方 JSON Webhook
 # ================================================================
-
-_CUSTOM_MAX_ATTEMPTS = 3
-
 
 def is_valid_custom_url(url: str) -> bool:
     """Accept absolute HTTP(S) URLs, including LAN endpoints used by local deployments."""
@@ -398,25 +455,10 @@ def send_custom(
         headers["X-TickFlow-Timestamp"] = timestamp
         headers["X-TickFlow-Signature"] = f"sha256={digest}"
 
-    import httpx
-
-    last_err = ""
-    for attempt in range(1, max_attempts + 1):
-        try:
-            response = httpx.post(
-                webhook_url, content=encoded, headers=headers, timeout=5.0,
-            )
-            if 200 <= response.status_code < 300:
-                return True
-            last_err = f"HTTP {response.status_code}: {response.text[:200]}"
-            if response.status_code < 500:
-                logger.warning("第三方 Webhook 推送失败(不重试): %s", last_err)
-                return False
-        except Exception as exc:  # noqa: BLE001 — 第三方通知通道错误按既有重试结果上报，不中断告警主流程
-            logger.debug("第三方 Webhook 推送尝试失败", exc_info=True)
-            last_err = str(exc)
-        if attempt < max_attempts:
-            time.sleep(min(2 ** (attempt - 1), 3))
-
-    logger.warning("第三方 Webhook 推送最终失败(已重试 %d 次): %s", max_attempts, last_err)
-    return False
+    return _post_json_with_retry(
+        webhook_url,
+        channel="第三方",
+        prepare_request=lambda: {"content": encoded, "headers": headers},
+        accept_2xx=True,
+        max_attempts=max_attempts,
+    )

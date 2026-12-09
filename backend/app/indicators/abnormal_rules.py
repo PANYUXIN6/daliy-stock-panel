@@ -298,8 +298,17 @@ def advance(
     )
 
 
-def replay(symbol, calendar, bars, indices, halted, listing=None):
-    """The first session supplies the previous close for the bounded replay."""
+def _replay_loop(
+    symbol,
+    calendar,
+    bars,
+    indices,
+    halted,
+    listing=None,
+    *,
+    trace_days: int | None = None,
+):
+    """共享状态机回放内核；trace_days=None 时跳过快照复制。"""
     state = DailyState(BENCHMARKS[benchmark_key(symbol)])
     listing = parse_listing_date(listing)
     first = bisect_left(calendar, listing.isoformat()) if listing else 0
@@ -309,6 +318,12 @@ def replay(symbol, calendar, bars, indices, halted, listing=None):
     history_complete = len(calendar) >= LOOKBACK + 1 or bool(
         calendar and listing and listing.isoformat() >= calendar[0]
     )
+    trace_start = (
+        max(start, len(calendar) - max(1, trace_days))
+        if trace_days is not None
+        else len(calendar)
+    )
+    traces: list[tuple[str, DailyState, DailyState, dict]] = []
     for i in range(start, len(calendar)):
         day = calendar[i]
         price, turnover = bars.get(day, (None, None))
@@ -318,6 +333,7 @@ def replay(symbol, calendar, bars, indices, halted, listing=None):
             state.prev_index = index
             if i < len(calendar) - 1:
                 continue
+        prev_snapshot = copy(state) if i >= trace_start else None
         free = bool(
             listing
             and is_no_limit_day(symbol, listing, date.fromisoformat(day), day_rank=i - first + 1)
@@ -327,8 +343,19 @@ def replay(symbol, calendar, bars, indices, halted, listing=None):
         )
         if result["price_gap"] or result["turnover_status"] == "data_gap":
             history_complete = False
+        if prev_snapshot is not None:
+            result_copy = dict(result, history_complete=history_complete)
+            traces.append((day, prev_snapshot, copy(state), result_copy))
     if result is not None:
         result["history_complete"] = history_complete
+    return state, result, traces
+
+
+def replay(symbol, calendar, bars, indices, halted, listing=None):
+    """The first session supplies the previous close for the bounded replay."""
+    state, result, _ = _replay_loop(
+        symbol, calendar, bars, indices, halted, listing, trace_days=None
+    )
     return state, result
 
 
@@ -495,41 +522,9 @@ def project_next_day_headroom(
 
 def replay_recent(symbol, calendar, bars, indices, halted, listing=None, *, trace_days: int = 1):
     """回放状态机并保留末尾 trace_days 个交易日的 (day, prev_state, state, result) 快照。"""
-    state = DailyState(BENCHMARKS[benchmark_key(symbol)])
-    listing = parse_listing_date(listing)
-    first = bisect_left(calendar, listing.isoformat()) if listing else 0
-    start = max(0, len(calendar) - LOOKBACK - 1, first)
-    history_complete = len(calendar) >= LOOKBACK + 1 or bool(
-        calendar and listing and listing.isoformat() >= calendar[0]
+    return _replay_loop(
+        symbol, calendar, bars, indices, halted, listing, trace_days=max(1, trace_days)
     )
-    trace_start = max(start, len(calendar) - max(1, trace_days))
-    traces: list[tuple[str, DailyState, DailyState, dict]] = []
-    result = None
-    for i in range(start, len(calendar)):
-        day = calendar[i]
-        price, turnover = bars.get(day, (None, None))
-        index = indices.get(day)
-        if i == start:
-            state.prev_stock = price
-            state.prev_index = index
-            if i < len(calendar) - 1:
-                continue
-        prev_snapshot = copy(state) if i >= trace_start else None
-        free = bool(
-            listing
-            and is_no_limit_day(symbol, listing, date.fromisoformat(day), day_rank=i - first + 1)
-        )
-        result = advance(
-            state, day, price, index, turnover, halted=day in halted, unrestricted=free
-        )
-        if result["price_gap"] or result["turnover_status"] == "data_gap":
-            history_complete = False
-        if prev_snapshot is not None:
-            result_copy = dict(result, history_complete=history_complete)
-            traces.append((day, prev_snapshot, copy(state), result_copy))
-    if result is not None:
-        result["history_complete"] = history_complete
-    return state, result, traces
 
 
 def classify_abnormal_badges(

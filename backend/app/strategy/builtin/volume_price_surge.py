@@ -5,11 +5,10 @@ import numpy as np
 from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
-    make_signal_matrix,
+    cross_above,
+    ma_breakdown_exit,
     matrix_feature,
-)
-from app.strategy.matrix import (
-    valid_shift as shift,
+    single_signal_matrix,
 )
 
 META = {
@@ -56,8 +55,8 @@ class VolumePriceSurgeMatrixStrategy:
 
     def compute_signals(self, market: MarketDataMatrix, params: dict) -> SignalMatrix:
         ma20 = matrix_feature(market, "ma20")
-        breakout = (market.close > ma20) & (shift(market.close, 1) <= shift(ma20, 1))
-        breakdown = (market.close < ma20) & (shift(market.close, 1) >= shift(ma20, 1))
+        breakout = cross_above(market.close, ma20)
+        breakdown = ma_breakdown_exit(market, ma_values=ma20)
         entry = np.ones(market.shape, dtype=bool)
         if params.get("require_ma20_breakout", True):
             entry &= breakout
@@ -67,14 +66,12 @@ class VolumePriceSurgeMatrixStrategy:
             )
         if params.get("require_bullish_candle", True):
             entry &= market.close > market.open
-        return make_signal_matrix(
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=breakdown.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(breakdown, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_ma20_breakout",),
-            exit_signal_ids=("signal_ma20_breakdown",),
+            entry,
+            breakdown,
+            entry_id="signal_ma20_breakout",
+            exit_id="signal_ma20_breakdown",
         )
 
 

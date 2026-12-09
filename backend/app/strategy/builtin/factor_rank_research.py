@@ -7,7 +7,7 @@ from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
     build_matrix_score,
-    make_signal_matrix,
+    single_signal_matrix,
 )
 
 META = {
@@ -127,15 +127,13 @@ class FactorRankResearchMatrixStrategy:
         entry = universe & (score >= np.float32(entry_score))
         entry = _limit_top_rank(entry, score, top_rank)
         exit_ = universe & (score <= np.float32(exit_score))
-        return make_signal_matrix(
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=exit_.astype(np.uint8),
+            entry,
+            exit_,
             score=np.where(np.isfinite(score), score, np.float32(0.0)),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_factor_rank_entry",),
-            exit_signal_ids=("signal_factor_rank_exit",),
+            entry_id="signal_factor_rank_entry",
+            exit_id="signal_factor_rank_exit",
         )
 
 

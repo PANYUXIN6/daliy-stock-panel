@@ -1,12 +1,10 @@
 """放量创60日新高 — 突破前期高点平台 + 量能确认"""
 
-import numpy as np
-
 from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
-    make_signal_matrix,
     matrix_feature,
+    single_signal_matrix,
 )
 from app.strategy.matrix import (
     valid_shift as shift,
@@ -69,14 +67,12 @@ class BreakoutNewHigh60dMatrixStrategy:
             entry &= matrix_feature(market, "vol_ratio_5d") >= float(params.get("vol_ratio_min", 1.3))
         ma20 = matrix_feature(market, "ma20")
         exit_ = market.close < ma20
-        return make_signal_matrix(
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=exit_.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_breakout_high_60d",),
-            exit_signal_ids=("signal_break_ma20_lose",),
+            entry,
+            exit_,
+            entry_id="signal_breakout_high_60d",
+            exit_id="signal_break_ma20_lose",
         )
 
 

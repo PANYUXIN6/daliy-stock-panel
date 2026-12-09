@@ -5,13 +5,10 @@ import numpy as np
 from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
-    make_signal_matrix,
     matrix_feature,
-    valid_rolling_max,
-    valid_rolling_min,
-)
-from app.strategy.matrix import (
-    valid_shift as shift,
+    prior_rolling_max,
+    prior_rolling_min,
+    single_signal_matrix,
 )
 
 META = {
@@ -75,8 +72,8 @@ class PlatformConsolidationBreakoutMatrixStrategy:
 
         # 平台区间: 前 days 日 (不含今日) 的最高/最低; 严格传播 NaN, 防止新股绕过平台天数
         valid_close = np.isfinite(market.close)
-        prior_high = shift(valid_rolling_max(market.high, valid_close, days), 1, valid_close)
-        prior_low = shift(valid_rolling_min(market.low, valid_close, days), 1, valid_close)
+        prior_high = prior_rolling_max(market.high, days, valid_close)
+        prior_low = prior_rolling_min(market.low, days, valid_close)
         range_pct = (prior_high - prior_low) / market.close * 100.0
 
         # 平台成立 + 今日放量突破平台上沿
@@ -85,14 +82,12 @@ class PlatformConsolidationBreakoutMatrixStrategy:
         entry &= matrix_feature(market, "vol_ratio_5d") >= float(params.get("vol_ratio_min", 1.5))
 
         exit_ = market.close < matrix_feature(market, "ma20")
-        return make_signal_matrix(
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=exit_.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_platform_breakout",),
-            exit_signal_ids=("signal_platform_fail_ma20",),
+            entry,
+            exit_,
+            entry_id="signal_platform_breakout",
+            exit_id="signal_platform_fail_ma20",
         )
 
 

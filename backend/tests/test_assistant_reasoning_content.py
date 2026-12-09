@@ -56,9 +56,10 @@ async def test_stream_preserves_reasoning_including_empty_strings(monkeypatch, r
         return Stream([*chunks, chunk(end, "tool_calls" if tool_round else "stop")])
 
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-    monkeypatch.setattr(streaming, "_client", lambda timeout: client)
-    monkeypatch.setattr(streaming, "current_ai_model", lambda: "deepseek-test")
-    monkeypatch.setattr(streaming, "_build_kwargs", lambda _: {})
+    monkeypatch.setattr(ai_provider.secrets_store, "get_ai_key", lambda: "test-key")
+    monkeypatch.setattr(ai_provider, "_openai_client", lambda *a, **k: client)
+    monkeypatch.setattr(ai_provider, "current_ai_model", lambda: "deepseek-test")
+    monkeypatch.setattr(ai_provider, "_openai_kwargs", lambda **k: {})
     events = [event async for event in streaming.stream_openai_round([
         {"role": "assistant", "content": "旧回答"}, {"role": "user", "content": "继续"},
     ], [])]

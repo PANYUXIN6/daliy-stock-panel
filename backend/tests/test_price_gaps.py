@@ -100,3 +100,17 @@ def test_api_local_read_etf_validation_live_and_read_failure(monkeypatch):
         raise OSError("bad local parquet")
     repo.get_daily_asset = broken
     assert client.get("/api/kline/gaps", params=params).status_code == 503
+
+
+def test_levels_gap_levels_matches_compute_price_gaps_fill_contract():
+    from app.indicators.levels import _gap_levels
+
+    # 向上缺口 (10, 12) 后被 (11, 12.5) 部分回补为 (10, 11)，中点应为 10.50（而非被旧实现误判为完全回补）
+    partial = prices([(8, 9), (9, 10), (12, 13), (11, 12.5), (11.2, 12.0)])
+    levels = _gap_levels(partial)
+    assert [lv["value"] for lv in levels] == [10.5]
+    assert levels[0]["label"] == "向上缺口"
+
+    # 触及远端下沿 10.0 后完全回补，不再出现在缺口位中
+    filled = prices([(8, 9), (9, 10), (12, 13), (11, 12.5), (10, 11.2), (10.8, 11.5)])
+    assert _gap_levels(filled) == []

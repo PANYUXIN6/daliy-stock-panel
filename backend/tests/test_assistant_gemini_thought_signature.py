@@ -62,9 +62,12 @@ class _FakeClient:
 
 
 async def _round_end(monkeypatch: pytest.MonkeyPatch, chunks: list[ChatCompletionChunk]) -> dict[str, Any]:
-    monkeypatch.setattr(streaming, "_client", lambda timeout: _FakeClient(chunks))
-    monkeypatch.setattr(streaming, "current_ai_model", lambda: "gemini-3.8-flash")
-    monkeypatch.setattr(streaming, "_build_kwargs", lambda temperature: {})
+    from app.services import ai_provider
+
+    monkeypatch.setattr(ai_provider.secrets_store, "get_ai_key", lambda: "test-key")
+    monkeypatch.setattr(ai_provider, "_openai_client", lambda *a, **k: _FakeClient(chunks))
+    monkeypatch.setattr(ai_provider, "current_ai_model", lambda: "gemini-3.8-flash")
+    monkeypatch.setattr(ai_provider, "_openai_kwargs", lambda **k: {})
     events = [e async for e in streaming.stream_openai_round([{"role": "user", "content": "hi"}], [])]
     assert events[-1]["type"] == "round_end"
     return events[-1]

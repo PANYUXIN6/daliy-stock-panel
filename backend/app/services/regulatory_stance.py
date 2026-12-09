@@ -25,9 +25,8 @@ from app.indicators.abnormal_rules import (
     project_headroom,
     replay_recent,
 )
-from app.parquet import scan_daily_parquet, scan_enriched_parquet
-from app.services import stock_announcements
-from app.services.evening_report_inputs import _factor_events, _raw_halt
+from app.parquet import scan_enriched_parquet
+from app.services import abnormal_moves, stock_announcements
 from app.services.postmarket import read_suspensions
 from app.services.trading_day import calendar_status
 from app.tickflow.sector_review_reader import fingerprint
@@ -537,69 +536,34 @@ def _build_regulatory_stance(
             max_boards_today=day_max_boards.get(as_of_s, 0), peak_boards_3d=peak_3d,
         )
 
-    # 仅为候选标的回放 LOOKBACK+1 日状态机（窄列读取）
+    # 仅为候选标的回放 LOOKBACK+1 日状态机（窄列读取，复用 abnormal_moves 公共加载器）
     cand_list = sorted(candidates)
-    stock_files = _dated_paths(root, "kline_daily_enriched", replay_days)
-    index_files = _dated_paths(root, "kline_index_daily", replay_days)
-    raw_files = _dated_paths(root, "kline_daily", replay_days)
-
-    stocks_df = (
-        scan_enriched_parquet(stock_files)
-        .filter(pl.col("symbol").is_in(cand_list) & pl.col("quote_ts").is_null())
-        .select("symbol", pl.col("date").cast(pl.String), "close", "turnover_rate")
-        .collect()
-        if stock_files
-        else pl.DataFrame()
+    inputs = abnormal_moves.load_abnormal_replay_inputs(
+        root,
+        as_of,
+        replay_days,
+        cand_list,
+        confirmed_halts=confirmed_halts,
     )
-    factors = _factor_events(root, as_of, cand_list)
-    invalid_syms = set(factors.filter(pl.col("ex_factor").is_null())["symbol"]) if factors is not None else set()
-
-    halts: dict[str, set[str]] = defaultdict(set)
-    for sym, hdays in confirmed_halts.items():
-        if sym in candidates:
-            halts[sym].update(hdays)
-    if raw_files:
-        formal_raw = (
-            scan_daily_parquet(raw_files)
-            .filter(pl.col("symbol").is_in(cand_list) & pl.col("quote_ts").is_null())
-            .select("symbol", pl.col("date").cast(pl.String), _raw_halt().fill_null(False).alias("halted"))
-            .collect()
-        )
-        if not stocks_df.is_empty():
-            stocks_df = stocks_df.join(formal_raw.filter(~pl.col("halted")), on=["symbol", "date"], how="semi")
-        for s, d in formal_raw.filter(pl.col("halted")).select("symbol", "date").iter_rows():
-            halts[str(s).upper()].add(str(d)[:10])
-
-    groups = stocks_df.partition_by("symbol", as_dict=True, include_key=False) if not stocks_df.is_empty() else {}
-    indices: dict[str, dict[str, float]] = defaultdict(dict)
-    if index_files:
-        idx_df = (
-            scan_daily_parquet(index_files)
-            .filter(pl.col("symbol").is_in(list(BENCHMARKS.values())) & pl.col("quote_ts").is_null())
-            .select("symbol", pl.col("date").cast(pl.String), "close")
-            .collect()
-        )
-        for s, d, c in idx_df.iter_rows():
-            indices[str(s)][str(d)[:10]] = float(c)
+    halts = inputs.halts
+    indices = inputs.indices
 
     # 逐候选股提取近 W+1 日状态轨迹
     traces_by_sym: dict[str, dict[str, tuple[Any, Any, dict]]] = {}
     for sym in cand_list:
-        group = groups.get((sym,))
-        bars = (
-            {d: (None if sym in invalid_syms else c, tr) for d, c, tr in group.iter_rows()}
-            if group is not None
-            else {}
-        )
-        sym_halts = set(halts.get(sym, ()))
-        sym_halts.difference_update(bars)
         bkey = benchmark_key(sym, sym_names.get(sym) or meta.get(sym, {}).get("name"))
         if not bkey:
             continue
         bench = BENCHMARKS[bkey]
         listing = str(meta.get(sym, {}).get("listing_date") or "")
         _, _, traces = replay_recent(
-            sym, replay_days, bars, indices[bench], sym_halts, listing, trace_days=len(scan_days)
+            sym,
+            replay_days,
+            inputs.bars_by_sym.get(sym, {}),
+            indices[bench],
+            inputs.replay_halts.get(sym, set()),
+            listing,
+            trace_days=len(scan_days),
         )
         traces_by_sym[sym] = {d: (prev_st, cur_st, res) for d, prev_st, cur_st, res in traces}
 

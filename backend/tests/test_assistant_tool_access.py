@@ -212,8 +212,8 @@ async def test_all_tools_can_be_disabled_without_sending_an_empty_tools_paramete
 ):
     from types import SimpleNamespace
 
-    from app.custom.assistant import streaming
     from app.custom.assistant.permissions import set_tool_permissions
+    from app.services import ai_provider
 
     _, owners = actors
     with user_scope(owners["admin"]):
@@ -236,12 +236,13 @@ async def test_all_tools_can_be_disabled_without_sending_an_empty_tools_paramete
         captured.append(kwargs)
         return ModelStream()
 
-    monkeypatch.setattr(streaming, "_client", lambda timeout: SimpleNamespace(
+    monkeypatch.setattr(ai_provider.secrets_store, "get_ai_key", lambda: "test-key")
+    monkeypatch.setattr(ai_provider, "_openai_client", lambda *a, **k: SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
     ))
-    monkeypatch.setattr(streaming, "current_ai_model", lambda: "test-model")
+    monkeypatch.setattr(ai_provider, "current_ai_model", lambda: "test-model")
     # 本用例只验证权限清单与空 tools 协议，成本边界由独立计费测试覆盖。
-    monkeypatch.setattr(streaming, "prepare_metered_call", lambda **kwargs: None)
+    monkeypatch.setattr(ai_provider, "prepare_metered_call", lambda **kwargs: None)
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
     monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda provider=None: False)
 

@@ -333,6 +333,111 @@ def make_signal_matrix(
     )
 
 
+def single_signal_matrix(
+    shape: tuple[int, int],
+    entry: np.ndarray,
+    exit: np.ndarray | None = None,
+    *,
+    entry_id: str | None = None,
+    exit_id: str | None = None,
+    score: np.ndarray | None = None,
+) -> SignalMatrix:
+    """Build a SignalMatrix for strategies with at most one entry and one exit signal ID."""
+    entry_mask = np.asarray(entry, dtype=bool)
+    exit_mask = None if exit is None else np.asarray(exit, dtype=bool)
+    return make_signal_matrix(
+        shape,
+        entry=entry_mask.astype(np.uint8),
+        exit=None if exit_mask is None else exit_mask.astype(np.uint8),
+        score=score,
+        entry_signal_code=np.where(entry_mask, 0, -1).astype(np.int16),
+        exit_signal_code=(
+            None if exit_mask is None else np.where(exit_mask, 0, -1).astype(np.int16)
+        ),
+        entry_signal_ids=(entry_id,) if entry_id else (),
+        exit_signal_ids=(exit_id,) if exit_id else (),
+    )
+
+
+def cross_above(
+    left: np.ndarray,
+    right: np.ndarray,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """True on bars where ``left`` crosses strictly above ``right``."""
+    return (left > right) & (
+        valid_shift(left, 1, valid_mask) <= valid_shift(right, 1, valid_mask)
+    )
+
+
+def cross_below(
+    left: np.ndarray,
+    right: np.ndarray,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """True on bars where ``left`` crosses strictly below ``right``."""
+    return (left < right) & (
+        valid_shift(left, 1, valid_mask) >= valid_shift(right, 1, valid_mask)
+    )
+
+
+def ma_breakdown_exit(
+    market: MarketDataMatrix,
+    ma_name: str = "ma20",
+    *,
+    ma_values: np.ndarray | None = None,
+) -> np.ndarray:
+    """True on bars where close crosses below the given moving average."""
+    ma = matrix_feature(market, ma_name) if ma_values is None else ma_values
+    return cross_below(market.close, ma)
+
+
+def prior_all_true(
+    condition: np.ndarray,
+    days: int,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """True when ``condition`` held on every one of the previous ``days`` effective bars."""
+    flags = np.asarray(condition, dtype=bool).astype(np.float32)
+    mask = valid_shift(flags, 1, valid_mask) == 1.0
+    for offset in range(2, int(days) + 1):
+        mask &= valid_shift(flags, offset, valid_mask) == 1.0
+    return mask
+
+
+def prior_any_true(
+    condition: np.ndarray,
+    days: int,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """True when ``condition`` held on at least one of the previous ``days`` effective bars."""
+    flags = np.asarray(condition, dtype=bool).astype(np.float32)
+    mask = valid_shift(flags, 1, valid_mask) == 1.0
+    for offset in range(2, int(days) + 1):
+        mask |= valid_shift(flags, offset, valid_mask) == 1.0
+    return mask
+
+
+def prior_rolling_max(
+    values: np.ndarray,
+    window: int,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Rolling maximum over the previous ``window`` effective bars (excluding current bar)."""
+    valid = np.isfinite(values) if valid_mask is None else np.asarray(valid_mask, dtype=bool)
+    return valid_shift(valid_rolling_max(values, valid, int(window)), 1, valid)
+
+
+def prior_rolling_min(
+    values: np.ndarray,
+    window: int,
+    valid_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Rolling minimum over the previous ``window`` effective bars (excluding current bar)."""
+    valid = np.isfinite(values) if valid_mask is None else np.asarray(valid_mask, dtype=bool)
+    return valid_shift(valid_rolling_min(values, valid, int(window)), 1, valid)
+
+
 def _finalize_signal_matrix(
     entry: np.ndarray,
     exit_: np.ndarray,

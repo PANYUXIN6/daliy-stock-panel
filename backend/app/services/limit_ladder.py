@@ -8,7 +8,6 @@ from __future__ import annotations
 import logging
 import math
 from bisect import bisect_left
-from collections import defaultdict
 from contextlib import suppress
 from datetime import date
 from pathlib import Path
@@ -30,11 +29,9 @@ from app.indicators.abnormal_rules import (
 )
 from app.indicators.pipeline import current_benchmark_returns
 from app.market_time import cn_today
-from app.parquet import scan_daily_parquet, scan_enriched_parquet
+from app.parquet import scan_enriched_parquet
 from app.price_limits import is_no_limit_day, parse_listing_date
 from app.services import abnormal_moves
-from app.services.evening_report_inputs import _factor_events, _raw_halt
-from app.services.postmarket import read_suspensions
 from app.services.regulatory_stance import _resolve_calendar, get_regulatory_stance
 from app.services.screener import ScreenerService
 from app.services.sector_attribution import attribute_sectors_for_date
@@ -181,50 +178,18 @@ def _replay_subset_for_as_of(
     replay_days = calendar[-(LOOKBACK + 1):]
     cand_list = sorted(rows_by_sym)
     stock_files = _dated_paths(root, "kline_daily_enriched", replay_days)
-    index_files = _dated_paths(root, "kline_index_daily", replay_days)
-    raw_files = _dated_paths(root, "kline_daily", replay_days)
     if not stock_files and not live_syms:
         return {}
 
-    stocks_df = (
-        scan_enriched_parquet(stock_files)
-        .filter(pl.col("symbol").is_in(cand_list) & pl.col("quote_ts").is_null())
-        .select("symbol", pl.col("date").cast(pl.String), "close", "turnover_rate", "raw_close")
-        .collect()
-        if stock_files
-        else pl.DataFrame()
+    inputs = abnormal_moves.load_abnormal_replay_inputs(
+        root,
+        as_of,
+        replay_days,
+        cand_list,
+        include_raw_close=True,
+        stock_files=stock_files,
     )
-    factors = _factor_events(root, as_of, cand_list)
-    invalid_syms = set(factors.filter(pl.col("ex_factor").is_null())["symbol"]) if factors is not None else set()
-
-    halts: dict[str, set[str]] = defaultdict(set)
-    for item in read_suspensions(root, replay_days):
-        s = str(item["symbol"]).upper()
-        if s in rows_by_sym:
-            halts[s].add(str(item["date"])[:10])
-    if raw_files:
-        formal_raw = (
-            scan_daily_parquet(raw_files)
-            .filter(pl.col("symbol").is_in(cand_list) & pl.col("quote_ts").is_null())
-            .select("symbol", pl.col("date").cast(pl.String), _raw_halt().fill_null(False).alias("halted"))
-            .collect()
-        )
-        if not stocks_df.is_empty():
-            stocks_df = stocks_df.join(formal_raw.filter(~pl.col("halted")), on=["symbol", "date"], how="semi")
-        for s, d in formal_raw.filter(pl.col("halted")).select("symbol", "date").iter_rows():
-            halts[str(s).upper()].add(str(d)[:10])
-
-    groups = stocks_df.partition_by("symbol", as_dict=True, include_key=False) if not stocks_df.is_empty() else {}
-    indices: dict[str, dict[str, float]] = defaultdict(dict)
-    if index_files:
-        idx_df = (
-            scan_daily_parquet(index_files)
-            .filter(pl.col("symbol").is_in(list(BENCHMARKS.values())) & pl.col("quote_ts").is_null())
-            .select("symbol", pl.col("date").cast(pl.String), "close")
-            .collect()
-        )
-        for s, d, c in idx_df.iter_rows():
-            indices[str(s)][str(d)[:10]] = float(c)
+    indices = inputs.indices
 
     bench_returns: dict[str, float] = {}
     if live_syms:
@@ -238,22 +203,18 @@ def _replay_subset_for_as_of(
         if not bkey:
             continue
         bench = BENCHMARKS[bkey]
-        group = groups.get((sym,))
-        bars: dict[str, tuple[float | None, float | None]] = {}
-        raw_closes: dict[str, float | None] = {}
-        if group is not None:
-            for d, c, tr, rc in group.iter_rows():
-                bars[d] = (None if sym in invalid_syms else c, tr)
-                raw_closes[d] = _finite(rc) or _finite(c)
-        sym_halts = set(halts.get(sym, ()))
-        sym_halts.difference_update(bars)
+        bars = inputs.bars_by_sym.get(sym, {})
+        raw_closes = inputs.raw_closes_by_sym.get(sym, {})
+        sym_halts = inputs.replay_halts.get(sym, set())
         listing = str(meta.get(sym, {}).get("listing_date") or "")
         is_live = sym in live_syms
         sessions = replay_days[:-1] if is_live else replay_days
         if not sessions:
             continue
 
-        state, result, traces = replay_recent(sym, sessions, bars, indices[bench], sym_halts, listing, trace_days=1)
+        state, result, traces = replay_recent(
+            sym, sessions, bars, inputs.indices[bench], sym_halts, listing, trace_days=1
+        )
         prev_day = replay_days[-2] if len(replay_days) >= 2 else None
         close_qfq = _finite(row.get("close"))
         raw_close = _finite(row.get("raw_close")) or close_qfq

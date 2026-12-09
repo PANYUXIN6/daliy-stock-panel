@@ -20,8 +20,8 @@ from typing import Any
 import polars as pl
 
 from app.parquet import scan_enriched_parquet
-from app.services.evening_report_classification import exclusion as evening_exclusion
 from app.services.rps_rotation import _load_concept_map_df
+from app.services.sector_filter import is_noise_concept
 
 logger = logging.getLogger(__name__)
 
@@ -30,53 +30,7 @@ MAX_FOCUSED_MEMBERS = 800
 STRONG_GAIN_THRESHOLD = 0.06
 MAX_STREAK_LOOKBACK = 15
 
-# 在晚报精确排除表基础上，补充连板视图常见纯状态/通道/行情标签（严格全等匹配）。
-_EXTRA_NOISE_LABELS = frozenset({
-    "昨日涨停_含一字",
-    "昨日连板_含一字",
-    "昨日触板",
-    "转融券标的",
-    "深股通标的",
-    "沪股通标的",
-    "融资融券标的",
-    "百元股",
-    "破净股",
-    "微盘股",
-    "中盘股",
-    "大盘股",
-    "业绩预增",
-    "业绩预亏",
-    "业绩预降",
-    "送转填权",
-    "高送转",
-    "股权激励",
-    "回购增持再贷款概念",
-    "机构重仓",
-    "基金重仓",
-    "社保重仓",
-    "QFII重仓",
-    "汇金持股",
-    "证金概念",
-    "陆股通",
-    "深成500",
-    "创业板综",
-    "上证380",
-    "中证500成份股",
-    "中证1000成份股",
-})
 _FULL_SYMBOL_RE = re.compile(r"^\d{6}\.(SH|SZ|BJ)$")
-
-
-def is_noise_concept(label: str | None) -> bool:
-    """判断概念标签是否属于非产业题材噪音。"""
-    if not label:
-        return True
-    text = label.strip()
-    if not text:
-        return True
-    if evening_exclusion(text) is not None:
-        return True
-    return text in _EXTRA_NOISE_LABELS
 
 
 def _extract_industry_l2(raw: str | None) -> str | None:

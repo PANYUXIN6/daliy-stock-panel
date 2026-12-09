@@ -1,12 +1,10 @@
 """涨停基因活跃股 — 近期多次涨停的活跃标的池 (股性筛选, 非追板)"""
 
-import numpy as np
-
 from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
-    make_signal_matrix,
     matrix_feature,
+    single_signal_matrix,
 )
 
 META = {
@@ -74,14 +72,12 @@ class ActiveLimitGeneMatrixStrategy:
 
         # 出场: 股性冷却 (60日涨停计数回落到阈值下)
         exit_ = matrix_feature(market, "limit_up_count_60d") < int(params.get("min_limit_count", 3)) - 1
-        return make_signal_matrix(
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=exit_.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_active_limit_gene",),
-            exit_signal_ids=("signal_active_gene_cool",),
+            entry,
+            exit_,
+            entry_id="signal_active_limit_gene",
+            exit_id="signal_active_gene_cool",
         )
 
 

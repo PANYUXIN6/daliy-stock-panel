@@ -12,15 +12,10 @@ from collections.abc import Callable
 
 from fastapi import HTTPException
 
-from app.services import pipeline_jobs
-from app.services.collection_status import collection_context
+from app.services import collection_status, pipeline_jobs
 from app.services.pipeline_jobs import (
     JobBusyError,
     JobCancelledError,
-    get_cancel_event,
-    release_run_slot,
-    run_with_capacity,
-    try_acquire_run_slot,
 )
 
 # 长时间任务专用线程池（隔离于 FastAPI 默认线程池，防止阻塞请求处理）
@@ -91,7 +86,7 @@ async def submit_job(
     store = pipeline_jobs.job_store
     store.reap_stale()
     ctx_key = request_key if context_key is None else context_key
-    context = collection_context(ctx_key, repo)
+    context = collection_status.collection_context(ctx_key, repo)
 
     try:
         job_id, is_new = store.create(long_running=long_running, request_key=request_key)
@@ -110,10 +105,10 @@ async def submit_job(
     ) -> None:
         store.progress(job_id, stage, pct, msg, stage_pct=stage_pct, skip_log=skip_log, **task_fields)
 
-    run = make_run(progress, get_cancel_event(job_id)) if with_cancel_event else make_run(progress)
+    run = make_run(progress, pipeline_jobs.get_cancel_event(job_id)) if with_cancel_event else make_run(progress)
 
     async def task() -> None:
-        if not try_acquire_run_slot(job_id):
+        if not pipeline_jobs.try_acquire_run_slot(job_id):
             store.fail(job_id, "已有数据任务在运行(或上一次任务卡死未结束),请稍后再试")
             return
         qs = quote_service
@@ -132,8 +127,10 @@ async def submit_job(
                     else:
                         finalize()
 
-            result = await loop.run_in_executor(_long_task_executor, run_with_capacity, job_id, _run)
-            if context is not None and context == collection_context(ctx_key, repo):
+            result = await loop.run_in_executor(
+                _long_task_executor, pipeline_jobs.run_with_capacity, job_id, _run,
+            )
+            if context is not None and context == collection_status.collection_context(ctx_key, repo):
                 result = {**result, "collection_context": context}
             if finalize is None:
                 from app.services.shared_runtime import publish_data_update, publish_quotes
@@ -151,7 +148,7 @@ async def submit_job(
             store.fail(job_id, str(e))
             _invalidate_storage_cache()
         finally:
-            release_run_slot(job_id)
+            pipeline_jobs.release_run_slot(job_id)
             if (request_key or "").startswith(("postmarket:", "evening_report:")):
                 from app.services.evening_report_jobs import after_job
 
@@ -211,7 +208,7 @@ def run_tracked_sync(fn, job_label: str, *, request_key: str | None = None) -> b
     if not is_new:
         logger.info("scheduled %s 跳过: 已有活跃任务在运行 (job_id=%s)", job_label, job_id)
         return False
-    if not try_acquire_run_slot(job_id):
+    if not pipeline_jobs.try_acquire_run_slot(job_id):
         logger.warning("scheduled %s 跳过: 重任务执行槽被占用(疑似上次任务卡死)", job_label)
         store.fail(job_id, f"scheduled {job_label} skipped: 已有数据任务在运行")
         return False
@@ -228,7 +225,7 @@ def run_tracked_sync(fn, job_label: str, *, request_key: str | None = None) -> b
 
     succeeded = False
     try:
-        result = run_with_capacity(job_id, lambda: fn(on_progress=progress))
+        result = pipeline_jobs.run_with_capacity(job_id, lambda: fn(on_progress=progress))
         store.succeed(job_id, result)
         succeeded = True
         logger.info("scheduled %s completed: job_id=%s", job_label, job_id)
@@ -238,5 +235,5 @@ def run_tracked_sync(fn, job_label: str, *, request_key: str | None = None) -> b
         logger.exception("scheduled %s failed: job_id=%s", job_label, job_id)
         store.fail(job_id, f"scheduled {job_label} failed")
     finally:
-        release_run_slot(job_id)
+        pipeline_jobs.release_run_slot(job_id)
     return succeeded

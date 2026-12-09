@@ -3,7 +3,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useCurrentUser } from '@/lib/auth'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
-import { ScanSearch, Clock, TrendingUp, Star, Filter, Layers, Network, Sparkles, RefreshCw, Settings2, Store, RotateCcw, X, SlidersHorizontal } from 'lucide-react'
+import { ScanSearch, Clock, TrendingUp, Star, Filter, Layers, Network, Sparkles, RefreshCw, Settings2, RotateCcw, X, SlidersHorizontal } from 'lucide-react'
 import { api, genRuleId, type ScreenerStrategy, type ScreenerResult } from '@/lib/api'
 import { fetchMinuteBatchIncremental } from '@/lib/minuteBatchIncremental'
 import { DEFAULT_STRATEGY_NOTIFY_EVENTS } from '@/lib/strategyMonitorEvents'
@@ -26,8 +26,6 @@ import { ScreenerFilter as ScreenerFilterType, defaultFilter, filterActive, coun
 import { StrategySettingsDialog } from '@/components/screener/StrategySettingsDialog'
 import { DefaultStrategyParamsDialog } from '@/components/screener/DefaultStrategyParamsDialog'
 import { StrategyPoolDialog } from '@/components/screener/StrategyPoolDialog'
-import { StrategyBuilderDialog } from '@/components/screener/StrategyBuilderDialog'
-import { StrategyStoreDialog } from '@/components/screener/StrategyStoreDialog'
 import { CompositeStrategyDialog } from '@/components/screener/CompositeStrategyDialog'
 import { EarningsGapVerification, EARNINGS_GAP_STRATEGY_ID, useEarningsGapVerification } from '@/components/screener/EarningsGapVerification'
 import { ListColumnCustomizer } from '@/components/ListColumnCustomizer'
@@ -41,9 +39,6 @@ import {
   saveScreenerColumnConfig,
   type ColumnConfig,
 } from '@/lib/screener-columns'
-
-// 获取策略为占位功能, 暂时隐藏入口; 恢复时改回 true
-const SHOW_STRATEGY_STORE = false
 
 export function Screener() {
   const isAdmin = useCurrentUser()?.role === 'admin'
@@ -65,9 +60,6 @@ export function Screener() {
   }, [])
   const [settingsStrategyId, setSettingsStrategyId] = useState<string | null>(null)
   const [showPoolDialog, setShowPoolDialog] = useState(false)
-  const [showBuilder, setShowBuilder] = useState(false)
-  const [builderMode, setBuilderMode] = useState<'create' | 'modify'>('create')
-  const [showStore, setShowStore] = useState(false)
   const [showDefaultParams, setShowDefaultParams] = useState(false)
   const [showComposite, setShowComposite] = useState(false)
   const { pool, addToPool, removeFromPool, reorderPool, prune } = useStrategyPool()
@@ -656,7 +648,7 @@ export function Screener() {
             </button>
             {/* 创建策略 */}
             <button
-              disabled title="Python 策略由服务器维护者部署" onClick={() => { setBuilderMode('create'); setShowBuilder(true) }}
+              disabled title="Python 策略由服务器维护者部署"
               className="inline-flex items-center gap-1.5 h-7 px-3 rounded-btn
                 text-xs font-medium text-amber-400 border border-amber-400/20 bg-amber-400/5
                 hover:bg-amber-400/15 transition-colors cursor-pointer"
@@ -664,18 +656,6 @@ export function Screener() {
               <Sparkles className="h-3.5 w-3.5" />
               Python 策略仅服务器部署
             </button>
-            {/* 获取策略（占位，敬请期待）— 暂时隐藏 */}
-            {SHOW_STRATEGY_STORE && (
-              <button
-                onClick={() => setShowStore(true)}
-                className="inline-flex items-center gap-1.5 h-7 px-3 rounded-btn
-                  border border-border bg-surface text-xs font-medium text-secondary
-                  hover:text-accent hover:border-accent/50 transition-colors cursor-pointer"
-              >
-                <Store className="h-3.5 w-3.5" />
-                获取策略
-              </button>
-            )}
             {/* 默认基础参数: 之后新建策略默认使用的基础过滤配置 */}
             <button
               onClick={() => setShowDefaultParams(true)}
@@ -1017,25 +997,6 @@ export function Screener() {
           onClose={() => setShowPoolDialog(false)}
         />
       )}
-      <StrategyBuilderDialog
-        open={showBuilder}
-        onClose={() => setShowBuilder(false)}
-        mode={builderMode}
-        existingStrategyIds={allStrategyIds}
-        onSavedId={async (id, researchOnly) => {
-          if (researchOnly) {
-            // AI 策略保存为 research_only 草稿, 不进入策略池, 提示用户去策略池发布
-            toast('AI 策略已保存为草稿，请在策略池「AI」标签发布后使用', 'success')
-            return
-          }
-          const data = await qc.fetchQuery({ queryKey: QK.screenerStrategies('all'), queryFn: () => api.screenerStrategies(), staleTime: 0 })
-          if (!data.presets.some(s => s.id === id)) {
-            throw new Error(`策略 ${id} 已保存但未加载，请检查策略代码`)
-          }
-          addToPool(id)
-
-        }}
-      />
 
       <CompositeStrategyDialog
         open={showComposite}
@@ -1045,11 +1006,6 @@ export function Screener() {
           addToPool(id)
 
         }}
-      />
-
-      <StrategyStoreDialog
-        open={showStore}
-        onClose={() => setShowStore(false)}
       />
     </>
   )

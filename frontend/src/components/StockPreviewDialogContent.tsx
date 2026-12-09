@@ -25,7 +25,6 @@ import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import { storage } from '@/lib/storage'
 import { navItemKey, type NavItem } from '@/lib/listNav'
 import { useListNav } from '@/lib/useListNav'
-import type { ChartRenderer } from '@/lib/chart-types'
 import { DEFAULT_INTRADAY_DAYS } from '@/lib/kline'
 import { ExtensionSlot } from '@/extensions/ExtensionSlot'
 
@@ -89,7 +88,6 @@ function fmtAbnormalCalcTime(asofSec: number): string {
 export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, navList: navListSource, onNavigate }: Props) {
   const isAdmin = useCurrentUser()?.role === 'admin'
   const [view, setView] = useState<PreviewView>('daily')
-  const [renderer, setRenderer] = useState<ChartRenderer>('lightweight')
   const [intradayDays, setIntradayDays] = useState<number | null>(loadIntradayDays)
   const [dateRange, setDateRange] = useState(getDefaultRange)
   const [showMonitorEditor, setShowMonitorEditor] = useState(false)
@@ -498,16 +496,8 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
             {/* 图表内容 — 内衬卡片容器, 图表区与弹窗背景分层 (纯样式) */}
             <div className="flex-1 overflow-auto p-3 sm:p-4">
               <div className="rounded border border-border/50 bg-base/30 p-3">
-              <div className="mb-2 flex justify-end">
-                <label className="flex items-center gap-2 text-[11px] text-muted">图表
-                  <select aria-label="图表渲染方式" value={renderer} onChange={event => setRenderer(event.target.value as ChartRenderer)} className="rounded border border-border bg-base px-2 py-1 text-secondary">
-                    <option value="lightweight">轻量图表</option><option value="echarts">兼容图表</option>
-                  </select>
-                </label>
-              </div>
               {view === 'daily' ? (
                 <StockPanel
-                  renderer={renderer}
                   symbol={symbol}
                   height={420}
                   showIntraday
@@ -524,7 +514,6 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
               ) : (
                 <div className="flex flex-col gap-3">
                 <StockPanel
-                  renderer={renderer}
                   symbol={symbol}
                   dateRange={dateRange}
                   infoBarOnly
@@ -534,7 +523,6 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                   onAssetTypeChange={handleAssetTypeChange}
                 />
                 <StockMultiDayIntradayChart
-                  renderer={renderer}
                   symbol={symbol}
                   days={effectiveIntradayDays}
                   height={480}

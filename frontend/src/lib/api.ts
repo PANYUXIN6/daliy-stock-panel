@@ -1548,14 +1548,6 @@ export interface PaperHolding {
   available_qty: number
 }
 
-export interface PaperNavItem {
-  date: string
-  cash: number
-  mv: number
-  nav: number
-  benchmark_close?: number
-}
-
 export interface PaperOverview {
   initialized: boolean
   account_id?: string
@@ -2003,9 +1995,6 @@ export interface SettingsState {
   ai_model: string
   ai_openai_model?: string
   ai_reasoning_effort?: string
-  ai_codex_model?: string
-  ai_codex_command?: string
-  ai_codex_reasoning_effort?: string
   ai_user_agent: string
   ai_max_output_tokens?: number
   ai_context_window?: number
@@ -2817,7 +2806,6 @@ export const api = {
   sectorReview: (mode: SectorReviewMode, params: SectorReviewParams, signal?: AbortSignal) => request<SectorReviewResult>(`/api/sector-review/${mode}?${sectorReviewQuery(params)}`, { signal, quiet: true }),
   sectorReviewMembers: (mode: SectorReviewMode, params: SectorReviewParams, sectorId: string, snapshotId: string, page: number, signal?: AbortSignal) => request<SectorReviewMembers>(`/api/sector-review/members?${sectorReviewQuery({ ...params, mode, sector_id: sectorId, snapshot_id: snapshotId, page, page_size: 30 })}`, { signal, quiet: true }),
   aiCredits: fetchAiCredits,
-  health: () => request<{ status: string; version: string; mode: string }>('/health'),
 
   // ===== Auth (访问认证) =====
   authStatus: () => request<AuthStatus>('/api/auth/status', { quiet: true }),
@@ -2844,8 +2832,8 @@ export const api = {
       method: 'PUT', body: JSON.stringify({ permissions }), quiet: true,
     }),
   /** 保存 AI 配置 */
-  saveAiSettings: (ai: { provider?: string; base_url?: string; model?: string; reasoning_effort?: string; codex_command?: string; codex_reasoning_effort?: string; user_agent?: string; max_output_tokens?: number; context_window?: number; round_checkpoint?: number }) =>
-    request<{ ok: boolean; ai_provider?: string; ai_model?: string; ai_openai_model?: string; ai_reasoning_effort?: string; ai_codex_model?: string; ai_codex_command?: string; ai_codex_reasoning_effort?: string; ai_configured?: boolean; ai_max_output_tokens?: number; ai_context_window?: number; ai_round_checkpoint?: number }>('/api/settings/ai', {
+  saveAiSettings: (ai: { provider?: string; base_url?: string; model?: string; reasoning_effort?: string; user_agent?: string; max_output_tokens?: number; context_window?: number; round_checkpoint?: number }) =>
+    request<{ ok: boolean; ai_provider?: string; ai_model?: string; ai_openai_model?: string; ai_reasoning_effort?: string; ai_configured?: boolean; ai_max_output_tokens?: number; ai_context_window?: number; ai_round_checkpoint?: number }>('/api/settings/ai', {
       method: 'POST',
       body: JSON.stringify(ai),
     }),
@@ -2990,20 +2978,10 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(params),
     }),
-  updatePipelineIndexSymbols: (symbols: string) =>
-    request<{ pipeline_index_symbols: string }>('/api/settings/preferences/pipeline-index-symbols', {
-      method: 'PUT',
-      body: JSON.stringify({ symbols }),
-    }),
   updateRealtimeQuotes: (enabled: boolean) =>
     request<{ realtime_quotes_enabled: boolean; realtime_allowed?: boolean; mode?: string; error?: string }>('/api/settings/preferences/realtime-quotes', {
       method: 'PUT',
       body: JSON.stringify({ realtime_quotes_enabled: enabled }),
-    }),
-  updateRealtimeQuoteScope: (cfg: Partial<Pick<Preferences, 'realtime_pull_stock' | 'realtime_pull_etf'>>) =>
-    request<Partial<Preferences>>('/api/settings/preferences/realtime-quote-scope', {
-      method: 'PUT',
-      body: JSON.stringify(cfg),
     }),
   updateWatchlistGroupsInNav: (enabled: boolean) =>
     request<{ watchlist_groups_in_nav: boolean }>('/api/settings/preferences/watchlist-groups-in-nav', {
@@ -3105,20 +3083,10 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ enabled }),
     }),
-  updateWebhookDefault: (enabled: boolean) =>
-    request<{ webhook_enabled_default: boolean }>('/api/settings/preferences/webhook-enabled-default', {
-      method: 'PUT',
-      body: JSON.stringify({ enabled }),
-    }),
   updateWebhookDefaultChannels: (channels: string[]) =>
     request<{ webhook_default_channels: string[] }>('/api/settings/preferences/webhook-default-channels', {
       method: 'PUT',
       body: JSON.stringify({ channels }),
-    }),
-  updatePipelineSchedule: (hour: number, minute: number) =>
-    request<{ hour: number; minute: number }>('/api/settings/preferences/pipeline-schedule', {
-      method: 'PUT',
-      body: JSON.stringify({ hour, minute }),
     }),
   updateReviewSchedule: (enabled: boolean, hour: number, minute: number) =>
     request<{ enabled: boolean; hour: number; minute: number }>('/api/settings/preferences/review-schedule', {
@@ -3143,11 +3111,6 @@ export const api = {
   runLimitLadderFix: () =>
     request<{ ok: boolean; count: number; msg: string }>('/api/settings/preferences/limit-ladder-monitor/run', {
       method: 'POST',
-    }),
-  updateDepthFinalizeTime: (hour: number, minute: number) =>
-    request<{ hour: number; minute: number }>('/api/settings/preferences/depth-finalize-time', {
-      method: 'PUT',
-      body: JSON.stringify({ hour, minute }),
     }),
   saveNavOrder: (nav_order: string[]) =>
     request<{ nav_order: string[] }>('/api/settings/preferences/nav-order', {
@@ -3301,16 +3264,9 @@ export const api = {
     }>(
       `/api/index/minute?symbol=${encodeURIComponent(symbol)}${date ? `&date=${date}` : ''}`,
     ),
-  syncIndexInstruments: () =>
-    request<{ job_id: string; reused: boolean }>('/api/index/sync_instruments', { method: 'POST' }),
   syncIndexDaily: (days = 365) =>
     request<{ job_id: string; reused: boolean }>(
       `/api/index/sync_daily?days=${days}`,
-      { method: 'POST' },
-    ),
-  syncSymbol: (symbol: string, days = 250) =>
-    request<{ job_id: string; reused: boolean; symbol?: string; status?: string }>(
-      `/api/kline/sync?symbol=${encodeURIComponent(symbol)}&days=${days}`,
       { method: 'POST' },
     ),
   /** 普通同步首次回溯 days 自然日、之后增量；extend 或 days>=365 向前扩展约 days 个交易日 */
@@ -3329,11 +3285,6 @@ export const api = {
     request<{ status: string; removed: number }>('/api/kline/clear_minute', {
       method: 'POST',
       body: JSON.stringify({ confirm: true }),
-    }),
-  extendHistory: (value: number, unit: 'day' | 'month' | 'year') =>
-    request<{ status: string; job_id: string }>('/api/kline/extend_history', {
-      method: 'POST',
-      body: JSON.stringify({ value, unit }),
     }),
   repairDaily: (startDate: string) =>
     request<{ status: string; job_id: string }>('/api/kline/repair_daily', {
@@ -3388,11 +3339,6 @@ export const api = {
       `/api/watchlist/groups/${encodeURIComponent(groupId)}/clear`,
       { method: 'POST' },
     ),
-  watchlistSetGroup: (symbol: string, groupId: string | null) =>
-    request<{ symbols: WatchlistEntry[] }>(
-      `/api/watchlist/${encodeURIComponent(symbol)}/group`,
-      { method: 'PUT', body: JSON.stringify({ group_id: groupId }) },
-    ),
   watchlistGroupTransfer: (symbols: string[], source_group_id: string | null, target_group_id: string, action: 'copy' | 'move') =>
     request<{ symbols: WatchlistEntry[] }>('/api/watchlist/groups/transfer', {
       method: 'POST', body: JSON.stringify({ symbols, source_group_id, target_group_id, action }),
@@ -3407,8 +3353,6 @@ export const api = {
       `/api/watchlist/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(symbol)}`,
       { method: 'DELETE' },
     ),
-  watchlistOcrStatus: () =>
-    request<{ provider: string; available: boolean }>('/api/watchlist/ocr-status'),
   watchlistImportImage: (file: File, signal?: AbortSignal, quiet = false) => {
     const fd = new FormData()
     fd.append('file', file)
@@ -3450,8 +3394,6 @@ export const api = {
       `/api/watchlist/${encodeURIComponent(symbol)}/top`,
       { method: 'POST' },
     ),
-  watchlistClear: () =>
-    request<{ removed: number }>('/api/watchlist', { method: 'DELETE' }),
   watchlistQuotes: () => request<{ quotes: Quote[] }>('/api/watchlist/quotes'),
   watchlistEnriched: (extColumns?: string) =>
     request<{
@@ -3483,12 +3425,6 @@ export const api = {
     request<{ job_id: string; reused: boolean }>('/api/screener/earnings-gap/verify', {
       method: 'POST',
       body: JSON.stringify({ as_of: asOf ?? null, ...(pool ? { pool } : {}) }),
-    }),
-  screenerRunCustom: (conditions: string[], orderBy?: string, limit = 30, pool?: string[], extColumns?: string, assetType: 'stock' | 'etf' = 'stock') =>
-    request<ScreenerResult>('/api/screener/run', {
-      method: 'POST',
-      timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS,
-      body: JSON.stringify({ conditions, order_by: orderBy, limit, pool, ext_columns: extColumns || null, asset_type: assetType }),
     }),
   screenerRunAll: (asOf?: string, strategyIds?: string[], assetType: 'stock' | 'etf' = 'stock', timeframe: '1d' | '1m' = '1d') =>
     request<ScreenerRunAllSummary>(
@@ -3725,12 +3661,6 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  analysisMenuReorder: (ids: string[]) =>
-    request<{ items: AnalysisMenu[] }>('/api/analysis-menus/reorder', {
-      method: 'POST',
-      body: JSON.stringify({ ids }),
-    }),
-
   analysisMenuDelete: (id: string) =>
     request<{ status: string }>(`/api/analysis-menus/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
@@ -3745,18 +3675,6 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(body),
     }),
-
-  /** 字段取值枚举 (filter 配套): 去重 + 计数, 按出现次数降序 */
-  extDataValues: (id: string, field: string, opts?: { date?: string; start_date?: string; end_date?: string; limit?: number }) => {
-    const qs = new URLSearchParams({ field })
-    if (opts?.date) qs.set('date', opts.date)
-    if (opts?.start_date) qs.set('start_date', opts.start_date)
-    if (opts?.end_date) qs.set('end_date', opts.end_date)
-    if (opts?.limit) qs.set('limit', String(opts.limit))
-    return request<{ id: string; field: string; date: string | null; total: number; distinct: number; values: { value: string | number | null; count: number }[] }>(
-      `/api/ext-data/${id}/values?${qs.toString()}`,
-    )
-  },
 
   extDataDelete: (id: string) =>
     request<{ status: string }>(`/api/ext-data/${id}`, { method: 'DELETE' }),
@@ -3785,12 +3703,6 @@ export const api = {
       { method: 'POST', body: fd },
     )
   },
-
-  extDataIngest: (id: string, body: { date?: string; rows: Record<string, unknown>[] }) =>
-    request<{ status: string; rows: number; date: string }>(
-      `/api/ext-data/${id}/ingest`,
-      { method: 'POST', body: JSON.stringify(body) },
-    ),
 
   extDataSchemaAll: () =>
     request<{ items: { id: string; label: string; mode: string; time_field?: string | null; granularity?: 'intraday' | 'daily' | null; columns: { name: string; type: string; label: string }[] }[] }>('/api/ext-data/schema-all'),
@@ -4272,18 +4184,6 @@ export const api = {
   strategyGet: (id: string) =>
     request<StrategyDetail>(`/api/strategies/${id}`),
 
-  strategyRun: (strategyId: string, params?: Record<string, any>, asOf?: string, pool?: string[]) =>
-    request<ScreenerResult>('/api/strategies/run', {
-      method: 'POST',
-      body: JSON.stringify({ strategy_id: strategyId, params, as_of: asOf ?? null, pool }),
-    }),
-
-  strategyRunAll: (asOf?: string) =>
-    request<{ as_of: string | null; results: Record<string, { total: number; as_of: string }> }>(
-      '/api/strategies/run-all',
-      { method: 'POST', body: JSON.stringify({ as_of: asOf ?? null }) },
-    ),
-
   strategySaveConfig: (strategyId: string, overrides: Record<string, any>) =>
     request<{ ok: boolean }>('/api/strategies/config', {
       method: 'POST',
@@ -4502,9 +4402,6 @@ export const api = {
       { method: 'POST' },
     ),
 
-  /** 获取策略源文件内容 */
-  strategyGetSource: (id: string) =>
-    request<{ code: string; source: string }>(`/api/strategies/${id}/source`),
   /** 个人声明式策略包，不包含Python源码。 */
   strategyExportBundle: (id: string) =>
     request<Blob>(`/api/strategies/${encodeURIComponent(id)}/bundle`, { responseType: 'blob', quiet: true }),

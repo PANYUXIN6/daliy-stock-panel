@@ -4,7 +4,6 @@ import { useEffect, useRef, useCallback, useSyncExternalStore } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { SSE_INVALIDATE_PREFIXES, QK, DATASET_QUERY_PREFIXES, dataUpdateQueryPrefixes } from './queryKeys'
 import { klineDailyLatestQueryOptions, mergeLatestKlineRow } from './kline'
-import { getQueryConfig } from './useQueryConfig'
 import { toast } from '@/components/Toast'
 import { pushAlertToasts } from '@/components/AlertToast'
 import { feedReviewEvent } from './reviewStore'
@@ -23,7 +22,8 @@ const _statusListeners = new Set<() => void>()
 
 // 连续失败到达该阈值后弹一次 toast (只弹一次, 恢复后重置)
 const FAILS_BEFORE_TOAST = 3
-// 指数退避上限
+// 指数退避基数与上限
+const RECONNECT_BASE_MS = 5_000
 const BACKOFF_CAP_MS = 60_000
 
 function _emitStatus() {
@@ -299,8 +299,7 @@ export function useQuoteStream(
           toast('实时连接已断开，正在重连…', 'error')
         }
         // 指数退避 (base * 2^(n-1), 上限 60s), 替代原来固定 5s
-        const base = getQueryConfig().sse.reconnectDelay
-        const delay = Math.min(base * 2 ** (failCount - 1), BACKOFF_CAP_MS)
+        const delay = Math.min(RECONNECT_BASE_MS * 2 ** (failCount - 1), BACKOFF_CAP_MS)
         retryRef.current = setTimeout(() => {
           if (!isSessionLocked()) connect()
         }, delay)

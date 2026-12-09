@@ -18,7 +18,7 @@ export interface Props {
 }
 
 // 由 sourceField 判定维度类别 — 纯函数留在壳层, widgets/ScreenerTable/Watchlist
-// 对本模块的静态引用因此不含 lightweight-charts
+// 对本模块的静态引用因此不含 echarts
 export function dimensionKindForSourceField(sourceField: string): DimensionKind | null {
   const separator = sourceField.indexOf('.')
   const field = (separator >= 0 ? sourceField.slice(separator + 1) : sourceField).trim().toLowerCase()
@@ -27,7 +27,7 @@ export function dimensionKindForSourceField(sourceField: string): DimensionKind 
   return null
 }
 
-// 懒加载壳: target 为空时不挂载内容 → lightweight-charts 不随各列表页首屏加载
+// 懒加载壳: target 为空时不挂载内容 → echarts 不随各列表页首屏加载
 const DimensionMembersDialogContent = lazy(() =>
   import('./DimensionMembersDialogContent').then(m => ({ default: m.DimensionMembersDialogContent })),
 )

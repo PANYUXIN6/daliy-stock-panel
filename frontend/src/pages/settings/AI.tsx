@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Save, Loader2, Check, Wifi, WifiOff, Shield,
   Shuffle, Plug, Zap, Settings2, ExternalLink,
-  Terminal, ChevronDown,
+  ChevronDown,
 } from 'lucide-react'
 import { useSettings } from '@/lib/useSharedQueries'
 import { api, type SettingsState } from '@/lib/api'
@@ -27,38 +27,12 @@ const toIntAllowZero = (v: string) => {
   return Number.isInteger(n) && n >= 0 ? n : undefined
 }
 
-const CODEX_PROVIDER = 'codex_cli'
 const OPENAI_PROVIDER = 'openai'
 const OPENAI_COMPAT_PROVIDER = 'openai_compat'
-const CODEX_COMMAND = 'codex'
-const DEFAULT_CODEX_REASONING_EFFORT = 'xhigh'
 const DEFAULT_OPENAI_MODEL = 'gpt-5.5'
 const DEFAULT_REASONING_EFFORT = 'high'
-const SAVED_CODEX_OPTION_VALUE = '__saved_codex_config__'
-const CODEX_REASONING_LABELS: Record<string, string> = {
-  high: '高',
-  xhigh: '极高',
-}
 
-type CodexModelOption = { label: string; value: string; model: string; effort: string; hint: string }
-
-const CODEX_MODEL_OPTIONS: CodexModelOption[] = [
-  { label: 'GPT-5.6 Sol · 极高（推荐）', value: 'gpt-5.6-sol:xhigh', model: 'gpt-5.6-sol', effort: 'xhigh', hint: '旗舰档，适合复杂金融分析与专业任务' },
-  { label: 'GPT-5.6 Terra · 极高', value: 'gpt-5.6-terra:xhigh', model: 'gpt-5.6-terra', effort: 'xhigh', hint: '平衡智能、速度与使用成本' },
-  { label: 'GPT-5.6 Luna · 极高', value: 'gpt-5.6-luna:xhigh', model: 'gpt-5.6-luna', effort: 'xhigh', hint: '适合成本敏感与高频分析任务' },
-  { label: 'gpt-5.5 · 高', value: 'gpt-5.5:high', model: 'gpt-5.5', effort: 'high', hint: '使用 gpt-5.5 + high 推理档' },
-  { label: 'gpt-5.5 · 极高', value: 'gpt-5.5:xhigh', model: 'gpt-5.5', effort: 'xhigh', hint: '使用 gpt-5.5 + xhigh 推理档' },
-  { label: '跟随本机 Codex 默认', value: '', model: '', effort: '', hint: '使用本机 Codex CLI 配置的默认模型与推理强度' },
-]
-
-const codexModelLabel = (model?: string, effort?: string) => {
-  if (!model && !effort) return '默认模型'
-  const modelLabel = model || '默认模型'
-  const effortLabel = effort ? CODEX_REASONING_LABELS[effort] ?? effort : ''
-  return effortLabel ? `${modelLabel} · ${effortLabel}` : modelLabel
-}
-
-type AiPreset = { label: string; provider?: string; url: string; model: string; codexCommand?: string; website: string; websiteLabel: string; description: ReactNode; custom?: boolean; modelList?: boolean }
+type AiPreset = { label: string; provider?: string; url: string; model: string; website: string; websiteLabel: string; description: ReactNode; custom?: boolean; modelList?: boolean }
 
 const PRESETS: AiPreset[] = [
   { label: '自定义', url: '', model: '', website: '', websiteLabel: '', description: '不自动填充任何配置，手动填写 API 地址和模型，密钥由后端配置。', custom: true },
@@ -70,10 +44,10 @@ const PRESETS: AiPreset[] = [
   { label: 'Kimi', url: 'https://api.moonshot.cn/v1', model: 'kimi-k2.7-code', website: 'https://platform.moonshot.cn/', websiteLabel: 'platform.moonshot.cn', description: '月之暗面 Moonshot 官方 OpenAI 兼容接口，支持超长上下文。' },
 ]
 
-const findPreset = (provider: string, baseUrl: string, codexCommand: string) => PRESETS.find(p => {
+const findPreset = (provider: string, baseUrl: string) => PRESETS.find(p => {
   if (p.custom || (p.provider ?? OPENAI_COMPAT_PROVIDER) !== provider) return false
   if (provider === OPENAI_PROVIDER) return true
-  return provider === CODEX_PROVIDER ? p.codexCommand === codexCommand : p.url === baseUrl
+  return p.url === baseUrl
 }) ?? PRESETS[0]
 
 export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
@@ -85,9 +59,6 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
   const [baseUrl, setBaseUrl] = useState('')
   const [model, setModel] = useState('')
   const [reasoningEffort, setReasoningEffort] = useState(DEFAULT_REASONING_EFFORT)
-  const [codexModel, setCodexModel] = useState('')
-  const [codexReasoningEffort, setCodexReasoningEffort] = useState('')
-  const [codexCommand, setCodexCommand] = useState(CODEX_COMMAND)
   const [customUa, setCustomUa] = useState(false)
   const [userAgent, setUserAgent] = useState('')
   const [maxOutputTokens, setMaxOutputTokens] = useState('')
@@ -110,49 +81,24 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
   })
   const draftsInitialized = useRef(false)
 
-  const isCodexProvider = provider === CODEX_PROVIDER
   const isOpenAIProvider = provider === OPENAI_PROVIDER
-  const savedCodexProvider = s?.ai_provider === CODEX_PROVIDER
-  const configured = s?.ai_configured ?? (savedCodexProvider ? !!(s?.ai_codex_command ?? CODEX_COMMAND) : s?.has_ai_key)
+  const configured = s?.ai_configured ?? s?.has_ai_key
   const selectedPreset = PRESETS.find(p => p.label === selectedPresetLabel) ?? PRESETS[0]
-  const configTitle = isCodexProvider ? 'Codex CLI 配置' : isOpenAIProvider ? 'OpenAI 配置' : selectedPreset.custom ? '自定义配置' : `${selectedPreset.label} 配置`
-  const savedCodexModel = s?.ai_codex_model ?? (savedCodexProvider ? (s?.ai_model ?? '') : '')
-  const savedCodexEffort = s?.ai_codex_reasoning_effort ?? ''
-  const savedCodexOptionKnown = CODEX_MODEL_OPTIONS.some(option =>
-    option.model === savedCodexModel && option.effort === savedCodexEffort,
-  )
-  const savedCodexOption: CodexModelOption | null =
-    (savedCodexModel || savedCodexEffort) && !savedCodexOptionKnown
-      ? {
-          label: `${codexModelLabel(savedCodexModel, savedCodexEffort)}（当前配置）`,
-          value: SAVED_CODEX_OPTION_VALUE,
-          model: savedCodexModel,
-          effort: savedCodexEffort,
-          hint: '保留项目中已保存的模型与推理档；此兼容项不可编辑',
-        }
-      : null
-  const codexModelOptions = savedCodexOption
-    ? [savedCodexOption, ...CODEX_MODEL_OPTIONS]
-    : CODEX_MODEL_OPTIONS
-  const selectedCodexModelOption = codexModelOptions.find(option =>
-    option.model === codexModel && option.effort === codexReasoningEffort,
-  ) ?? CODEX_MODEL_OPTIONS[0]
-  const codexModelSelectValue = selectedCodexModelOption.value
-  const canSave = isCodexProvider ? true : !!baseUrl.trim() && !!model.trim()
+  const configTitle = isOpenAIProvider ? 'OpenAI 配置' : selectedPreset.custom ? '自定义配置' : `${selectedPreset.label} 配置`
+  const canSave = !!baseUrl.trim() && !!model.trim()
 
   useEffect(() => {
     if (!s) return
     // 未配置过 AI (无 api_key): 字段留空, 默认选中"自定义"预设, 不预填充后端默认值
     const unconfigured = !s.has_ai_key && !s.ai_configured
-    const savedProvider = s.ai_provider === CODEX_PROVIDER ? OPENAI_COMPAT_PROVIDER : s.ai_provider ?? OPENAI_COMPAT_PROVIDER
+    const savedProvider = s.ai_provider === OPENAI_PROVIDER ? OPENAI_PROVIDER : OPENAI_COMPAT_PROVIDER
     const savedBaseUrl = unconfigured ? '' : (s.ai_base_url ?? '')
-    const savedOpenAIModel = unconfigured ? '' : (s.ai_openai_model ?? (savedProvider !== CODEX_PROVIDER ? s.ai_model : '') ?? '')
-    const savedPreset = unconfigured ? PRESETS[0] : findPreset(savedProvider, savedBaseUrl, s.ai_codex_command ?? CODEX_COMMAND)
+    const savedOpenAIModel = unconfigured ? '' : (s.ai_openai_model ?? s.ai_model ?? '')
+    const savedPreset = unconfigured ? PRESETS[0] : findPreset(savedProvider, savedBaseUrl)
     if (!draftsInitialized.current) {
-      const officialOpenAI = PRESETS.find(p => p.provider === OPENAI_PROVIDER)
-      if (savedProvider === OPENAI_PROVIDER || (savedProvider === CODEX_PROVIDER && savedBaseUrl === officialOpenAI?.url)) {
+      if (savedProvider === OPENAI_PROVIDER) {
         directDrafts.current.openai = { baseUrl: savedBaseUrl, model: savedOpenAIModel }
-      } else if (findPreset(OPENAI_COMPAT_PROVIDER, savedBaseUrl, CODEX_COMMAND).custom) {
+      } else if (findPreset(OPENAI_COMPAT_PROVIDER, savedBaseUrl).custom) {
         directDrafts.current.custom = { baseUrl: savedBaseUrl, model: savedOpenAIModel }
       }
       draftsInitialized.current = true
@@ -162,9 +108,6 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
     setBaseUrl(savedBaseUrl)
     setModel(savedOpenAIModel)
     setReasoningEffort(s.ai_reasoning_effort ?? DEFAULT_REASONING_EFFORT)
-    setCodexModel(s.ai_codex_model ?? (savedProvider === CODEX_PROVIDER ? s.ai_model : '') ?? '')
-    setCodexReasoningEffort(s.ai_codex_reasoning_effort ?? '')
-    setCodexCommand(s.ai_codex_command ?? CODEX_COMMAND)
     const ua = s.ai_user_agent ?? ''
     setCustomUa(!!ua)
     setUserAgent(ua)
@@ -176,10 +119,8 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
   const payload = () => ({
     provider,
     base_url: baseUrl,
-    model: isCodexProvider ? codexModel : model,
+    model,
     ...(isOpenAIProvider ? { reasoning_effort: reasoningEffort } : {}),
-    codex_command: isCodexProvider ? CODEX_COMMAND : codexCommand,
-    codex_reasoning_effort: isCodexProvider ? codexReasoningEffort : '',
     user_agent: customUa ? userAgent : '',
     max_output_tokens: toPositiveInt(maxOutputTokens),
     context_window: toPositiveInt(contextWindow),
@@ -194,12 +135,9 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
         ...prev,
         ai_provider: result.ai_provider ?? provider,
         ai_base_url: baseUrl,
-        ai_model: result.ai_model ?? (isCodexProvider ? codexModel : model),
+        ai_model: result.ai_model ?? model,
         ai_openai_model: result.ai_openai_model ?? model,
         ai_reasoning_effort: result.ai_reasoning_effort ?? reasoningEffort,
-        ai_codex_model: result.ai_codex_model ?? codexModel,
-        ai_codex_command: result.ai_codex_command ?? (isCodexProvider ? CODEX_COMMAND : codexCommand),
-        ai_codex_reasoning_effort: result.ai_codex_reasoning_effort ?? (isCodexProvider ? codexReasoningEffort : ''),
         ai_configured: result.ai_configured ?? prev.ai_configured,
         ai_max_output_tokens: result.ai_max_output_tokens ?? toPositiveInt(maxOutputTokens),
         ai_context_window: result.ai_context_window ?? toPositiveInt(contextWindow),
@@ -227,13 +165,6 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
       setProvider(OPENAI_COMPAT_PROVIDER)
       setBaseUrl(directDrafts.current.custom.baseUrl)
       setModel(directDrafts.current.custom.model)
-      return
-    }
-    if (p.provider === CODEX_PROVIDER) {
-      setProvider(CODEX_PROVIDER)
-      setCodexModel(p.model)
-      setCodexReasoningEffort(DEFAULT_CODEX_REASONING_EFFORT)
-      setCodexCommand(CODEX_COMMAND)
       return
     }
     const nextProvider = p.provider ?? OPENAI_COMPAT_PROVIDER
@@ -325,10 +256,8 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
             <div className="text-sm font-medium text-foreground">{configured ? 'AI 已连接' : 'AI 未配置'}</div>
             <div className="text-xs text-muted mt-0.5 truncate">
               {configured
-                ? (savedCodexProvider
-                  ? `${s?.ai_codex_command ?? CODEX_COMMAND} · ${codexModelLabel(s?.ai_model, s?.ai_codex_reasoning_effort)}`
-                  : `${s?.ai_model} · 后端密钥已配置`)
-                : (isCodexProvider ? '使用本机 codex exec, 此处无需填写 API Key。' : '在后端 .env 配置 AI_API_KEY 后即可使用 AI 功能。')}
+                ? `${s?.ai_model} · 后端密钥已配置`
+                : '在后端 .env 配置 AI_API_KEY 后即可使用 AI 功能。'}
             </div>
           </div>
         </div>
@@ -347,7 +276,6 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
               className={`rounded-lg border px-3 py-2 text-left transition-all ${selectedPreset?.label === p.label ? 'border-accent/40 bg-accent/10 text-accent' : 'border-border bg-base text-secondary hover:border-accent/30'}`}>
               <div className="flex items-center gap-1.5 text-xs font-medium">
                 <span>{p.label}</span>
-                {p.provider === CODEX_PROVIDER && <Terminal className="h-3 w-3" />}
               </div>
             </button>
           ))}
@@ -372,42 +300,13 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
         icon={Settings2}
         title={configTitle}
         right={
-          <span className="inline-flex items-center gap-1.5 text-[10px] text-muted/60" title={isCodexProvider ? 'Use local Codex CLI via codex exec' : 'Use OpenAI-compatible Chat Completions API'}>
-            <span className="rounded-full border border-border/40 bg-base/50 px-1.5 py-px font-mono">{isCodexProvider ? 'codex exec' : 'Chat Completions'}</span>
-            {isCodexProvider ? 'CLI' : '接口'}
+          <span className="inline-flex items-center gap-1.5 text-[10px] text-muted/60" title="Use OpenAI-compatible Chat Completions API">
+            <span className="rounded-full border border-border/40 bg-base/50 px-1.5 py-px font-mono">Chat Completions</span>
+            接口
           </span>
         }
       >
         <div className="space-y-4">
-          {isCodexProvider ? (
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <Field label="CLI 命令" hint="固定使用默认 codex 命令, 由后端自动解析本机 Codex Desktop/CLI, 不支持自定义可执行路径。">
-                <div className={`${INPUT_CLS} flex items-center text-muted/80 select-none`} aria-label="Codex CLI command">
-                  {CODEX_COMMAND}
-                </div>
-              </Field>
-              <Field
-                label="模型 / 推理档"
-                hint={selectedCodexModelOption.hint}
-              >
-                <select
-                  value={codexModelSelectValue}
-                  onChange={e => {
-                    const value = e.target.value
-                    const option = codexModelOptions.find(item => item.value === value) ?? CODEX_MODEL_OPTIONS[0]
-                    setCodexModel(option.model)
-                    setCodexReasoningEffort(option.effort)
-                  }}
-                  className={INPUT_CLS}
-                >
-                  {codexModelOptions.map(option => (
-                    <option key={option.value || 'codex-local-default'} value={option.value}>{option.label}</option>
-                  ))}
-                </select>
-              </Field>
-            </div>
-          ) : (
-            <>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <Field label="API 地址">
                   <input type="text" value={baseUrl} onChange={e => handleBaseUrlChange(e.target.value)} placeholder="https://llm.runninghub.ai/v1" className={INPUT_CLS} />
@@ -486,8 +385,6 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
                   </div>
                 )}
               </div>
-            </>
-          )}
 
           <div className="border-t border-border/20 pt-4">
             <div className="grid grid-cols-2 gap-4">
@@ -508,9 +405,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
       <div className="rounded-card border border-amber-400/20 bg-amber-400/[0.04] px-4 py-3 flex items-start gap-3">
         <Shield className="h-4 w-4 text-amber-400/70 mt-0.5 shrink-0" />
         <div className="text-[11px] text-amber-400/70 leading-relaxed">
-          {isCodexProvider
-            ? 'Codex CLI 模式会复用本机已登录的 Codex 账户, 个股、财务、复盘等分析上下文会发送给 OpenAI/Codex。保存即表示确认仅在本机或可信内网使用。'
-            : 'API Key 仅由后端读取并用于请求配置的 AI 服务，网页不会获得密钥内容。'}
+          API Key 仅由后端读取并用于请求配置的 AI 服务，网页不会获得密钥内容。
         </div>
       </div>
 

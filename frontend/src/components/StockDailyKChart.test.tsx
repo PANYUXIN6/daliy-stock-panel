@@ -8,10 +8,9 @@ import { StockDailyKChart } from './StockDailyKChart'
 
 const mocks = vi.hoisted(() => ({ daily: vi.fn(), earnings: vi.fn(), gaps: vi.fn(), boxes: vi.fn() }))
 vi.mock('@/lib/api', () => ({ api: { klineDaily: mocks.daily, klineEarningsBreakout: mocks.earnings, klineGaps: mocks.gaps, klineBoxes: mocks.boxes } }))
-vi.mock('./charts/LightweightDaily', () => ({ LightweightDaily: ({ assetType }: any) => <div data-lightweight>{assetType}</div> }))
 vi.mock('@/components/EChartsCandlestick', async importOriginal => ({
   ...await importOriginal<typeof import('./EChartsCandlestick')>(),
-  EChartsCandlestick: ({ data, activeIndicators, markers, showMarkers, priceGaps, boxes, ranges, priceLines }: any) => <div data-chart data-rows={JSON.stringify(data)} data-ranges={ranges?.length ?? 0} data-lines={priceLines?.length ?? 0}>
+  EChartsCandlestick: ({ assetType, data, activeIndicators, markers, showMarkers, priceGaps, boxes, ranges, priceLines }: any) => <div data-chart data-asset-type={assetType ?? ''} data-rows={JSON.stringify(data)} data-ranges={ranges?.length ?? 0} data-lines={priceLines?.length ?? 0}>
     {activeIndicators.includes('bull_bear_line') ? `多空线:${data.at(-1)?.bull_bear_line ?? '—'}` : '指标关闭'}
     <span data-markers>{showMarkers ? markers.map((m: any) => `${m.date}:${m.label}`).join(',') : ''}</span>
     <span data-gaps>{priceGaps?.length ? JSON.stringify(priceGaps) : ''}</span>
@@ -359,17 +358,13 @@ it('历史大框与旧响应不冒充活跃，突破待确认和活跃性降级�
   expect(host.textContent).not.toContain('暂无活跃箱体')
 })
 
-it('轻量渲染优先保留本地专属图层，关闭多空线后可切换且保留ETF元数据', async () => {
+it('日K图表统一使用 ECharts 并透传 ETF 资产类型元数据', async () => {
   mocks.daily.mockResolvedValue({ ...response('159558.SZ', 0.827), asset_type: 'etf' })
   await act(async () => root.render(<QueryClientProvider client={client}>
-    <StockDailyKChart symbol="159558.SZ" dateRange={range} renderer="lightweight" />
+    <StockDailyKChart symbol="159558.SZ" dateRange={range} />
   </QueryClientProvider>))
   await settle()
-  expect(host.querySelector('[data-chart]')).not.toBeNull()
-  expect(host.textContent).toContain('当前专属图层使用兼容图表')
-  await toggle(); await settle()
-  expect(host.querySelector('[data-lightweight]')?.textContent).toBe('etf')
-  expect(host.querySelector('[data-chart]')).toBeNull()
+  expect(host.querySelector('[data-chart]')?.getAttribute('data-asset-type')).toBe('etf')
 })
 
 it('非交易时段关闭箱体与缺口 30s 轮询，交易时段才开启', async () => {

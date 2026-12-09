@@ -61,9 +61,3 @@ export function applyPageScale(v: number): number {
 export function getPageScale(): number {
   return activeScale
 }
-
-/** lightweight-charts measures pointer offsets from getBoundingClientRect() in viewport pixels. */
-export function chartPointerPosition(x: number, y: number) {
-  const scale = getPageScale()
-  return { localX: x / scale, localY: y / scale }
-}

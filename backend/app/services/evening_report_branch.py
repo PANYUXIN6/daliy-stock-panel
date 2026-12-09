@@ -7,6 +7,7 @@ from pathlib import Path
 import polars as pl
 
 from app.services.evening_report_classification import exclusion
+from app.services.evening_report_rules import ensure_str_date, minutes_since_open
 from app.services.evening_report_values import values_frame
 
 WEIGHTS = {"W": .30, "H": .25, "P6": .25, "V": .20}
@@ -27,7 +28,7 @@ def benchmark_daily_returns(benchmarks: pl.DataFrame | None, calendar: list[str]
     """从本地基准指数表计算交易日日收益（优先 000002.SH 上证A指，无未来函数）。"""
     if benchmarks is None or benchmarks.is_empty() or not {"symbol", "date", "close"} <= set(benchmarks.columns):
         return {}
-    df = benchmarks.with_columns(pl.col("date").cast(pl.String))
+    df = ensure_str_date(benchmarks)
     if "formal" in df.columns:
         df = df.filter(pl.col("formal").eq(True))
     symbols = df["symbol"].unique().to_list()
@@ -228,16 +229,8 @@ def _branch_micro_rhythm(members: pl.DataFrame, facts: pl.DataFrame, prices: pl.
         return {}
     from statistics import pstdev
 
-    def _to_min(hhmm: str) -> int | None:
-        try:
-            hh, mm = (int(p) for p in hhmm[:5].split(":"))
-            t = hh * 60 + mm
-            return (t - 570) if 570 <= t <= 690 else (120 + t - 780) if 780 <= t <= 900 else None
-        except (ValueError, TypeError):
-            return None
-
     # 计算 D 日各股是否炸板（触板未封）；若缺失 signal_broken_limit_up 列则保持 unavailable
-    today_df = prices.with_columns(pl.col("date").cast(pl.String)).filter(pl.col("date") == day)
+    today_df = ensure_str_date(prices).filter(pl.col("date") == day)
     broken_syms: set[str] = set()
     sealed_syms: set[str] = set()
     broken_known_syms: set[str] = set()
@@ -269,7 +262,7 @@ def _branch_micro_rhythm(members: pl.DataFrame, facts: pl.DataFrame, prices: pl.
         d_times = [m["first_seal_time"] for s in syms if (m := micro.get((s, day))) and m.get("first_seal_time")]
         prev_times = [m["first_seal_time"] for s in syms if (m := micro.get((s, prev_day))) and m.get("first_seal_time")]
         early_d = sum(1 for t in d_times if t <= "10:00") / len(d_times) if d_times else None
-        mins_d = [v for t in d_times if (v := _to_min(t)) is not None]
+        mins_d = [v for t in d_times if (v := minutes_since_open(t)) is not None]
         staggered = min(1.0, pstdev(mins_d) / 60.0) if len(mins_d) >= 2 else (0.0 if len(mins_d) == 1 else None)
         early_prev = sum(1 for t in prev_times if t <= "10:00") / len(prev_times) if prev_times else None
         if not has_broken_evidence:

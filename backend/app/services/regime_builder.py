@@ -21,6 +21,7 @@ from pathlib import Path
 import polars as pl
 
 from app.market_time import cn_now, cn_today
+from app.polars_guard import guarded_collect
 from app.services.fs_utils import atomic_write_parquet
 from app.services.market_sentiment import cohort_performance
 from app.services.sentiment_observations import VERSION, filter_universe
@@ -422,10 +423,17 @@ def _compute_batch(repo, enriched_dir, instruments, historical_shares,
     from datetime import timedelta
 
     from app.indicators.pipeline import compute_indicators, compute_limit_signals
+    from app.services.market_mainline import _enriched_files_in_range
+
     warmup_start = batch_start - timedelta(days=warmup_days)
-    df = pl.scan_parquet(enriched_dir / "**" / "*.parquet").filter(
-        (pl.col("date") >= warmup_start) & (pl.col("date") <= batch_end)
-    ).collect()
+    files = _enriched_files_in_range(enriched_dir, warmup_start, batch_end) if enriched_dir.is_dir() else []
+    if not files:
+        return pl.DataFrame()
+    df = guarded_collect(
+        pl.scan_parquet(files).filter(
+            (pl.col("date") >= warmup_start) & (pl.col("date") <= batch_end)
+        )
+    )
     if df.is_empty():
         return pl.DataFrame()
     # 新评分模型只需 change_pct(赚钱/抗跌维) + ma20(趋势维); 不再需要 vol_ratio_5d

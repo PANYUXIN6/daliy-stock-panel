@@ -4,6 +4,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+import polars as pl
+
 from app.price_limits import is_risk_warning_name
 from app.services.evening_report_rules import finite
 from app.services.financial_versions import read_versions
@@ -37,12 +39,25 @@ def _load_point_in_time_facts(data_dir: Path | None, trade_date: str, symbols: s
         except Exception as exc:  # noqa: BLE001 - 本地缺表或读失败时降级为财务待核验
             logger.warning("读取财务版本表 %s 失败: %s", table, exc)
             continue
+        if frame.is_empty() or "symbol" not in frame.columns:
+            continue
+        frame = frame.filter(pl.col("symbol").is_in(list(symbols)))
+        if frame.is_empty():
+            continue
+        if "available_date" in frame.columns:
+            avail_expr = pl.col("available_date").cast(pl.String).str.slice(0, 10)
+            frame = frame.filter(avail_expr.is_not_null() & (avail_expr != "") & (avail_expr < trade_date))
+        if "period_end" in frame.columns:
+            period_expr = pl.col("period_end").cast(pl.String).str.slice(0, 10)
+            frame = frame.filter(period_expr.is_not_null() & (period_expr != ""))
+        if "disclosure_type" in frame.columns:
+            frame = frame.filter(
+                pl.col("disclosure_type").is_null() | pl.col("disclosure_type").is_in(["formal", "unknown"])
+            )
         if frame.is_empty():
             continue
         for row in frame.iter_rows(named=True):
             sym = row.get("symbol")
-            if sym not in symbols:
-                continue
             avail = str(row.get("available_date") or "")[:10]
             period = str(row.get("period_end") or "")[:10]
             if not avail or not period or avail >= trade_date:
@@ -199,7 +214,8 @@ def prewarm_missing_financials(
         covered: set[str] = set()
         try:
             df = read_versions(data_dir, table, {"symbol", "source", "period_end", "disclosure_type"})
-            if not df.is_empty():
+            if not df.is_empty() and "symbol" in df.columns:
+                df = df.filter(pl.col("symbol").is_in(list(symbols)))
                 for row in df.iter_rows(named=True):
                     if str(row.get("source") or "") != current_source:
                         continue

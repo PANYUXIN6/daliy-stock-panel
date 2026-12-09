@@ -32,6 +32,8 @@ from app.services.ai_metering import (
 )
 from app.services.ai_provider import (
     OPENAI_PROVIDER,
+    _format_openai_error,
+    _is_openai_transport_error,
     current_ai_model,
     current_ai_provider,
     current_openai_reasoning_effort,
@@ -137,6 +139,8 @@ async def stream_openai_round(
             if isinstance(exc, Exception) and permit and await retry_metered_request(exc, transport_retries):
                 transport_retries += 1
                 continue
+            if isinstance(exc, Exception) and _is_openai_transport_error(exc):
+                raise RuntimeError(_format_openai_error(exc)) from exc
             raise
 
     content_seen = False
@@ -208,6 +212,10 @@ async def stream_openai_round(
                 raise RuntimeError("AI 仅返回推理内容, 未生成正文; 请检查模型配置或改用非推理模型")
             raise RuntimeError("AI 服务未返回正文内容; 请检查模型配置或稍后重试")
         success = True
+    except Exception as exc:
+        if _is_openai_transport_error(exc):
+            raise RuntimeError(_format_openai_error(exc)) from exc
+        raise
     finally:
         try:
             with anyio.CancelScope(shield=True):

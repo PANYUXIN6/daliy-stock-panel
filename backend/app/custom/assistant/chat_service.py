@@ -53,6 +53,7 @@ def _round_checkpoint() -> int:
     except (OSError, AttributeError, TypeError, ValueError, OverflowError):  # 配置异常时退回默认, 不因配置问题掐断对话
         return _TOOL_ROUND_CHECKPOINT
 
+_SESSION_CHECK_INTERVAL_S = 3.0
 _SETTINGS_HINT = "/settings?tab=ai"
 
 
@@ -221,7 +222,7 @@ async def chat_stream(
 
     async def execute(name: str, args: dict[str, Any]) -> dict[str, Any]:
         from app.services.auth import AuthError, require_current_session
-        require_current_session()
+        await asyncio.to_thread(require_current_session)
         call_id = assistant_actions.new_call_id()
         await queue.put({
             "type": "tool_call",
@@ -275,7 +276,7 @@ async def chat_stream(
                     "elapsed_ms": int((time.monotonic() - started) * 1000),
                 })
                 return result
-        require_current_session()
+        await asyncio.to_thread(require_current_session)
         result = await assistant_tools.execute_assistant_tool(name, args, tool_ctx)
         elapsed_ms = int((time.monotonic() - started) * 1000)
         event = {
@@ -303,7 +304,8 @@ async def chat_stream(
     async def run() -> None:
         from app.services.auth import require_current_session
         try:
-            require_current_session()
+            await asyncio.to_thread(require_current_session)
+            last_session_check = time.monotonic()
             text_seen = False
             tool_rounds = 0
             round_checkpoint = _round_checkpoint()
@@ -316,15 +318,20 @@ async def chat_stream(
                 tool_calls: list[dict[str, Any]] = []
                 reasoning_content: str | None = None
                 round_context = current_reasoning_context_key()
-                async for event in stream_openai_round(req_messages, schemas, temperature=0.3, timeout=240.0):
-                    require_current_session()
-                    if event["type"] == "text":
-                        round_text.append(event["delta"])
-                        await queue.put({"type": "delta", "content": event["delta"]})
-                    elif event["type"] == "round_end":
-                        tool_calls = event.get("tool_calls") or []
-                        reasoning_content = event.get("reasoning_content")
-                        round_context = event.get("reasoning_context") or round_context
+                async with contextlib.aclosing(
+                    stream_openai_round(req_messages, schemas, temperature=0.3, timeout=240.0)
+                ) as round_stream:
+                    async for event in round_stream:
+                        if time.monotonic() - last_session_check >= _SESSION_CHECK_INTERVAL_S:
+                            await asyncio.to_thread(require_current_session)
+                            last_session_check = time.monotonic()
+                        if event["type"] == "text":
+                            round_text.append(event["delta"])
+                            await queue.put({"type": "delta", "content": event["delta"]})
+                        elif event["type"] == "round_end":
+                            tool_calls = event.get("tool_calls") or []
+                            reasoning_content = event.get("reasoning_content")
+                            round_context = event.get("reasoning_context") or round_context
 
                 if not tool_calls:
                     # 浏览器的一个占位消息承载整次生成，只保存最终答复的推理。

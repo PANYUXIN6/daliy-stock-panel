@@ -15,13 +15,14 @@ join 概念映射后 group_by, 峰值内存 <100MB。
 from __future__ import annotations
 
 import logging
-import time
+import threading
 from datetime import date
 from pathlib import Path
 
 import polars as pl
 
 from app.market_time import cn_today
+from app.polars_guard import guarded_collect
 from app.services.fs_utils import atomic_write_parquet
 from app.services.rps_rotation import _load_concept_map_df
 
@@ -72,32 +73,76 @@ def mainline_path(data_dir: Path) -> Path:
     return data_dir / MAINLINE_DIR / "part.parquet"
 
 
-_ST_SYMBOLS_CACHE: tuple[float, frozenset[str]] | None = None
+_ST_CACHE_LOCK = threading.Lock()
+_ST_SYMBOLS_CACHE: dict[str, tuple[tuple[int, int], frozenset[str]]] = {}
+
+
+def _enriched_files_in_range(enriched_dir: Path, start: date, end: date) -> list[Path]:
+    """按 date=YYYY-MM-DD 分区目录裁剪目标日期区间文件，避免全目录 glob 扫描全部历史年份。"""
+    files: list[Path] = []
+    has_date_dirs = False
+    for entry in sorted(enriched_dir.iterdir()):
+        if entry.is_dir() and entry.name.startswith("date="):
+            has_date_dirs = True
+            try:
+                d = date.fromisoformat(entry.name[5:15])
+            except ValueError:
+                continue
+            if start <= d <= end:
+                files.extend(sorted(entry.glob("*.parquet")))
+    if not has_date_dirs:
+        files = sorted(enriched_dir.rglob("*.parquet"))
+    return files
 
 
 def load_risk_warning_symbols(data_dir: Path) -> frozenset[str]:
     """当前维表快照中名称含 ST 标记的 symbol 集合(大写), 供主线/情绪统计剔除。
 
     判定与 indicators 涨跌停口径共用同一权威实现(price_limits.polars_is_risk_warning_name,
-    即名称含 "ST", 覆盖 ST/*ST/S*ST)。维表是快照无历史版本, 与概念成分同样的
-    回看限制。600s 进程内缓存(维表 snapshot 进程内不变)。
+    即名称含 "ST", 覆盖 ST/*ST/S*ST)。按 (str(data_dir), latest_mtime) 缓存，
+    维表更新后立即失效，跨目录隔离。
     """
     global _ST_SYMBOLS_CACHE
-    now = time.time()
-    if _ST_SYMBOLS_CACHE is not None and now - _ST_SYMBOLS_CACHE[0] < 600:
-        return _ST_SYMBOLS_CACHE[1]
     from app.price_limits import polars_is_risk_warning_name
 
-    syms: frozenset[str] = frozenset()
-    inst_dir = data_dir / "instruments"
-    if inst_dir.exists():
+    resolved = str(Path(data_dir).resolve())
+    inst_dir = Path(data_dir) / "instruments"
+    files: list[Path] = []
+    latest_mtime = 0
+    if inst_dir.is_dir():
         try:
-            df = pl.read_parquet(inst_dir / "**" / "*.parquet").select(["symbol", "name"])
+            files = sorted(inst_dir.rglob("*.parquet"))
+            for p in files:
+                try:
+                    mt = p.stat().st_mtime_ns
+                    if mt > latest_mtime:
+                        latest_mtime = mt
+                except OSError:
+                    continue
+        except OSError:
+            files = []
+    fp = (len(files), latest_mtime)
+    with _ST_CACHE_LOCK:
+        if _ST_SYMBOLS_CACHE is None:
+            _ST_SYMBOLS_CACHE = {}
+        cached = _ST_SYMBOLS_CACHE.get(resolved)
+        if cached is not None and cached[0] == fp:
+            return cached[1]
+
+    syms: frozenset[str] = frozenset()
+    if files:
+        try:
+            df = pl.read_parquet(files).select(["symbol", "name"])
             st = df.filter(polars_is_risk_warning_name(pl.col("name")))
             syms = frozenset(s.upper() for s in st["symbol"].to_list())
         except (OSError, pl.exceptions.PolarsError) as e:
             logger.warning("load risk-warning symbols failed: %s", e, exc_info=True)
-    _ST_SYMBOLS_CACHE = (now, syms)
+    with _ST_CACHE_LOCK:
+        if _ST_SYMBOLS_CACHE is None:
+            _ST_SYMBOLS_CACHE = {}
+        if len(_ST_SYMBOLS_CACHE) >= 32:
+            _ST_SYMBOLS_CACHE.clear()
+        _ST_SYMBOLS_CACHE[resolved] = (fp, syms)
     return syms
 
 
@@ -164,14 +209,16 @@ def compute_mainline_range(repo, data_dir: Path, start: date, end: date,
         if map_df.is_empty():
             return pl.DataFrame()
 
-    limit_rows = (
-        pl.scan_parquet(enriched_dir / "**" / "*.parquet")
+    files = _enriched_files_in_range(enriched_dir, start, end)
+    if not files:
+        return pl.DataFrame()
+    limit_rows = guarded_collect(
+        pl.scan_parquet(files)
         .select(["date", "symbol", "consecutive_limit_ups", "amount"])
         .filter(
             (pl.col("date") >= start) & (pl.col("date") <= end)
             & (pl.col("consecutive_limit_ups") >= 1)
         )
-        .collect()
     )
     if limit_rows.is_empty():
         return pl.DataFrame()

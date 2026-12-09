@@ -195,11 +195,15 @@ def _factor_events(data_dir, day, symbols=None):
 def _history(repo, day, calendar, check, *, replay=False, instruments=None):
     reader = SectorReviewReader(repo.store.data_dir)
     start = date.fromisoformat(calendar[-WINDOW:][0])
-    paths = reader.files('kline_daily_enriched', start, day)
+    read_start = date.fromisoformat(calendar[-(WINDOW + 90):][0]) if replay else start
+    paths = reader.files('kline_daily_enriched', read_start, day)
     if not paths:
         raise DailyCoverageError('正式历史指标为空')
-    stored = _deduplicate(guarded_collect(scan_enriched_parquet(paths, hive_partitioning=True)
-                                          .filter(pl.col('date').is_between(start, day))))
+    all_stored = _deduplicate(guarded_collect(scan_enriched_parquet(paths, hive_partitioning=True)
+                                              .filter(pl.col('date').is_between(read_start, day))))
+    stored = all_stored.filter(pl.col('date') >= start) if replay else all_stored
+    if stored.is_empty():
+        raise DailyCoverageError('正式历史指标为空')
     raw = _deduplicate(reader.raw('kline_daily', start, day)).filter(pl.col('quote_ts').is_null())
     halts = raw.filter(_raw_halt()).select('symbol', 'date').to_dicts()
     raw = raw.filter(~_raw_halt().fill_null(False)).select(
@@ -213,10 +217,7 @@ def _history(repo, day, calendar, check, *, replay=False, instruments=None):
         from app.indicators.pipeline import compute_indicators
         if not stored.filter((pl.col('date') == day) & (pl.col('close') > 0)).height:
             raise DailyCoverageError(f'{day} 缺少正式复权日线，无法回放')
-        warm_start = date.fromisoformat(calendar[-(WINDOW + 90):][0])
-        paths = reader.files('kline_daily_enriched', warm_start, day)
-        historical = _deduplicate(guarded_collect(scan_enriched_parquet(paths, hive_partitioning=True)
-            .filter(pl.col('date').is_between(warm_start, day) & pl.col('quote_ts').is_null() & ~_raw_halt().fill_null(False))))
+        historical = all_stored.filter(pl.col('quote_ts').is_null() & ~_raw_halt().fill_null(False))
         cached = compute_indicators(historical, needed=set(indicators)).filter(pl.col('date') >= start)
         cached = cached.select('symbol', 'date', *indicators)
     else:
@@ -285,7 +286,7 @@ def load_inputs(repo, day: date, evidence: dict, cancel_check=None, *, replay=Fa
                           & pl.col('quote_ts').is_null())
                   .select('symbol', 'date', 'close', (pl.col('close').is_finite() & (pl.col('close') > 0)).alias('formal'))))
                   if paths else pl.DataFrame())
-    from app.services.dragon_tiger_seats import high_dump_symbols_for_day
+    from app.services.dragon_tiger_seats import high_dump_symbols_for_days
     from app.services.evening_report_branch import load_dragon_tiger_net_buys
     from app.services.evening_report_risk_screen import screen_financial_risks
     from app.services.limit_up_micro import load_limit_up_micro
@@ -297,11 +298,10 @@ def load_inputs(repo, day: date, evidence: dict, cancel_check=None, *, replay=Fa
     micro_days = calendar[-2:] if len(calendar) >= 2 else calendar[-1:]
     limit_up_micro = load_limit_up_micro(data_dir, micro_days)
     prev_day = calendar[-2] if len(calendar) >= 2 else None
-    high_dump_d1, _ = (
-        high_dump_symbols_for_day(data_dir, prev_day, as_of=today, calendar=calendar)
-        if prev_day else (set(), {})
-    )
-    _, high_dump_today = high_dump_symbols_for_day(data_dir, today, as_of=today, calendar=calendar)
+    dump_days = [prev_day, today] if prev_day else [today]
+    dump_by_day = high_dump_symbols_for_days(data_dir, dump_days, as_of=today, calendar=calendar)
+    high_dump_d1 = dump_by_day.get(prev_day, (set(), {}))[0] if prev_day else set()
+    high_dump_today = dump_by_day.get(today, (set(), {}))[1]
     scoped_secs = [
         {'symbol': r['symbol'], 'name': r.get('name'), 'board': r.get('board')}
         for r in metadata.filter(pl.col('in_scope').eq(True)).iter_rows(named=True)

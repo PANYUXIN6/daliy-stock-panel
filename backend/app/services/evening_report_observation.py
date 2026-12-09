@@ -1,5 +1,6 @@
 """盘后主线选股编排。"""
 from collections import defaultdict
+from dataclasses import replace
 from itertools import chain
 
 import polars as pl
@@ -11,7 +12,12 @@ from app.services.evening_report_dip import dip_labels
 from app.services.evening_report_gem_washout import select_gem_washout
 from app.services.evening_report_niche import allocate
 from app.services.evening_report_regime import route
-from app.services.evening_report_rules import SELECTION_POLICY_VERSION, finite, judgement
+from app.services.evening_report_rules import (
+    SELECTION_POLICY_VERSION,
+    ensure_str_date,
+    finite,
+    judgement,
+)
 from app.services.evening_report_slow_climb import select_slow_climb
 from app.services.evening_report_tracks import assign_pools
 from app.services.evening_report_values import stock_values
@@ -80,15 +86,17 @@ def variable_definitions(keys, inputs) -> dict:
 
 def apply_observation(inputs, calendar, cancel):
     day = inputs.trade_date
-    frame = inputs.prices.with_columns(pl.col("date").cast(pl.String)).filter(pl.col("date").is_in(calendar))
+    str_prices = ensure_str_date(inputs.prices)
+    norm_inputs = replace(inputs, prices=str_prices) if str_prices is not inputs.prices else inputs
+    frame = str_prices.filter(pl.col("date").is_in(calendar))
     groups = frame.partition_by("symbol", as_dict=True)
     halts = defaultdict(set)
-    for item in inputs.provenance.get("suspensions", []):
+    for item in norm_inputs.provenance.get("suspensions", []):
         if item.get("confirmed") is True:
             halts[item["symbol"]].add(str(item["date"]))
-    regime = route(inputs.market, index_waves=getattr(inputs, "index_waves", None))
+    regime = route(norm_inputs.market, index_waves=getattr(norm_inputs, "index_waves", None))
     cancel()
-    branches = rank_branches(inputs, calendar, halts)
+    branches = rank_branches(norm_inputs, calendar, halts)
     branch_ids = [b["id"] for b in branches["top"]]
     members = set(branches["members"].filter(pl.col("sector_id").is_in(branch_ids))["symbol"])
     records, starts = {}, []
@@ -133,7 +141,7 @@ def apply_observation(inputs, calendar, cancel):
     selected = allocate(records, branches, calendar, regime)
     chosen = [records[s] for s in selected]
     cancel()
-    indices, listings = _position_details(inputs, chosen, calendar)
+    indices, listings = _position_details(norm_inputs, chosen, calendar, groups=groups)
     for row in chosen:
         obs = row["observation"]
         if obs["niche"]["id"] in regime["pools"]["B"]:
@@ -158,15 +166,16 @@ def apply_observation(inputs, calendar, cancel):
     excluded = set(selected)
     fin_risks = getattr(inputs, "financial_risks", None) or {}
     washout_rows = select_gem_washout(
-        inputs, calendar, halts, regime, excluded_symbols=excluded,
+        norm_inputs, calendar, halts, regime, excluded_symbols=excluded,
         stock_values_fn=_values_for_extra, abnormal_fn=_abnormal_for_extra,
-        limit_up_micro=getattr(inputs, "limit_up_micro", None),
-        high_dump_symbols=getattr(inputs, "high_dump_symbols_d1", None),
+        limit_up_micro=getattr(norm_inputs, "limit_up_micro", None),
+        high_dump_symbols=getattr(norm_inputs, "high_dump_symbols_d1", None),
         financial_risks=fin_risks,
+        groups=groups,
     )
     excluded.update(r["symbol"] for r in washout_rows)
     slow_rows = select_slow_climb(
-        inputs, calendar, halts, regime, excluded_symbols=excluded,
+        norm_inputs, calendar, halts, regime, excluded_symbols=excluded,
         contrarian_by_sector=branches.get("contrarian_by_sector") or {},
         stock_values_fn=_values_for_extra, abnormal_fn=_abnormal_for_extra,
         financial_risks=fin_risks,
@@ -207,13 +216,16 @@ def _compute_symbol_abnormal(symbol, name, listing, bars, calendar, indices, hal
     return move
 
 
-def _position_details(inputs, records, calendar):
+def _position_details(inputs, records, calendar, *, groups=None):
     from app.indicators.price_gaps import compute_price_gaps
 
     selected = {r["symbol"] for r in records if r["selected"]}
-    price_frame = inputs.prices.with_columns(pl.col("date").cast(pl.String)).filter(
-        pl.col("symbol").is_in(selected) & pl.col("date").is_in(calendar))
-    groups = {key[0]: group for key, group in price_frame.partition_by("symbol", as_dict=True).items()}
+    if groups is None:
+        price_frame = ensure_str_date(inputs.prices).filter(
+            pl.col("symbol").is_in(selected) & pl.col("date").is_in(calendar))
+        sym_groups = {key[0]: group for key, group in price_frame.partition_by("symbol", as_dict=True).items()}
+    else:
+        sym_groups = {sym: grp for sym in selected if (grp := groups.get((sym,))) is not None}
     benchmarks = inputs.abnormal_benchmarks
     listings = dict(inputs.metadata.select("symbol", "listing_date").iter_rows()) if "listing_date" in inputs.metadata.columns else {}
     indices = {key[0]: {str(r["date"]): r["close"] for r in group.to_dicts() if r.get("formal") is True}
@@ -226,7 +238,7 @@ def _position_details(inputs, records, calendar):
         if record["symbol"] not in selected:
             continue
         obs, symbol = record["observation"], record["symbol"]
-        bars = groups.get(symbol)
+        bars = sym_groups.get(symbol)
         values = obs["values"]
         risks = []
         if finite(values.get("distance_bull_bear")) and values["distance_bull_bear"] < -.03:

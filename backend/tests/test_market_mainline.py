@@ -225,9 +225,26 @@ class TestExcludeST:
         })
         got = market_mainline.load_risk_warning_symbols(tmp_path)
         assert got == frozenset({"S1.SH", "S2.SH", "S4.BJ"})  # 大写归一
-        # 缓存命中: 再次读取不重扫磁盘
-        self._write_instruments(tmp_path, {"S9.SH": "ST新增"})
+        # 维表未变更时命中缓存，不重扫 parquet
+        reads = 0
+        orig_read = pl.read_parquet
+
+        def counting_read(*args, **kwargs):
+            nonlocal reads
+            reads += 1
+            return orig_read(*args, **kwargs)
+
+        monkeypatch.setattr(pl, "read_parquet", counting_read)
         assert market_mainline.load_risk_warning_symbols(tmp_path) == got
+        assert reads == 0
+        # 维表更新(mtime 变化)后立即失效并读取最新 ST 集合
+        self._write_instruments(tmp_path, {"S9.SH": "ST新增"})
+        import os
+        part = tmp_path / "instruments" / "part.parquet"
+        st = part.stat()
+        os.utime(part, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
+        assert market_mainline.load_risk_warning_symbols(tmp_path) == frozenset({"S9.SH"})
+        assert reads == 1
 
     def test_load_risk_warning_symbols_empty_dir(self, tmp_path, monkeypatch):
         self._reset_cache(monkeypatch)

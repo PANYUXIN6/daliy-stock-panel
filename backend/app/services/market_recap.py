@@ -322,12 +322,12 @@ async def recap_market_stream(
         from app.services import dragon_tiger as dragon_tiger_svc
         from app.services.ai_provider import stream_ai_text
 
-        lhb_ctx = dragon_tiger_svc.build_recap_context(repo.store.data_dir)
+        lhb_ctx = dragon_tiger_svc.build_recap_context(repo.store.data_dir, as_of_str)
 
         # 盘前风向标摘要 (fuyao 专有): 失败/未配置 → 空串
         from app.services import auction_benchmark as auction_benchmark_svc
 
-        bench_ctx = auction_benchmark_svc.build_recap_context(repo.store.data_dir)
+        bench_ctx = auction_benchmark_svc.build_recap_context(repo.store.data_dir, as_of_str)
         user_prompt = _build_user_prompt(overview, news or [], focus, lhb_ctx, bench_ctx)
         got_content = False
         async for delta in stream_ai_text(

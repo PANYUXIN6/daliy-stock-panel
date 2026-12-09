@@ -81,8 +81,7 @@ class CreditStreamingResponse(StreamingResponse):
                 try:
                     await self.body_iterator.aclose()
                 finally:
-                    task = self.credit_task
-                    await finish_credit_task(task, "cancelled" if task is not None and task.started else "failed")
+                    await finish_credit_task(self.credit_task, "cancelled")
 
 
 async def charged_stream(task: CreditTask | None, events: AsyncIterator[str]) -> AsyncIterator[str]:
@@ -143,6 +142,4 @@ async def charged_stream(task: CreditTask | None, events: AsyncIterator[str]) ->
                         await close()
                 finally:
                     if not settled:
-                        await finish_credit_task(
-                            task, "cancelled" if task is not None and task.started and not failed else "failed",
-                        )
+                        await finish_credit_task(task, "failed" if failed else "cancelled")

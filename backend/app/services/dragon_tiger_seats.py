@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import logging
-from collections import defaultdict
+import threading
+from collections import OrderedDict, defaultdict
 from datetime import date
 from itertools import pairwise
 from pathlib import Path
@@ -20,6 +21,9 @@ LOOKBACK_DAYS = 60
 MIN_SAMPLES = 5
 HIGH_DUMP_RATE = 0.65
 HIGH_DUMP_OC_MEDIAN = -0.02
+_PROFILES_CACHE_MAX = 64
+_PROFILES_CACHE_LOCK = threading.Lock()
+_PROFILES_CACHE: OrderedDict[tuple[str, str, tuple], frozenset[str]] = OrderedDict()
 
 PROFILE_SCHEMA = {
     "seat_name": pl.String,
@@ -160,12 +164,129 @@ def build_seat_profiles(
 def update_seat_profiles(data_dir: Path, as_of: str) -> pl.DataFrame:
     from app.services.trading_day import calendar_status
 
-    days = calendar_status(Path(data_dir)).get("days", [])
-    profiles = build_seat_profiles(Path(data_dir), as_of, days)
-    out_path = seat_profiles_path(Path(data_dir))
+    root = Path(data_dir)
+    days = calendar_status(root).get("days", [])
+    profiles = build_seat_profiles(root, as_of, days)
+    out_path = seat_profiles_path(root)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_parquet(profiles, out_path)
+    resolved = str(root.resolve())
+    with _PROFILES_CACHE_LOCK:
+        for key in [k for k in _PROFILES_CACHE if k[0] == resolved]:
+            _PROFILES_CACHE.pop(key, None)
     return profiles
+
+
+def _seat_cache_fingerprint(root: Path, cutoff: str) -> tuple:
+    stored = seat_profiles_path(root)
+    stored_sig = None
+    if stored.is_file():
+        try:
+            st = stored.stat()
+            stored_sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stored_sig = None
+    dt_dir = root / "dragon_tiger"
+    dir_mtime = None
+    latest_json = 0
+    json_count = 0
+    if dt_dir.is_dir():
+        try:
+            dir_mtime = dt_dir.stat().st_mtime_ns
+            for entry in dt_dir.iterdir():
+                name = entry.name
+                if name.startswith("date=") and name.endswith(".json") and name[5:15] <= cutoff:
+                    json_count += 1
+                    try:
+                        mt = entry.stat().st_mtime_ns
+                        if mt > latest_json:
+                            latest_json = mt
+                    except OSError:
+                        continue
+        except OSError:
+            dir_mtime = None
+    return (stored_sig, dir_mtime, json_count, latest_json)
+
+
+def _resolve_dump_seats(root: Path, cutoff: str, calendar: list[str] | None) -> frozenset[str]:
+    resolved = str(root.resolve())
+    fp = _seat_cache_fingerprint(root, cutoff)
+    cache_key = (resolved, cutoff, fp)
+    with _PROFILES_CACHE_LOCK:
+        cached = _PROFILES_CACHE.get(cache_key)
+        if cached is not None:
+            _PROFILES_CACHE.move_to_end(cache_key)
+            return cached
+    profiles: pl.DataFrame | None = None
+    stored_path = seat_profiles_path(root)
+    if stored_path.is_file():
+        try:
+            df = pl.read_parquet(stored_path)
+            if not df.is_empty() and "as_of" in df.columns and df["as_of"][0] == cutoff:
+                profiles = df
+        except (OSError, pl.exceptions.PolarsError):
+            profiles = None
+    if profiles is None:
+        if calendar is None:
+            from app.services.trading_day import calendar_status
+            calendar = calendar_status(root).get("days", [])
+        profiles = build_seat_profiles(root, cutoff, calendar)
+    dump_seats = (
+        frozenset(profiles.filter(pl.col("is_high_dump_seat").eq(True))["seat_name"].to_list())
+        if not profiles.is_empty()
+        else frozenset()
+    )
+    with _PROFILES_CACHE_LOCK:
+        _PROFILES_CACHE[cache_key] = dump_seats
+        _PROFILES_CACHE.move_to_end(cache_key)
+        while len(_PROFILES_CACHE) > _PROFILES_CACHE_MAX:
+            _PROFILES_CACHE.popitem(last=False)
+    return dump_seats
+
+
+def _flag_payload_symbols(payload: dict, dump_seats: frozenset[str], top_k_seats: int) -> tuple[set[str], dict[str, list[str]]]:
+    if not dump_seats:
+        return set(), {}
+    by_symbol: dict[str, list[tuple[float, str]]] = defaultdict(list)
+    for seat_name, sym, net in _extract_hot_money_net_buys(payload):
+        by_symbol[sym].append((net, seat_name))
+    flagged: dict[str, list[str]] = {}
+    for sym, entries in by_symbol.items():
+        entries.sort(key=lambda item: (-item[0], item[1]))
+        top_seats = [name for _, name in entries[:top_k_seats]]
+        hit = [name for name in top_seats if name in dump_seats]
+        if hit:
+            flagged[sym] = hit
+    return set(flagged), flagged
+
+
+def high_dump_symbols_for_days(
+    data_dir: Path | None,
+    target_days: list[str],
+    *,
+    as_of: str,
+    calendar: list[str] | None = None,
+    top_k_seats: int = 2,
+) -> dict[str, tuple[set[str], dict[str, list[str]]]]:
+    """按同一 as_of 批量返回多个 target_day 的高砸盘席位命中结果，避免重复构建 60 日画像。"""
+    if data_dir is None or not target_days:
+        return {}
+    root = Path(data_dir)
+    payloads: dict[str, dict] = {}
+    for day in target_days:
+        if day:
+            payload = _load_board_json(root, day)
+            if payload:
+                payloads[day] = payload
+    results: dict[str, tuple[set[str], dict[str, list[str]]]] = {day: (set(), {}) for day in target_days if day}
+    if not payloads:
+        return results
+    dump_seats = _resolve_dump_seats(root, as_of, calendar)
+    if not dump_seats:
+        return results
+    for day, payload in payloads.items():
+        results[day] = _flag_payload_symbols(payload, dump_seats, top_k_seats)
+    return results
 
 
 def high_dump_symbols_for_day(
@@ -183,37 +304,5 @@ def high_dump_symbols_for_day(
     payload = _load_board_json(root, target_day)
     if not payload:
         return set(), {}
-    cutoff = as_of or target_day
-    profiles: pl.DataFrame | None = None
-    stored_path = seat_profiles_path(root)
-    if stored_path.is_file():
-        try:
-            df = pl.read_parquet(stored_path)
-            if not df.is_empty() and "as_of" in df.columns and df["as_of"][0] == cutoff:
-                profiles = df
-        except (OSError, pl.exceptions.PolarsError):
-            profiles = None
-    if profiles is None:
-        if calendar is None:
-            from app.services.trading_day import calendar_status
-            calendar = calendar_status(root).get("days", [])
-        profiles = build_seat_profiles(root, cutoff, calendar)
-    if profiles.is_empty():
-        return set(), {}
-    dump_seats = set(
-        profiles.filter(pl.col("is_high_dump_seat").eq(True))["seat_name"].to_list()
-    )
-    if not dump_seats:
-        return set(), {}
-
-    by_symbol: dict[str, list[tuple[float, str]]] = defaultdict(list)
-    for seat_name, sym, net in _extract_hot_money_net_buys(payload):
-        by_symbol[sym].append((net, seat_name))
-    flagged: dict[str, list[str]] = {}
-    for sym, entries in by_symbol.items():
-        entries.sort(key=lambda item: (-item[0], item[1]))
-        top_seats = [name for _, name in entries[:top_k_seats]]
-        hit = [name for name in top_seats if name in dump_seats]
-        if hit:
-            flagged[sym] = hit
-    return set(flagged), flagged
+    dump_seats = _resolve_dump_seats(root, as_of or target_day, calendar)
+    return _flag_payload_symbols(payload, dump_seats, top_k_seats)

@@ -4,7 +4,7 @@ from statistics import fmean, median
 
 import polars as pl
 
-from app.services.evening_report_rules import all_of, finite, ratio
+from app.services.evening_report_rules import all_of, ensure_str_date, finite, ratio
 
 
 def _known_number(value, positive=False):
@@ -158,7 +158,7 @@ def values_frame(prices, calendar, days, halts):
             start = max(0, bound)
     sessions = calendar[start:calendar.index(max(requested)) + 1]
     columns = ["symbol", "date", "formal", "close", "high", "amount", "signal_limit_up", "consecutive_limit_ups"]
-    frame = prices.select(columns).with_columns(pl.col("date").cast(pl.String)).filter(pl.col("date").is_in(sessions))
+    frame = ensure_str_date(prices.select(columns)).filter(pl.col("date").is_in(sessions))
     universe = prices.select("symbol").unique()
     dates = pl.DataFrame({"date": sessions}).with_row_index("session")
     grid = universe.join(dates, how="cross").join(frame, on=["symbol", "date"], how="left")

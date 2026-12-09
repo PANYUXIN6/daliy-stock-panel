@@ -235,11 +235,12 @@ def sync_dragon_tiger(data_dir: Path, target: date_cls | None = None) -> dict:
     return commit_dragon_tiger(prepare_dragon_tiger(data_dir, target), data_dir)
 
 
-def build_recap_context(data_dir: Path) -> str:
+def build_recap_context(data_dir: Path, as_of: date_cls | str | None = None) -> str:
     """AI 复盘的龙虎榜摘要段 (纯文本, 失败返回空串不影响复盘)。"""
     try:
-        payload = get_dragon_tiger(data_dir, None)
-        if payload.get("state") not in ("ok", "fallback_prev"):
+        target = date_cls.fromisoformat(as_of) if isinstance(as_of, str) else as_of
+        payload = get_dragon_tiger(data_dir, target)
+        if payload.get("state") != "ok":
             return ""
         items = payload.get("all", {}).get("stock_items") or []
         org_items = payload.get("org", {}).get("stock_items") or []

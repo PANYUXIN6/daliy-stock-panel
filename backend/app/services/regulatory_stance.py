@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import threading
 from collections import OrderedDict, defaultdict
 from datetime import date, timedelta
@@ -805,6 +806,38 @@ def _extract_and_evaluate(
     )
 
 
+def _dir_mtime(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _announcements_signature(ann_dir: Path) -> tuple:
+    """用 scandir 轻量生成公告目录指纹，避免 Path.glob + 排序 + 重复路径拼接开销。"""
+    dir_mt = _dir_mtime(ann_dir)
+    if not dir_mt:
+        return (0, 0, 0, 0)
+    count = 0
+    max_mtime = 0
+    total_size = 0
+    try:
+        with os.scandir(ann_dir) as it:
+            for entry in it:
+                if entry.name.endswith(".json"):
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    count += 1
+                    total_size += st.st_size
+                    if st.st_mtime_ns > max_mtime:
+                        max_mtime = st.st_mtime_ns
+    except OSError:
+        return (dir_mt, 0, 0, 0)
+    return (dir_mt, count, max_mtime, total_size)
+
+
 def get_regulatory_stance(
     repo: Any,
     as_of: date | None = None,
@@ -826,7 +859,7 @@ def get_regulatory_stance(
     root = Path(repo.store.data_dir)
     target_s = target.isoformat()
     calendar = _resolve_calendar(root, target_s)
-    stamp_days = calendar[-(max(LOOKBACK + 1, window + 1 + _SCAN_WARMUP_DAYS)):]
+    recent_days = calendar[-3:]
     live_frame: pl.DataFrame | None = None
     live_sig: Any = None
     try:
@@ -839,19 +872,30 @@ def get_regulatory_stance(
         live_frame = None
 
     ann_dir = root / "announcements" / "stocks"
-    ann_files = sorted(ann_dir.glob("*.json")) if ann_dir.is_dir() else []
+    dir_mtimes = (
+        _dir_mtime(root / "kline_daily_enriched"),
+        _dir_mtime(root / "kline_index_daily"),
+        _dir_mtime(root / "kline_daily"),
+        _dir_mtime(root / "trading_status"),
+    )
     stamps = [
-        *_dated_paths(root, "kline_daily_enriched", stamp_days),
-        *_dated_paths(root, "kline_index_daily", stamp_days),
-        *_dated_paths(root, "kline_daily", stamp_days),
+        *_dated_paths(root, "kline_daily_enriched", recent_days),
+        *_dated_paths(root, "kline_index_daily", recent_days),
+        *_dated_paths(root, "kline_daily", recent_days),
         root / "adj_factor" / "all.parquet",
         root / "instruments" / "instruments.parquet",
         root / "calendar" / "trading_days.json",
-        ann_dir,
-        *ann_files,
-        *(root / "trading_status" / f"{d}.json" for d in stamp_days),
+        *(root / "trading_status" / f"{d}.json" for d in recent_days),
     ]
-    cache_key = (str(root), target_s, window, live_sig, fingerprint(stamps, root))
+    cache_key = (
+        str(root),
+        target_s,
+        window,
+        live_sig,
+        dir_mtimes,
+        _announcements_signature(ann_dir),
+        fingerprint(stamps, root),
+    )
     with _stance_lock:
         cached = _stance_cache.get(cache_key)
         if cached is not None:

@@ -156,13 +156,13 @@ class EveningReportStore:
             if not isinstance(report.get('records'), list):
                 raise TypeError('invalid records')
             result = report_view(report) if view else report
-            if refresh_moves:
-                from app.services.abnormal_moves import refresh_report_moves
-                refresh_report_moves(self.root.parent, day, result["records"])
-            return result
         except (TypeError, KeyError, AttributeError):
             logger.warning('晚报归档内容无法读取 %s %s', day, entry['version'], exc_info=True)
             return None
+        if refresh_moves:
+            from app.services.abnormal_moves import refresh_report_moves
+            refresh_report_moves(self.root.parent, day, result["records"])
+        return result
 
     def has_original(self, day: str) -> bool:
         return self.original_metadata(day) is not None

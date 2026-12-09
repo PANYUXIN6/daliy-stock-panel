@@ -364,14 +364,7 @@ def _join_ext_columns(df: pl.DataFrame, repo: Any, ext_columns: str | None) -> t
                 df = df.join(joined, on="symbol", how="left")
                 ext_col_names.append(ext_col_name)
         except Exception:  # noqa: BLE001 -- 可选扩展列失败不能阻断基础梯队读取
-            cfg = configs.get(config_id)
-            if cfg:
-                with suppress(Exception):
-                    ext_df, _ = _read_ext_dataframe(cfg, data_dir)
-                    joined = _dedup_ext(ext_df, field_name, ext_col_name)
-                    if joined is not None:
-                        df = df.join(joined, on="symbol", how="left")
-                        ext_col_names.append(ext_col_name)
+            logger.warning("梯队扩展列 %s.%s 加载失败", config_id, field_name, exc_info=True)
     return df, ext_col_names
 
 
@@ -699,7 +692,7 @@ def build_high_board_emotion(
                     symbol=sym, mode="next_day",
                 )
             if result:
-                evaluated[sym] = {"row": row, "result": result, "headroom_raw": hr, "live": live}
+                evaluated[sym] = {"row": row, "state": state, "result": result, "headroom_raw": hr, "live": live}
 
     # 拉取当前仍在停牌核查的高标
     stance_data = get_regulatory_stance(repo, target)
@@ -861,14 +854,33 @@ def build_high_board_emotion(
         else:
             approaching_items.append(card)
 
-    # 仅为命中三档的 ~65 只股票补齐当日徽章与主驱动板块归因
+    # 仅为命中三档的 ~65 只股票补齐当日徽章与主驱动板块归因（直接复用首轮 daily_states 状态，避免二次 90 日异动回放）
     all_cards = [*severe_items, *ordinary_items, *approaching_items]
     all_syms = [c["symbol"] for c in all_cards]
-    badge_map = (
-        _replay_subset_for_as_of(root, target, matched_rows_by_sym, quote_service=quote_service)
-        if matched_rows_by_sym
-        else {}
-    )
+    closed_matched = [
+        sym for sym in matched_rows_by_sym
+        if sym in evaluated and not evaluated[sym]["live"]
+    ]
+    prev_states: dict[str, tuple[Any, Any]] = {}
+    prev_raw_closes: dict[str, float] = {}
+    if closed_matched and len(calendar) >= 2:
+        prev_day = calendar[-2]
+        prev_states = abnormal_moves.daily_states(
+            root, calendar[:-1], [(sym, bases[sym][1]) for sym in closed_matched],
+        )
+        prev_files = _dated_paths(root, "kline_daily_enriched", [prev_day])
+        if prev_files:
+            with suppress(OSError, pl.exceptions.PolarsError):
+                prev_df = (
+                    scan_enriched_parquet(prev_files)
+                    .filter(pl.col("symbol").is_in(closed_matched) & pl.col("quote_ts").is_null())
+                    .select("symbol", "raw_close", "close")
+                    .collect()
+                )
+                for s, rc, c in prev_df.iter_rows():
+                    val = _finite(rc) or _finite(c)
+                    if val is not None:
+                        prev_raw_closes[str(s)] = val
     sector_map = (
         attribute_sectors_for_date(repo, target, all_syms, full_df, symbol_boards=matched_boards)
         if all_syms
@@ -876,10 +888,41 @@ def build_high_board_emotion(
     )
     for card in all_cards:
         sym = card["symbol"]
-        if sym in badge_map:
-            card["abnormal_badges"] = badge_map[sym]["badges"]
-            if badge_map[sym]["headroom"] is not None:
-                card["headroom"] = badge_map[sym]["headroom"]
+        bundle = evaluated.get(sym)
+        if bundle is not None:
+            row = bundle["row"]
+            state = bundle["state"]
+            res = bundle["result"]
+            hr = bundle["headroom_raw"]
+            chg = _finite(row.get("change_pct"))
+            high_qfq = _finite(row.get("high"))
+            is_lu = bool(row.get("signal_limit_up"))
+            if bundle["live"]:
+                high_pct = (high_qfq / state.prev_stock - 1.0) if high_qfq and state.prev_stock else None
+                card["abnormal_badges"] = classify_abnormal_badges(
+                    res, today_headroom=hr, next_day_headroom=None,
+                    is_limit_up=is_lu, close_pct=chg, high_pct=high_pct,
+                )
+            else:
+                prev_pair = prev_states.get(sym)
+                prev_state = prev_pair[0] if prev_pair else None
+                today_hr = None
+                if prev_state is not None:
+                    prev_raw = prev_raw_closes.get(sym)
+                    if prev_raw is None:
+                        raw_close = _finite(row.get("raw_close")) or _finite(row.get("close"))
+                        if raw_close and chg is not None and (1.0 + chg) > 0:
+                            prev_raw = raw_close / (1.0 + chg)
+                    today_hr = project_headroom(
+                        prev_state, target_s, prev_state.prev_stock, prev_raw or prev_state.prev_stock,
+                        symbol=sym, est_index=state.prev_index, mode="today",
+                    )
+                prev_qfq = prev_state.prev_stock if prev_state else None
+                high_pct = (high_qfq / prev_qfq - 1.0) if high_qfq and prev_qfq else None
+                card["abnormal_badges"] = classify_abnormal_badges(
+                    res, today_headroom=today_hr, next_day_headroom=hr,
+                    is_limit_up=is_lu, close_pct=chg, high_pct=high_pct,
+                )
         sec = sector_map.get(sym)
         if sec:
             card["primary_sector"] = sec["primary_sector"]

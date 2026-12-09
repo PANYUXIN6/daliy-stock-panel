@@ -10,8 +10,8 @@ from app.services.evening_report_audit import annotate_audit
 from app.services.evening_report_branch import rank_branches
 from app.services.evening_report_dip import dip_labels
 from app.services.evening_report_gem_washout import select_gem_washout
+from app.services.evening_report_mindset import mindset_from_market as route
 from app.services.evening_report_niche import allocate
-from app.services.evening_report_regime import route
 from app.services.evening_report_rules import (
     SELECTION_POLICY_VERSION,
     ensure_str_date,

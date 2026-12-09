@@ -81,8 +81,7 @@ def report_view(report: dict) -> dict:
               'branches', 'attack_rule_version', 'variable_definitions', 'industry_status')
     result = {key: report[key] for key in fields if key in report}
     result['records'] = [row for row in report.get('records', []) if row.get('selected')]
-    result['statistics'] = {key: value for key, value in report.get('statistics', {}).items()
-                            if key not in ('selection_path_audit', 'identity_continuity_audit', 'legacy_confirmation_audit')}
+    result['statistics'] = dict(report.get('statistics', {}))
     provenance = report.get('provenance', {})
     classifications = []
     for item in provenance.get('classifications', []):

@@ -71,7 +71,7 @@ def get_dragon_tiger(
 ):
     """龙虎榜三榜 (全部/机构/游资)。fuyao 专有, 未配置时 state=source_unavailable。
 
-    非交易日/当日未发布由服务层自动回退到上一交易日 (state=fallback_prev)。
+    只读目标日缓存；尚未采集时返回 state=no_data。
     """
     target = None
     if date:
@@ -91,7 +91,7 @@ def get_auction_benchmark(
 ):
     """盘前风向标 (同花顺竞价筛选名单 + 当日/次日真实收益)。
 
-    fuyao 专有, 未配置时 state=source_unavailable; 非交易日由服务层自动回退。
+    fuyao 专有, 未配置时 state=source_unavailable; 目标日未采集时返回 state=no_data。
     """
     target = None
     if date:

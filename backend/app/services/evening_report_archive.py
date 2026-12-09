@@ -19,7 +19,8 @@ _REPORT_FIELDS = (
 )
 _RECORD_FIELDS = ('symbol', 'name', 'purpose', 'regime', 'risk', 'position', 'qualification',
                   'limitations', 'selected', 'wait_conditions', 'observation')
-_LARGE_STATISTICS = {'selection_path_audit', 'identity_continuity_audit', 'legacy_confirmation_audit'}
+
+
 def _audit_row(row):
     obs = row["observation"]
     return {"symbol": row["symbol"], "name": row.get("name"), "selected": row["selected"],
@@ -51,8 +52,7 @@ securities or features outside the frozen allocation pool.
     permanent = {key: report[key] for key in _REPORT_FIELDS if key in report}
     permanent['as_of'] = report.get('trade_date') or report['date']
     permanent['records'] = retained
-    permanent['statistics'] = {key: value for key, value in report.get('statistics', {}).items()
-                               if key not in _LARGE_STATISTICS}
+    permanent['statistics'] = dict(report.get('statistics', {}))
     permanent['input_reference'] = {key: value for key, value in report.get('input_reference', {}).items()
                                      if key in ('stock_generation', 'cutoff')}
     permanent['data_version'] = permanent['input_reference']

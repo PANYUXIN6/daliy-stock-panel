@@ -73,9 +73,6 @@ def get_settings() -> dict:
         current_ai_max_output_tokens,
         current_ai_model,
         current_ai_round_checkpoint,
-        current_codex_command,
-        current_codex_model,
-        current_codex_reasoning_effort,
         current_openai_model,
         current_openai_reasoning_effort,
     )
@@ -100,9 +97,6 @@ def get_settings() -> dict:
         "ai_model": current_ai_model(),
         "ai_openai_model": current_openai_model(),
         "ai_reasoning_effort": current_openai_reasoning_effort(),
-        "ai_codex_model": current_codex_model(),
-        "ai_codex_command": current_codex_command(),
-        "ai_codex_reasoning_effort": current_codex_reasoning_effort(),
         "ai_user_agent": secrets_store.get_ai_config("ai_user_agent", settings.ai_user_agent),
         "ai_max_output_tokens": current_ai_max_output_tokens(),
         "ai_context_window": current_ai_context_window(),
@@ -166,8 +160,6 @@ class AiSettingsIn(BaseModel):
     api_key: str | None = None
     model: str = ""
     reasoning_effort: str = Field(default="high", max_length=64)
-    codex_command: str = ""
-    codex_reasoning_effort: str = ""
     user_agent: str = ""
     max_output_tokens: int | None = None   # 输出上限, 钳制所有任务的 max_tokens
     context_window: int | None = None      # 输入上下文窗口上限 (约 token)
@@ -190,40 +182,22 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
         current_ai_model,
         current_ai_provider,
         current_ai_round_checkpoint,
-        current_codex_command,
-        current_codex_model,
-        current_codex_reasoning_effort,
         current_openai_model,
         current_openai_reasoning_effort,
-        normalize_codex_command,
-        normalize_codex_model,
-        normalize_codex_reasoning_effort,
     )
 
     updates: dict = {}
     if req.provider:
         updates["ai_provider"] = req.provider
         settings.ai_provider = req.provider
-    if req.provider == "codex_cli":
-        updates["ai_codex_model"] = normalize_codex_model(req.model)
-        try:
-            codex_command = normalize_codex_command(req.codex_command)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        codex_reasoning_effort = normalize_codex_reasoning_effort(req.codex_reasoning_effort)
-        updates["ai_codex_command"] = codex_command
-        updates["ai_codex_reasoning_effort"] = codex_reasoning_effort
-        settings.ai_codex_command = codex_command
-        settings.ai_codex_reasoning_effort = codex_reasoning_effort
-    else:
-        if req.base_url:
-            updates["ai_base_url"] = req.base_url
-            settings.ai_base_url = req.base_url
-        if req.model:
-            updates["ai_model"] = req.model
-            settings.ai_model = req.model
-        if req.provider == OPENAI_PROVIDER:
-            updates["ai_reasoning_effort"] = req.reasoning_effort.strip()
+    if req.base_url:
+        updates["ai_base_url"] = req.base_url
+        settings.ai_base_url = req.base_url
+    if req.model:
+        updates["ai_model"] = req.model
+        settings.ai_model = req.model
+    if req.provider == OPENAI_PROVIDER:
+        updates["ai_reasoning_effort"] = req.reasoning_effort.strip()
     # user_agent 允许清空(回到默认浏览器 UA),故无条件持久化
     updates["ai_user_agent"] = req.user_agent
     settings.ai_user_agent = req.user_agent
@@ -256,9 +230,6 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
         "ai_model": current_ai_model(),
         "ai_openai_model": current_openai_model(),
         "ai_reasoning_effort": current_openai_reasoning_effort(),
-        "ai_codex_model": current_codex_model(),
-        "ai_codex_command": current_codex_command(),
-        "ai_codex_reasoning_effort": current_codex_reasoning_effort(),
         "ai_configured": ai_configured(provider),
         "ai_max_output_tokens": current_ai_max_output_tokens(),
         "ai_context_window": current_ai_context_window(),
@@ -1893,39 +1864,3 @@ def update_review_push(req: ReviewPushIn) -> dict:
     if req.mode is not None:
         mode = preferences.set_review_push_mode(req.mode)
     return {"review_push_channels": saved, "review_push_mode": mode}
-
-
-# ================================================================
-# 保留的 API Token 管理端点；当前 auth_access 统一拒绝访问。
-# ================================================================
-class ApiTokenCreateIn(BaseModel):
-    name: str
-    scopes: list[str]
-
-
-@router.get("/api-tokens")
-def api_tokens_list(request: Request) -> dict:
-    from app.services import api_tokens as svc
-
-    return {"tokens": svc.list_tokens(request.app.state.repo.store.data_dir)}
-
-
-@router.post("/api-tokens")
-def api_tokens_create(body: ApiTokenCreateIn, request: Request) -> dict:
-    """创建 Token — 明文只在本次响应出现一次, 前端弹窗提示立即保存。"""
-    from app.services import api_tokens as svc
-
-    try:
-        record, plaintext = svc.create_token(request.app.state.repo.store.data_dir, body.name, body.scopes)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    return {"token": record, "plaintext": plaintext}
-
-
-@router.delete("/api-tokens/{token_id}")
-def api_tokens_revoke(token_id: str, request: Request) -> dict:
-    from app.services import api_tokens as svc
-
-    if not svc.revoke_token(request.app.state.repo.store.data_dir, token_id):
-        raise HTTPException(status_code=404, detail=f"Token '{token_id}' 不存在")
-    return {"status": "revoked", "id": token_id}

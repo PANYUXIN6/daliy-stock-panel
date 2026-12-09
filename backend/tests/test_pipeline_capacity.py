@@ -133,8 +133,6 @@ def test_cache_refresh_queues_and_can_nest_in_pipeline(capacity, monkeypatch):
 @pytest.mark.parametrize("endpoint,body,module_name,function_name,result", [
     ("/api/pipeline/run", {}, "app.jobs.daily_pipeline", "run_now", {}),
     ("/api/pipeline/adj-factor/run", {}, "app.jobs.daily_pipeline", "run_adj_factor_sync", {}),
-    ("/api/kline/extend_history", {"value": 1, "unit": "month"},
-     "app.services.extend_history", "run_extend_history", {}),
     ("/api/kline/repair_daily", {"start_date": "2026-01-01"},
      "app.services.repair_daily", "run_repair_daily", {}),
     ("/api/kline/rebuild_enriched", {}, "app.indicators.pipeline", "run_pipeline", 3),

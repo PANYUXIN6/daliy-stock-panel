@@ -365,7 +365,7 @@ class _StubFinScheduler:
 
 async def test_assistant_cannot_start_collection(monkeypatch, tmp_path):
     """旧会话或模型发来的采集调用也只能得到未知工具错误。"""
-    from app.api import financials, kline, pipeline
+    from app.api import kline, pipeline
     from app.custom.assistant.prompt import build_system_prompt
 
     async def forbidden(*args, **kwargs):
@@ -373,7 +373,6 @@ async def test_assistant_cannot_start_collection(monkeypatch, tmp_path):
 
     monkeypatch.setattr(pipeline, "trigger_pipeline_job", forbidden)
     monkeypatch.setattr(kline, "trigger_minute_sync", forbidden)
-    monkeypatch.setattr(financials, "trigger_financial_sync", forbidden)
     schemas = {schema["function"]["name"] for schema in assistant_tools.build_tool_schemas()}
     assert "sync_data" not in schemas
     assert {"get_stock_quote", "get_financials", "get_sync_status", "get_lots"} <= schemas

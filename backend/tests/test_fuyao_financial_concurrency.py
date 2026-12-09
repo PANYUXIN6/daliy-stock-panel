@@ -318,7 +318,7 @@ def test_worker_rate_limit_preserves_history_and_stops_following_tables(monkeypa
     path, old_bytes = _old_table(tmp_path, "metrics")
     try:
         with pytest.raises(fc.FuyaoError) as caught:
-            financial_sync.sync_all(tmp_path, CapabilitySet())
+            financial_sync.sync_income(tmp_path, CapabilitySet())
     finally:
         client.close()
 

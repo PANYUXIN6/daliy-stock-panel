@@ -358,7 +358,7 @@ def test_admin_can_manage_ordinary_users_and_change_own_password(tmp_path):
 @pytest.mark.parametrize('path', [
     '/api/kline/sync', '/api/kline/sync_batch', '/api/kline/refresh_views',
     '/api/kline/sync_minute', '/api/kline/sync_minute_single', '/api/kline/minute-migrate',
-    '/api/kline/clear_minute', '/api/kline/extend_history', '/api/kline/repair_daily',
+    '/api/kline/clear_minute', '/api/kline/repair_daily',
     '/api/kline/rebuild_enriched', '/api/index/sync_instruments', '/api/index/sync_daily',
     '/api/financials/sync/balance', '/api/intraday/refresh', '/api/analysis-menus',
 ])

@@ -491,12 +491,6 @@ def get_daily_latest(
     }
 
 
-class DailyBatchRequest:
-    """批量日K请求。"""
-    symbols: list[str]
-    days: int = 12
-
-
 @router.post("/daily-batch")
 def get_daily_batch(request: Request, body: dict):
     """批量获取多只股票最近 N 根本地日K (OHLCV)。
@@ -1049,89 +1043,6 @@ async def clear_minute(request: Request):
 
     logger.info("minute K cleared: %d rows removed", removed)
     return {"status": "ok", "removed": removed}
-
-
-@router.post("/extend_history")
-async def extend_history(request: Request):
-    """向前扩展历史日K数据 — 独立于盘后管道。
-
-    body: { "value": int, "unit": "day"|"month"|"year" }
-    返回 job_id,可轮询 /api/pipeline/jobs 查看进度。
-    """
-    import asyncio
-    import traceback as _tb
-    try:
-        body = await request.json()
-        value = body.get("value")
-        unit = body.get("unit", "month")
-        if not value or value <= 0:
-            raise HTTPException(status_code=400, detail="value 必须为正整数")
-        if unit not in ("day", "month", "year"):
-            raise HTTPException(status_code=400, detail="unit 只支持 day/month/year")
-
-        repo = request.app.state.repo
-        capset = request.app.state.capabilities
-
-        from app.tickflow.capabilities import Cap
-        if not capset.has(Cap.KLINE_DAILY_BATCH):
-            raise HTTPException(status_code=403, detail="当前数据源未提供批量日线能力，请在设置中配置支持日线的数据源")
-
-        from app.api.data import invalidate_storage_cache
-        from app.services.extend_history import run_extend_history
-        from app.services.pipeline_jobs import (
-            JobCancelledError,
-            job_store,
-            release_run_slot,
-            run_with_capacity,
-            try_acquire_run_slot,
-        )
-
-        job_id, is_new = job_store.create(request_key=f"daily_extend:{value}:{unit}")
-        if not is_new:
-            return {"status": "reused", "job_id": job_id}
-
-        async def task() -> None:
-            if not try_acquire_run_slot(job_id):
-                job_store.fail(job_id, "已有数据任务在运行(或上一次任务卡死未结束),请稍后再试")
-                return
-            loop = asyncio.get_event_loop()
-
-            def progress(stage: str, pct: int, msg: str,
-                         stage_pct: int | None = None, skip_log: bool = False) -> None:
-                job_store.progress(job_id, stage, pct, msg,
-                                   stage_pct=stage_pct, skip_log=skip_log)
-
-            try:
-                result = await loop.run_in_executor(
-                    _long_task_executor, run_with_capacity, job_id,
-                    lambda: run_extend_history(repo, capset, value, unit, on_progress=progress),
-                )
-                if "error" in result:
-                    job_store.fail(job_id, result["error"])
-                else:
-                    job_store.succeed(job_id, result)
-                invalidate_storage_cache()
-            except JobCancelledError:
-                # 已由 terminate() 标记失败, 拉取线程在分块回调处自行退出
-                invalidate_storage_cache()
-            except Exception as e:
-                logger.exception("extend_history failed: job_id=%s", job_id)
-                job_store.fail(job_id, str(e))
-                invalidate_storage_cache()
-            finally:
-                release_run_slot(job_id)
-
-        running = asyncio.create_task(task())
-        _tasks.add(running)
-        running.add_done_callback(_tasks.discard)
-        return {"status": "started", "job_id": job_id}
-    except HTTPException:
-        raise
-    except JobBusyError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except Exception as e:
-        logger.error("extend_history error: %s\n%s", e, _tb.format_exc())
-        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.post("/repair_daily")

@@ -74,69 +74,51 @@ def _score(value: float, low: float, high: float) -> float:
     return float(max(0, min(100, round((value - low) / (high - low) * 100))))
 
 
-def _compute_subscores_legacy(metrics: dict) -> dict:
-    """计算 4 个子维度分 + 综合分(未取整)。供 classify_state 和持久化复用。
-
-    返回 {profit, speculation, resilience, trend, score(float, 0-100)}。
-    子维度分也是 0-100, 供趋势图展示"综合分由什么驱动"。
-
-    metrics 期望字段(由 _aggregate_daily 聚合):
-      up_pct, down_pct, avg_pct, median_pct, strong_up_pct, strong_down_pct,
-      strong_diff_pct, limit_up, seal_rate(0-1), max_consecutive,
-      index_pct(小数), above_ma20_pct(0-1)
-    """
-    # 赚钱维度
-    # _score 的 low/high 用 A 股 2022-2026 真实 p15/p85 分位数校准,
-    # 使各子分 ~70% 数据落在 15-85 分, 综合分呈健康钟形(避免两极化/挤压震荡)。
-    profit = (
-        _score(metrics.get("up_pct", 50), 21, 75) * 0.45      # 涨家数占比 p15/p85
-        + _score(metrics.get("avg_pct", 0) * 100, -1.2, 1.3) * 0.25  # 均涨幅
-        + _score(metrics.get("median_pct", 0) * 100, -1.2, 1.3) * 0.20  # 中位涨幅(同均涨幅分位)
-        + _score(metrics.get("strong_diff_pct", 0), -13, 14) * 0.10  # 强弱差 p15/p85
-    )
-
-    # 投机维度
-    speculation = (
-        _score(metrics.get("limit_up", 0), 35, 97) * 0.30     # 涨停数 p15/p85
-        + _score(metrics.get("seal_rate", 0.5) * 100, 57, 75) * 0.40  # 封板率 p15/p85
-        + _score(metrics.get("max_consecutive", 0), 4, 9) * 0.30  # 连板高度 p15/p85
-    )
-
-    # 抗跌维度(关键: 大跌日 strong_down_pct 飙升 → 子分低 → 总分进 weak)
-    # 只用 strong_down_pct(大跌股≤-3%占比), 不用 down_pct — 后者与 profit 的 up_pct
-    # 是同一信息的正反面, 叠加会放大两极化、挤压震荡区间。strong_down_pct 才是独立信号。
-    # low=2/high=18 取 p15/p85, 大跌日(>18%)→子分趋0, 正常日(<2%)→满分。
-    resilience = 100 - _score(metrics.get("strong_down_pct", 0), 2, 18)
-
-    # 趋势维度
-    trend = (
-        _score(metrics.get("index_pct", 0) * 100, -2.5, 2.5) * 0.50  # 指数涨幅(对称)
-        + _score(metrics.get("above_ma20_pct", 0.5) * 100, 22, 76) * 0.50  # MA20上方 p15/p85
-    )
-
-    score = (
-        profit * WEIGHTS["profit"]
-        + speculation * WEIGHTS["speculation"]
-        + resilience * WEIGHTS["resilience"]
-        + trend * WEIGHTS["trend"]
-    )
-    return {
-        "profit": profit, "speculation": speculation,
-        "resilience": resilience, "trend": trend,
-        "score": max(0, min(100, score)),
-    }
+def _valid_metric(metrics: dict, key: str) -> bool:
+    value = metrics.get(key)
+    return value is not None and math.isfinite(value)
 
 
 def _compute_subscores(metrics: dict) -> dict:
-    groups = {"profit": ["up_pct", "avg_pct", "median_pct", "strong_diff_pct"],
-              "speculation": ["limit_up", "seal_rate", "max_consecutive"],
-              "resilience": ["strong_down_pct"], "trend": ["index_pct", "above_ma20_pct"]}
-    safe = {k: (v if v is not None and (not isinstance(v, float) or math.isfinite(v)) else 0) for k, v in metrics.items()}
-    result = _compute_subscores_legacy(safe)
-    for group, keys in groups.items():
-        if any(k not in metrics or metrics[k] is None or not math.isfinite(metrics[k]) for k in keys):
-            result[group] = None
-    result["score"] = sum(result[k] * w for k, w in WEIGHTS.items()) if all(result[k] is not None for k in WEIGHTS) else None
+    """计算 4 个子维度分 + 综合分(未取整)。任一必填输入缺失或非有限则该维度为 None。
+
+    返回 {profit, speculation, resilience, trend, score(float | None, 0-100)}。
+    _score 的 low/high 用 A 股 2022-2026 真实 p15/p85 分位数校准,
+    使各子分 ~70% 数据落在 15-85 分, 综合分呈健康钟形(避免两极化/挤压震荡)。
+    """
+    profit = (
+        _score(metrics["up_pct"], 21, 75) * 0.45
+        + _score(metrics["avg_pct"] * 100, -1.2, 1.3) * 0.25
+        + _score(metrics["median_pct"] * 100, -1.2, 1.3) * 0.20
+        + _score(metrics["strong_diff_pct"], -13, 14) * 0.10
+    ) if all(_valid_metric(metrics, k) for k in ("up_pct", "avg_pct", "median_pct", "strong_diff_pct")) else None
+
+    speculation = (
+        _score(metrics["limit_up"], 35, 97) * 0.30
+        + _score(metrics["seal_rate"] * 100, 57, 75) * 0.40
+        + _score(metrics["max_consecutive"], 4, 9) * 0.30
+    ) if all(_valid_metric(metrics, k) for k in ("limit_up", "seal_rate", "max_consecutive")) else None
+
+    resilience = (
+        100 - _score(metrics["strong_down_pct"], 2, 18)
+    ) if _valid_metric(metrics, "strong_down_pct") else None
+
+    trend = (
+        _score(metrics["index_pct"] * 100, -2.5, 2.5) * 0.50
+        + _score(metrics["above_ma20_pct"] * 100, 22, 76) * 0.50
+    ) if all(_valid_metric(metrics, k) for k in ("index_pct", "above_ma20_pct")) else None
+
+    result = {
+        "profit": profit,
+        "speculation": speculation,
+        "resilience": resilience,
+        "trend": trend,
+    }
+    result["score"] = (
+        sum(result[k] * w for k, w in WEIGHTS.items())
+        if all(result[k] is not None for k in WEIGHTS)
+        else None
+    )
     return result
 
 
@@ -218,7 +200,6 @@ def _aggregate_daily(df: pl.DataFrame, index_pct_map: dict | None = None) -> pl.
         df = with_prev_consecutive(df)
 
     # 基础聚合 — 全部用 group_by 一次性向量化算出, 避免逐日 filter 扫全表(OOM/超时元凶)。
-    has_ma20 = "close" in avail and "ma20" in avail
     if "close" not in df.columns:
         df = df.with_columns(pl.lit(None, dtype=pl.Float64).alias("close"))
     df = df.with_columns(pl.when(pl.col("change_pct").is_finite()).then(pl.col("change_pct")).otherwise(None).alias("change_pct"))
@@ -280,17 +261,6 @@ def _aggregate_daily(df: pl.DataFrame, index_pct_map: dict | None = None) -> pl.
         *(
             [pl.col("amount").mean().alias("avg_amount")]
             if "amount" in avail else [pl.lit(0).alias("avg_amount")]
-        ),
-        # MA20 上方占比: 向量化一次算出 (避免逐日 filter 扫全表)。
-        # 仅统计均线和收盘价均有限且>0的行中, close>ma20 的占比。
-        *(
-            [
-                pl.when(pl.col("ma20").is_finite() & (pl.col("ma20") > 0) & pl.col("close").is_finite() & (pl.col("close") > 0) & (pl.col("close") > pl.col("ma20")))
-                  .then(1).otherwise(None).sum().alias("_above_cnt"),
-                pl.when(pl.col("ma20").is_finite() & (pl.col("ma20") > 0) & pl.col("close").is_finite() & (pl.col("close") > 0))
-                  .then(1).otherwise(None).sum().alias("_valid_cnt"),
-            ]
-            if has_ma20 else []
         ),
         *[expr for ma in ("ma20", "ma60") for expr in (
             (pl.col(ma).is_finite() & (pl.col(ma) > 0) & pl.col("close").is_finite() & (pl.col("close") > 0)).sum().alias(f"{ma}_valid_count"),

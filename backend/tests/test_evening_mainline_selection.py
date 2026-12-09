@@ -7,8 +7,8 @@ import pytest
 from app.services.evening_report_branch import rank_branches
 from app.services.evening_report_dip import dip_labels
 from app.services.evening_report_engine import EveningInputs
+from app.services.evening_report_mindset import mindset_from_market as route
 from app.services.evening_report_niche import SLOTS, allocate, criteria_for, liquidity_check
-from app.services.evening_report_regime import route
 from app.services.evening_report_tracks import assign_pools, attack_grade
 from app.services.evening_report_values import stock_values, values_frame
 

@@ -1,7 +1,7 @@
 """盘前风向标服务测试 (不依赖真实网络)。
 
-覆盖: 交易日回退、历史日 JSON 缓存命中与落盘、收益 enrich 数学 (当日oc/全天/次日)、
-fuyao 未配置降级、目标日失败 fallback_prev、彻底失败 no_data、AI 复盘摘要段。
+覆盖: 历史日 JSON 缓存命中与落盘、收益 enrich 数学 (当日oc/全天/次日)、
+fuyao 未配置降级、目标日失败不回退前日、彻底失败 no_data、AI 复盘摘要段。
 日期用 2026-08-26/27/28 (写作时为过去交易日), 与仓库既有绝对日期测试风格一致。
 """
 
@@ -67,13 +67,6 @@ class _FakeProvider:
 def _use_provider(monkeypatch, provider) -> _FakeProvider:
     monkeypatch.setattr(ab, "_provider", lambda: provider)
     return provider
-
-
-# ---- 交易日解析 ----
-
-def test_resolve_rolls_back_non_trading_day(data_dir):
-    assert ab.resolve_trade_date(data_dir, date(2026, 8, 30)) == date(2026, 8, 28)
-    assert ab.resolve_trade_date(data_dir, date(2026, 8, 27)) == date(2026, 8, 27)
 
 
 # ---- 状态与缓存 ----

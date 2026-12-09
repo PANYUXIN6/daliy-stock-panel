@@ -52,17 +52,6 @@ def _local_trading_days(data_dir: Path) -> list[date_cls]:
     return sorted(out)
 
 
-def resolve_trade_date(data_dir: Path, target: date_cls | None) -> date_cls | None:
-    """目标日 → ≤目标日的最近本地交易日。None → None (由 fuyao 取当日)。"""
-    if target is None:
-        return None
-    days = _local_trading_days(data_dir)
-    if not days:
-        return target
-    candidates = [d for d in days if d <= target]
-    return max(candidates) if candidates else target
-
-
 def _prev_trading_day(data_dir: Path, d: date_cls) -> date_cls | None:
     days = _local_trading_days(data_dir)
     earlier = [x for x in days if x < d]
@@ -274,22 +263,18 @@ def sync_auction_benchmark(data_dir: Path, target: date_cls | None = None) -> di
 
 def _respond(
     data_dir: Path,
-    trade_date: date_cls | None,
+    trade_date: date_cls,
     base: dict,
     state: str,
-    requested: str | None = None,
 ) -> dict:
-    """缓存/现拉的原始容器 → 叠加收益 enrich 后的前端容器。"""
-    if trade_date is None:
-        return {**base, "state": state}
-    payload = {
+    """缓存原始容器 → 叠加收益 enrich 后的前端容器。"""
+    return {
         "state": state,
-        "requested_date": requested if requested is not None else base.get("requested_date"),
+        "requested_date": base.get("requested_date"),
         "trade_date": base.get("trade_date") or trade_date.isoformat(),
         "count": base.get("count") or 0,
         "items": _enrich(data_dir, trade_date, base.get("raw_items") or []),
     }
-    return payload
 
 
 def build_recap_context(data_dir: Path, as_of: date_cls | str | None = None) -> str:

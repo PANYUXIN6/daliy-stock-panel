@@ -22,8 +22,6 @@ from app.services.ai_metering import (
 OPENAI_COMPAT_PROVIDER = "openai_compat"
 OPENAI_PROVIDER = "openai"
 CODEX_CLI_PROVIDER = "codex_cli"
-CODEX_DEFAULT_COMMAND = "codex"
-CODEX_SUPPORTED_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh"}
 OPENAI_DEFAULT_REASONING_EFFORT = "high"
 
 
@@ -88,19 +86,7 @@ def current_openai_model() -> str:
     return secrets_store.get_ai_config("ai_model", settings.ai_model)
 
 
-def current_codex_model() -> str:
-    stored = secrets_store.load()
-    model = stored.get("ai_codex_model")
-    # 旧版本的两种 provider 共用 ai_model。仅在旧配置仍启用 Codex 时回退读取,
-    # 避免把正常的 OpenAI-compatible 模型误当作 Codex 模型。
-    if model is None and current_ai_provider() == CODEX_CLI_PROVIDER:
-        model = stored.get("ai_model")
-    return normalize_codex_model(str(model or ""))
-
-
 def current_ai_model() -> str:
-    if current_ai_provider() == CODEX_CLI_PROVIDER:
-        return current_codex_model()
     return current_openai_model()
 
 
@@ -194,50 +180,8 @@ def _check_input_budget(messages: Sequence[Message], *, max_tokens: int | None) 
         )
 
 
-def current_codex_command() -> str:
-    return normalize_codex_command(
-        secrets_store.get_ai_config("ai_codex_command", settings.ai_codex_command),
-        strict=False,
-    )
-
-
-def current_codex_reasoning_effort() -> str:
-    return normalize_codex_reasoning_effort(
-        secrets_store.get_ai_config(
-            "ai_codex_reasoning_effort",
-            settings.ai_codex_reasoning_effort,
-        )
-    )
-
-
 def is_codex_cli_provider(provider: str | None = None) -> bool:
     return (provider or current_ai_provider()) == CODEX_CLI_PROVIDER
-
-
-def normalize_codex_model(model: str) -> str:
-    value = model.strip()
-    aliases = {
-        "gpt5.5": "gpt-5.5",
-        "gpt5.6": "gpt-5.6-sol",
-        "gpt5.6-sol": "gpt-5.6-sol",
-        "gpt5.6-terra": "gpt-5.6-terra",
-        "gpt5.6-luna": "gpt-5.6-luna",
-    }
-    return aliases.get(value.lower(), value)
-
-
-def normalize_codex_reasoning_effort(effort: str | None) -> str:
-    value = (effort or "").strip().lower()
-    return value if value in CODEX_SUPPORTED_REASONING_EFFORTS else ""
-
-
-def normalize_codex_command(command: str | None, *, strict: bool = True) -> str:
-    value = (command or "").strip()
-    if not value or value.lower() == CODEX_DEFAULT_COMMAND:
-        return CODEX_DEFAULT_COMMAND
-    if strict:
-        raise ValueError("Codex CLI 仅支持使用默认 codex 命令自动解析, 不支持自定义可执行路径")
-    return CODEX_DEFAULT_COMMAND
 
 
 _VERSION_SEGMENT_RE = re.compile(r"/v\d+(?:\.\d+)?$", re.IGNORECASE)

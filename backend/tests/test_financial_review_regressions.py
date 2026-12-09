@@ -8,9 +8,8 @@ from types import SimpleNamespace
 import httpx
 import polars as pl
 import pytest
-from fastapi import HTTPException
 
-from app.api import financials, pipeline
+from app.api import pipeline
 from app.data_providers import custom
 from app.plugins.fuyao import client as fc
 from app.plugins.fuyao import provider as fp
@@ -102,9 +101,8 @@ def _install(monkeypatch, client):
     return provider
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["error", "empty"])
-async def test_old_financial_history_does_not_turn_empty_or_failed_round_into_success(local, monkeypatch, outcome):
+def test_old_financial_history_does_not_turn_empty_or_failed_round_into_success(local, monkeypatch, outcome):
     data_dir, jobs, scheduler, repo = local
     originals = _old_tables(data_dir)
 
@@ -115,12 +113,12 @@ async def test_old_financial_history_does_not_turn_empty_or_failed_round_into_su
             return []
 
     _install(monkeypatch, Client())
-    response = await financials.trigger_financial_sync(repo, CapabilitySet(), scheduler)
-    await asyncio.gather(*list(pipeline._tasks))
-    job = jobs.get(response["job_id"])
+    if outcome == "error":
+        with pytest.raises(fc.FuyaoError, match="网络请求失败"):
+            scheduler.run_now()
+    else:
+        assert scheduler.run_now() == {"income": 0}
 
-    assert job["status"] == "failed"
-    assert "网络请求失败" in job["error"] if outcome == "error" else "未获取" in job["error"]
     assert scheduler.last_sync == dict.fromkeys(financial_sync.FINANCIAL_TABLES, "2026-01-01T00:00:00+00:00")
     assert all((data_dir / "financials" / table / "part.parquet").read_bytes() == old
                for table, old in originals.items())
@@ -129,9 +127,8 @@ async def test_old_financial_history_does_not_turn_empty_or_failed_round_into_su
     )["requires_confirmation"]
 
 
-@pytest.mark.asyncio
-async def test_all_syncs_only_income_and_preserves_other_historical_tables(local, monkeypatch):
-    data_dir, jobs, scheduler, repo = local
+def test_all_syncs_only_income_and_preserves_other_historical_tables(local, monkeypatch):
+    data_dir, _jobs, scheduler, _repo = local
     originals = _old_tables(data_dir)
 
     class Client:
@@ -140,36 +137,24 @@ async def test_all_syncs_only_income_and_preserves_other_historical_tables(local
             return [dict(_INCOME)]
 
     _install(monkeypatch, Client())
-    response = await financials.trigger_financial_sync(repo, CapabilitySet(), scheduler)
-    await asyncio.gather(*list(pipeline._tasks))
-    job = jobs.get(response["job_id"])
+    result = scheduler.run_now()
 
-    assert job["status"] == "succeeded"
-    assert job["result"] == {
-        "income": 2,
-        "collection_context": {"provider": "fuyao", "tables": ["income"]},
-    }
+    assert result == {"income": 2}
     assert scheduler.last_sync["income"] != "2026-01-01T00:00:00+00:00"
     for table in ("balance_sheet", "cash_flow", "metrics", "shares"):
         assert scheduler.last_sync[table] == "2026-01-01T00:00:00+00:00"
         assert (data_dir / "financials" / table / "part.parquet").read_bytes() == originals[table]
-    confirmation = collection_status.check_collection_sync(
-        CollectionSyncRequest(kind="financial", table="all"), repo, job_store=jobs,
-    )
-    assert confirmation["requires_confirmation"]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("table", ["metrics", "balance_sheet", "cash_flow", "shares"])
-async def test_non_income_sync_is_rejected_without_changing_history_or_timestamps(local, monkeypatch, table):
-    data_dir, jobs, scheduler, repo = local
+def test_non_income_sync_is_rejected_without_changing_history_or_timestamps(local, monkeypatch, table):
+    data_dir, jobs, scheduler, _repo = local
     originals = _old_tables(data_dir)
 
     _install(monkeypatch, SimpleNamespace())
-    with pytest.raises(HTTPException, match="仅支持利润表") as caught:
-        await financials.trigger_financial_sync(repo, CapabilitySet(), scheduler, table)
+    with pytest.raises(ValueError, match="仅支持利润表"):
+        scheduler.run_now(table)
 
-    assert caught.value.status_code == 400
     assert jobs.active_id() is None
     assert not scheduler.is_syncing
     assert scheduler.last_sync == dict.fromkeys(financial_sync.FINANCIAL_TABLES, "2026-01-01T00:00:00+00:00")
@@ -177,10 +162,10 @@ async def test_non_income_sync_is_rejected_without_changing_history_or_timestamp
                for name, old in originals.items())
 
 
-@pytest.mark.asyncio
-async def test_provider_worker_error_does_not_forge_job_cancellation(local, monkeypatch):
-    data_dir, jobs, scheduler, repo = local
+def test_provider_worker_error_does_not_forge_job_cancellation(local, monkeypatch):
+    data_dir, _jobs, scheduler, _repo = local
     second_started = Event()
+    cancel_event = Event()
     instruments = data_dir / "instruments" / "instruments.parquet"
     pl.DataFrame({"symbol": ["600000.SH", "600001.SH"]}).write_parquet(instruments)
 
@@ -194,12 +179,10 @@ async def test_provider_worker_error_does_not_forge_job_cancellation(local, monk
             return []
 
     _install(monkeypatch, Client())
-    response = await financials.trigger_financial_sync(repo, CapabilitySet(), scheduler, "income")
-    await asyncio.gather(*list(pipeline._tasks))
-    job = jobs.get(response["job_id"])
+    with pytest.raises(RuntimeError, match="报表解析失败"):
+        scheduler.run_now("income", cancel_event=cancel_event)
 
-    assert job["status"] == "failed" and "报表解析失败" in job["error"]
-    assert not pipeline_jobs.get_cancel_event(response["job_id"]).is_set()
+    assert not cancel_event.is_set()
 
 
 @pytest.mark.asyncio
@@ -307,9 +290,8 @@ def test_partial_financial_network_failure_does_not_return_complete_table(monkey
     assert (stage, _PARTIAL_SYMBOLS[1]) in client.calls
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("table,stage", [("income", "statement")])
-async def test_partial_financial_failure_keeps_history_time_and_repeat_evidence(
+def test_partial_financial_failure_keeps_history_time_and_repeat_evidence(
     local, monkeypatch, table, stage,
 ):
     data_dir, jobs, scheduler, repo = local
@@ -329,21 +311,17 @@ async def test_partial_financial_failure_keeps_history_time_and_repeat_evidence(
     client = _PartialFailureClient(stage)
     _install(monkeypatch, client)
 
-    response = await financials.trigger_financial_sync(repo, CapabilitySet(), scheduler, table)
-    await asyncio.gather(*list(pipeline._tasks))
-    job = jobs.get(response["job_id"])
+    with pytest.raises(fc.FuyaoError, match="网络请求失败") as caught:
+        scheduler.run_now(table)
 
-    assert job["status"] == "failed"
-    assert "网络请求失败" in job["error"]
-    assert _PARTIAL_SYMBOLS[1] in job["error"]
+    assert _PARTIAL_SYMBOLS[1] in str(caught.value)
     if stage in {"statement", "indicator"}:
-        assert "1/2 只取数失败" in job["error"]
+        assert "1/2 只取数失败" in str(caught.value)
     assert scheduler.last_sync[table] == "2026-01-01T00:00:00+00:00"
     assert not scheduler.is_syncing
     assert not recorded
     assert not published
     assert path.read_bytes() == original
-    assert not pipeline_jobs.get_cancel_event(response["job_id"]).is_set()
     assert not collection_status.check_collection_sync(
         CollectionSyncRequest(kind="financial", table=table), repo, job_store=jobs,
     )["requires_confirmation"]

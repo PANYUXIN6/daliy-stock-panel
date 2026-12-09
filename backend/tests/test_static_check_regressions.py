@@ -66,7 +66,7 @@ def test_delayed_sdk_callbacks_keep_original_chunk_and_window(monkeypatch, mode)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["minute", "extend", "repair", "rebuild"])
+@pytest.mark.parametrize("kind", ["minute", "repair", "rebuild"])
 async def test_maintenance_task_owned_until_worker_finishes(tmp_path, monkeypatch, kind):
     # 历史补数已委托给公共 pipeline；其他维护入口仍由 kline 持有任务。
     task_owner = pipeline if kind == "repair" else kline
@@ -98,9 +98,6 @@ async def test_maintenance_task_owned_until_worker_finishes(tmp_path, monkeypatc
     previous = asyncio.all_tasks()
     if kind == "minute":
         result = await kline.trigger_minute_sync(repo, capset, override_days=3)
-    elif kind == "extend":
-        request.json = AsyncMock(return_value={"value": 1, "unit": "month"})
-        result = await kline.extend_history(request)
     elif kind == "repair":
         request.json = AsyncMock(return_value={"start_date": "2026-08-03"})
         result = await kline.repair_daily(request)

@@ -9,6 +9,7 @@ from datetime import date
 
 import polars as pl
 
+from app.indicators.abnormal_rules import benchmark_key
 from app.services.screener import ScreenerService
 
 NEAR_HIGH_RATIO = 0.995
@@ -17,7 +18,27 @@ NEAR_LOW_RATIO = 1.005
 MOMENTUM_TIERS = ((5, 0.25, None), (4, 0.15, 0.25), (3, 0.08, 0.15), (2, 0.03, 0.08))
 
 
+def _filter_pure_universe(frame: pl.DataFrame) -> pl.DataFrame:
+    """统一收敛至沪深主板(60/00)+创业板(30)非 ST 普通 A 股。"""
+    if frame.is_empty() or "symbol" not in frame.columns:
+        return frame
+    has_name = "name" in frame.columns
+    has_st = "is_st" in frame.columns
+    cols = ["symbol"] + (["name"] if has_name else []) + (["is_st"] if has_st else [])
+    keep = [
+        bool(
+            row.get("symbol")
+            and not (has_st and row.get("is_st") is True)
+            and benchmark_key(str(row["symbol"]).upper(), row.get("name") if has_name else None) is not None
+        )
+        for row in frame.select(cols).iter_rows(named=True)
+    ]
+    return frame.filter(pl.Series("_keep", keep))
+
+
 def build_strength_ladder(frame: pl.DataFrame, as_of: date | None) -> dict:
+    if not frame.is_empty() and "symbol" in frame.columns:
+        frame = _filter_pure_universe(frame)
     result = {
         "as_of": as_of.isoformat() if as_of else None,
         "tiers": [], "total": frame.height, "eligible": 0,

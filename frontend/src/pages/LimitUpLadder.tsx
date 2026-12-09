@@ -5,7 +5,7 @@ import { useQuery } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
 import { RefreshCw, ChevronDown, Flame, Settings2, X, Bell, BellOff, AlertCircle } from 'lucide-react'
 import { DatePicker } from '@/components/DatePicker'
-import { api, type LimitLadderTier, type LimitLadderStock, type MonitorRule } from '@/lib/api'
+import { api, type LimitLadderTier, type LimitLadderStock, type MonitorRule, type AbnormalBadge } from '@/lib/api'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { toNavItems, type NavItem } from '@/lib/listNav'
 import { DimensionMembersDialog, type DimensionKind, type DimensionMembersTarget } from '@/components/DimensionMembersDialog'
@@ -21,6 +21,9 @@ import { SealedBadge } from '@/components/SealedBadge'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import type { ExtColumnDisplayConfig } from '@/lib/watchlist-columns'
 import { StrengthLadder } from '@/components/StrengthLadder'
+import { RegulatoryCockpitBar } from '@/components/limit-ladder/RegulatoryCockpitBar'
+import { HighBoardEmotionTab } from '@/components/limit-ladder/HighBoardEmotionTab'
+import { PrimarySectorStats, buildSectorGroups } from '@/components/limit-ladder/SectorGrouping'
 
 // ===== Ext 字段配置 =====
 
@@ -146,9 +149,26 @@ function fmtSealAmount(v: number): string {
 
 function boardTag(symbol: string): { label: string; cls: string } | null {
   if (/^(300|301|302)/.test(symbol)) return { label: '创', cls: 'text-[#f97316] bg-[#f97316]/12 border-[#f97316]/25' }
-  if (/^(688|689)/.test(symbol))       return { label: '科', cls: 'text-cyan-400 bg-cyan-400/12 border-cyan-400/25' }
-  if (/\.BJ$/.test(symbol))      return { label: '北', cls: 'text-purple-400 bg-purple-400/12 border-purple-400/25' }
   return null
+}
+
+function fmtAbnormalBadge(badge: AbnormalBadge): { text: string; cls: string } {
+  if (badge.code === 'next_day_warning' && badge.cap_pct != null) {
+    return {
+      text: `明限 ${badge.cap_pct >= 0 ? '+' : ''}${(badge.cap_pct * 100).toFixed(1)}%`,
+      cls: 'text-amber-700 bg-amber-500/15 border-amber-500/30 dark:text-amber-300',
+    }
+  }
+  if (badge.code === 'breakthrough') {
+    return { text: '破局', cls: 'text-rose-700 bg-rose-500/15 border-rose-500/30 dark:text-rose-300' }
+  }
+  if (badge.code === 'tripped_severe') {
+    return { text: '踩线', cls: 'text-amber-700 bg-amber-500/15 border-amber-500/30 dark:text-amber-300' }
+  }
+  if (badge.code === 'dodge_severe' || badge.code === 'dodge_same_dir') {
+    return { text: badge.label, cls: 'text-purple-700 bg-purple-500/15 border-purple-500/30 dark:text-purple-300' }
+  }
+  return { text: badge.label, cls: 'text-sky-700 bg-sky-500/15 border-sky-500/30 dark:text-sky-300' }
 }
 
 // ===== 状态标识 + 卡片样式 =====
@@ -225,7 +245,7 @@ function useSealedDegrade(asOf: string, latestDate: string | undefined, sealedRe
 
 // ===== 单只股票卡片 =====
 
-const StockCard = React.memo(function StockCard({ stock, extFields, direction, sealMode, monitored, monitorRule, onMonitorChange, hasDepth, onClick, onDimensionClick, active }: {
+const StockCard = React.memo(function StockCard({ stock, extFields, direction, sealMode, monitored, monitorRule, onMonitorChange, hasDepth, onClick, onDimensionClick, active, statsMode = 'primary', showBoardsBadge = false, onSelectPrimarySector }: {
   stock: LimitLadderStock
   extFields: ExtFieldConfig
   direction: Direction
@@ -238,6 +258,9 @@ const StockCard = React.memo(function StockCard({ stock, extFields, direction, s
   onDimensionClick: (kind: DimensionKind, value: string, sourceField?: string) => void
   /** 正在 K 线弹窗预览中 → 高亮卡片 */
   active?: boolean
+  statsMode?: 'primary' | 'raw'
+  showBoardsBadge?: boolean
+  onSelectPrimarySector?: (sector: string) => void
 }) {
   const [showMonitorMenu, setShowMonitorMenu] = useState(false)
   const isAdmin = useCurrentUser()?.role === 'admin'
@@ -264,7 +287,10 @@ const StockCard = React.memo(function StockCard({ stock, extFields, direction, s
   const industryCls = 'text-[10px] leading-none px-1.5 py-0.5 rounded-sm text-sky-800 bg-sky-100/80 dark:text-sky-300/90 dark:bg-sky-400/10'
   const textCls = `${tagCls} text-secondary bg-elevated/60 dark:text-secondary/60`
 
-  const hasTags = conceptTags.length > 0 || industryTags.length > 0
+  const hasAttribution = stock.primary_sector !== undefined || stock.is_independent !== undefined
+  const usePrimaryTags = statsMode === 'primary' && hasAttribution
+  const abnormalBadges = stock.abnormal_badges ?? []
+  const hasTags = usePrimaryTags || conceptTags.length > 0 || industryTags.length > 0
 
   // 管理员还需具备五档盘口能力才可保存监控规则。
   return (
@@ -326,6 +352,11 @@ const StockCard = React.memo(function StockCard({ stock, extFields, direction, s
               : 'border-bull/25 bg-bull/10 text-bull'
           }`}>一字</span>
         )}
+        {showBoardsBadge && (stock.boards ?? consecNum ?? 0) > 0 && (
+          <span className="shrink-0 rounded bg-bull/15 px-1 py-px text-[9px] font-semibold text-bull tabular-nums leading-none">
+            {(stock.boards ?? consecNum) === 1 ? '首' : `${stock.boards ?? consecNum}板`}
+          </span>
+        )}
         {tag && (
           <span className={`shrink-0 text-[9px] px-1 py-px rounded-full border leading-none ${tag.cls}`}>{tag.label}</span>
         )}
@@ -359,36 +390,92 @@ const StockCard = React.memo(function StockCard({ stock, extFields, direction, s
           )}
         </span>
       </div>
+      {/* 异动博弈与空间角标行 */}
+      {abnormalBadges.length > 0 && (
+        <div className="flex flex-wrap gap-1 w-full">
+          {abnormalBadges.slice(0, 2).map(b => {
+            const view = fmtAbnormalBadge(b)
+            return (
+              <span
+                key={b.code}
+                title={b.trigger_price != null ? `${b.label} · 触发价约 ${b.trigger_price.toFixed(2)}元` : b.label}
+                className={`rounded-sm border px-1 py-px text-[9px] font-medium leading-none ${view.cls}`}
+              >
+                {view.text}
+              </span>
+            )
+          })}
+        </div>
+      )}
       {/* 标签行 */}
       {hasTags && (
         <div className="flex flex-col gap-0.5 w-full">
-          {conceptTags.length > 0 && (
-            <div className={`flex gap-0.5 ${conceptLayout === 'vertical' ? 'flex-col items-start' : 'flex-wrap'}`}>
-              {conceptTags.map((t, i) => (
-                <button
-                  key={i}
-                  type="button"
-                  onClick={event => { event.stopPropagation(); onDimensionClick('concept', t, extFields.concept?.field) }}
-                  className={`${isTextConcept ? textCls : conceptCls} hover:brightness-95`}
-                >
-                  {t}
-                </button>
-              ))}
+          {usePrimaryTags ? (
+            <div className="flex flex-wrap gap-1 items-center" title={conceptTags.length > 0 ? `全量概念: ${conceptTags.join('、')}` : undefined}>
+              {stock.primary_sector ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={event => {
+                      event.stopPropagation()
+                      onSelectPrimarySector?.(stock.primary_sector!)
+                      if (extFields.concept?.field) onDimensionClick('concept', stock.primary_sector!, extFields.concept.field)
+                    }}
+                    className="text-[10px] leading-none px-1.5 py-0.5 rounded-sm font-medium text-orange-900 bg-orange-200/90 dark:text-orange-200 dark:bg-orange-400/20 hover:brightness-95"
+                  >
+                    {stock.primary_sector}
+                  </button>
+                  {stock.secondary_sectors?.[0] && (
+                    <button
+                      type="button"
+                      onClick={event => {
+                        event.stopPropagation()
+                        onSelectPrimarySector?.(stock.secondary_sectors![0])
+                        if (extFields.concept?.field) onDimensionClick('concept', stock.secondary_sectors![0], extFields.concept.field)
+                      }}
+                      className={conceptCls + ' hover:brightness-95'}
+                    >
+                      +{stock.secondary_sectors[0]}
+                    </button>
+                  )}
+                </>
+              ) : (
+                <span className={industryCls}>
+                  {stock.industry_l2 ? `${stock.industry_l2} · 独立` : '独立'}
+                </span>
+              )}
             </div>
-          )}
-          {industryTags.length > 0 && (
-            <div className={`flex gap-0.5 ${industryLayout === 'vertical' ? 'flex-col items-start' : 'flex-wrap'}`}>
-              {industryTags.map((t, i) => (
-                <button
-                  key={i}
-                  type="button"
-                  onClick={event => { event.stopPropagation(); onDimensionClick('industry', t, extFields.industry?.field) }}
-                  className={`${isTextIndustry ? textCls : industryCls} hover:brightness-95`}
-                >
-                  {t}
-                </button>
-              ))}
-            </div>
+          ) : (
+            <>
+              {conceptTags.length > 0 && (
+                <div className={`flex gap-0.5 ${conceptLayout === 'vertical' ? 'flex-col items-start' : 'flex-wrap'}`}>
+                  {conceptTags.map((t, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={event => { event.stopPropagation(); onDimensionClick('concept', t, extFields.concept?.field) }}
+                      className={`${isTextConcept ? textCls : conceptCls} hover:brightness-95`}
+                    >
+                      {t}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {industryTags.length > 0 && (
+                <div className={`flex gap-0.5 ${industryLayout === 'vertical' ? 'flex-col items-start' : 'flex-wrap'}`}>
+                  {industryTags.map((t, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={event => { event.stopPropagation(); onDimensionClick('industry', t, extFields.industry?.field) }}
+                      className={`${isTextIndustry ? textCls : industryCls} hover:brightness-95`}
+                    >
+                      {t}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
@@ -641,7 +728,7 @@ function MonitorMenu({ stock, direction, sealMode, monitorRule, anchorRect, hasD
 
 // ===== 过滤（多选） =====
 
-type FilterKey = 'limit_up' | 'broken' | 'failed' | 'limit_down' | 'recovery' | 'main' | 'chinext' | 'star' | 'bj' | 'st'
+type FilterKey = 'limit_up' | 'broken' | 'failed' | 'limit_down' | 'recovery' | 'main' | 'chinext'
 
 const STATUS_TABS_UP: { key: FilterKey; label: string }[] = [
   { key: 'limit_up', label: '涨停' },
@@ -662,9 +749,6 @@ function statusTabs(direction: Direction) {
 const BOARD_TABS: { key: FilterKey; label: string }[] = [
   { key: 'main', label: 'A主板' },
   { key: 'chinext', label: '创业板' },
-  { key: 'star', label: '科创板' },
-  { key: 'bj', label: '北交所' },
-  { key: 'st', label: 'ST' },
 ]
 
 function matchFilter(stock: LimitLadderStock, key: FilterKey): boolean {
@@ -685,12 +769,6 @@ function matchFilter(stock: LimitLadderStock, key: FilterKey): boolean {
       return !/^(300|301|302|688|689)/.test(s) && !/\.BJ$/.test(s) && !n.includes('ST')
     case 'chinext':
       return /^(300|301|302)/.test(s)
-    case 'star':
-      return /^(688|689)/.test(s)
-    case 'bj':
-      return /\.BJ$/.test(s)
-    case 'st':
-      return n.includes('ST')
   }
 }
 
@@ -732,13 +810,20 @@ function filterTiers(tiers: LimitLadderTier[], keys: Set<FilterKey>, bf?: Broken
 
 // ===== 过滤持久化 =====
 
-const DEFAULT_FILTERS = new Set<FilterKey>(['limit_up', 'main', 'chinext', 'star', 'bj'])
+const DEFAULT_FILTERS = new Set<FilterKey>(['limit_up', 'main', 'chinext'])
 
 function loadFilterKeys(): Set<FilterKey> {
   const arr = storage.limitLadderBoard.get([])
-  const allTabs = [...STATUS_TABS_UP, ...BOARD_TABS]
+  const allTabs = [...STATUS_TABS_UP, ...STATUS_TABS_DOWN, ...BOARD_TABS]
   const valid = arr.filter((k): k is FilterKey => allTabs.some(t => t.key === k))
-  return valid.length > 0 ? new Set(valid) : new Set(DEFAULT_FILTERS)
+  if (valid.length === 0) return new Set(DEFAULT_FILTERS)
+  // 旧缓存若仅含废弃板块键(star/bj/st)，自动补齐默认纯净板块避免空集
+  const hasBoard = valid.some(k => !isStatusKey(k))
+  const normalized: FilterKey[] = hasBoard ? valid : [...valid, 'main', 'chinext']
+  if (normalized.length !== arr.length) {
+    storage.limitLadderBoard.set(normalized)
+  }
+  return new Set(normalized)
 }
 
 // ===== 梯队颜色 =====
@@ -944,11 +1029,18 @@ function sortLadderStocks(
     monitoredSymbols: Set<string>
     sealMode: 'vol' | 'amount'
     selectedTag: { fieldKey: 'concept' | 'industry'; tag: string } | null
+    selectedPrimarySector: string | null
     extFields: ExtFieldConfig
   },
 ): LimitLadderStock[] {
   return [...stocks]
     .filter(s => {
+      if (opts.selectedPrimarySector) {
+        if (opts.selectedPrimarySector === '独立走强') return !s.primary_sector
+        const matchPrimary = s.primary_sector === opts.selectedPrimarySector
+        const matchSec = s.secondary_sectors?.includes(opts.selectedPrimarySector)
+        if (!matchPrimary && !matchSec) return false
+      }
       if (!opts.selectedTag) return true
       const item = opts.extFields[opts.selectedTag.fieldKey]
       if (!item) return true
@@ -983,7 +1075,7 @@ function sortLadderStocks(
     })
 }
 
-function TierGroup({ tier, defaultOpen, extFields, filterKeys, bf, onStockClick, selectedTag, onSelectTag, onDimensionClick, direction, sealMode, monitoredSymbols, ladderRules, onMonitorChange, hasDepth, activeSymbol }: {
+function TierGroup({ tier, defaultOpen, extFields, filterKeys, bf, onStockClick, selectedTag, onSelectTag, onDimensionClick, direction, sealMode, monitoredSymbols, ladderRules, onMonitorChange, hasDepth, activeSymbol, statsMode, onSelectPrimarySector }: {
   tier: LimitLadderTier
   defaultOpen: boolean
   extFields: ExtFieldConfig
@@ -1001,6 +1093,8 @@ function TierGroup({ tier, defaultOpen, extFields, filterKeys, bf, onStockClick,
   hasDepth: boolean
   /** 正在 K 线弹窗预览中 → 高亮对应卡片 */
   activeSymbol?: string | null
+  statsMode: 'primary' | 'raw'
+  onSelectPrimarySector: (sector: string) => void
 }) {
   const isDarkTheme = useTheme() === 'dark'
   const [open, setOpen] = useState(defaultOpen)
@@ -1158,6 +1252,8 @@ function TierGroup({ tier, defaultOpen, extFields, filterKeys, bf, onStockClick,
                   onClick={onStockClick}
                   onDimensionClick={onDimensionClick}
                   active={activeSymbol === s.symbol}
+                  statsMode={statsMode}
+                  onSelectPrimarySector={onSelectPrimarySector}
                 />
               ))}
             </div>
@@ -1461,8 +1557,9 @@ function ExtConfigDialog({ fields, onSave, onClose }: {
 // ===== 主页面 =====
 
 export function LimitUpLadder() {
-  const [mode, setMode] = useState<'limit' | 'strength'>('limit')
+  const [mode, setMode] = useState<'limit' | 'emotion' | 'strength'>('limit')
   const [params, setParams] = useSearchParams()
+  const [cockpitPreview, setCockpitPreview] = useState<{ symbol: string; name?: string } | null>(null)
   const asOf = params.get('date') ?? ''
   const setAsOf = (value: string) => setParams(prev => {
     const next = new URLSearchParams(prev)
@@ -1472,14 +1569,36 @@ export function LimitUpLadder() {
   }, { replace: true })
   return <div className="flex h-full min-h-0 flex-col">
     <nav aria-label="梯队类型" className="flex shrink-0 gap-1 border-b border-border px-4 py-2">
-      {([{ id: 'limit', label: '连板 / 连跌' }, { id: 'strength', label: '趋势强度' }] as const).map(tab => (
+      {([
+        { id: 'limit', label: '连板 / 连跌' },
+        { id: 'emotion', label: '高标情绪' },
+        { id: 'strength', label: '趋势强度' },
+      ] as const).map(tab => (
         <button type="button" key={tab.id} aria-pressed={mode === tab.id} onClick={() => setMode(tab.id)}
-          className={`rounded px-3 py-1.5 text-xs ${mode === tab.id ? 'bg-accent/15 text-accent' : 'text-secondary hover:bg-surface'}`}>{tab.label}</button>
+          className={`rounded px-3 py-1.5 text-xs cursor-pointer ${mode === tab.id ? 'bg-accent/15 text-accent font-medium' : 'text-secondary hover:bg-surface'}`}>{tab.label}</button>
       ))}
     </nav>
+    {mode !== 'strength' && (
+      <RegulatoryCockpitBar
+        asOf={asOf || undefined}
+        onStockClick={(symbol, name) => setCockpitPreview({ symbol, name })}
+        onDateJump={setAsOf}
+      />
+    )}
     <div className="min-h-0 flex-1">
-      {mode === 'strength' ? <StrengthLadder asOf={asOf} onDateChange={setAsOf} /> : <LimitBoardLadder asOf={asOf} setAsOf={setAsOf} />}
+      {mode === 'strength' ? (
+        <StrengthLadder asOf={asOf} onDateChange={setAsOf} />
+      ) : mode === 'emotion' ? (
+        <HighBoardEmotionTab asOf={asOf} onDateChange={setAsOf} />
+      ) : (
+        <LimitBoardLadder asOf={asOf} setAsOf={setAsOf} />
+      )}
     </div>
+    <StockPreviewDialog
+      symbol={cockpitPreview?.symbol ?? null}
+      name={cockpitPreview?.name ?? ''}
+      onClose={() => setCockpitPreview(null)}
+    />
   </div>
 }
 
@@ -1489,12 +1608,15 @@ function LimitBoardLadder({ asOf, setAsOf }: { asOf: string; setAsOf: (value: st
   const linkedDirection = params.get('direction') === 'up' ? 'up' : null
   const [direction, setDirection] = useState<Direction>(() => linkedDirection ?? storage.limitLadderDirection.get('up'))
   const [sealMode, setSealMode] = useState<'vol' | 'amount'>(() => storage.limitLadderSealMode.get('vol'))
+  const [viewMode, setViewMode] = useState<'boards' | 'sector'>(() => storage.limitLadderViewMode.get('boards'))
+  const [statsMode, setStatsMode] = useState<'primary' | 'raw'>(() => storage.limitLadderStatsMode.get('primary'))
   const [filterKeys, setFilterKeys] = useState<Set<FilterKey>>(() =>
-    linkedDirection ? new Set(['limit_up', 'main', 'chinext', 'star', 'bj']) : loadFilterKeys())
+    linkedDirection ? new Set(['limit_up', 'main', 'chinext']) : loadFilterKeys())
   const [extFields, setExtFields] = useState<ExtFieldConfig>(loadExtFields)
   const [showExtConfig, setShowExtConfig] = useState(false)
   const [showConcept, setShowConcept] = useState(() => storage.limitLadderShowExt.get({ concept: true, industry: true }).concept)
   const [showIndustry, setShowIndustry] = useState(() => storage.limitLadderShowExt.get({ concept: true, industry: true }).industry)
+  const [selectedPrimarySector, setSelectedPrimarySector] = useState<string | null>(null)
 
   // 连板梯队封单监控规则 (type=ladder): {symbol → rule} 映射
   const { data: monitorRulesData, refetch: refetchMonitorRules } = useQuery({
@@ -1520,12 +1642,29 @@ function LimitBoardLadder({ asOf, setAsOf }: { asOf: string; setAsOf: (value: st
     storage.limitLadderDirection.set(d)
     // 切换方向时重置状态筛选为该方向默认集(避免涨跌状态键错配)
     const defaultKeys = d === 'down'
-      ? ['limit_down', 'main', 'chinext', 'star', 'bj']
-      : ['limit_up', 'main', 'chinext', 'star', 'bj']
+      ? ['limit_down', 'main', 'chinext']
+      : ['limit_up', 'main', 'chinext']
     const allTabs = [...statusTabs(d), ...BOARD_TABS]
     const valid = defaultKeys.filter(k => allTabs.some(t => t.key === k)) as FilterKey[]
     setFilterKeys(new Set(valid))
     storage.limitLadderBoard.set(valid)
+    setSelectedPrimarySector(null)
+  }, [])
+
+  const handleToggleViewMode = useCallback((next: 'boards' | 'sector') => {
+    setViewMode(next)
+    storage.limitLadderViewMode.set(next)
+  }, [])
+
+  const handleToggleStatsMode = useCallback((next: 'primary' | 'raw') => {
+    setStatsMode(next)
+    storage.limitLadderStatsMode.set(next)
+    setSelectedPrimarySector(null)
+    setSelectedTag(null)
+  }, [])
+
+  const handleSelectPrimarySector = useCallback((sector: string | null) => {
+    setSelectedPrimarySector(prev => prev === sector ? null : sector)
   }, [])
 
   const toggleConcept = useCallback(() => {
@@ -1598,14 +1737,34 @@ function LimitBoardLadder({ asOf, setAsOf }: { asOf: string; setAsOf: (value: st
     [extFields, showConcept, showIndustry],
   )
   const sortedTiers = useMemo(
-    () => tiers.map(t => ({ ...t, stocks: sortLadderStocks(t.stocks, { monitoredSymbols, sealMode, selectedTag, extFields: resolvedExtFields }) })),
-    [tiers, monitoredSymbols, sealMode, selectedTag, resolvedExtFields],
+    () => tiers
+      .map(t => ({
+        ...t,
+        stocks: sortLadderStocks(t.stocks, {
+          monitoredSymbols,
+          sealMode,
+          selectedTag,
+          selectedPrimarySector,
+          extFields: resolvedExtFields,
+        }),
+      }))
+      .filter(t => t.stocks.length > 0),
+    [tiers, monitoredSymbols, sealMode, selectedTag, selectedPrimarySector, resolvedExtFields],
   )
 
-  // 切股导航列表: 由 sortedTiers 展平 (顺序 = 卡片展示顺序)
+  const sectorGroups = useMemo(
+    () => viewMode === 'sector' ? buildSectorGroups(sortedTiers, direction) : [],
+    [viewMode, sortedTiers, direction],
+  )
+
+  // 切股导航列表: 与当前展示视图（按连板 / 按板块）严格一致
   const ladderNavItems = useMemo(
-    () => toNavItems(sortedTiers.flatMap(t => t.stocks)),
-    [sortedTiers],
+    () => toNavItems(
+      viewMode === 'sector'
+        ? sectorGroups.flatMap(g => g.stocks)
+        : sortedTiers.flatMap(t => t.stocks),
+    ),
+    [viewMode, sectorGroups, sortedTiers],
   )
 
   // 用 ref 读取导航列表: 回调依赖若含 ladderNavItems, 每个 SSE tick 引用变化会
@@ -1725,6 +1884,28 @@ function LimitBoardLadder({ asOf, setAsOf }: { asOf: string; setAsOf: (value: st
               </>
             )}
 
+            {/* 视图切换: 按连板高度 / 按主驱动板块 */}
+            <div className="flex items-center rounded-full bg-elevated/60 p-0.5">
+              {([
+                { id: 'boards', label: '按连板' },
+                { id: 'sector', label: '按板块' },
+              ] as const).map(v => (
+                <button
+                  key={v.id}
+                  type="button"
+                  onClick={() => handleToggleViewMode(v.id)}
+                  className={`flex items-center px-2 py-1 rounded-full text-xs transition-all cursor-pointer ${
+                    viewMode === v.id
+                      ? 'bg-accent/15 text-accent font-medium'
+                      : 'text-muted hover:text-secondary'
+                  }`}
+                >
+                  {v.label}
+                </button>
+              ))}
+            </div>
+            <div className="w-px h-4 bg-border mx-1" />
+
             {/* 状态组: 涨停/炸板/断板 或 跌停/翘板/止跌 */}
             {statusTabs(direction).map(tab => (
               <button
@@ -1803,22 +1984,45 @@ function LimitBoardLadder({ asOf, setAsOf }: { asOf: string; setAsOf: (value: st
       {/* 总览条 + 日期 */}
       <OverviewBar tiers={tiers} dateValue={dateValue} onDateChange={setAsOf} filterKeys={filterKeys} bf={extFields.bf} direction={direction} />
 
-      {/* 概念统计 */}
+      {/* 概念/主驱动板块统计 */}
       {(extFields.showConceptStats ?? true) && (
-        <TagStats
-          title="概念分布"
-          tiers={tiers}
-          extFields={resolvedExtFields}
-          fieldKey="concept"
-          color={{ text: [250, 204, 21], textLight: [161, 98, 7], bg: [234, 179, 8] }}
-          selectedTag={selectedTag}
-          onSelect={handleSelectTag}
-          onDimensionClick={handleOpenDimension}
-          direction={direction}
-        />
+        statsMode === 'primary' ? (
+          <PrimarySectorStats
+            tiers={tiers}
+            direction={direction}
+            selectedSector={selectedPrimarySector}
+            onSelectSector={handleSelectPrimarySector}
+            statsMode={statsMode}
+            onToggleStatsMode={handleToggleStatsMode}
+            hasRawConceptField={!!resolvedExtFields.concept?.field}
+          />
+        ) : (
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 px-4">
+              <button
+                type="button"
+                onClick={() => handleToggleStatsMode('primary')}
+                className="text-[10px] text-accent hover:underline cursor-pointer"
+              >
+                切回主驱动板块分布
+              </button>
+            </div>
+            <TagStats
+              title="概念分布（原始全标签）"
+              tiers={tiers}
+              extFields={resolvedExtFields}
+              fieldKey="concept"
+              color={{ text: [250, 204, 21], textLight: [161, 98, 7], bg: [234, 179, 8] }}
+              selectedTag={selectedTag}
+              onSelect={handleSelectTag}
+              onDimensionClick={handleOpenDimension}
+              direction={direction}
+            />
+          </div>
+        )
       )}
       {/* 行业统计 */}
-      {(extFields.showIndustryStats ?? true) && (
+      {(extFields.showIndustryStats ?? true) && statsMode === 'raw' && (
         <TagStats
           title="行业分布"
           tiers={tiers}
@@ -1832,29 +2036,70 @@ function LimitBoardLadder({ asOf, setAsOf }: { asOf: string; setAsOf: (value: st
         />
       )}
 
-      {/* 梯队列表 */}
+      {/* 梯队列表: 按连板高度 或 按主驱动板块 */}
       <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2">
-        {sortedTiers.map(t => (
-          <TierGroup
-            key={t.boards}
-            tier={t}
-            defaultOpen={t.boards >= 1 || t.count <= 8}
-            extFields={resolvedExtFields}
-            filterKeys={filterKeys}
-            bf={extFields.bf}
-            onStockClick={handleStockClick}
-            selectedTag={selectedTag}
-            onSelectTag={handleSelectTag}
-            onDimensionClick={handleOpenDimension}
-            direction={direction}
-            sealMode={sealMode}
-            monitoredSymbols={monitoredSymbols}
-            ladderRules={ladderRules}
-            onMonitorChange={refetchMonitorRules}
-            hasDepth={sealedDegrade.hasDepth}
-            activeSymbol={previewSymbol}
-          />
-        ))}
+        {viewMode === 'sector' ? (
+          sectorGroups.map(group => (
+            <section
+              key={group.sector}
+              className={`rounded-r-lg border-l-2 ${group.isIndependent ? 'border-sky-500/40' : 'border-orange-500/60'} bg-surface/50`}
+            >
+              <div className="flex items-center gap-2 px-3 py-2 border-b border-border/50">
+                <span className={`text-sm font-bold ${group.isIndependent ? 'text-sky-600 dark:text-sky-300' : 'text-orange-700 dark:text-orange-300'}`}>
+                  {group.sector}
+                </span>
+                <span className="text-xs text-muted tabular-nums">
+                  {group.stocks.length} 只{group.maxBoards >= 2 ? ` · 最高 ${group.maxBoards} 板` : ''}
+                </span>
+              </div>
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-3 p-3">
+                {group.stocks.map(s => (
+                  <StockCard
+                    key={`${s.symbol}-${s.status}`}
+                    stock={s}
+                    extFields={resolvedExtFields}
+                    direction={direction}
+                    sealMode={sealMode}
+                    monitored={monitoredSymbols.has(s.symbol)}
+                    monitorRule={ladderRules.get(s.symbol)}
+                    onMonitorChange={refetchMonitorRules}
+                    hasDepth={sealedDegrade.hasDepth}
+                    onClick={handleStockClick}
+                    onDimensionClick={handleOpenDimension}
+                    active={previewSymbol === s.symbol}
+                    statsMode={statsMode}
+                    showBoardsBadge
+                    onSelectPrimarySector={handleSelectPrimarySector}
+                  />
+                ))}
+              </div>
+            </section>
+          ))
+        ) : (
+          sortedTiers.map(t => (
+            <TierGroup
+              key={t.boards}
+              tier={t}
+              defaultOpen={t.boards >= 1 || t.count <= 8}
+              extFields={resolvedExtFields}
+              filterKeys={filterKeys}
+              bf={extFields.bf}
+              onStockClick={handleStockClick}
+              selectedTag={selectedTag}
+              onSelectTag={handleSelectTag}
+              onDimensionClick={handleOpenDimension}
+              direction={direction}
+              sealMode={sealMode}
+              monitoredSymbols={monitoredSymbols}
+              ladderRules={ladderRules}
+              onMonitorChange={refetchMonitorRules}
+              hasDepth={sealedDegrade.hasDepth}
+              activeSymbol={previewSymbol}
+              statsMode={statsMode}
+              onSelectPrimarySector={handleSelectPrimarySector}
+            />
+          ))
+        )}
       </div>
 
       <DimensionMembersDialog

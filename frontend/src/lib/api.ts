@@ -1720,12 +1720,54 @@ export interface StrengthLadderResult {
   warnings: string[]
 }
 
-// ===== Limit Ladder =====
+// ===== Limit Ladder & High-Board Emotion =====
+export interface AbnormalBadge {
+  code: 'breakthrough' | 'tripped_severe' | 'dodge_severe' | 'dodge_same_dir' | 'dodge_ordinary' | 'next_day_warning' | 'halt_check' | string
+  label: string
+  tone?: 'danger' | 'warning' | 'accent' | 'info' | string
+  cap_pct?: number | null
+  trigger_price?: number | null
+  binding_window?: string | null
+}
+
+export interface LadderAbnormalHeadroom {
+  mode: 'today' | 'next_day' | string
+  severe_cap_pct: number | null
+  severe_trigger_price: number | null
+  ordinary_cap_pct: number | null
+  ordinary_trigger_price: number | null
+  remaining_severe_from_last_pct: number | null
+  remaining_ordinary_from_last_pct: number | null
+  binding_window: string | null
+  limit_triggers_severe: boolean | null
+  limit_triggers_ordinary: boolean | null
+  same_dir_up: number | null
+  same_dir_threshold: number | null
+  key_monitoring?: {
+    active: boolean
+    triggered_on?: string | null
+    monitoring_start?: string | null
+    day_count?: number
+    total_days?: number
+  } | null
+}
+
+export interface AbnormalWindowMetric {
+  value: number | null
+  threshold: number
+  closeness: number | null
+  span?: number
+  up?: number
+  down?: number
+  total?: number | null
+}
+
 export interface LimitLadderStock {
   symbol: string
   name?: string | null
   close?: number | null
   change_pct?: number | null
+  boards?: number | null
   consecutive_limit_ups?: number | null
   consecutive_limit_downs?: number | null
   status?: 'limit_up' | 'broken' | 'failed' | 'limit_down' | 'recovery' | null
@@ -1735,6 +1777,22 @@ export interface LimitLadderStock {
   sealed_vol?: number | null
   /** 最终状态为涨跌停且当天开高低收四价相同 */
   is_one_word?: boolean
+  /** 主驱动板块归因 */
+  primary_sector?: string | null
+  secondary_sectors?: string[]
+  is_independent?: boolean
+  industry_l2?: string | null
+  primary_sector_stats?: {
+    score: number
+    peer_lu: number
+    peer_ge2: number
+    peer_strong: number
+    member_count: number
+  } | null
+  /** 异动空间与博弈行为 */
+  headroom?: LadderAbnormalHeadroom | null
+  abnormal_badges?: AbnormalBadge[]
+  abnormal_windows?: Record<string, AbnormalWindowMetric> | null
 }
 
 export interface LimitLadderTier {
@@ -1760,6 +1818,136 @@ export interface LimitLadderResult {
   sealed_counts_up?: { real: number; fake: number; pending: number }
   /** 跌停侧 sealed 明细 */
   sealed_counts_down?: { real: number; fake: number; pending: number }
+}
+
+export interface HighBoardEmotionStock {
+  symbol: string
+  name: string | null
+  board: '主板' | '创业板' | string
+  close: number | null
+  change_pct: number | null
+  boards: number
+  is_limit_up?: boolean
+  tier: 'severe' | 'ordinary' | 'approaching'
+  sub_reason: string
+  is_halted: boolean
+  halt_info?: RegulatoryHaltCheck | null
+  key_monitoring?: LadderAbnormalHeadroom['key_monitoring']
+  high_risk_severe: boolean
+  severe_closeness: number
+  max_pos_closeness: number
+  windows: Record<string, AbnormalWindowMetric>
+  headroom: LadderAbnormalHeadroom | null
+  abnormal_badges: AbnormalBadge[]
+  primary_sector: string | null
+  secondary_sectors: string[]
+  is_independent: boolean
+  industry_l2: string | null
+}
+
+export interface HighBoardEmotionGroup {
+  id: 'severe' | 'ordinary' | 'approaching'
+  label: string
+  subtitle: string
+  count: number
+  stocks: HighBoardEmotionStock[]
+}
+
+export interface HighBoardEmotionResult {
+  as_of: string | null
+  is_intraday_estimate: boolean
+  counts: { severe: number; ordinary: number; approaching: number; total: number }
+  groups: HighBoardEmotionGroup[]
+}
+
+export interface RegulatoryHaltCheck {
+  symbol: string
+  name: string | null
+  halt_date: string
+  pre_halt_date: string
+  kind: 'untriggered_halt' | 'immediate_severe_halt' | string
+  pre_halt_boards: number
+  pre_halt_10d_dev: number | null
+  pre_halt_closeness: number | null
+  announcement_tag: string | null
+  announcement_title: string | null
+  is_matter_halt: boolean
+  is_active_halt: boolean
+}
+
+export interface RegulatorySevereEvent {
+  symbol: string
+  name: string | null
+  trigger_date: string
+  reasons: string[]
+  trigger_boards: number
+  t1_date: string | null
+  t1_halted: boolean
+  t1_open_pct: number | null
+  t1_close_pct: number | null
+  t1_limit_up: boolean
+  t1_limit_down: boolean
+}
+
+export interface RegulatoryPatternSample {
+  symbol: string
+  name: string | null
+  prev_date: string
+  date: string
+  prev_boards: number
+  halted: boolean
+  open_pct: number | null
+  close_pct: number | null
+  is_limit_up: boolean
+  is_limit_down: boolean
+}
+
+export interface RegulatoryPatternSummary {
+  pool_count: number
+  valid_count: number
+  avg_open_pct: number | null
+  avg_close_pct: number | null
+  big_loss_rate: number | null
+  limit_down_count: number
+  promo_count: number
+  samples: RegulatoryPatternSample[]
+}
+
+export interface RegulatoryStanceResult {
+  as_of: string
+  window_days: number
+  window_start: string | null
+  window_end: string | null
+  stance: 'tight' | 'neutral' | 'loose'
+  stance_label: string
+  insufficient_sample: boolean
+  stance_summary: string
+  stance_reasons: string[]
+  emotion_signal: {
+    code: 'ebbing_confirmed' | 'ebbing_warning' | 'space_breakthrough' | 'rule_arbitrage' | 'normal' | string
+    label: string
+    summary: string
+    max_boards_today: number
+    peak_boards_3d: number
+  }
+  halt_checks: RegulatoryHaltCheck[]
+  severe_tolerance: {
+    total_events: number
+    with_t1_count: number
+    not_halted_count: number
+    halted_count: number
+    t1_avg_close_pct: number | null
+    t1_promo_count: number
+    t1_positive_count: number
+    t1_limit_down_count: number
+    samples: RegulatorySevereEvent[]
+  }
+  pattern_premiums: {
+    high_board_relay: RegulatoryPatternSummary
+    dodge_abnormal: RegulatoryPatternSummary
+    breakthrough: RegulatoryPatternSummary
+  }
+  recent_5d_dodge_limit_downs: RegulatoryPatternSample[]
 }
 
 export interface FactorColumn {
@@ -3400,6 +3588,14 @@ export const api = {
       `/api/screener/limit-ladder${qs ? `?${qs}` : ''}`,
     )
   },
+
+  highBoardEmotion: (asOf?: string) => request<HighBoardEmotionResult>(
+    `/api/screener/high-board-emotion${asOf ? `?as_of=${encodeURIComponent(asOf)}` : ''}`,
+  ),
+
+  regulatoryStance: (asOf?: string) => request<RegulatoryStanceResult>(
+    `/api/screener/regulatory-stance${asOf ? `?as_of=${encodeURIComponent(asOf)}` : ''}`,
+  ),
 
   factorColumns: () => request<{ columns: FactorColumn[] }>('/api/screener/scoring-columns'),
 

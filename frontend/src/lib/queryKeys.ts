@@ -83,6 +83,8 @@ export const QK = {
   screenerKlineBatch:   (symbols: string) => ['screener-kline-batch', symbols] as const,
   marketSnapshot:       ['market-snapshot'] as const,
   limitLadder:          (asOf?: string) => ['limit-ladder', asOf] as const,
+  highBoardEmotion:     (asOf?: string) => ['limit-ladder', 'high-board-emotion', asOf ?? 'latest'] as const,
+  regulatoryStance:     (asOf?: string) => ['limit-ladder', 'regulatory-stance', asOf ?? 'latest'] as const,
   strengthLadder:       (asOf?: string) => ['limit-ladder', 'strength', asOf ?? 'latest'] as const,
 
   factorColumns:        ['screener-scoring-columns'] as const,

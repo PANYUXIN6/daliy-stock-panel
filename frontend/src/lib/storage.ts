@@ -120,6 +120,8 @@ export const storage = {
 
   /** 连板梯队 封单显示模式: vol=按成交量(手), amount=按金额(元) */
   limitLadderSealMode:  kv<'vol' | 'amount'>('limit-ladder-seal-mode'),
+  limitLadderViewMode:  kv<'boards' | 'sector'>('limit-ladder-view-mode'),
+  limitLadderStatsMode: kv<'primary' | 'raw'>('limit-ladder-stats-mode'),
 
   /** 新建策略默认基础过滤参数 (策略页「默认基础参数」设置; null=未自定义, 用内置默认) */
   defaultStrategyBasicFilter: kv<DefaultStrategyBasicFilter | null>('default-strategy-basic-filter'),

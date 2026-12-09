@@ -5,7 +5,7 @@ import { api, type StrengthLadderStock } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { cnDateFromUtc, fmtPct, fmtPrice, priceColorClass } from '@/lib/format'
 import { toNavItems } from '@/lib/listNav'
-import { BOARDS, getBoardType } from '@/lib/board'
+import { getBoardType } from '@/lib/board'
 import { boardTag } from '@/components/stock-table/primitives'
 import { DatePicker } from '@/components/DatePicker'
 import { MethodHelp } from '@/components/MethodHelp'
@@ -15,6 +15,14 @@ import { ErrorState } from '@/components/ErrorState'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 
 const STATUS_LABELS = { high: '近60日新高', volume: '放量上涨', momentum: '动量走强' } as const
+const PURE_BOARD_OPTIONS = ['A主板', '创业板'] as const
+
+function matchPureBoard(symbol: string, board: string): boolean {
+  if (board === 'all') return true
+  const detected = getBoardType(symbol)
+  if (board === 'A主板') return detected === '沪主板' || detected === '深主板'
+  return detected === board
+}
 
 export function StrengthLadder({ asOf, onDateChange }: { asOf: string; onDateChange: (value: string) => void }) {
   const [status, setStatus] = useState<'all' | StrengthLadderStock['status']>('all')
@@ -28,7 +36,7 @@ export function StrengthLadder({ asOf, onDateChange }: { asOf: string; onDateCha
   const tiers = useMemo(() => (query.data?.tiers ?? []).map(tier => ({
     ...tier,
     stocks: tier.stocks.filter(stock => (status === 'all' || stock.status === status)
-      && (board === 'all' || getBoardType(stock.symbol) === board)),
+      && matchPureBoard(stock.symbol, board)),
   })).filter(tier => tier.stocks.length > 0), [query.data, status, board])
   const navList = useMemo(() => toNavItems(tiers.flatMap(tier => tier.stocks)), [tiers])
   const shown = navList.length
@@ -58,7 +66,7 @@ export function StrengthLadder({ asOf, onDateChange }: { asOf: string; onDateCha
       <label className="flex items-center gap-1 text-secondary">板块
         <select aria-label="趋势板块" value={board} onChange={event => setBoard(event.target.value)} className="rounded border border-border bg-elevated px-2 py-1">
           <option value="all">全部</option>
-          {BOARDS.map(value => <option key={value} value={value}>{value}</option>)}
+          {PURE_BOARD_OPTIONS.map(value => <option key={value} value={value}>{value}</option>)}
         </select>
       </label>
       {query.data && !query.isError && <span className="text-muted">展示 {shown} / 入榜 {totalRanked} · 可计算 {query.data.eligible}/{query.data.total}</span>}

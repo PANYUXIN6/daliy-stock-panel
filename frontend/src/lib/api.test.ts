@@ -22,7 +22,8 @@ vi.mock('@/lib/aiGeneration', async importOriginal => {
   }
 })
 
-import { ApiError, api } from './api'
+import { ApiError, api, streamNdjson } from './api'
+import { assistantChatStream } from '@/custom/assistant/client'
 
 beforeEach(() => {
   mocks.sessionFetch.mockReset()
@@ -70,4 +71,37 @@ it('suppresses toast on 401 across all 4 AI streaming endpoints and forwards sig
   expect(mocks.toast).not.toHaveBeenCalled()
   const rotationCall = mocks.sessionFetch.mock.calls[3]
   expect(rotationCall[1]?.signal).toBe(ac.signal)
+})
+
+it('streamNdjson flushes split multi-byte UTF-8 chunks, skips bad lines, and handles tail without newline', async () => {
+  const payload = new TextEncoder().encode('{"type":"delta","content":"中"}\ninvalid-json\n\n{"type":"done","content":"文"}')
+  const mid = payload.indexOf(0xe4) + 1 // 在 UTF-8 中文字符中间切分
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(payload.slice(0, mid))
+      controller.enqueue(payload.slice(mid))
+      controller.close()
+    },
+  })
+  mocks.sessionFetch.mockResolvedValueOnce(new Response(stream, { status: 200 }))
+  const events: Array<{ type: string; content?: string }> = []
+  for await (const ev of streamNdjson<{ type: string; content?: string }>('/api/test-stream', { ok: true })) {
+    events.push(ev)
+  }
+  expect(events).toEqual([
+    { type: 'delta', content: '中' },
+    { type: 'done', content: '文' },
+  ])
+})
+
+it('assistantChatStream delegates to streamNdjson quietly with custom fallback error and forwards signal', async () => {
+  const ac = new AbortController()
+  mocks.sessionFetch.mockResolvedValueOnce(new Response('not-json', { status: 502 }))
+  await expect((async () => {
+    for await (const _ of assistantChatStream({ messages: [{ role: 'user', content: 'hi' }] }, ac.signal)) {
+      /* consume */
+    }
+  })()).rejects.toThrow('AI 助手请求失败: 502')
+  expect(mocks.toast).not.toHaveBeenCalled()
+  expect(mocks.sessionFetch.mock.calls[0][1]?.signal).toBe(ac.signal)
 })

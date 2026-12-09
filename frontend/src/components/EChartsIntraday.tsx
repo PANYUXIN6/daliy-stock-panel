@@ -1,8 +1,8 @@
 import { fmtBigNum, pricePrecision } from '@/lib/format'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import * as echarts from 'echarts'
-import type { ECharts, EChartsOption } from 'echarts'
+import type { EChartsOption } from 'echarts'
 import type { MinuteKlineRow, PriceLimitInfo } from '@/lib/api'
+import { useEChartsInstance } from '@/lib/useEChartsInstance'
 import { getLimitPrices, computeIntradayAverage, formatMinuteTime, FULL_DAY_TIMES, summarizeMinutes, type DailySummary } from '@/lib/intraday-chart'
 import { useChartTheme, type ChartTheme } from '@/lib/theme'
 
@@ -393,18 +393,12 @@ export function EChartsIntraday({
   showAvgLine = assetType !== 'index',
 }: Props) {
   const digits = pricePrecision(assetType)
-  const containerRef = useRef<HTMLDivElement>(null)
-  const chartRef = useRef<ECharts | null>(null)
-  const roRef = useRef<ResizeObserver | null>(null)
-  const priceDoubleClickHandlerRef = useRef<((event: { offsetX: number; offsetY: number }) => void) | null>(null)
   const dataRef = useRef(data)
   dataRef.current = data
   const currentPriceRef = useRef(currentPrice)
   currentPriceRef.current = currentPrice
   const onPriceHoverRef = useRef(onPriceHover)
   onPriceHoverRef.current = onPriceHover
-  const onPriceDoubleClickRef = useRef(onPriceDoubleClick)
-  onPriceDoubleClickRef.current = onPriceDoubleClick
   // 全日索引 → 数据数组索引 的映射 (ref 避免重建 chart)
   const fullDayToDataIdx = useRef<Map<number, number>>(new Map())
 
@@ -414,30 +408,10 @@ export function EChartsIntraday({
   const avgPrices = useMemo(() => computeIntradayAverage(data), [data])
   const summary = useMemo(() => summarizeMinutes(data), [data])
 
-  // 分时线颜色：基于最新价 vs 昨收
-  const lastClose = data.length > 0 ? data[data.length - 1].close : null
-  const lineIsUp = lastClose != null && prevClose != null ? lastClose > prevClose : true
-  const lineIsFlat = lastClose != null && prevClose != null ? lastClose === prevClose : false
-  const lineColor = lineIsFlat ? '#A1A1AA' : lineIsUp ? '#C74040' : '#2D9B65'
-  const areaFill = lineIsFlat ? 'rgba(180,180,190,0.40)' : lineIsUp ? 'rgba(199,64,64,0.40)' : 'rgba(34,197,94,0.40)'
-
-  useEffect(() => {
-    setInfoIdx(-1)
-  }, [date])
-
-  useEffect(() => {
-    const el = containerRef.current
-    if (!el) return
-
-    let chart = chartRef.current
-    if (!chart) {
-      chart = echarts.init(el, undefined, { renderer: 'canvas' })
-      chartRef.current = chart
-      roRef.current = new ResizeObserver(() => {
-        chart!.resize()
-      })
-      roRef.current.observe(el)
-
+  const { containerRef, chartRef } = useEChartsInstance({
+    onPriceDoubleClick,
+    getCurrentPrice: () => currentPriceRef.current ?? dataRef.current[dataRef.current.length - 1]?.close,
+    onInit: (chart) => {
       chart.on('updateAxisPointer', (event: any) => {
         const axesInfo = event.axesInfo
         if (!axesInfo) return
@@ -465,19 +439,27 @@ export function EChartsIntraday({
         onPriceHoverRef.current?.(null)
       })
 
-      const handlePriceDoubleClick = (event: { offsetX: number; offsetY: number }) => {
-        const pixel: [number, number] = [event.offsetX, event.offsetY]
-        if (!chart!.containPixel({ gridIndex: 0 }, pixel)) return
-        const coordinate = chart!.convertFromPixel({ xAxisIndex: 0, yAxisIndex: 0 }, pixel)
-        const clickedPrice = Array.isArray(coordinate) ? Number(coordinate[1]) : NaN
-        const latestPrice = currentPriceRef.current ?? dataRef.current[dataRef.current.length - 1]?.close
-        if (Number.isFinite(clickedPrice) && clickedPrice > 0 && Number.isFinite(latestPrice) && latestPrice > 0) {
-          onPriceDoubleClickRef.current?.(clickedPrice, latestPrice)
-        }
+      return () => {
+        chart.off('updateAxisPointer')
+        chart.off('globalout')
       }
-      priceDoubleClickHandlerRef.current = handlePriceDoubleClick
-      chart.getZr().on('dblclick', handlePriceDoubleClick)
-    }
+    },
+  })
+
+  // 分时线颜色：基于最新价 vs 昨收
+  const lastClose = data.length > 0 ? data[data.length - 1].close : null
+  const lineIsUp = lastClose != null && prevClose != null ? lastClose > prevClose : true
+  const lineIsFlat = lastClose != null && prevClose != null ? lastClose === prevClose : false
+  const lineColor = lineIsFlat ? '#A1A1AA' : lineIsUp ? '#C74040' : '#2D9B65'
+  const areaFill = lineIsFlat ? 'rgba(180,180,190,0.40)' : lineIsUp ? 'rgba(199,64,64,0.40)' : 'rgba(34,197,94,0.40)'
+
+  useEffect(() => {
+    setInfoIdx(-1)
+  }, [date])
+
+  useEffect(() => {
+    const chart = chartRef.current
+    if (!chart) return
 
     if (data.length > 0) {
       // 构建全日索引 → 数据索引 的映射
@@ -497,21 +479,7 @@ export function EChartsIntraday({
       fullDayToDataIdx.current = new Map()
       chart.clear()
     }
-  }, [data, prevClose, height, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, showAvgLine, priceLines, assetType])
-
-  useEffect(() => {
-    return () => {
-      chartRef.current?.off('updateAxisPointer')
-      chartRef.current?.off('globalout')
-      if (priceDoubleClickHandlerRef.current) {
-        chartRef.current?.getZr().off('dblclick', priceDoubleClickHandlerRef.current)
-      }
-      roRef.current?.disconnect()
-      chartRef.current?.dispose()
-      chartRef.current = null
-      roRef.current = null
-    }
-  }, [])
+  }, [data, prevClose, height, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, showAvgLine, priceLines, assetType, avgPrices, chartRef])
 
   const hovered = infoIdx >= 0 && infoIdx < data.length ? data[infoIdx] : null
   const d = hovered ?? summary

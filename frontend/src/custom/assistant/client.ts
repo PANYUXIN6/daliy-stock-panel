@@ -1,12 +1,11 @@
 import { sessionFetch } from '@/lib/sessionRuntime'
 import { runAiGeneration } from '@/lib/aiGeneration'
+import { streamNdjson } from '@/lib/api/stream'
 /**
- * AI 助手自包含 HTTP 客户端 — NDJSON 流式解析 + 状态/快捷指令查询。
+ * AI 助手自包含 HTTP 客户端 — 状态/快捷指令查询 + 复用共享 NDJSON 流式解析。
  *
- * 解耦取舍: 项目约定核心页面统一走 `lib/api.ts`, 但扩展模块以"不修改核心
- * 文件"为更高优先级, 故在此内建同款约定的最小客户端(同源 fetch + 统一
- * 错误文案), 不复用也不修改 api.ts。协议与后端 `app/custom/assistant/__init__.py`
- * 的注释一一对应; 未知事件类型(如 ping)静默忽略。
+ * 协议与后端 `app/custom/assistant/__init__.py` 的注释一一对应;
+ * 未知事件类型(如 ping)静默忽略。
  */
 
 export interface AssistantStatus {
@@ -105,54 +104,14 @@ export async function* assistantChatStream(
   body: { messages: ChatHistoryMessage[]; context?: AssistantContext },
   signal?: AbortSignal,
 ): AsyncGenerator<AssistantEvent> {
-  yield* runAiGeneration('assistant', async function* (creditHeaders) {
-    const res = await sessionFetch('/api/custom/assistant/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...creditHeaders },
-      body: JSON.stringify(body),
+  yield* runAiGeneration(
+    'assistant',
+    creditHeaders => streamNdjson<AssistantEvent>('/api/custom/assistant/chat', body, {
+      headers: creditHeaders,
       signal,
-    })
-    if (!res.ok) {
-      let detail = ''
-      try {
-        const parsed = JSON.parse(await res.text()) as { detail?: string; message?: string }
-        detail = parsed.detail ?? parsed.message ?? ''
-      } catch { /* 忽略解析失败, 走状态码文案 */ }
-      throw new Error(detail || `AI 助手请求失败: ${res.status}`)
-    }
-    if (!res.body) throw new Error('响应无 body')
-
-    const reader = res.body.getReader()
-    const decoder = new TextDecoder()
-    let buf = ''
-    try {
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buf += decoder.decode(value, { stream: true })
-        const lines = buf.split('\n')
-        buf = lines.pop() ?? ''
-        for (const line of lines) {
-          const event = parseEventLine(line)
-          if (event) yield event
-        }
-      }
-      buf += decoder.decode()
-      const tail = parseEventLine(buf)
-      if (tail) yield tail
-    } finally {
-      try { await reader.cancel() } catch { /* 连接已关闭 */ }
-      reader.releaseLock()
-    }
-  }, signal)
-}
-
-function parseEventLine(line: string): AssistantEvent | null {
-  const text = line.trim()
-  if (!text) return null
-  try {
-    return JSON.parse(text) as AssistantEvent
-  } catch {
-    return null
-  }
+      quiet: true,
+      fallbackError: res => `AI 助手请求失败: ${res.status}`,
+    }),
+    signal,
+  )
 }

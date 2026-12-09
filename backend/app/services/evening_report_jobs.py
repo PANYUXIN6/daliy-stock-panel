@@ -105,7 +105,54 @@ def status(data_dir: Path, day: str | None = None) -> dict:
                       (ready or {}).get('reason', '等待正式行情、分类与市场环境完成本轮验收'))}
 
 
-def generate(repo, day: date, *, progress, diagnostics: bool = False) -> dict:
+def _refresh_selected_financials(repo, capset, inputs, payload: dict, progress, check, *, max_rounds: int = 2) -> dict:
+    """对入选股中财务仍待核验的标的按需补拉利润表与资产负债表并重算，失败软降级不阻塞发布。"""
+    if capset is None:
+        return payload
+    from app.services.evening_report_engine import build_report
+    from app.services.evening_report_risk_screen import (
+        prewarm_missing_financials,
+        screen_financial_risks,
+    )
+
+    data_dir = repo.store.data_dir
+    attempted: set[str] = set()
+    scoped_secs = [
+        {'symbol': r['symbol'], 'name': r.get('name'), 'board': r.get('board')}
+        for r in inputs.metadata.iter_rows(named=True)
+        if r.get('in_scope') is True
+    ]
+    for _ in range(max_rounds):
+        selected_syms = list(dict.fromkeys(payload.get('selected') or []))
+        unverified = [
+            sym for sym in selected_syms
+            if sym not in attempted
+            and (inputs.financial_risks.get(sym) or {}).get('status', 'unverified') == 'unverified'
+        ]
+        if not unverified:
+            break
+        attempted.update(unverified)
+        warm_msg = f'补采 {len(unverified)} 只入选股财务排雷数据…'
+
+        def warm_check(msg: str = warm_msg) -> None:
+            progress('evening_report', 65, msg, skip_log=True)
+
+        warm_check()
+        try:
+            res = prewarm_missing_financials(
+                repo, capset, unverified, max_batch=len(unverified), cancel_check=warm_check,
+            )
+        except Exception as exc:  # noqa: BLE001 - 补拉异常只记日志软降级，不阻塞晚报发布
+            logger.warning('晚报入选股财报补拉跳过(%s): %s', inputs.trade_date, exc)
+            break
+        if not res.get('warmed'):
+            break
+        inputs.financial_risks = screen_financial_risks(data_dir, inputs.trade_date, scoped_secs)
+        payload = build_report(inputs, cancel_check=check)
+    return payload
+
+
+def generate(repo, day: date, *, progress, diagnostics: bool = False, capset=None) -> dict:
     from app.services.evening_report_engine import build_report
 
     data_dir = repo.store.data_dir
@@ -124,6 +171,7 @@ def generate(repo, day: date, *, progress, diagnostics: bool = False) -> dict:
     evidence = require_ready(data_dir, day)
     inputs = load_inputs(repo, day, evidence, check)
     payload = build_report(inputs, cancel_check=check)
+    payload = _refresh_selected_financials(repo, capset, inputs, payload, progress, check)
     if diagnostics:
         store.save_diagnostic(payload, reason='administrator_requested')
     reference = {key: evidence[key] for key in ('stock_generation', 'cutoff')}
@@ -188,7 +236,7 @@ def _prepare_and_generate(repo, quote_service, capset, day: date, *,
             finalize_market_data(repo, quote_service)
         progress('evening_report', 75, '必要数据验收完成，开始生成每日晚报…')
         require_ready(data_dir, day)
-    return generate(repo, day, progress=progress, diagnostics=diagnostics)
+    return generate(repo, day, progress=progress, diagnostics=diagnostics, capset=capset)
 
 
 async def trigger(repo, quote_service=None, *, day: date, revision: bool = False, automatic: bool = False,
@@ -399,7 +447,10 @@ async def run_scheduled(repo) -> dict | None:
     if app_state is None:
         return None
     try:
-        return await trigger(repo, getattr(app_state, 'quote_service', None), day=day, automatic=True)
+        return await trigger(
+            repo, getattr(app_state, 'quote_service', None),
+            day=day, automatic=True, capset=getattr(app_state, 'capabilities', None),
+        )
     except HTTPException as exc:
         if exc.status_code != 409:
             raise

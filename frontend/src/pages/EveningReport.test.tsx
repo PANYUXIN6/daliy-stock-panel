@@ -318,6 +318,19 @@ it('晚报精简展示入围分支与主表，隐藏内部评分、辨识度与�
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('斜率')
 })
 
+it('顶部波浪图读取失败支持重试，且刷新晚报联动重拉波浪图', async () => {
+  mocks.indexWaves.mockRejectedValueOnce(new Error('指数服务暂不可用'))
+  await render()
+  expect(host.textContent).toContain('指数波浪读取失败：指数服务暂不可用')
+  await click('重试波浪图')
+  await settle()
+  expect(host.querySelectorAll('[data-wave-chart]')).toHaveLength(2)
+  const calls = mocks.indexWaves.mock.calls.length
+  const refreshBtn = host.querySelector<HTMLButtonElement>('[aria-label="刷新晚报"]')!
+  await act(async () => refreshBtn.click()); await settle(); await settle()
+  expect(mocks.indexWaves.mock.calls.length).toBeGreaterThan(calls)
+})
+
 function observation(index = 0): EveningObservation {
   return { pool: { id: "C", reason: "突破承接未确认", reason_code: "attack_not_confirmed" }, primary_branch: { id: `theme${Math.floor(index / 3)}`, name: `题材${Math.floor(index / 3)}`, rank: 1, score: 60, is_persistent: true }, niche: { id: index % 3 === 2 ? "dragon" : "relay", label: index % 3 === 2 ? "总龙" : "接力", rank: 1, evidence: {} }, board: index % 2 ? 'main' : 'chinext',
     values: { raw_close: 10 + index, change_pct: index / 100, return_5d: index / 100, return_20d: index / 10, identity_score: 40 + index, amount_day: 200000000 },

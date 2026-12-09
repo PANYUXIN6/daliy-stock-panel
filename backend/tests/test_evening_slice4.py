@@ -5,12 +5,13 @@ import json
 from datetime import date, datetime, timedelta
 
 import polars as pl
+import pytest
 
 from app.services.dragon_tiger_seats import build_seat_profiles, high_dump_symbols_for_day
 from app.services.evening_report_engine import build_report
 from app.services.evening_report_risk_screen import screen_financial_risks
 from app.services.evening_report_tracks import assign_pools
-from app.services.financial_versions import version_path
+from app.services.financial_versions import record_versions, version_path
 from app.services.fs_utils import atomic_write_parquet
 from app.services.limit_up_micro import extract_symbol_micro, load_limit_up_micro, micro_path
 
@@ -237,17 +238,40 @@ def test_risk_screen_handles_cross_period_insolvency_unverified_and_table_prewar
     assert res["600013.SH"]["status"] == "passed" and res["600013.SH"]["risk_note"] is None
     assert res["600014.SH"]["status"] == "unverified"
 
-    # prewarm_missing_financials 按 (symbol, table) 检查缺表：600010 缺 metrics（已有 income/balance_sheet），600013 三表齐全
+    # prewarm_missing_financials 仅按当前财务源检查核心排雷表（含年报 income / balance_sheet）
+    from zoneinfo import ZoneInfo
+
+    from app.services import preferences
+
+    obs = datetime(2026, 9, 1, 16, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
     fetched: list[tuple[str, str]] = []
+    monkeypatch.setattr(preferences, "get_financial_provider", lambda: "t")
     monkeypatch.setattr(financial_demand, "supported_tables", lambda _c: ["metrics", "income", "balance_sheet"])
-    monkeypatch.setattr(financial_demand, "fetch_stock", lambda _d, _c, sym, tbl, **_kw: fetched.append((sym, tbl)) or {})
+    monkeypatch.setattr(
+        financial_demand, "fetch_stock",
+        lambda _d, _c, sym, tbl, **_kw: fetched.append((sym, tbl)) or {"rows": 1, "reused": False},
+    )
+    # 600015 只有旧源 akshare 的 income，当前源为 t 时仍需补拉 income + balance_sheet
+    record_versions(tmp_path, "income", pl.DataFrame([{
+        "symbol": "600015.SH", "period_end": "2025-12-31", "date_basis": "source_update",
+        "source_update_date": "2026-04-20", "revenue": 1e9, "net_income_attributable": 1e8,
+    }]), "akshare", obs)
+    # 600016 同源 t 仅有季报（缺 -12-31 年报），仍需补拉 income
+    record_versions(tmp_path, "income", pl.DataFrame([{
+        "symbol": "600016.SH", "period_end": "2026-06-30", "date_basis": "source_update",
+        "source_update_date": "2026-08-20", "revenue": 5e8, "net_income_attributable": 5e7,
+    }]), "t", obs)
+    record_versions(tmp_path, "balance_sheet", pl.DataFrame([{
+        "symbol": "600016.SH", "period_end": "2026-06-30", "date_basis": "source_update",
+        "source_update_date": "2026-08-20", "total_assets": 1e9, "total_liabilities": 4e8,
+    }]), "t", obs)
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
-    warm = prewarm_missing_financials(repo, object(), ["600010.SH", "600011.SH", "600013.SH"])
-    assert warm["requested"] == 2
-    assert ("600010.SH", "metrics") in fetched
+    warm = prewarm_missing_financials(repo, object(), ["600010.SH", "600011.SH", "600013.SH", "600015.SH", "600016.SH"])
+    assert warm["requested"] == 3 and warm["warmed"] == 3
     assert ("600011.SH", "balance_sheet") in fetched
-    assert all(sym != "600013.SH" for sym, _ in fetched)
-    assert all(tbl != "income" for _sym, tbl in fetched)
+    assert ("600015.SH", "income") in fetched and ("600015.SH", "balance_sheet") in fetched
+    assert ("600016.SH", "income") in fetched and ("600016.SH", "balance_sheet") not in fetched
+    assert all(sym not in ("600010.SH", "600013.SH") for sym, _ in fetched)
 
 
 def _write_15col_slice4_fixture(tmp_path):
@@ -427,3 +451,143 @@ def test_15col_enriched_parquet_recovers_touched_prewarm_and_climax_divergence(t
     assert no_broken_rhythm["S1"]["broken_rate"] is None
     assert no_broken_rhythm["S1"]["intraday_climax_divergence"] is None
     assert no_broken_rhythm["S1"]["micro_status"] == "unavailable"
+
+
+def test_refresh_selected_financials_clears_unverified_excludes_insolvent_and_degrades_on_error(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    from app.services import (
+        evening_report_engine,
+        evening_report_jobs,
+        financial_demand,
+        preferences,
+    )
+    from app.services.pipeline_jobs import JobCancelledError
+
+    monkeypatch.setattr(preferences, "get_financial_provider", lambda: "fuyao")
+    obs_ts = datetime(2026, 9, 1, 16, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    # 600002.SH 在旧源 akshare 有健康利润表，但当前源 fuyao 缺失，必须补拉当前源 income 并查出退市红线
+    record_versions(tmp_path, "income", pl.DataFrame([{
+        "symbol": "600002.SH", "period_end": "2025-12-31", "date_basis": "source_update",
+        "source_update_date": "2026-04-20", "revenue": 1e9, "net_income_attributable": 1e8,
+    }]), "akshare", obs_ts)
+    metadata = pl.DataFrame([
+        {"symbol": "600001.SH", "name": "健康股", "board": "main", "in_scope": True},
+        {"symbol": "600002.SH", "name": "雷股", "board": "main", "in_scope": True},
+        {"symbol": "600003.SH", "name": "替补股", "board": "main", "in_scope": True},
+        {"symbol": "600099.SH", "name": "未入选股", "board": "main", "in_scope": True},
+    ])
+    inputs = SimpleNamespace(
+        trade_date="2026-10-20",
+        metadata=metadata,
+        financial_risks={
+            s: {"status": "unverified", "excluded": False, "reason": None, "risk_note": "财务待核验"}
+            for s in ("600001.SH", "600002.SH", "600003.SH", "600099.SH")
+        },
+    )
+    build_calls = 0
+
+    def fake_build(inp, cancel_check=None):
+        nonlocal build_calls
+        build_calls += 1
+        pool = [s for s in ("600001.SH", "600002.SH", "600003.SH") if not (inp.financial_risks.get(s) or {}).get("excluded")]
+        selected = pool[:2]
+        return {
+            "selected": selected,
+            "records": [{"symbol": s, "selected": True, "financial_risk": inp.financial_risks.get(s)} for s in selected],
+        }
+
+    fetched: list[tuple[str, str]] = []
+
+    def fake_fetch(data_dir, _cap, sym, tbl, **_kw):
+        fetched.append((sym, tbl))
+        if tbl == "income":
+            rev, ni = (2e8, -5e7) if sym == "600002.SH" else (1e9, 1e8)
+            record_versions(data_dir, "income", pl.DataFrame([{
+                "symbol": sym, "period_end": "2025-12-31", "date_basis": "source_update",
+                "source_update_date": "2026-04-20", "revenue": rev, "net_income_attributable": ni,
+            }]), "fuyao", obs_ts)
+        elif tbl == "balance_sheet":
+            record_versions(data_dir, "balance_sheet", pl.DataFrame([{
+                "symbol": sym, "period_end": "2026-06-30", "date_basis": "source_update",
+                "source_update_date": "2026-08-25", "total_assets": 1e9, "total_liabilities": 4e8,
+            }]), "fuyao", obs_ts)
+        return {"rows": 1, "reused": False}
+
+    monkeypatch.setattr(evening_report_engine, "build_report", fake_build)
+    monkeypatch.setattr(financial_demand, "supported_tables", lambda _c: ["metrics", "income", "balance_sheet"])
+    monkeypatch.setattr(financial_demand, "fetch_stock", fake_fetch)
+
+    initial = fake_build(inputs)
+    assert initial["selected"] == ["600001.SH", "600002.SH"]
+
+    progress_events: list[tuple[str, int, str]] = []
+    final = evening_report_jobs._refresh_selected_financials(
+        repo, object(), inputs, initial,
+        lambda stage, pct, msg, **_kw: progress_events.append((stage, pct, msg)),
+        lambda: None,
+    )
+    # 1) 仅补拉入选股与替补股的当前源 income/balance_sheet，不拉未入选股和 metrics
+    assert all(sym != "600099.SH" for sym, _ in fetched)
+    assert ("600002.SH", "income") in fetched
+    assert all(tbl in ("income", "balance_sheet") for _, tbl in fetched)
+    assert final["selected"] == ["600001.SH", "600003.SH"]
+    assert all(inputs.financial_risks[s]["status"] == "passed" and inputs.financial_risks[s]["risk_note"] is None for s in final["selected"])
+    assert inputs.financial_risks["600002.SH"]["excluded"] is True
+    # 2) 补拉进度提示保持 65%，不被 20% 覆盖
+    assert progress_events and all(pct == 65 and "补采" in msg for _, pct, msg in progress_events)
+
+    # 3) capset=None 直接跳过，不触发补拉或重算
+    calls_before = build_calls
+    skipped = evening_report_jobs._refresh_selected_financials(repo, None, inputs, final, lambda *_a, **_k: None, lambda: None)
+    assert skipped is final and build_calls == calls_before
+
+    # 4) fetch_stock 返回空行(rows=0)时 warmed=0，不触发冗余 build_report 重算；单表失败不阻断同批其他表
+    empty_inputs = SimpleNamespace(
+        trade_date="2026-10-20",
+        metadata=pl.DataFrame([
+            {"symbol": "600088.SH", "name": "无财报股", "board": "main", "in_scope": True},
+            {"symbol": "600089.SH", "name": "单表报错股", "board": "main", "in_scope": True},
+        ]),
+        financial_risks={
+            "600088.SH": {"status": "unverified", "excluded": False, "reason": None, "risk_note": "财务待核验"},
+            "600089.SH": {"status": "unverified", "excluded": False, "reason": None, "risk_note": "财务待核验"},
+        },
+    )
+    seen_empty: list[tuple[str, str]] = []
+
+    def partial_empty(_d, _c, sym, tbl, **_kw):
+        seen_empty.append((sym, tbl))
+        if sym == "600089.SH" and tbl == "income":
+            raise RuntimeError("single table timeout")
+        return {"rows": 0, "reused": False}
+
+    monkeypatch.setattr(financial_demand, "fetch_stock", partial_empty)
+    calls_before = build_calls
+    res_empty = evening_report_jobs._refresh_selected_financials(
+        repo, object(), empty_inputs, {"selected": ["600088.SH", "600089.SH"], "records": []},
+        lambda *_a, **_k: None, lambda: None,
+    )
+    assert res_empty["selected"] == ["600088.SH", "600089.SH"]
+    assert ("600089.SH", "balance_sheet") in seen_empty
+    assert build_calls == calls_before
+
+    # 5) JobCancelledError 必须向上传播，不被降级吞掉
+    def cancel_progress(*_a, **_k):
+        raise JobCancelledError("cancelled")
+
+    with pytest.raises(JobCancelledError):
+        evening_report_jobs._refresh_selected_financials(
+            repo, object(), empty_inputs, {"selected": ["600088.SH"], "records": []},
+            cancel_progress, lambda: None,
+        )
+
+    # 6) 联网异常时软降级，原样返回不阻塞发布
+    monkeypatch.setattr(financial_demand, "supported_tables", lambda _c: (_ for _ in ()).throw(RuntimeError("network down")))
+    degraded = evening_report_jobs._refresh_selected_financials(
+        repo, object(), empty_inputs, {"selected": ["600088.SH"], "records": []},
+        lambda *_a, **_k: None, lambda: None,
+    )
+    assert degraded["selected"] == ["600088.SH"]

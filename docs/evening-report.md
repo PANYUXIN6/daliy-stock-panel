@@ -130,7 +130,7 @@
 ### 第四步：位置分流、风控排雷与双横向轨
 
 **点时财报硬排雷与席位画像**（[evening_report_risk_screen.py](../backend/app/services/evening_report_risk_screen.py)、[dragon_tiger_seats.py](../backend/app/services/dragon_tiger_seats.py)）：
-- 仅读取本地已版本化财报中严格满足 `available_date < D` 的记录，命中 ST/退市整理、净资产为负/资不抵债（`BPS < 0` 或净资产 `< 0`）、或年报亏损且营收低于退市红线（主板 `< 3 亿` / 创业板 `< 1 亿`）时硬剔除出所有可交易池（主线降入 C 池 `financial_risk_excluded`，W/S 轨直接剔除）；无本地财报版本时优雅降级为 `unverified` 并标注“财务待核验”，绝不联网阻塞。
+- `build_report` 自身仅读取本地已版本化财报中严格满足 `available_date < D` 的记录，命中 ST/退市整理、净资产为负/资不抵债（`BPS < 0` 或净资产 `< 0`）、或年报亏损且营收低于退市红线（主板 `< 3 亿` / 创业板 `< 1 亿`）时硬剔除出所有可交易池（主线降入 C 池 `financial_risk_excluded`，W/S 轨直接剔除）；在线晚报生成任务（`evening_report_jobs.generate`）会在初算后仅针对入选股中仍缺财报的标的按需补拉缺失的利润表与资产负债表并重算（最多 2 轮，单股或网络失败仅记日志降级为 `unverified`“财务待核验”，绝不联网阻塞晚报发布；离线沙盒回放不触发联网补拉）。
 - 若存在滚动 60 日严格因果席位画像 `data/dragon_tiger/seat_profiles.parquet`，当日买一/买二命中高砸盘席位（`sample_count ≥ 5`、`dump_rate ≥ 0.65` 且 `open_to_close_median ≤ −2%`）时附加高砸盘风险提示。
 
 **主线三池分流**：每只主线入选股只进入一个池，依次判定：① 路由为禁止开仓档 → **C**（`regime_no_open`，理由透出具体熔断项）；② 点时财报硬排雷未通过 → **C**（`financial_risk_excluded`）；③ 已触发严重异动或处于 10 日重点监控期 → **C**（`abnormal_restricted`）；④ 一字无换手 → **C**（`one_word_no_turnover`）；⑤ **前瞻绕异动空间受限**（`d1_limit_triggers_severe = True` 或 `severe_headroom_pct` 主板 `< 5%` / 创业板 `< 10%`）→ 拦截 A 池，若 `dip-rule-v6` 为 `full` 且生态位开放则回退 **B**，否则降入 **C**（`abnormal_headroom_tight`）；⑥ 处于 A 进攻位置且生态位在当日 A 允许范围内 → 按三件套定级（前日分支早盘一致秒板次日炸板分歧时非总龙仅放行 A1），通过进 **A**，未通过则继续判定 B；⑦ 生态位在当日 B 允许范围内且 `dip-rule-v6` 为 `full` → **B**；⑧ 其余 → **C**。

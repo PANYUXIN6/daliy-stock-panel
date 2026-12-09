@@ -103,7 +103,7 @@ export function eveningPerformanceLabel(value?: EveningPerformance) {
 }
 
 export function EveningPerformanceDetails({ record }: { record: EveningPersonalRecord }) {
-  return <div className="space-y-2 text-xs"><h4 className="font-medium text-sm">推荐后价格表现</h4><p className="text-muted">以推荐日收盘为观察基准，不代表可成交收益，也不等于你的盈亏记录。</p><div className="grid gap-3 sm:grid-cols-3">{(['1', '3', '5'] as const).map(window => {
+  return <div className="space-y-2 text-xs"><h4 className="font-medium text-sm">推荐后价格表现</h4><p className="text-muted">以推荐日收盘为观察基准，不代表可成交收益。</p><div className="grid gap-3 sm:grid-cols-3">{(['1', '3', '5'] as const).map(window => {
     const value = record.performance[window]
     const separateDates = value?.path?.as_of && value.path.as_of !== value.as_of
     return <div key={window} className="rounded-lg border border-border p-3"><p className="font-medium">D+{window} · {value?.target_date ?? '目标交易日待确认'}</p><p className={`mt-2 font-mono text-lg ${priceColorClass(value?.return)}`}>{eveningPerformanceLabel(value)}</p>{value?.reason && <p className="mt-1 text-muted">{value.reason}</p>}{!!value?.trading_constraints?.length && <p className="mt-1 text-warning">成交限制：{value.trading_constraints.join('、')}</p>}{value?.path && <p className="mt-1 text-muted">{value.path.status === 'evaluated'

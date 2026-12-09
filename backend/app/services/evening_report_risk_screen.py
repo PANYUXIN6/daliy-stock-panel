@@ -173,24 +173,46 @@ def screen_financial_risks(
     return results
 
 
-def prewarm_missing_financials(repo, capset, symbols: list[str], *, max_batch: int = 50, cancel_check=None) -> dict:
-    """盘后就绪前对本地尚缺任一财务表版本的当日候选按 (symbol, table) 粒度小批量预热；失败软降级不阻断晚报。"""
-    from app.services import financial_demand
+def prewarm_missing_financials(
+    repo,
+    capset,
+    symbols: list[str],
+    *,
+    max_batch: int = 50,
+    tables: tuple[str, ...] = ("income", "balance_sheet"),
+    cancel_check=None,
+) -> dict:
+    """对当前财务源尚缺核心排雷表（含年报利润表/资产负债表）的候选按 (symbol, table) 粒度补拉；失败软降级不阻断晚报。"""
+    from app.services import financial_demand, preferences
 
     check = cancel_check or (lambda: None)
     if not symbols or capset is None:
         return {"status": "skipped", "requested": 0}
-    avail_tables = [t for t in ("metrics", "income", "balance_sheet") if t in financial_demand.supported_tables(capset)]
+    supported = set(financial_demand.supported_tables(capset))
+    avail_tables = [t for t in tables if t in supported]
     if not avail_tables:
         return {"status": "skipped", "requested": 0}
     data_dir = Path(repo.store.data_dir)
+    current_source = preferences.get_financial_provider()
     existing_by_table: dict[str, set[str]] = {}
     for table in avail_tables:
+        covered: set[str] = set()
         try:
-            df = read_versions(data_dir, table, {"symbol"})
-            existing_by_table[table] = set(df["symbol"].unique().to_list()) if not df.is_empty() else set()
+            df = read_versions(data_dir, table, {"symbol", "source", "period_end", "disclosure_type"})
+            if not df.is_empty():
+                for row in df.iter_rows(named=True):
+                    if str(row.get("source") or "") != current_source:
+                        continue
+                    if row.get("disclosure_type") not in {"formal", "unknown", None}:
+                        continue
+                    if table == "income" and not str(row.get("period_end") or "")[:10].endswith("-12-31"):
+                        continue
+                    sym = row.get("symbol")
+                    if sym:
+                        covered.add(str(sym))
         except Exception:  # noqa: BLE001
-            existing_by_table[table] = set()
+            covered = set()
+        existing_by_table[table] = covered
     missing_tables_by_sym: dict[str, list[str]] = {}
     for sym in sorted(set(symbols)):
         missing_tbls = [t for t in avail_tables if sym not in existing_by_table.get(t, ())]
@@ -198,15 +220,16 @@ def prewarm_missing_financials(repo, capset, symbols: list[str], *, max_batch: i
             missing_tables_by_sym[sym] = missing_tbls
     missing = list(missing_tables_by_sym)[:max_batch]
     if not missing:
-        return {"status": "ok", "requested": 0}
+        return {"status": "ok", "requested": 0, "warmed": 0}
     warmed = 0
     for sym in missing:
-        check()
         ok = False
         for table in missing_tables_by_sym[sym]:
+            check()
             try:
-                financial_demand.fetch_stock(data_dir, capset, sym, table, allow_empty=True)
-                ok = True
+                res = financial_demand.fetch_stock(data_dir, capset, sym, table, allow_empty=True)
+                if isinstance(res, dict) and int(res.get("rows") or 0) > 0 and not res.get("reused"):
+                    ok = True
             except Exception as exc:  # noqa: BLE001 - 单股超时或源缺失不阻断主管道
                 logger.debug("盘后候选财报预热跳过 %s(%s): %s", sym, table, exc)
         if ok:

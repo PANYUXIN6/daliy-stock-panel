@@ -10,22 +10,26 @@ echarts.use([CandlestickChart, LineChart, GridComponent, TooltipComponent, Canva
 
 export const indexNames: Record<IndexCode, string> = { '000001.SH': '上证指数', '399006.SZ': '创业板指' }
 
-export function IndexWaveChart({ symbol, rows, mode = 'causal' }: {
-  symbol: IndexCode; rows: IndexWaveBar[]; mode?: WaveMode
+export function IndexWaveChart({ symbol, rows, mode = 'causal', asOf }: {
+  symbol: IndexCode; rows: IndexWaveBar[]; mode?: WaveMode; asOf?: string
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const theme = useChartTheme()
+  const cutoff = asOf ?? rows.at(-1)?.date
   const latest = rows.at(-1)?.[mode]
   const badge = latest ? `${latest.regime} · ${latest.pattern} ${latest.wave}浪${latest.manual ? '（人工）' : ''}` : '待确认'
   useEffect(() => {
     if (!ref.current || !rows.length) return
     const chart = echarts.init(ref.current)
     const dates = rows.map(b => b.date)
+    const byDate = new Map(rows.map(b => [b.date, b]))
+    const pivotVisible = (bar: IndexWaveBar) =>
+      bar.pivot != null && (mode !== 'causal' || (bar.confirmed_at != null && cutoff != null && bar.confirmed_at <= cutoff))
     const lines = new Map<string, [string, number][]>()
     for (const bar of rows) {
-      if (bar.pivot == null) continue
+      if (!pivotVisible(bar)) continue
       if (!lines.has(bar.segment)) lines.set(bar.segment, [])
-      lines.get(bar.segment)!.push([bar.date, bar.pivot])
+      lines.get(bar.segment)!.push([bar.date, bar.pivot!])
     }
     chart.setOption({
       animation: false,
@@ -36,8 +40,9 @@ export function IndexWaveChart({ symbol, rows, mode = 'causal' }: {
         renderMode: 'richText',
         formatter: (params: unknown) => {
           const list = Array.isArray(params) ? params : []
-          const first = list[0] as { dataIndex?: number } | undefined
-          const bar = first?.dataIndex !== undefined ? rows[first.dataIndex] : undefined
+          const first = list[0] as { axisValue?: string; dataIndex?: number } | undefined
+          const bar = (first?.axisValue ? byDate.get(first.axisValue) : undefined)
+            ?? (first?.dataIndex !== undefined ? rows[first.dataIndex] : undefined)
           if (!bar) return ''
           const state = bar[mode]
           const wave = state ? `${state.regime} · ${state.pattern} ${state.wave}浪${state.manual ? '（人工）' : ''}` : '待确认'
@@ -45,8 +50,8 @@ export function IndexWaveChart({ symbol, rows, mode = 'causal' }: {
             `${bar.date}  ${wave}`,
             `开 ${bar.open.toFixed(2)}  收 ${bar.close.toFixed(2)}  高 ${bar.high.toFixed(2)}  低 ${bar.low.toFixed(2)}`,
           ]
-          if (bar.pivot != null) {
-            parts.push(`波浪拐点 ${bar.pivot.toFixed(2)}${bar.confirmed_at ? `（确认日 ${bar.confirmed_at}）` : ''}`)
+          if (pivotVisible(bar)) {
+            parts.push(`波浪拐点 ${bar.pivot!.toFixed(2)}${bar.confirmed_at ? `（确认日 ${bar.confirmed_at}）` : ''}`)
           }
           return parts.join('\n')
         },
@@ -65,7 +70,7 @@ export function IndexWaveChart({ symbol, rows, mode = 'causal' }: {
     const observer = new ResizeObserver(() => chart.resize())
     observer.observe(ref.current)
     return () => { observer.disconnect(); chart.dispose() }
-  }, [rows, mode, symbol, theme])
+  }, [rows, mode, symbol, cutoff, theme])
   return <section className="min-w-0 rounded-lg border border-border bg-surface p-3">
     <div className="flex flex-wrap items-baseline justify-between gap-2">
       <h3 className="font-semibold">{indexNames[symbol]}</h3>

@@ -26,7 +26,7 @@ const PAGE_LABELS: Record<string, string> = {
   '/': '看板',
   '/evening-report': '每日晚报',
   '/evening-report/history': '晚报历史',
-  '/evening-report/overview': '晚报反馈',
+  '/evening-report/overview': '晚报回测',
   '/sector-review': '板块复盘',
   '/etf-flow': 'ETF资金看板',
   '/paper': '模拟盘',

@@ -15,8 +15,8 @@ from datetime import date, timedelta
 import numpy as np
 import polars as pl
 
-from app.backtest.matrix import build_market_data_matrix, matrix_feature
 from app.indicators.pipeline import compute_indicators
+from app.strategy.matrix import build_market_data_matrix, matrix_feature
 
 FLAT_START = 12
 FLAT_STOP = 21  # 12..20 共 9 个交易日 最高价=最低价

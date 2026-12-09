@@ -203,10 +203,7 @@ def _isolate_runtime_ext_factors(tmp_path, monkeypatch):
 
 
 def test_factor_columns_snapshot() -> None:
-    """注册表生成的 FACTOR_COLUMNS 与收口前字面量逐项一致 (含顺序)。"""
-    from app.backtest.factor import FACTOR_COLUMNS
-
-    assert FACTOR_COLUMNS == GOLDEN_COLUMNS
+    """注册表生成的因子列表与收口前字面量逐项一致 (含顺序)。"""
     assert factor_columns_view() == GOLDEN_COLUMNS
 
 
@@ -286,46 +283,3 @@ def test_register_factor_allows_version_bump() -> None:
     finally:
         # 清理测试注册项; 目录视图 (_CATALOG) 不受 _REGISTRY 动态注册影响
         registry._REGISTRY.pop("__test_custom_factor", None)
-
-
-def _client():
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from app.api.factors import router
-
-    app = FastAPI()
-    app.include_router(router)
-    return TestClient(app)
-
-
-def test_factors_api_contract() -> None:
-    client = _client()
-    response = client.get("/api/factors")
-    assert response.status_code == 200
-    payload = response.json()
-    factors = payload["factors"]
-    assert len(factors) == 74
-    first = factors[0]
-    assert first["id"] == "momentum_5d"
-    assert first["kind"] == "base"
-    assert first["formula"] == "5个交易日累计收益率"
-    assert first["asset_types"] == ["etf", "stock"]
-    ma20 = next(item for item in factors if item["id"] == "ma20_bias")
-    assert ma20["kind"] == "virtual"
-    assert ma20["dependencies"] == ["close", "ma20"]
-    income = next(item for item in factors if item["id"] == "net_margin_latest")
-    assert income["pit"] is True
-    assert income["asset_types"] == ["stock"]
-    mv = next(item for item in factors if item["id"] == "log_float_mv")
-    assert mv["kind"] == "virtual"
-    assert mv["scale_free"] is False
-
-
-def test_factors_api_asset_filter_and_validation() -> None:
-    client = _client()
-    etf = client.get("/api/factors", params={"asset_type": "etf"}).json()["factors"]
-    assert len(etf) == 70
-    assert all("stock" in item["asset_types"] for item in etf)
-    # 非法资产类型 → 422 (fail-closed, 不静默回退全量)
-    assert client.get("/api/factors", params={"asset_type": "index"}).status_code == 422

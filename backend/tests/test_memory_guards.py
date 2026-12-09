@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import threading
-from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -70,29 +69,7 @@ def test_memory_gate_keeps_cancel_semantics(monkeypatch):
     t.join()
 
 
-# ── worker RSS 上限配置解析 ──────────────────────────────────────────
-
-
-def test_worker_rss_limit_env_parsing(monkeypatch):
-    from app.backtest import worker
-
-    monkeypatch.setenv("TICK_WORKER_RSS_LIMIT_BYTES", "0")
-    assert worker._env_int("TICK_WORKER_RSS_LIMIT_BYTES", 123) == 0
-    monkeypatch.setenv("TICK_WORKER_RSS_LIMIT_BYTES", "2147483648")
-    assert worker._env_int("TICK_WORKER_RSS_LIMIT_BYTES", 123) == 2147483648
-    monkeypatch.delenv("TICK_WORKER_RSS_LIMIT_BYTES")
-    assert worker._env_int("TICK_WORKER_RSS_LIMIT_BYTES", 123) == 123
-    monkeypatch.setenv("TICK_WORKER_RSS_LIMIT_BYTES", "not-a-number")
-    assert worker._env_int("TICK_WORKER_RSS_LIMIT_BYTES", 123) == 123
-
-
-def test_process_rss_bytes_for_exited_process():
-    from app.backtest.worker import _process_rss_bytes
-
-    assert _process_rss_bytes(999999999) == 0
-
-
-# ── 回测 worker RSS 上限: 设置页偏好 + 环境变量解析 ──────────────────
+# ── 回测 worker RSS 上限偏好兼容 ────────────────────────────────────
 
 
 @pytest.fixture()
@@ -128,88 +105,3 @@ def test_backtest_rss_limit_pref_roundtrip_and_clamp(_isolated_prefs):
     )
     preferences._invalidate_cache()
     assert preferences.get_backtest_worker_rss_limit_gib() == 6
-
-
-def test_effective_rss_limit_env_beats_preference(monkeypatch, _isolated_prefs):
-    from app.backtest import worker
-    from app.services import preferences
-
-    preferences.set_backtest_worker_rss_limit_gib(8)
-    monkeypatch.setenv("TICK_WORKER_RSS_LIMIT_BYTES", str(2 * 1024**3))
-    assert worker._effective_rss_limit_bytes() == 2 * 1024**3  # 环境变量优先
-
-
-def test_effective_rss_limit_uses_preference_without_env(monkeypatch, _isolated_prefs):
-    from app.backtest import worker
-    from app.services import preferences
-
-    monkeypatch.delenv("TICK_WORKER_RSS_LIMIT_BYTES", raising=False)
-    preferences.set_backtest_worker_rss_limit_gib(8)
-    assert worker._effective_rss_limit_bytes() == 8 * 1024**3
-
-
-def test_effective_rss_limit_unlimited_and_default(monkeypatch, _isolated_prefs):
-    from app.backtest import worker
-    from app.services import preferences
-
-    monkeypatch.delenv("TICK_WORKER_RSS_LIMIT_BYTES", raising=False)
-    assert worker._effective_rss_limit_bytes() == 6 * 1024**3  # 均未设置 → 默认
-
-    # 偏好 0 = 不限制
-    preferences.set_backtest_worker_rss_limit_gib(0)
-    assert worker._effective_rss_limit_bytes() == 0
-
-    # 环境变量 0 = 不限制 (保持原 env 语义)
-    monkeypatch.setenv("TICK_WORKER_RSS_LIMIT_BYTES", "0")
-    assert worker._effective_rss_limit_bytes() == 0
-
-    # 环境变量显式设置但非法 → 回退内置默认, 不回落偏好
-    monkeypatch.setenv("TICK_WORKER_RSS_LIMIT_BYTES", "not-a-number")
-    assert worker._effective_rss_limit_bytes() == 6 * 1024**3
-
-
-def test_worker_checks_memory_configuration_before_spawning(monkeypatch, tmp_path):
-    """偏好读取失败时不得遗留一个没有监管的 worker。"""
-    from app.backtest import worker
-    from app.services import financial_demand
-    monkeypatch.setattr(financial_demand, "prepare_worker", lambda *_args: None)
-    started = []
-    context = SimpleNamespace(
-        Queue=object,
-        Event=object,
-        Process=lambda **kwargs: SimpleNamespace(start=lambda: started.append(True)),
-    )
-    monkeypatch.setattr(worker.mp, "get_context", lambda _method: context)
-
-    def unavailable():
-        raise PermissionError("preferences unavailable")
-
-    monkeypatch.setattr(worker, "_effective_rss_limit_bytes", unavailable)
-    with pytest.raises(PermissionError, match="preferences unavailable"):
-        worker.run_worker_task({"kind": "backtest", "data_dir": str(tmp_path), "config": {}})
-    assert started == []
-
-
-def test_over_limit_worker_is_stopped_and_resources_are_closed(monkeypatch, tmp_path):
-    from app.backtest import worker
-    from app.services import financial_demand
-    monkeypatch.setattr(financial_demand, "prepare_worker", lambda *_: None)
-    monkeypatch.setattr(worker, "_effective_rss_limit_bytes", lambda: 1024)
-    monkeypatch.setattr(worker, "_process_rss_bytes", lambda _pid: 2048)
-    state = {"alive": True, "closed": False, "joined": False}
-    class Events:
-        def close(self): state["closed"] = True
-        def join_thread(self): state["joined"] = True
-    class Process:
-        pid = 123
-        exitcode = -15
-        def start(self): pass
-        def terminate(self): state["alive"] = False
-        def join(self, timeout=None): pass
-        def is_alive(self): return state["alive"]
-        def close(self): pass
-    monkeypatch.setattr(worker.mp, "get_context", lambda _: SimpleNamespace(
-        Queue=Events, Event=threading.Event, Process=lambda **_: Process()))
-    with pytest.raises(worker.BacktestWorkerError, match="内存超过上限"):
-        worker.run_worker_task({"kind": "backtest", "data_dir": str(tmp_path), "config": {}})
-    assert state == {"alive": False, "closed": True, "joined": True}

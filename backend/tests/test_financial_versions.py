@@ -4,13 +4,13 @@ import numpy as np
 import polars as pl
 import pytest
 
-from app.backtest.fundamentals import (
+from app.factors.fundamentals import (
     attach_fundamental_factors,
     build_fundamental_matrices,
     load_fundamental_snapshot,
 )
-from app.backtest.matrix import build_market_data_matrix
 from app.services.financial_versions import record_versions
+from app.strategy.matrix import build_market_data_matrix
 
 
 def _row(period="2025-06-30", updated="2025-08-15", **values):

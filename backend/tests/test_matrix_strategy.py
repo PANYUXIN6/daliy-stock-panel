@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import gc
-import threading
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -11,33 +9,28 @@ import numpy as np
 import polars as pl
 import pytest
 
-from app.backtest import matrix as matrix_module
-from app.backtest.factor import FACTOR_COLUMNS, FactorBacktestService
-from app.backtest.matrix import (
+from app.factors.fundamentals import (
+    FUNDAMENTAL_FACTOR_NAMES,
+    attach_matrix_fundamental_fields,
+)
+from app.factors.registry import factor_columns_view
+from app.factors.trial import compute_missing_factors
+from app.indicators.pipeline import compute_indicators
+from app.indicators.pipeline import compute_signals as compute_indicator_signals
+from app.strategy import matrix as matrix_module
+from app.strategy.engine import StrategyDataContext, StrategyEngine
+from app.strategy.matrix import (
     MatrixPipelineConfig,
     MatrixStrategyPipeline,
     RealtimeMarketDataMatrix,
-    apply_time_masks,
     build_market_data_matrix,
     build_matrix_score,
-    load_market_data_matrix_from_parquet,
     make_signal_matrix,
     matrix_feature,
-    slice_signal_matrix,
     validate_signal_matrix,
 )
-from app.backtest.strategy import build_matrix_cache_profile
-from app.indicators.pipeline import (
-    compute_indicators,
-    compute_limit_signals,
-)
-from app.indicators.pipeline import (
-    compute_signals as compute_indicator_signals,
-)
-from app.strategy.engine import StrategyDataContext, StrategyEngine
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def test_common_matrix_features_match_polars_indicator_pipeline():
     rows = []
@@ -106,12 +99,8 @@ def test_research_factor_catalog_matches_matrix_features():
                 ),
             })
     panel = pl.DataFrame(rows)
-    factor_names = {item["id"] for item in FACTOR_COLUMNS}
-    expected = FactorBacktestService._compute_missing_factors(panel, factor_names)
-    from app.backtest.fundamentals import (
-        FUNDAMENTAL_FACTOR_NAMES,
-        attach_matrix_fundamental_fields,
-    )
+    factor_names = {item["id"] for item in factor_columns_view()}
+    expected = compute_missing_factors(panel, factor_names)
 
     fundamental_names = sorted(factor_names & FUNDAMENTAL_FACTOR_NAMES)
     if fundamental_names:
@@ -357,450 +346,6 @@ def test_market_matrix_derives_live_raw_close_when_requested():
     np.testing.assert_array_equal(snapshot.field("raw_close")[-1], snapshot.close[-1])
 
 
-def test_direct_parquet_matrix_reports_actionable_error_when_enriched_is_empty(tmp_path):
-    market_root = tmp_path / "kline_daily_enriched"
-    market_root.mkdir()
-
-    with pytest.raises(ValueError, match="本地指标数据为空"):
-        load_market_data_matrix_from_parquet(
-            market_root,
-            date(2024, 1, 1),
-            date(2024, 1, 31),
-            field_columns=set(),
-        )
-
-
-def test_direct_parquet_matrix_matches_panel_builder_and_reuses_mmap(tmp_path):
-    market_root = tmp_path / "kline_daily_enriched"
-    days = (date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4))
-    rows = []
-    closes = {
-        "000001.SZ": (10.0, 11.0, 12.0),
-        "000002.SZ": (10.0, 10.5, None),
-        "300001.SZ": (10.0, 12.0, 12.2),
-    }
-    for symbol, values in closes.items():
-        for current, close in zip(days, values, strict=True):
-            if close is None:
-                continue
-            rows.append({
-                "symbol": symbol,
-                "date": current,
-                "open": close,
-                "high": close,
-                "low": close,
-                "close": close,
-                "volume": 1_000.0,
-                "amount": close * 100_000.0,
-                "raw_close": close,
-                "raw_high": close,
-                "raw_low": close,
-                "turnover_rate": 1.5,
-            })
-    panel = pl.DataFrame(rows).sort(["symbol", "date"])
-    for current in days:
-        partition = market_root / f"date={current.isoformat()}"
-        partition.mkdir(parents=True)
-        panel.filter(pl.col("date") == current).write_parquet(partition / "part.parquet")
-
-    instruments = pl.DataFrame({
-        "symbol": ["000001.SZ", "000002.SZ", "300001.SZ"],
-        "name": ["普通", "ST测试", "创业板"],
-        "total_shares": [1_000_000.0, 2_000_000.0, 3_000_000.0],
-        "float_shares": [800_000.0, 1_500_000.0, 2_000_000.0],
-        "limit_up": [12.0, 11.0, 13.0],
-        "limit_down": [10.0, 9.0, 10.0],
-    })
-    enriched = compute_limit_signals(
-        panel,
-        instruments,
-        needed={"signal_limit_up", "signal_limit_down"},
-    ).join(
-        instruments.select("symbol", "name", "total_shares", "float_shares"),
-        on="symbol",
-        how="left",
-    )
-    field_columns = {
-        "amount",
-        "raw_close",
-        "raw_high",
-        "raw_low",
-        "turnover_rate",
-        "total_shares",
-        "float_shares",
-    }
-    expected = build_market_data_matrix(enriched, field_columns=field_columns)
-    cache_root = tmp_path / "matrix_cache"
-    actual = load_market_data_matrix_from_parquet(
-        market_root,
-        days[0],
-        days[-1],
-        field_columns=field_columns,
-        instruments=instruments,
-        cache_root=cache_root,
-    )
-    assert actual.cache_status == "built"
-
-    assert actual.timestamp_labels == expected.timestamp_labels
-    assert actual.symbols == expected.symbols
-    assert actual.names == expected.names
-    for name in (
-        "timestamps",
-        "session_ids",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "tradable",
-        "limit_up_locked",
-        "limit_down_locked",
-    ):
-        np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name))
-    for name in field_columns:
-        np.testing.assert_array_equal(actual.field(name), expected.field(name))
-
-    cached = load_market_data_matrix_from_parquet(
-        market_root,
-        days[0],
-        days[-1],
-        field_columns=field_columns,
-        instruments=instruments,
-        cache_root=cache_root,
-    )
-    assert cached.cache_status == "exact"
-    assert isinstance(cached.close, np.memmap)
-    assert not cached.close.flags.writeable
-    np.testing.assert_array_equal(cached.close, actual.close)
-
-    latest_path = market_root / f"date={days[-1].isoformat()}" / "part.parquet"
-    latest = pl.read_parquet(latest_path).with_columns(
-        pl.when(pl.col("symbol") == "000001.SZ")
-        .then(12.5)
-        .otherwise(pl.col("close"))
-        .alias("close")
-    )
-    latest.write_parquet(latest_path)
-    refreshed = load_market_data_matrix_from_parquet(
-        market_root,
-        days[0],
-        days[-1],
-        field_columns=field_columns,
-        instruments=instruments,
-        cache_root=cache_root,
-    )
-    target_asset = refreshed.symbols.index("000001.SZ")
-    assert refreshed.close[-1, target_asset] == pytest.approx(12.5)
-    assert len(list(cache_root.glob("v*-*"))) == 2
-
-
-def test_covering_matrix_cache_reuses_wider_dates_and_fields(tmp_path):
-    market_root = tmp_path / "kline_daily_enriched"
-    days = [date(2024, 1, 2) + timedelta(days=offset) for offset in range(4)]
-    rows = []
-    for current in days:
-        partition = market_root / f"date={current.isoformat()}"
-        partition.mkdir(parents=True)
-        for asset_id, symbol in enumerate(("000001.SZ", "600000.SH")):
-            close = 10.0 + asset_id + (current - days[0]).days
-            rows.append({
-                "symbol": symbol,
-                "date": current,
-                "open": close,
-                "high": close,
-                "low": close,
-                "close": close,
-                "volume": 1_000.0,
-                "amount": close * 100_000.0,
-                "raw_close": close,
-            })
-        pl.DataFrame([row for row in rows if row["date"] == current]).write_parquet(
-            partition / "part.parquet"
-        )
-    instruments = pl.DataFrame({
-        "symbol": ["000001.SZ", "600000.SH"],
-        "name": ["A", "B"],
-    })
-    cache_root = tmp_path / "matrix_cache"
-    broad = load_market_data_matrix_from_parquet(
-        market_root,
-        days[0],
-        days[-1],
-        field_columns={"amount", "raw_close"},
-        instruments=instruments,
-        cache_root=cache_root,
-    )
-    narrow = load_market_data_matrix_from_parquet(
-        market_root,
-        days[1],
-        days[2],
-        field_columns={"raw_close"},
-        instruments=instruments,
-        cache_root=cache_root,
-    )
-
-    assert broad.cache_status == "built"
-    assert narrow.cache_status == "covering"
-    assert narrow.cache_path == broad.cache_path
-    assert narrow.timestamp_labels == tuple(value.isoformat() for value in days[1:3])
-    assert set(narrow.fields) == {"raw_close", "_volume_time_factor"}
-    np.testing.assert_array_equal(narrow.fields["_volume_time_factor"], np.ones(narrow.shape))
-    assert isinstance(narrow.close, np.memmap)
-    assert not narrow.close.flags.writeable
-    assert len(list(cache_root.glob("v*-*"))) == 1
-
-
-def test_covering_cache_ignores_outside_slice_change_but_invalidates_inside(tmp_path):
-    market_root = tmp_path / "kline_daily_enriched"
-    days = [date(2024, 2, 1) + timedelta(days=offset) for offset in range(4)]
-    for offset, current in enumerate(days):
-        partition = market_root / f"date={current.isoformat()}"
-        partition.mkdir(parents=True)
-        pl.DataFrame({
-            "symbol": ["000001.SZ"],
-            "date": [current],
-            "open": [10.0 + offset],
-            "high": [10.0 + offset],
-            "low": [10.0 + offset],
-            "close": [10.0 + offset],
-            "volume": [1_000.0],
-        }).write_parquet(partition / "part.parquet")
-    instruments = pl.DataFrame({"symbol": ["000001.SZ"], "name": ["A"]})
-    cache_root = tmp_path / "matrix_cache"
-    load_market_data_matrix_from_parquet(
-        market_root,
-        days[0],
-        days[-1],
-        field_columns=set(),
-        instruments=instruments,
-        cache_root=cache_root,
-    )
-
-    outside_path = market_root / f"date={days[-1].isoformat()}" / "part.parquet"
-    pl.read_parquet(outside_path).with_columns(pl.lit(99.0).alias("close")).write_parquet(
-        outside_path
-    )
-    outside = load_market_data_matrix_from_parquet(
-        market_root,
-        days[1],
-        days[2],
-        field_columns=set(),
-        instruments=instruments,
-        cache_root=cache_root,
-    )
-    assert outside.cache_status == "covering"
-
-    inside_path = market_root / f"date={days[2].isoformat()}" / "part.parquet"
-    pl.read_parquet(inside_path).with_columns(pl.lit(77.0).alias("close")).write_parquet(
-        inside_path
-    )
-    inside = load_market_data_matrix_from_parquet(
-        market_root,
-        days[1],
-        days[2],
-        field_columns=set(),
-        instruments=instruments,
-        cache_root=cache_root,
-    )
-    assert inside.cache_status == "built"
-    assert inside.close[-1, 0] == pytest.approx(77.0)
-
-
-def test_matrix_cache_can_be_disabled(tmp_path):
-    market_root = tmp_path / "kline_daily_enriched"
-    current = date(2024, 3, 1)
-    partition = market_root / f"date={current.isoformat()}"
-    partition.mkdir(parents=True)
-    pl.DataFrame({
-        "symbol": ["000001.SZ"],
-        "date": [current],
-        "open": [10.0],
-        "high": [10.0],
-        "low": [10.0],
-        "close": [10.0],
-        "volume": [1_000.0],
-    }).write_parquet(partition / "part.parquet")
-
-    market = load_market_data_matrix_from_parquet(
-        market_root,
-        current,
-        current,
-        field_columns=set(),
-        cache_root=None,
-    )
-    assert market.cache_status == "disabled"
-    assert not isinstance(market.close, np.memmap)
-
-
-def test_matrix_cache_cancellation_removes_staging_output(tmp_path, monkeypatch):
-    market_root = tmp_path / "kline_daily_enriched"
-    current = date(2024, 3, 2)
-    partition = market_root / f"date={current.isoformat()}"
-    partition.mkdir(parents=True)
-    pl.DataFrame({
-        "symbol": ["000001.SZ"],
-        "date": [current],
-        "open": [10.0],
-        "high": [10.0],
-        "low": [10.0],
-        "close": [10.0],
-        "volume": [1_000.0],
-    }).write_parquet(partition / "part.parquet")
-    cache_root = tmp_path / "matrix_cache"
-    cancel_event = threading.Event()
-    original_scan = matrix_module._scan_matrix_values
-
-    def cancel_after_scan(*args, **kwargs):
-        original_scan(*args, **kwargs)
-        cancel_event.set()
-
-    monkeypatch.setattr(matrix_module, "_scan_matrix_values", cancel_after_scan)
-
-    with pytest.raises(
-        matrix_module.MatrixPrewarmCancelledError,
-        match="prewarm cancelled",
-    ):
-        load_market_data_matrix_from_parquet(
-            market_root,
-            current,
-            current,
-            field_columns=set(),
-            cache_root=cache_root,
-            cancel_event=cancel_event,
-        )
-
-    assert list(cache_root.glob("v*-*")) == []
-    assert list(cache_root.glob(".*.tmp")) == []
-
-
-def test_matrix_cache_can_be_cancelled_before_scan(tmp_path):
-    cancel_event = threading.Event()
-    cancel_event.set()
-
-    with pytest.raises(matrix_module.MatrixPrewarmCancelledError):
-        load_market_data_matrix_from_parquet(
-            tmp_path / "missing",
-            date(2024, 3, 1),
-            date(2024, 3, 1),
-            field_columns=set(),
-            cancel_event=cancel_event,
-        )
-
-
-def test_matrix_cache_prunes_by_bytes_and_leaves_no_staging_directory(tmp_path):
-    market_root = tmp_path / "kline_daily_enriched"
-    current = date(2024, 3, 4)
-    partition = market_root / f"date={current.isoformat()}"
-    partition.mkdir(parents=True)
-    path = partition / "part.parquet"
-
-    def write_close(value: float) -> None:
-        pl.DataFrame({
-            "symbol": ["000001.SZ"],
-            "date": [current],
-            "open": [value],
-            "high": [value],
-            "low": [value],
-            "close": [value],
-            "volume": [1_000.0],
-        }).write_parquet(path)
-
-    cache_root = tmp_path / "matrix_cache"
-    write_close(10.0)
-    first = load_market_data_matrix_from_parquet(
-        market_root,
-        current,
-        current,
-        field_columns=set(),
-        cache_root=cache_root,
-        cache_max_bytes=1,
-    )
-    write_close(11.0)
-    second = load_market_data_matrix_from_parquet(
-        market_root,
-        current,
-        current,
-        field_columns=set(),
-        cache_root=cache_root,
-        cache_max_bytes=1,
-    )
-
-    assert first.cache_path != second.cache_path
-    del first
-    gc.collect()
-    assert second.close[0, 0] == pytest.approx(11.0)
-    assert len(list(cache_root.glob("v*-*"))) == 1
-    assert list(cache_root.glob(".*.tmp")) == []
-    assert len(list(cache_root.glob(".axes-v1-*.json"))) == 1
-
-
-def test_managed_source_generation_skips_file_walk_and_invalidates_explicitly(tmp_path):
-    market_root = tmp_path / "kline_daily_enriched"
-    current = date(2024, 3, 5)
-    partition = market_root / f"date={current.isoformat()}"
-    partition.mkdir(parents=True)
-    pl.DataFrame({
-        "symbol": ["000001.SZ"],
-        "date": [current],
-        "open": [10.0],
-        "high": [10.0],
-        "low": [10.0],
-        "close": [10.0],
-        "volume": [1_000.0],
-    }).write_parquet(partition / "part.parquet")
-    cache_root = tmp_path / "matrix_cache"
-
-    first = load_market_data_matrix_from_parquet(
-        market_root,
-        current,
-        current,
-        field_columns=set(),
-        cache_root=cache_root,
-        source_generation="generation-a",
-    )
-    repeated = load_market_data_matrix_from_parquet(
-        market_root,
-        current,
-        current,
-        field_columns=set(),
-        cache_root=cache_root,
-        source_generation="generation-a",
-    )
-    changed = load_market_data_matrix_from_parquet(
-        market_root,
-        current,
-        current,
-        field_columns=set(),
-        cache_root=cache_root,
-        source_generation="generation-b",
-    )
-
-    assert first.cache_status == "built"
-    assert repeated.cache_status == "exact"
-    assert repeated.cache_path == first.cache_path
-    assert changed.cache_status == "built"
-    assert changed.cache_path != first.cache_path
-    del first, repeated
-    gc.collect()
-    assert len(list(cache_root.glob("v*-*"))) == 1
-
-
-def test_registered_builtin_matrix_strategies_share_one_cache_profile():
-    engine = StrategyEngine(
-        strategy_dirs=[REPO_ROOT / "backend" / "app" / "strategy" / "builtin"]
-    )
-    profile = build_matrix_cache_profile(engine, "stock")
-    strategies = tuple(
-        s for s in engine.strategy_definitions()
-        if s.execution_backend == "matrix_native"
-    )
-
-    assert not engine.load_errors()
-    assert strategies
-    assert profile.warmup_bars > 0
-    assert profile.forward_bars == max(int(strategy.max_hold_days or 0) for strategy in strategies)
-    assert {"open", "high", "low", "close", "volume"}.issubset(profile.field_columns)
-
 
 def test_chunked_matrix_score_matches_previous_full_matrix_formula():
     row_count = 4
@@ -878,35 +423,6 @@ def test_chunked_matrix_score_matches_previous_full_matrix_formula():
         atol=1e-6,
     )
 
-
-def test_signal_slice_is_zero_copy_and_masking_only_allocates_final_flags():
-    entry = np.ones((5, 2), dtype=np.uint8)
-    codes = np.arange(10, dtype=np.int16).reshape(5, 2)
-    score = np.arange(10, dtype=np.float32).reshape(5, 2)
-    signals = make_signal_matrix(
-        (5, 2),
-        entry=entry,
-        exit=entry,
-        score=score,
-        entry_signal_code=codes,
-        exit_signal_code=codes,
-    )
-    sliced = slice_signal_matrix(signals, 1, 4)
-    assert np.shares_memory(sliced.entry, signals.entry)
-    assert np.shares_memory(sliced.score, signals.score)
-
-    masked = apply_time_masks(
-        sliced,
-        np.array([True, False, True]),
-        np.array([False, True, True]),
-    )
-    assert np.shares_memory(masked.score, signals.score)
-    assert masked.entry.tolist() == [[1, 1], [0, 0], [1, 1]]
-    assert masked.exit.tolist() == [[0, 0], [1, 1], [1, 1]]
-    assert masked.entry_signal_code[1].tolist() == [-1, -1]
-    assert masked.exit_signal_code[0].tolist() == [-1, -1]
-    assert not masked.entry.flags.writeable
-    assert signals.entry.tolist() == [[1, 1]] * 5
 
 
 def test_matrix_pipeline_applies_basic_filter_and_candidate_scoring():
@@ -1124,7 +640,7 @@ def test_strategy_engine_run_all_builds_one_shared_matrix():
     overrides = {"basic_filter": {"enabled": False}}
 
     with patch(
-        "app.backtest.matrix.build_market_data_matrix",
+        "app.strategy.matrix.build_market_data_matrix",
         wraps=matrix_module.build_market_data_matrix,
     ) as build:
         results = engine.run_all(

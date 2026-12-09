@@ -1,10 +1,8 @@
 from datetime import date, timedelta
-from types import SimpleNamespace
 
 import polars as pl
 import pytest
 
-from app.backtest.strategy import StrategyBacktestService
 from app.strategy.engine import StrategyEngine
 from app.strategy.scoring import effective_scoring
 
@@ -19,16 +17,12 @@ def _candidates() -> pl.DataFrame:
     })
 
 
-def test_virtual_scoring_is_shared_and_does_not_add_virtual_column():
+def test_virtual_scoring_does_not_add_virtual_column():
     weights = {"ma20_bias": 0.6, "vol_ratio_5d": 0.4}
     realtime = StrategyEngine._apply_scoring(_candidates(), weights)
-    strategy = SimpleNamespace(meta={"scoring": weights, "order_by": "score"})
-    backtest = StrategyBacktestService._apply_score(_candidates(), strategy, None)
 
     assert realtime["score"].to_list() == pytest.approx([40.0, 60.0])
-    assert backtest["score"].to_list() == pytest.approx([40.0, 60.0])
     assert "ma20_bias" not in realtime.columns
-    assert "ma20_bias" not in backtest.columns
 
 
 def test_scoring_reweights_only_available_fields():
@@ -40,22 +34,6 @@ def test_scoring_reweights_only_available_fields():
     assert scored["score"].to_list() == pytest.approx([100.0, 0.0])
 
 
-def test_backtest_missing_financial_score_keeps_price_rows_but_not_candidates():
-    frame = _candidates().with_columns(pl.Series("roe_latest", [None, 12.]))
-    strategy = SimpleNamespace(meta={"scoring": {"roe_latest": 1.}, "order_by": "score"})
-    scored = StrategyBacktestService._apply_score(frame, strategy, None,
-                                                 universe_mask=pl.Series([True, True]))
-    assert scored.height == 2  # 估值、止损与已有卖出信号仍需这些行情行。
-    assert scored["score"].to_list() == [None, 50.]
-    assert scored["score"].is_finite().fill_null(False).to_list() == [False, True]
-
-
-def test_backtest_cannot_reweight_away_absent_financial_factor():
-    strategy = SimpleNamespace(meta={"scoring": {"roe_latest": 1., "vol_ratio_5d": 1.}})
-    scored = StrategyBacktestService._apply_score(_candidates(), strategy, None)
-    assert scored["score"].null_count() == scored.height
-
-
 def test_scoring_can_prefer_lower_factor_values():
     scored = StrategyEngine._apply_scoring(
         _candidates(),
@@ -64,26 +42,6 @@ def test_scoring_can_prefer_lower_factor_values():
     )
 
     assert scored["score"].to_list() == pytest.approx([100.0, 0.0])
-
-
-def test_backtest_scoring_uses_saved_direction_and_replacement():
-    strategy = SimpleNamespace(meta={
-        "scoring": {"ma20_bias": 1.0},
-        "order_by": "score",
-        "descending": True,
-    })
-
-    scored = StrategyBacktestService._apply_score(
-        _candidates(),
-        strategy,
-        {
-            "scoring": {"vol_ratio_5d": 1.0},
-            "scoring_directions": {"vol_ratio_5d": "low"},
-            "scoring_replace": True,
-        },
-    )
-
-    assert scored["score"].to_list() == pytest.approx([0.0, 100.0])
 
 
 def test_realtime_scoring_materializes_rolling_factor_from_history():

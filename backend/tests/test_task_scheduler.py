@@ -52,21 +52,3 @@ def test_failed_task_releases_capacity_and_does_not_kill_worker():
     with pytest.raises(ValueError, match='broken'):
         scheduler.submit('a', fail).result(5)
     assert scheduler.submit('b', lambda: 'ok').result(5) == 'ok'
-
-
-def test_sse_queue_rejection_finishes_even_inside_registry_lock(monkeypatch, private_owner):
-    from concurrent.futures import ThreadPoolExecutor
-
-    from app.api import backtest
-    from app.services import task_scheduler
-
-    def reject(work):
-        raise JobQueueFullError('queue full')
-    monkeypatch.setattr(task_scheduler, 'submit_research', reject)
-    job = backtest._BacktestJob('key')
-    def submit():
-        with backtest._jobs_lock:
-            backtest._submit_research_job(job, lambda: None)
-    with ThreadPoolExecutor(1) as pool:
-        pool.submit(submit).result(5)
-    assert job.done and job.error == 'queue full'

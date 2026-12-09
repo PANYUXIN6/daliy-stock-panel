@@ -85,7 +85,7 @@ def test_namespace_and_file_primitive_escapes_are_blocked(code):
 
 def test_star_import_is_blocked():
     with pytest.raises(ValueError, match="通配导入"):
-        _validate("from app.backtest.matrix import *")
+        _validate("from app.strategy.matrix import *")
 
 
 def test_namespace_package_import_is_blocked():
@@ -102,7 +102,7 @@ LEGITIMATE_SNIPPETS = {
 
         import numpy as np
         import polars as pl
-        from app.backtest.matrix import MarketDataMatrix, SignalMatrix, valid_shift
+        from app.strategy.matrix import MarketDataMatrix, SignalMatrix, valid_shift
 
         def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
             entry = (pl.col("close") > pl.col("open")) & (pl.col("volume") > 0)

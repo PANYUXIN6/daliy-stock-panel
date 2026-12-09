@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from app.backtest.matrix import MarketDataMatrix, SignalMatrix, make_signal_matrix, matrix_feature
+from app.strategy.matrix import MarketDataMatrix, SignalMatrix, make_signal_matrix, matrix_feature
 
 META = {
     "id": "consecutive_limit_ups",

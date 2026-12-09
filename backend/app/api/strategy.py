@@ -4,14 +4,10 @@
 """
 from __future__ import annotations
 
-import ast
 import asyncio
-import json
 import logging
 import math
 import re
-from dataclasses import asdict
-from datetime import date
 from pathlib import Path
 from typing import Literal
 
@@ -20,12 +16,10 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from app.backtest.minute_trigger import MINUTE_EXIT_TRIGGER_SIGNALS
 from app.services.user_runtime import runtime_for
-from app.strategy import code_validator
 from app.strategy import config as strategy_config
-from app.strategy.code_validator import find_meta_assignment
 from app.strategy.engine import StrategyDef, StrategyEngine
+from app.strategy.minute_trigger import MINUTE_EXIT_TRIGGER_SIGNALS
 from app.strategy.scoring import (
     SCORING_DIRECTIONS,
     effective_scoring,
@@ -79,22 +73,6 @@ def _invalidate_strategy_runtime(request: Request, strategy_id: str | None = Non
                 monitor_engine.invalidate_strategy_state(sid)
 
 
-def _missing_custom_signals(data_dir: Path, required_features) -> list[str]:
-    """required_features 中 csg_ 列对应信号未定义的部分 (保存策略前校验)。
-
-    自定义信号列 (csg_ 前缀) 只有在 data/user_data/custom_signals/*.json
-    有对应定义时才会被注入; 引用不存在的信号运行必报缺列错, 保存时早失败。
-    """
-    from app.strategy import custom_signals
-
-    defined = {s.get("id") for s in custom_signals.load_all(data_dir)}
-    return [
-        name for name in (required_features or ())
-        if isinstance(name, str) and name.startswith(custom_signals.PREFIX)
-        and name[len(custom_signals.PREFIX):] not in defined
-    ]
-
-
 def _cleanup_deleted_strategy(request: Request, strategy_id: str) -> list[str]:
     """尽力清理删除后的派生状态, 清理失败不应把已成功的源文件删除变成 500。"""
     from app.services import preferences
@@ -144,15 +122,6 @@ def _cleanup_deleted_strategy(request: Request, strategy_id: str) -> list[str]:
     for warning in warnings:
         logger.warning("delete strategy %s: %s", strategy_id, warning)
     return warnings
-
-
-def _safe(result_dict: dict) -> dict:
-    rows = result_dict.get("rows", [])
-    for r in rows:
-        for k, v in list(r.items()):
-            if isinstance(v, float) and not math.isfinite(v):
-                r[k] = None
-    return result_dict
 
 
 def _child_meta(engine: StrategyEngine | None, child_id: str) -> dict:
@@ -242,40 +211,9 @@ def _strategy_detail(
 # ── Request Models ───────────────────────────────────────────────────
 
 
-class RunRequest(BaseModel):
-    strategy_id: str
-    as_of: date | None = None
-    pool: list[str] | None = None
-    params: dict | None = None
-    asset_type: str = "stock"
-    timeframe: str = "1d"
-
-
-class RunAllRequest(BaseModel):
-    as_of: date | None = None
-    asset_type: str = "stock"
-    timeframe: str = "1d"
-
-
 class SaveConfigRequest(BaseModel):
     strategy_id: str
     overrides: dict
-
-
-class StrategyCodeValidateRequest(BaseModel):
-    code: str
-    strategy_id: str = ""
-    name: str = ""
-    description: str = ""
-
-
-class StrategyCodeSaveRequest(BaseModel):
-    code: str
-    strategy_id: str
-    target_source: Literal["custom"] = "custom"
-    mode: Literal["create", "update"] = "create"
-    name: str = ""
-    description: str = ""
 
 
 class CompositeChildItem(BaseModel):
@@ -335,118 +273,6 @@ def get_strategy(strategy_id: str, request: Request):
     overrides = strategy_config.load_override(_data_dir(request), strategy_id)
     return _strategy_detail(s, overrides or None, engine)
 
-
-# ── 执行选股 ─────────────────────────────────────────────────────────
-
-
-@router.post("/run")
-def run_strategy(req: RunRequest, request: Request):
-    from app.services import strategy_run_queue
-    engine = _get_engine(request)
-    _get_public_strategy(engine, req.strategy_id)
-    data_dir = _data_dir(request)
-
-    # 读取用户覆盖配置
-    overrides = strategy_config.load_override(data_dir, req.strategy_id)
-    params = req.params or {}
-    # 合并用户保存的策略参数
-    if overrides.get("params"):
-        merged = dict(overrides["params"])
-        merged.update(params)  # 请求里的优先
-        params = merged
-
-    # 确定日期
-    as_of = req.as_of
-    if not as_of:
-        from app.services.screener import ScreenerService
-        svc = ScreenerService(request.app.state.repo, asset_type=req.asset_type)
-        as_of = svc.latest_date()
-    if not as_of:
-        raise HTTPException(status_code=400, detail="无可用数据日期")
-
-    def execute():
-        try:
-            from app.services.screener import ScreenerService
-            svc = ScreenerService(request.app.state.repo, asset_type=req.asset_type)
-            context = svc.build_strategy_context(
-                engine,
-                as_of,
-                [req.strategy_id],
-                timeframe=req.timeframe,
-                params_map={req.strategy_id: params},
-                overrides_map={req.strategy_id: overrides or {}},
-                prepare_financials=True, pool=req.pool,
-            )
-            result = engine.run(
-                req.strategy_id,
-                context,
-                pool=req.pool,
-                params=params,
-                overrides=overrides or None,
-            )
-        except ValueError as e:
-            raise HTTPException(status_code=404, detail=str(e)) from e
-
-        return _safe(asdict(result))
-
-    return strategy_run_queue.MANAGER.run_sync(
-        strategy_run_queue.command_key(request.app.state.repo, engine, req.asset_type, "strategy", req.model_dump(), as_of, overrides),
-        execute,
-    )
-
-@router.post("/run-all")
-def run_all(req: RunAllRequest, request: Request):
-    from app.services import strategy_run_queue
-    engine = _get_engine(request)
-    data_dir = _data_dir(request)
-
-    as_of = req.as_of
-    if not as_of:
-        from app.services.screener import ScreenerService
-        svc = ScreenerService(request.app.state.repo, asset_type=req.asset_type)
-        as_of = svc.latest_date()
-    if not as_of:
-        return {"as_of": None, "results": {}}
-
-    all_overrides = strategy_config.list_overrides(data_dir)
-    strategy_ids = [
-        meta["id"]
-        for meta in engine.list_strategies()
-        if not meta.get("research_only")
-        and req.asset_type in meta.get("asset_types", ["stock"])
-        and req.timeframe in meta.get("timeframes", ["1d"])
-    ]
-    from app.services.screener import ScreenerService
-    svc = ScreenerService(request.app.state.repo, asset_type=req.asset_type)
-    params_map = {
-        sid: dict((all_overrides.get(sid) or {}).get("params") or {})
-        for sid in strategy_ids
-    }
-    def execute():
-        context = svc.build_strategy_context(
-            engine,
-            as_of,
-            strategy_ids,
-            timeframe=req.timeframe,
-            params_map=params_map,
-            overrides_map={sid: all_overrides.get(sid, {}) for sid in strategy_ids},
-            prepare_financials=True,
-        )
-        results: dict[str, dict] = {}
-        for sid, result in engine.run_all(
-            context,
-            params_map=params_map,
-            overrides_map={sid: all_overrides.get(sid, {}) for sid in strategy_ids},
-            strategy_ids=strategy_ids,
-        ).items():
-            results[sid] = {"total": result.total, "as_of": str(as_of)}
-
-        return {"as_of": str(as_of), "results": results}
-
-    return strategy_run_queue.MANAGER.run_sync(
-        strategy_run_queue.command_key(request.app.state.repo, engine, req.asset_type, "strategy-batch", req.model_dump(), as_of, all_overrides),
-        execute,
-    )
 
 # ── 配置持久化 ───────────────────────────────────────────────────────
 
@@ -587,98 +413,6 @@ def reset_config(strategy_id: str, request: Request):
     return {"ok": True}
 
 
-def _py_string(value: str) -> str:
-    return json.dumps(value, ensure_ascii=False)
-
-
-def _find_meta_dict(code: str) -> ast.Dict:
-    found = find_meta_assignment(code)
-    if found is None:
-        raise ValueError("找不到 META 字典")
-    return found[1]
-
-
-def _set_meta_string_field(block: str, field: str, value: str) -> str:
-    pattern = re.compile(
-        rf"(?m)^(\s*[\"']{re.escape(field)}[\"']\s*:\s*)([\"'])(?:\\.|[^\n\\])*?\2"
-    )
-    next_block, count = pattern.subn(
-        lambda m: f"{m.group(1)}{_py_string(value)}",
-        block,
-        count=1,
-    )
-    if count:
-        return next_block
-    return _insert_meta_field(block, field, _py_string(value))
-
-
-def _insert_meta_field(block: str, field: str, value_repr: str) -> str:
-    """在 META 字典末尾(闭合 `}` 之前)插入一个字段。value_repr 已是 Python 源码。"""
-    lines = block.splitlines(keepends=True)
-    key_indent = None
-    for line in lines:
-        m = re.match(r"^(\s*)[\"'][^\"']+[\"']\s*:", line)
-        if m:
-            key_indent = m.group(1)
-            break
-    if key_indent is None:
-        first_indent = re.match(r"^(\s*)", lines[0] if lines else "")
-        key_indent = (first_indent.group(1) if first_indent else "") + "    "
-
-    insert_at = len(lines)
-    for i in range(len(lines) - 1, -1, -1):
-        if lines[i].lstrip().startswith("}"):
-            insert_at = i
-            break
-    for i in range(insert_at - 1, -1, -1):
-        if not lines[i].strip():
-            continue
-        body = lines[i].rstrip("\r\n")
-        if body.rstrip() and not body.rstrip().endswith((",", "{")):
-            newline = lines[i][len(body):]
-            lines[i] = body.rstrip() + "," + newline
-        break
-    lines.insert(insert_at, f'{key_indent}"{field}": {value_repr},\n')
-    return "".join(lines)
-
-
-def _normalize_strategy_meta(code: str, strategy_id: str,
-                             name: str | None = None,
-                             description: str | None = None) -> str:
-    """Force persisted strategy identity to match the caller-owned identity."""
-    found = find_meta_assignment(code)
-    if found is None:
-        raise ValueError("找不到 META 字典")
-    target, meta_node = found
-    if target.id != "META":
-        lines = code.splitlines(keepends=True)
-        index = target.lineno - 1
-        raw_line = lines[index].encode("utf-8")
-        lines[index] = (
-            raw_line[:target.col_offset]
-            + b"META"
-            + raw_line[target.end_col_offset:]
-        ).decode("utf-8")
-        code = "".join(lines)
-        meta_node = _find_meta_dict(code)
-
-    lines = code.splitlines(keepends=True)
-    start = meta_node.lineno - 1
-    end = meta_node.end_lineno or meta_node.lineno
-    block = "".join(lines[start:end])
-
-    fields = {"id": strategy_id}
-    if name:
-        fields["name"] = name
-    if description:
-        fields["description"] = description
-    for field, value in fields.items():
-        block = _set_meta_string_field(block, field, value)
-
-    lines[start:end] = block.splitlines(keepends=True)
-    return "".join(lines)
-
-
 def _validate_strategy_id(strategy_id: str) -> str:
     sid = (strategy_id or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
@@ -693,105 +427,11 @@ def _target_dir(data_dir: Path, source: str) -> Path:
     return user_data_dir(data_dir) / "strategies" / source
 
 
-def _prepare_strategy_code(req: StrategyCodeValidateRequest | StrategyCodeSaveRequest) -> dict:
-    sid = _validate_strategy_id(req.strategy_id) if req.strategy_id else ""
-    code = req.code
-    if sid:
-        current_meta = code_validator.extract_meta(code)
-        needs_normalize = (
-            current_meta.get("id") != sid
-            or bool(req.name.strip())
-            or bool(req.description.strip())
-        )
-        if needs_normalize:
-            code = _normalize_strategy_meta(
-                code,
-                sid,
-                req.name.strip() or None,
-                req.description.strip() or None,
-            )
-    # 安全校验始终执行 (此前 strict 字段可被客户端设 false 绕过, 已移除)
-    code_validator.validate_safety(code)
-    meta = code_validator.extract_meta(code)
-    code_validator.validate_meta_semantics(code, meta)
-    return {"code": code, "meta": meta}
-
-
 def _restore_strategy_file(path: Path, previous_code: str | None) -> None:
     if previous_code is None:
         path.unlink(missing_ok=True)
     else:
         path.write_text(previous_code, encoding="utf-8")
-
-
-def _save_strategy_code(req: StrategyCodeSaveRequest, request: Request) -> dict:
-    sid = _validate_strategy_id(req.strategy_id)
-
-    engine = _get_engine(request)
-    data_dir = _data_dir(request)
-    existing: StrategyDef | None = None
-    try:
-        existing = engine.get(sid)
-    except ValueError:
-        existing = None
-
-    if req.mode == "create" and not sid.startswith("custom_"):
-        raise ValueError("自定义策略 ID 必须以 custom_ 开头")
-    if req.mode == "update":
-        if existing is None:
-            raise ValueError(f"策略 {sid} 不存在")
-        if existing.source == "builtin":
-            raise ValueError("内置策略不可覆盖，请另存为自定义策略")
-        path = existing.file_path
-        expected_source = existing.source
-    else:
-        if existing is not None:
-            raise ValueError(f"策略 {sid} 已存在，请改用修改模式或换一个策略 ID")
-        source_dir = req.target_source
-        out_dir = _target_dir(data_dir, source_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        path = out_dir / f"{sid}.py"
-        expected_source = req.target_source
-
-    if path is None:
-        raise ValueError("策略源文件不存在")
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    prepared = _prepare_strategy_code(req)
-
-    previous_code = path.read_text(encoding="utf-8") if path.exists() else None
-    path.write_text(prepared["code"], encoding="utf-8")
-
-    try:
-        engine.reload()
-        loaded = engine.get(sid)
-        if loaded.file_path is None or loaded.file_path.resolve() != path.resolve():
-            raise ValueError("策略加载到了非预期文件，请检查是否存在重复 strategy_id")
-        if loaded.source != expected_source:
-            raise ValueError(f"策略来源异常: 期望 {expected_source}, 实际 {loaded.source}")
-        # 自定义信号存在性校验: REQUIRED_FEATURES 里 csg_ 列必须已有定义,
-        # 否则运行必报缺列错。早失败并恢复文件, 提示用户先创建信号。
-        missing = _missing_custom_signals(data_dir, loaded.required_features)
-        if missing:
-            raise ValueError(
-                "策略引用了未定义的自定义信号: " + ", ".join(sorted(missing))
-                + " — 请先在「自定义信号」管理中创建对应信号后再保存"
-            )
-    except Exception as e:
-        _restore_strategy_file(path, previous_code)
-        engine.reload()
-        raise ValueError(f"策略保存失败: {e}") from e
-
-    _invalidate_strategy_runtime(request)
-
-    return {
-        "ok": True,
-        "strategy_id": sid,
-        "source": expected_source,
-        "path": str(path),
-        "meta": prepared["meta"],
-        "research_only": prepared["meta"].get("research_only", False),
-    }
 
 
 @router.get("/{strategy_id}/source")
@@ -844,7 +484,7 @@ async def _read_strategy_bundle(file: UploadFile) -> bytes:
 
 
 def _strategy_bundle_action(request: Request, payload: bytes, *, apply: bool, allow_overwrite=False):
-    from app.api.factors import _trial_nonempty
+    from app.factors.trial import _trial_nonempty
     from app.services import strategy_bundle
     from app.services.auth import AuthError, require_current_session
 
@@ -911,23 +551,6 @@ async def ai_test(request: Request):
         }
     finally:
         await finish_credit_task(credit_task, outcome)
-
-
-@router.post("/code/validate")
-def validate_strategy_code(req: StrategyCodeValidateRequest, request: Request):
-    try:
-        prepared = _prepare_strategy_code(req)
-        return {"valid": True, "error": None, **prepared}
-    except Exception as e:  # noqa: BLE001 -- 动态代码验证将任意执行异常映射为无效结果
-        return {"valid": False, "error": str(e), "code": req.code, "meta": {}}
-
-
-@router.post("/code/save")
-def save_strategy_code(req: StrategyCodeSaveRequest, request: Request):
-    try:
-        return _save_strategy_code(req, request)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 def _render_composite_code(

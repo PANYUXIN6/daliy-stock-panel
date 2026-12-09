@@ -11,13 +11,12 @@ from fastapi import HTTPException
 
 from app.api import screener as screener_api
 from app.api import strategy as strategy_api
-from app.backtest.matrix import build_market_data_matrix, validate_signal_matrix
-from app.backtest.optimizer import expand_param_grid
-from app.backtest.strategy import StrategyDependencyResolver
+from app.strategy.dependencies import StrategyDependencyResolver
 from app.strategy.engine import StrategyEngine
+from app.strategy.matrix import build_market_data_matrix, validate_signal_matrix
 
 STRATEGY_PATH = (
-    Path(__file__).resolve().parents[2]
+    Path(__file__).resolve().parents[1]
     / "app"
     / "strategy"
     / "builtin"
@@ -51,15 +50,6 @@ def test_strategy_loads_as_builtin_matrix_native_and_grid_params_validate():
     assert strategy.execution_backend == "matrix_native"
     assert strategy.matrix_strategy is not None
     assert strategy.meta["scoring"] == {}
-    combos = expand_param_grid(
-        strategy.meta["params"],
-        {
-            "entry_score": [50.0, 75.0],
-            "exit_score": [20.0],
-            "top_rank": [1, 2],
-        },
-    )
-    assert len(combos) == 4
     assert strategy.matrix_strategy.required_warmup_bars({}) == 60
     assert {"amount", "turnover_rate", "close"}.issubset(
         strategy.matrix_strategy.required_fields()
@@ -98,15 +88,6 @@ def test_research_template_is_hidden_from_ordinary_strategy_apis(tmp_path, priva
         )
     assert screener_error.value.status_code == 404
 
-    with pytest.raises(HTTPException) as strategy_error:
-        strategy_api.run_strategy(
-            strategy_api.RunRequest(
-                strategy_id="factor_rank_research",
-                as_of=date(2024, 1, 2),
-            ),
-            request,
-        )
-    assert strategy_error.value.status_code == 404
 
 
 def test_dependency_resolver_includes_parameter_scoring_fields():
@@ -217,7 +198,7 @@ def test_missing_matrix_score_is_nan_and_cannot_distort_other_candidates():
     from dataclasses import replace
     from types import MappingProxyType
 
-    from app.backtest.matrix import build_matrix_score
+    from app.strategy.matrix import build_matrix_score
 
     market = _market()
     roe = np.array([[np.nan, 10., 20., 30.]] * 2, dtype=np.float32)

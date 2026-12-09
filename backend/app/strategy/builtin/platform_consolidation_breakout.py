@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from app.backtest.matrix import (
+from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
     make_signal_matrix,
@@ -10,7 +10,7 @@ from app.backtest.matrix import (
     valid_rolling_max,
     valid_rolling_min,
 )
-from app.backtest.matrix import (
+from app.strategy.matrix import (
     valid_shift as shift,
 )
 

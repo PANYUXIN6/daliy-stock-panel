@@ -7,13 +7,13 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from app.backtest.fundamentals import (
+from app.factors.fundamentals import (
     FUNDAMENTAL_FACTOR_NAMES,
     attach_fundamental_factors,
     build_fundamental_matrices,
     load_fundamental_snapshot,
 )
-from app.backtest.matrix import build_market_data_matrix
+from app.strategy.matrix import build_market_data_matrix
 
 
 def _snapshot_frame(rows: list[dict]) -> pl.DataFrame:
@@ -204,9 +204,9 @@ def test_snapshot_requires_announce_date(tmp_path: Path):
 
 
 def test_fundamental_factor_names_are_catalogued():
-    from app.backtest.factor import FACTOR_COLUMNS
+    from app.factors.registry import factor_columns_view
 
-    catalog_ids = {item["id"] for item in FACTOR_COLUMNS}
+    catalog_ids = {item["id"] for item in factor_columns_view()}
     assert FUNDAMENTAL_FACTOR_NAMES - catalog_ids == {"pb_latest", "roe_latest", "debt_ratio_latest"}  # 旧计算口径保留，三项已退出可选目录
 
 

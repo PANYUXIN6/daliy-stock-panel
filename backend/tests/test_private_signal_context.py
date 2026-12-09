@@ -65,7 +65,7 @@ def _matrix_engine(root: Path):
     directory = root / 'matrix_fixture'
     directory.mkdir()
     (directory / 'live_matrix.py').write_text('''import numpy as np
-from app.backtest.matrix import make_signal_matrix
+from app.strategy.matrix import make_signal_matrix
 META = {"id": "live_matrix", "name": "live", "asset_types": ["stock"], "timeframes": ["1d"]}
 EXECUTION_BACKEND = "matrix_native"
 class LiveMatrix:

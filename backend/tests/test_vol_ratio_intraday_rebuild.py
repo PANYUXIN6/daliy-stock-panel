@@ -93,7 +93,7 @@ def test_needed_indicators_retain_same_ratio():
 
 
 def test_matrix_volume_filter_does_not_depend_on_score_fields():
-    from app.backtest.matrix import build_market_data_matrix, matrix_feature
+    from app.strategy.matrix import build_market_data_matrix, matrix_feature
 
     panel = compute_indicators(_bars(_timestamp(10, 0)))
     for fields in ({"close", "volume"}, {"vol_ratio_5d"}):
@@ -105,61 +105,8 @@ def test_matrix_volume_filter_does_not_depend_on_score_fields():
         assert matrix_feature(market, "vol_ratio_10d")[-1, 0] == 0.5
 
 
-@pytest.mark.parametrize("cached", [False, True])
-def test_direct_matrix_volume_ratio_matches_snapshots_and_cache_reload(tmp_path, cached):
-    from app.backtest.matrix import load_market_data_matrix_from_parquet, matrix_feature
-
-    bars = _bars(_timestamp(10, 0))
-    market_root = tmp_path / "kline_daily_enriched"
-    for part in bars.partition_by("date"):
-        directory = market_root / f"date={part['date'][0]}"
-        directory.mkdir(parents=True)
-        part.write_parquet(directory / "part.parquet")
-    for _ in range(2):
-        market = load_market_data_matrix_from_parquet(
-            market_root, bars["date"].min(), DAY, field_columns=set(),
-            cache_root=tmp_path / "matrix_cache" if cached else None,
-        )
-        assert matrix_feature(market, "vol_ratio_5d")[-1, 0] == 4
-        assert market.volume[-1, 0] == 100
-
-
-@pytest.mark.parametrize("cached", [False, True])
-@pytest.mark.parametrize("legacy_timestamp", ["missing", "null"])
-def test_direct_matrix_preserves_quote_time_across_mixed_partitions(tmp_path, cached, legacy_timestamp):
-    from app.backtest.matrix import load_market_data_matrix_from_parquet, matrix_feature
-
-    bars = _bars(_timestamp(10, 0))
-    expected = compute_indicators(bars)["vol_ratio_5d"][-1]
-    market_root = tmp_path / "kline_daily_enriched"
-    for part in bars.partition_by("date"):
-        directory = market_root / f"date={part['date'][0]}"
-        directory.mkdir(parents=True)
-        if part["date"][0] < DAY:
-            # 保留的旧分区可能完全没有时间戳，也可能只有 Arrow null 类型。
-            if legacy_timestamp == "missing":
-                part = part.drop("quote_ts")
-            else:
-                part = part.with_columns(pl.lit(None).alias("quote_ts"))
-        part.write_parquet(directory / "part.parquet")
-
-    # 最早的旧分区在请求范围外，仍不能影响范围内盘中分区的字段读取。
-    for attempt in range(2):
-        market = load_market_data_matrix_from_parquet(
-            market_root, bars["date"][1], DAY, field_columns=set(),
-            cache_root=tmp_path / "matrix_cache" if cached else None,
-        )
-        ratio = matrix_feature(market, "vol_ratio_5d")
-        assert expected == 4
-        assert ratio[-1, 0] == expected
-        assert ratio[-2, 0] == 1  # 正式历史日线仍按全天成交量计算。
-        assert market.volume[-1, 0] == 100
-        if cached:
-            assert market.cache_status == ("built" if attempt == 0 else "exact")
-
-
 def test_realtime_matrix_can_add_timestamp_and_return_to_formal_daily():
-    from app.backtest.matrix import RealtimeMarketDataMatrix, matrix_feature
+    from app.strategy.matrix import RealtimeMarketDataMatrix, matrix_feature
 
     bars = _bars(_timestamp(10, 0))
     history = bars.filter(pl.col("date") < DAY).drop("quote_ts")

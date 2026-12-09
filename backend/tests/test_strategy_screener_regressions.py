@@ -10,7 +10,6 @@ import pytest
 from fastapi import HTTPException
 
 from app.api import strategy as strategy_api
-from app.backtest.matrix import MarketDataMatrix
 from app.services import screener as screener_svc
 from app.services import screener_snapshots
 from app.strategy.builtin import (
@@ -21,6 +20,7 @@ from app.strategy.builtin import (
     platform_consolidation_breakout,
 )
 from app.strategy.engine import StrategyDataContext, StrategyEngine
+from app.strategy.matrix import MarketDataMatrix
 
 
 def _mk_matrix(

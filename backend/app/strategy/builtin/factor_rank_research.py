@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from app.backtest.matrix import (
+from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
     build_matrix_score,

@@ -69,7 +69,7 @@ def test_empty_and_unsupported_backends():
 def test_matrix_overlay_matches_polars_before_scoring_and_retains_exit():
     from types import SimpleNamespace
 
-    from app.backtest.matrix import (
+    from app.strategy.matrix import (
         MatrixPipelineConfig,
         MatrixStrategyPipeline,
         build_market_data_matrix,
@@ -94,7 +94,7 @@ def test_matrix_overlay_matches_polars_before_scoring_and_retains_exit():
 def test_matrix_and_polars_rolling_factor_and_trading_gap_agree():
     from datetime import timedelta
 
-    from app.backtest.matrix import build_market_data_matrix
+    from app.strategy.matrix import build_market_data_matrix
     frame = pl.DataFrame([{'symbol': symbol, 'date': date(2026, 1, 1) + timedelta(days=i),
                           'open': float(i+1), 'high': float(i+1), 'low': float(i+1),
                           'close': float(i+1), 'volume': float(10+i)}
@@ -207,7 +207,7 @@ def test_overlay_api_rejects_invalid_conditions_without_overwriting(tmp_path, pr
 def test_matrix_overlay_includes_ohlc_inputs_of_derived_indicators():
     from datetime import timedelta
 
-    from app.backtest.matrix import build_market_data_matrix
+    from app.strategy.matrix import build_market_data_matrix
     frame = pl.DataFrame({'symbol': ['A'] * 30,
         'date': [date(2026, 1, 1) + timedelta(days=i) for i in range(30)],
         'open': [10.] * 30, 'high': [11.] * 30, 'low': [9.] * 30,

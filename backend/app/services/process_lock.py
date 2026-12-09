@@ -1,3 +1,4 @@
+"""Collector 进程独占文件锁，确保同一数据目录仅有一个采集实例运行。"""
 from __future__ import annotations
 
 import os
@@ -5,11 +6,13 @@ from pathlib import Path
 from typing import BinaryIO
 
 
-class MiningProcessLockError(RuntimeError):
-    """Another application process owns mining for this data directory."""
+class CollectorProcessLockError(RuntimeError):
+    """Another collector process already owns this data directory."""
 
 
-class MiningProcessLock:
+class CollectorProcessLock:
+    """跨平台非阻塞文件锁（保留历史锁文件名以维持向后兼容）。"""
+
     def __init__(self, data_dir: Path) -> None:
         self._path = Path(data_dir) / ".mining_process.lock"
         self._stream: BinaryIO | None = None
@@ -50,8 +53,8 @@ def _try_lock_file(stream: BinaryIO) -> None:
         try:
             msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as exc:
-            raise MiningProcessLockError(
-                "another application process already owns mining for this data directory"
+            raise CollectorProcessLockError(
+                "another collector process already owns this data directory"
             ) from exc
         return
 
@@ -60,8 +63,8 @@ def _try_lock_file(stream: BinaryIO) -> None:
     try:
         fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
-        raise MiningProcessLockError(
-            "another application process already owns mining for this data directory"
+        raise CollectorProcessLockError(
+            "another collector process already owns this data directory"
         ) from exc
 
 

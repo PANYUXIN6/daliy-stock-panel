@@ -5,17 +5,17 @@ import os
 from pathlib import Path
 from queue import Empty
 
-from app.services.mining_process_lock import (
-    MiningProcessLock,
-    MiningProcessLockError,
+from app.services.process_lock import (
+    CollectorProcessLock,
+    CollectorProcessLockError,
 )
 
 
 def _acquire_in_spawned_process(data_dir: str, result_queue) -> None:
-    lock = MiningProcessLock(Path(data_dir))
+    lock = CollectorProcessLock(Path(data_dir))
     try:
         lock.acquire()
-    except MiningProcessLockError as exc:
+    except CollectorProcessLockError as exc:
         result_queue.put(("blocked", str(exc)))
         return
     try:
@@ -50,12 +50,12 @@ def _spawn_lock_attempt(data_dir: Path) -> tuple[str, str | None]:
 def test_process_lock_rejects_contention_and_allows_acquire_after_release(
     tmp_path,
 ) -> None:
-    owner = MiningProcessLock(tmp_path)
+    owner = CollectorProcessLock(tmp_path)
     owner.acquire()
 
     blocked, message = _spawn_lock_attempt(tmp_path)
     assert blocked == "blocked"
-    assert message is not None and "already owns mining" in message
+    assert message is not None and "already owns this data directory" in message
 
     owner.release()
     acquired, message = _spawn_lock_attempt(tmp_path)
@@ -66,7 +66,7 @@ def test_process_lock_rejects_contention_and_allows_acquire_after_release(
 def test_process_lock_handle_is_not_inheritable_and_release_is_idempotent(
     tmp_path,
 ) -> None:
-    lock = MiningProcessLock(tmp_path)
+    lock = CollectorProcessLock(tmp_path)
     lock.acquire()
 
     stream = vars(lock)["_stream"]

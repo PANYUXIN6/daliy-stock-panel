@@ -1,15 +1,13 @@
 """A股业务日期缺省必须使用北京时间 (cn_today), 服务器时区不能成为隐式输入。
 
 对齐 CONTRIBUTING.md §3.3:
-- /api/backtest/run, /factor/run, /factor/batch, /strategy/run 缺省 end 为北京日期
-- /api/factors/trial, _trial_nonempty load_panel 截面 end 为北京日期
+- _trial_nonempty load_trial_panel 截面 end 为北京日期
 - /api/regime/recompute, /recompute/mainline 缺省 end 为北京日期
 - /api/kline/repair_daily 与 repair_daily.py 校验与上限对齐北京今天 (非本地 date.today())
 - mainline 与 regime incremental 增量更新截止日期对齐北京今天
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -18,87 +16,27 @@ import polars as pl
 import pytest
 from fastapi import HTTPException
 
-from app.api import backtest as backtest_api
-from app.api import factors as factors_api
 from app.api import regime as regime_api
+from app.factors import trial as factors_trial
 from app.services import market_mainline, regime_builder, repair_daily
 
 BJ = date(2026, 3, 2)
 
 
-@dataclass
-class _DummyResult:
-    status: str = "ok"
-
-
-def test_backtest_run_defaults_to_beijing_today(monkeypatch, private_owner) -> None:
-    captured_cfg = []
-
-    class DummyService:
-        def __init__(self, repo):
-            pass
-
-        def run(self, cfg):
-            captured_cfg.append(cfg)
-            return _DummyResult()
-
-    monkeypatch.setattr(backtest_api, "cn_today", lambda: BJ)
-    monkeypatch.setattr(backtest_api, "BacktestService", DummyService)
-
-    req_data = backtest_api.BacktestRequest(symbols=["600000.SH"])
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=MagicMock())))
-
-    backtest_api.run(req_data, request)
-    assert captured_cfg, "应该调用 BacktestService.run"
-    assert captured_cfg[0].end == BJ
-    assert captured_cfg[0].start == BJ - timedelta(days=365 * 3)
-
-
-def test_backtest_factor_run_defaults_to_beijing_today(monkeypatch, private_owner) -> None:
-    captured_cfg = []
-
-    class DummyFactorService:
-        def __init__(self, engine):
-            pass
-
-        def run(self, cfg):
-            captured_cfg.append(cfg)
-            return _DummyResult()
-
-    monkeypatch.setattr(backtest_api, "cn_today", lambda: BJ)
-    monkeypatch.setattr("app.backtest.factor.FactorBacktestService", DummyFactorService)
-    monkeypatch.setattr(backtest_api, "_get_engine", lambda r: MagicMock())
-    monkeypatch.setattr("app.factors.registry.factor_columns_view", lambda: [{"id": "mom_20d"}])
-
-    req_data = backtest_api.FactorBacktestRequest(factor_name="mom_20d")
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=MagicMock())))
-
-    backtest_api.factor_run(req_data, request)
-    assert captured_cfg
-    assert captured_cfg[0].end == BJ
-
-
-def test_factors_trial_uses_beijing_today(monkeypatch) -> None:
+def test_factors_trial_nonempty_uses_beijing_today(monkeypatch) -> None:
     captured_args = []
 
-    class DummyEngine:
-        def load_panel(self, symbols, start, end, columns, asset_type):
-            captured_args.append((start, end))
-            return pl.DataFrame()
+    def fake_load(repo, start, end, columns=None, asset_type="stock"):
+        captured_args.append((start, end))
+        return pl.DataFrame()
 
-    monkeypatch.setattr(factors_api, "cn_today", lambda: BJ)
-    monkeypatch.setattr(factors_api, "compile_formula", lambda f: SimpleNamespace(
-        ok=True, warmup_bars=5, dependencies=[], referenced_factors=[], frame_transform=lambda p: p
-    ))
-    monkeypatch.setattr("app.api.backtest._get_engine", lambda r: DummyEngine())
-    monkeypatch.setattr("app.backtest.factor.FactorBacktestService._compute_missing_factors", lambda panel, to_compute: panel)
-    monkeypatch.setattr("app.factors.dsl.FACTOR_COLUMN", "factor")
+    monkeypatch.setattr(factors_trial, "cn_today", lambda: BJ)
+    monkeypatch.setattr(factors_trial, "load_trial_panel", fake_load)
 
-    req_data = factors_api.FormulaTrialRequest(formula="close / open", days=20)
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=MagicMock())))
 
-    with pytest.raises(HTTPException, match="无可用历史数据"):
-        factors_api.trial_formula(req_data, request)
+    with pytest.raises(HTTPException, match="当前无历史数据"):
+        factors_trial._trial_nonempty(request, "close / open")
     assert captured_args
     _start, end = captured_args[0]
     assert end == BJ

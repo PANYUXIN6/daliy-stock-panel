@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import logging
-import types
-from datetime import date, timedelta
 
 import polars as pl
 
-from app.backtest.strategy import StrategyDependencyResolver
+from app.strategy.dependencies import StrategyDependencyResolver
 from app.strategy.engine import StrategyDef
 
 
@@ -67,54 +65,6 @@ def test_resolver_includes_raw_low_for_limit_signal_family():
     assert {"raw_close", "raw_high", "raw_low"} <= set(plan.base_columns)
 
 
-def test_load_panel_for_backtest_supplies_raw_low_for_recovery(monkeypatch, tmp_path):
-    """回归 (端到端): resolver → load_panel_for_backtest → compute_limit_signals 全链路。
-
-    旧 bug: 涨跌停基础列漏 raw_low, 因子用到翘板信号时回测特征准备抛
-    "unable to find column raw_low"。
-    """
-    from app.backtest.engine import BacktestEngine
-
-    n_days = 40
-    start = date(2024, 1, 1)
-    dates = [start + timedelta(days=i) for i in range(n_days)]
-    px = [10.0 + 0.01 * i for i in range(n_days)]
-    panel_lf = pl.LazyFrame({
-        "symbol": ["600001.SH"] * n_days,
-        "date": dates,
-        "open": px, "high": px, "low": px, "close": px,
-        "volume": [100_000.0] * n_days,
-        "amount": [1_000_000.0] * n_days,
-        "raw_close": px, "raw_high": px, "raw_low": px,
-    })
-    monkeypatch.setattr("app.backtest.engine.pl.scan_parquet", lambda path, *a, **k: panel_lf)
-
-    instruments = pl.DataFrame({
-        "symbol": ["600001.SH"], "name": ["普通股"],
-        "limit_up": [11.0], "limit_down": [9.0],
-    })
-    repo = types.SimpleNamespace(
-        store=types.SimpleNamespace(data_dir=tmp_path),
-        get_enriched_range=lambda *a, **k: None,
-        get_instruments_asset=lambda at: instruments,
-        get_historical_shares=lambda: pl.DataFrame(),
-    )
-    plan = StrategyDependencyResolver().resolve(
-        _strategy(),
-        params={"rsi_max": 30},
-        basic_filter={"enabled": False},
-        entry_signals=["signal_limit_down_recovery"],
-        exit_signals=[],
-    )
-
-    df = BacktestEngine(repo).load_panel_for_backtest(
-        ["600001.SH"], start, dates[-1], plan, asset_type="stock",
-    )
-
-    assert "raw_low" in df.columns
-    assert "signal_limit_down_recovery" in df.columns
-
-
 def test_resolver_expands_virtual_scoring_dependencies():
     strategy = _strategy(meta={
         "id": "deps",
@@ -171,7 +121,7 @@ def test_history_strategy_without_required_features_falls_back_to_full(caplog):
 
     assert plan.full_feature_fallback is True
     assert "rsi_14" in plan.indicator_columns
-    assert any(record.name == "app.backtest.strategy" and record.levelno >= logging.WARNING
+    assert any(record.name == "app.strategy.dependencies" and record.levelno >= logging.WARNING
                for record in caplog.records)
 
 
@@ -229,28 +179,3 @@ def test_matrix_native_resolves_raw_fields_and_protocol_warmup_without_indicator
     assert plan.full_feature_fallback is False
 
 
-def test_private_signal_dependencies_and_panel_are_owner_local(tmp_path, monkeypatch):
-    import pytest
-
-    from app.backtest.engine import BacktestEngine
-    from app.services.user_context import UserContext, user_scope
-    from app.strategy import custom_signals
-    frame = pl.DataFrame({'symbol': ['600000.SH'], 'date': [date(2026, 1, 1)],
-                          'close': [12.0], 'open': [12.0], 'high': [12.0], 'low': [12.0],
-                          'volume': [100.0], 'raw_close': [12.0], 'raw_high': [12.0],
-                          'raw_low': [12.0], 'name': ['test'],
-                          'signal_limit_up': [False], 'signal_limit_down': [False]})
-    engine = BacktestEngine(types.SimpleNamespace(get_instruments_asset=lambda _: pl.DataFrame()))
-    monkeypatch.setattr(engine, 'load_panel', lambda *args, **kwargs: frame)
-    strategy = _strategy(meta={'id': 'personal'}, filter_fn=None, required_features=frozenset())
-    def plan():
-        return StrategyDependencyResolver().resolve(strategy, params={}, basic_filter={'enabled': False},
-                                                   entry_signals=['csg_private'], exit_signals=[])
-    with user_scope(UserContext('a' * 32, 'guest', tmp_path)):
-        custom_signals.save_one(tmp_path, {'id': 'private', 'name': 'private', 'kind': 'entry',
-                                          'conditions': [{'left': 'close', 'op': '>', 'right': 10}]})
-        loaded = engine.load_panel_for_backtest(None, date(2026, 1, 1), date(2026, 1, 1), plan())
-        assert loaded['csg_private'].to_list() == [True]
-        assert 'csg_private' not in frame.columns
-    with user_scope(UserContext('b' * 32, 'admin', tmp_path)), pytest.raises(ValueError, match='不存在'):
-        plan()

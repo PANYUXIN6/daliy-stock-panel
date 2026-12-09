@@ -79,7 +79,7 @@ def test_all_builtin_matrix_formulas_accept_base_market_matrix():
         })
     panel = pl.DataFrame(rows)
     engine = _engine()
-    from app.backtest.matrix import build_market_data_matrix
+    from app.strategy.matrix import build_market_data_matrix
 
     fields = set()
     matrix_metas = [

@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 
-from app.backtest.numba_runtime import run_numba_parallel
+from app.strategy.numba_runtime import run_numba_parallel
 
 
 def test_run_numba_parallel_serializes_concurrent_calls():
@@ -42,7 +42,7 @@ def test_run_numba_parallel_serializes_concurrent_calls():
 )
 def test_valid_shift_kernel_survives_concurrent_threads():
     """Regression for workqueue 'Concurrent access has been detected' crashes."""
-    from app.backtest.matrix import valid_shift
+    from app.strategy.matrix import valid_shift
 
     rng = np.random.default_rng(0)
     values = rng.normal(size=(64, 32)).astype(np.float32)

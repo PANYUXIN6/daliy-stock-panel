@@ -8,20 +8,20 @@ from types import MappingProxyType, SimpleNamespace
 import numpy as np
 import polars as pl
 
-from app.backtest.fundamentals import (
+from app.factors import ext_factors
+from app.factors.dsl import FACTOR_COLUMN, compile_formula
+from app.factors.fundamentals import (
     attach_fundamental_factors,
     clear_fundamental_snapshot_cache,
     load_fundamental_snapshot,
 )
-from app.backtest.matrix import (
+from app.factors.registry import all_factors, get_factor
+from app.strategy.matrix import (
     MarketDataMatrix,
     _matrix_rolling_corr,
     _matrix_rolling_skew,
     build_basic_filter_mask,
 )
-from app.factors import ext_factors
-from app.factors.dsl import FACTOR_COLUMN, compile_formula
-from app.factors.registry import all_factors, get_factor
 
 
 def _sample_panel() -> pl.DataFrame:
@@ -195,8 +195,7 @@ def test_fundamentals_attach_drops_internal_cols_and_caches_snapshot(tmp_path):
 
 
 def test_trial_nonempty_requests_raw_close_and_consecutive_limit_ups(monkeypatch):
-    from app.api import backtest as backtest_api
-    from app.api import factors as factors_api
+    from app.factors import trial as factors_trial
 
     captured: list[list[str] | None] = []
     rows = []
@@ -218,14 +217,13 @@ def test_trial_nonempty_requests_raw_close_and_consecutive_limit_ups(monkeypatch
         })
     panel = pl.DataFrame(rows).sort(["symbol", "date"])
 
-    class _FakeEngine:
-        def load_panel(self, symbols, start, end, columns=None, asset_type="stock"):
-            captured.append(list(columns) if columns is not None else None)
-            return panel.select([c for c in (columns or panel.columns) if c in panel.columns])
+    def fake_load_panel(_repo, _start, _end, columns=None, asset_type="stock"):
+        captured.append(list(columns) if columns is not None else None)
+        return panel.select([c for c in (columns or panel.columns) if c in panel.columns])
 
-    monkeypatch.setattr(backtest_api, "_get_engine", lambda _req: _FakeEngine())
-    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
-    factors_api._trial_nonempty(req, "raw_close + limit_up_count_60d")
+    monkeypatch.setattr(factors_trial, "load_trial_panel", fake_load_panel)
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=SimpleNamespace())))
+    factors_trial._trial_nonempty(req, "raw_close + limit_up_count_60d")
     assert captured
     assert "raw_close" in (captured[-1] or [])
     assert "consecutive_limit_ups" in (captured[-1] or [])

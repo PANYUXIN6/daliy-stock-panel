@@ -79,8 +79,8 @@ def _wait_cache_results(tmp_path, want_ids, timeout=8.0) -> dict:
 @pytest.fixture()
 def fast_first_return(monkeypatch):
     # The deadline measures execution, not first-import initialization of dependencies.
-    from app.backtest import strategy  # noqa: F401
     from app.services import financial_demand  # noqa: F401
+    from app.strategy import dependencies  # noqa: F401
     monkeypatch.setattr(settings, "strategy_run_all_first_return_s", 0.4)
 
 

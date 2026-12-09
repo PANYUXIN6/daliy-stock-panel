@@ -650,7 +650,7 @@ class ScreenerService:
                         latest,
                     ], how="diagonal_relaxed").sort(["symbol", "date"])
         if financial_names:
-            from app.backtest.fundamentals import (
+            from app.factors.fundamentals import (
                 attach_fundamental_factors,
                 load_fundamental_snapshot,
             )

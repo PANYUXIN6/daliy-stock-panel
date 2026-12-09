@@ -5,9 +5,9 @@ import polars as pl
 import pytest
 
 from app.api.overview import _board as api_board
-from app.backtest.matrix import _symbol_in_boards
 from app.services.market_overview_builder import _board as overview_board
 from app.strategy.engine import StrategyEngine
+from app.strategy.matrix import _symbol_in_boards
 
 
 @pytest.mark.parametrize(

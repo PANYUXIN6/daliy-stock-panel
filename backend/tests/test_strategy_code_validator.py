@@ -1,9 +1,6 @@
 """静态策略源码与 META 规范化回归。"""
 from __future__ import annotations
 
-import pytest
-
-from app.api.strategy import _normalize_strategy_meta
 from app.strategy import code_validator
 
 RAW_CODE = '''"""模型返回的策略"""
@@ -28,45 +25,6 @@ def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
 '''
 
 
-def test_normalize_strategy_meta_forces_ai_id_and_chinese_name():
-    code = _normalize_strategy_meta(
-        RAW_CODE,
-        "ai_test123",
-        name="断板反包",
-        description="中文描述",
-    )
-
-    assert '"id": "ai_test123"' in code
-    assert '"name": "断板反包"' in code
-    assert '"description": "中文描述"' in code
-    assert "custom_wrong_id" not in code
-    assert "English Placeholder" not in code
-
-
-def test_normalize_strategy_meta_inserts_missing_name_fields():
-    raw = '''import polars as pl
-
-META = {
-    "id": "wrong",
-    "tags": []
-}
-
-def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
-    return pl.lit(True)
-'''
-
-    code = _normalize_strategy_meta(raw, "ai_inserted", name="中文名", description="描述")
-
-    compile(code, "<strategy>", "exec")
-    assert '"id": "ai_inserted"' in code
-    assert '"name": "中文名"' in code
-    assert '"description": "描述"' in code
-
-
-# --- 回归: LLM 偏移写法 -------------------------------------------------
-# 模型常给 META 加类型注解 (META: dict = {...}, ast.AnnAssign 节点)。
-# 旧版匹配器只遍历 ast.Assign, 漏掉注解形式 → 报「找不到 META 字典」。
-
 ANNOTATED_CODE = '''"""模型返回的策略 (带类型注解的 META — LLM 常见偏移)"""
 import polars as pl
 
@@ -84,46 +42,11 @@ def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
 '''
 
 
-def test_find_meta_dict_accepts_type_annotated_form():
-    """META: dict = {...} 必须能被识别 (旧版会抛「找不到 META 字典」)。"""
-    from app.api.strategy import _find_meta_dict
-
-    node = _find_meta_dict(ANNOTATED_CODE)
-    assert node is not None  # 能找到就说明没抛异常
-
-
 def test_extract_meta_accepts_type_annotated_form():
 
     meta = code_validator.extract_meta(ANNOTATED_CODE)
     assert meta["id"] == "annotated_wrong_id"
     assert meta["name"] == "Placeholder"
-
-
-def test_normalize_strategy_meta_works_on_annotated_form():
-    """端到端: AI 生成注解形式 META 时, 规范化不再报「规范化 META 失败」。"""
-    code = _normalize_strategy_meta(
-        ANNOTATED_CODE,
-        "ai_annotated_ok",
-        name="断板反包",
-        description="中文描述",
-    )
-    assert '"id": "ai_annotated_ok"' in code
-    assert '"name": "断板反包"' in code
-    assert '"description": "中文描述"' in code
-    assert "annotated_wrong_id" not in code
-
-
-@pytest.mark.parametrize("alias", ["STRATEGY_META", "meta"])
-def test_normalize_strategy_meta_accepts_common_aliases(alias):
-
-    raw = RAW_CODE.replace("META =", f"{alias} =", 1)
-
-    code = _normalize_strategy_meta(raw, "ai_alias_ok", name="别名策略")
-
-    compile(code, "<strategy>", "exec")
-    assert "META =" in code
-    assert f"{alias} =" not in code
-    assert code_validator.extract_meta(code)["id"] == "ai_alias_ok"
 
 
 def test_validate_code_rejects_missing_meta():

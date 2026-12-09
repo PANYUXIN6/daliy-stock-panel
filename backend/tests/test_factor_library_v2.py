@@ -11,7 +11,7 @@ from datetime import date, timedelta
 import numpy as np
 import polars as pl
 
-from app.backtest.matrix import build_market_data_matrix, matrix_feature
+from app.strategy.matrix import build_market_data_matrix, matrix_feature
 from app.strategy.scoring import materialize_scoring_columns
 
 

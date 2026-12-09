@@ -50,7 +50,7 @@ from app.extensions.loader import (
     start_backend_extensions,
 )
 from app.jobs import daily_pipeline
-from app.services.mining_process_lock import MiningProcessLock
+from app.services.process_lock import CollectorProcessLock
 from app.services.quote_service import QuoteService
 from app.tickflow import client as tf_client
 from app.tickflow.policy import detect_capabilities
@@ -112,13 +112,11 @@ async def _application_lifespan(app: FastAPI):
     app.state.user_runtimes = UserRuntimeRegistry(app.state)
     from app.services.evening_report_monitor import bind_runtime
     bind_runtime(app.state.user_runtimes)
-    app.state.user_runtimes.recover_interrupted()
     # 保留已有股票指标代次的初始化入口，正式晚报也依赖该版本标记。
-    if settings.backtest_matrix_disk_cache_enabled:
-        try:
-            repo.get_matrix_data_generation("stock")
-        except EnrichedGenerationUnavailableError as exc:
-            logger.warning("enriched generation requires a full rebuild: %s", exc)
+    try:
+        repo.get_matrix_data_generation("stock")
+    except EnrichedGenerationUnavailableError as exc:
+        logger.warning("enriched generation requires a full rebuild: %s", exc)
     # 指标异步预热标志: enriched 缓存在后台线程构建, 完成后置 True
     app.state.indicators_ready = False
     def _warmup_done():
@@ -368,8 +366,8 @@ async def lifespan(app: FastAPI):
         async with _web_lifespan(app):
             yield
         return
-    # 复用原有跨平台锁：collector 同时拥有采集、挖掘和配置写入。
-    owner_lock = MiningProcessLock(settings.data_dir)
+    # 跨平台独占锁：collector 独占采集、后台任务与配置写入。
+    owner_lock = CollectorProcessLock(settings.data_dir)
     owner_lock.acquire()
     try:
         async with _application_lifespan(app):

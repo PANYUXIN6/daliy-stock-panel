@@ -4,14 +4,11 @@ import json
 import os
 import subprocess
 import sys
-import threading
 from datetime import date
-from types import SimpleNamespace
 
 import polars as pl
 import pytest
 
-from app.backtest.engine import BacktestEngine, PanelCache
 from app.enriched_generation import (
     EnrichedGenerationUnavailableError,
     EnrichedPublication,
@@ -162,85 +159,6 @@ def test_recovery_takes_over_when_owner_pid_is_dead_on_windows(tmp_path, monkeyp
     assert pl.read_parquet(out)["close"].item() == pytest.approx(10.0)
 
 
-def test_panel_cache_generation_change_forces_recompute() -> None:
-    cache = PanelCache()
-    calls: list[int] = []
-    args = (["000001.SZ"], date(2026, 8, 13), date(2026, 8, 14), None)
-
-    def compute(*_args):
-        calls.append(len(calls) + 1)
-        return pl.DataFrame({"value": [calls[-1]]})
-
-    first = cache.get_or_compute(*args, compute, "stock", "generation-a")
-    second = cache.get_or_compute(*args, compute, "stock", "generation-b")
-
-    assert first["value"].item() == 1
-    assert second["value"].item() == 2
-    assert cache.stats()["compute_count"] == 2
-
-
-def test_panel_reader_retries_when_generation_changes_during_scan(tmp_path) -> None:
-    generations = iter(["generation-a", "generation-b", "generation-b", "generation-b"])
-    repo = SimpleNamespace(
-        store=SimpleNamespace(data_dir=tmp_path),
-        get_matrix_data_generation=lambda _asset_type: next(generations),
-    )
-    engine = BacktestEngine(repo)
-    calls: list[str] = []
-
-    def load(*_args):
-        calls.append("scan")
-        return _frame(float(len(calls)))
-
-    engine._load_panel_inner = load
-    panel = engine.load_panel(
-        None,
-        date(2026, 8, 14),
-        date(2026, 8, 14),
-        columns=["symbol", "date", "close"],
-    )
-
-    assert calls == ["scan", "scan"]
-    assert panel["close"].item() == pytest.approx(2.0)
-
-
-def test_matrix_reader_retries_when_generation_changes_during_build(
-    tmp_path,
-    monkeypatch,
-) -> None:
-    generations = iter(["generation-a", "generation-b", "generation-b", "generation-b"])
-    repo = SimpleNamespace(
-        store=SimpleNamespace(data_dir=tmp_path),
-        get_matrix_data_generation=lambda _asset_type: next(generations),
-        get_instruments_asset=lambda _asset_type: pl.DataFrame(),
-    )
-    engine = BacktestEngine(repo)
-    calls: list[str | None] = []
-    expected = SimpleNamespace(
-        execution_backend="matrix_native",
-        base_columns={"open", "high", "low", "close", "volume"},
-        instrument_columns=set(),
-        matrix_columns=set(),
-    )
-    market = SimpleNamespace()
-
-    def load_matrix(*_args, source_generation=None, **_kwargs):
-        calls.append(source_generation)
-        return market
-
-    monkeypatch.setattr("app.backtest.engine.load_market_data_matrix_from_parquet", load_matrix)
-
-    result = engine.load_market_data_matrix_for_backtest(
-        None,
-        date(2026, 8, 14),
-        date(2026, 8, 14),
-        expected,
-    )
-
-    assert result is market
-    assert calls == ["generation-a", "generation-b"]
-
-
 def test_live_flush_cannot_publish_unknown_legacy_state(
     tmp_path, monkeypatch
 ) -> None:
@@ -328,60 +246,6 @@ def _is_ready_marker(tmp_path) -> bool:
         (tmp_path / ".matrix_generation_stock.json").read_text(encoding="utf-8")
     )
     return marker["state"] == "ready"
-
-
-def test_data_generation_await_retries_during_publication(tmp_path, monkeypatch) -> None:
-    engine = BacktestEngine(KlineRepository(DataStore(tmp_path)))
-    calls = {"n": 0}
-
-    def flaky(asset_type: str = "stock"):
-        calls["n"] += 1
-        if calls["n"] < 3:
-            raise EnrichedGenerationUnavailableError(
-                "enriched data is being published; retry after the update finishes"
-            )
-        return "gen-final"
-
-    monkeypatch.setattr(engine, "data_generation", flaky)
-    monkeypatch.setattr("app.backtest.engine._GENERATION_POLL_S", 0.001)
-
-    assert engine.data_generation_await("stock") == "gen-final"
-    assert calls["n"] == 3
-
-
-def test_data_generation_await_times_out_and_respects_cancel(
-    tmp_path, monkeypatch
-) -> None:
-    engine = BacktestEngine(KlineRepository(DataStore(tmp_path)))
-    monkeypatch.setattr("app.backtest.engine._GENERATION_POLL_S", 0.001)
-
-    def always_publishing(asset_type: str = "stock"):
-        raise EnrichedGenerationUnavailableError(
-            "enriched data is being published; retry after the update finishes"
-        )
-
-    monkeypatch.setattr(engine, "data_generation", always_publishing)
-
-    with pytest.raises(EnrichedGenerationUnavailableError):
-        engine.data_generation_await("stock", timeout_s=0.01)
-
-    cancel = threading.Event()
-    cancel.set()
-    with pytest.raises(EnrichedGenerationUnavailableError):
-        engine.data_generation_await("stock", cancel_event=cancel, timeout_s=30.0)
-
-
-def test_worker_error_message_translates_publishing_error() -> None:
-    from app.backtest.worker import _error_message
-    from app.enriched_generation import EnrichedGenerationUnavailableError
-
-    translated = _error_message(
-        EnrichedGenerationUnavailableError(
-            "enriched data is being published; retry after the update finishes"
-        )
-    )
-    assert translated == "指标数据正在发布更新，请稍后重试"
-    assert _error_message(ValueError("boom")) == "boom"
 
 
 def test_abandon_partial_full_rebuild_cannot_be_published_by_live_flush(tmp_path):

@@ -577,7 +577,7 @@ class StrategyEngine:
         composite_spec: CompositeSpec | None = None
         minute_daily_bars = 0
         if execution_backend == "matrix_native":
-            from app.backtest.matrix import MatrixStrategy
+            from app.strategy.matrix import MatrixStrategy
 
             if matrix_strategy is None:
                 raise ValueError("matrix_native strategy must declare MATRIX_STRATEGY")
@@ -854,8 +854,8 @@ class StrategyEngine:
         overrides_map: dict[str, dict] | None = None,
     ):
         """Build once, then update only the latest live bar for matrix strategies."""
-        from app.backtest.matrix import RealtimeMarketDataMatrix
         from app.strategy.custom_signals import apply_user_context, required_user_history
+        from app.strategy.matrix import RealtimeMarketDataMatrix
 
         current = context.current
         if current is None:
@@ -1374,7 +1374,7 @@ class StrategyEngine:
         if not matrix_strats or history is None or history.is_empty():
             return None
 
-        from app.backtest.matrix import build_market_data_matrix
+        from app.strategy.matrix import build_market_data_matrix
 
         field_columns: set[str] = set()
         for sid, strategy in matrix_strats:
@@ -1451,7 +1451,7 @@ class StrategyEngine:
         context: StrategyDataContext,
         started_at: float,
     ) -> StrategyResult:
-        from app.backtest.matrix import (
+        from app.strategy.matrix import (
             MatrixPipelineConfig,
             MatrixStrategyPipeline,
             build_market_data_matrix,
@@ -1480,7 +1480,7 @@ class StrategyEngine:
         # 策略扫描的运行期过滤同样要按资产类型中和股票专属键 (boards/价格界),
         # 否则 ETF 候选在矩阵掩码阶段被静默清零 (#215); 函数级导入避免
         # engine ↔ backtest.strategy 的模块级循环依赖 (与上方 matrix 导入同模式)
-        from app.backtest.strategy import _basic_filter_for_asset
+        from app.strategy.dependencies import _basic_filter_for_asset
         basic_filter = _basic_filter_for_asset(basic_filter, context.asset_type)
         scoring = effective_scoring(strategy.meta.get("scoring"), overrides)
         asset_mask = None

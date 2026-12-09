@@ -2,16 +2,16 @@
 
 import numpy as np
 
-from app.backtest.matrix import (
+from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
     make_signal_matrix,
     matrix_feature,
 )
-from app.backtest.matrix import (
+from app.strategy.matrix import (
     valid_ewm_adjust_false as ewm_adjust_false,
 )
-from app.backtest.matrix import (
+from app.strategy.matrix import (
     valid_shift as shift,
 )
 

@@ -312,7 +312,7 @@ def prepare_factor_frame(data_dir: Path | None, frame: pl.DataFrame, names: Iter
         return frame
     if data_dir is not None:
         prepare_factors(data_dir, frame, financial_names)
-    from app.backtest.fundamentals import attach_fundamental_factors, load_fundamental_snapshot
+    from app.factors.fundamentals import attach_fundamental_factors, load_fundamental_snapshot
     return attach_fundamental_factors(frame, load_fundamental_snapshot(data_dir), financial_names)
 
 
@@ -455,7 +455,7 @@ def prepare_tables(data_dir: Path, frame: pl.DataFrame, tables: Iterable[str], *
 
 
 def strategy_requirements(engine, strategy_ids, overrides_map=None, params_map=None) -> tuple[set[str], set[str]]:
-    from app.backtest.strategy import StrategyDependencyResolver
+    from app.strategy.dependencies import StrategyDependencyResolver
     from app.strategy.engine import StrategyDef, _parse_composite_children
     from app.strategy.scoring import effective_scoring, scoring_dependencies
     names, events = set(), set()
@@ -521,58 +521,3 @@ def prepare_strategies(repo, engine, strategy_ids, frame, as_of: date, *,
             prepare_tables(repo.store.data_dir, pl.concat(candidates, how="diagonal_relaxed"), ["income"],
                            cancel_event=cancel_event, before_write=before_write)
     return names
-
-
-def prepare_worker(task, cancel_event=None, progress_cb=None) -> None:
-    """在父 collector 内、spawn 之前准备回测/优化/挖掘共同输入。"""
-    runtime = _runtimes.get(Path(task["data_dir"]).resolve())
-    if runtime is None:
-        return
-    config = task["config"]
-    if task["kind"] == "mining":
-        config = config["request"]
-    asset_type = config.get("asset_type") or config.get("backtest_kwargs", {}).get("asset_type", "stock")
-    if asset_type != "stock":
-        return
-    from app.backtest.engine import BacktestEngine
-    from app.services.user_context import user_data_dir
-    from app.services.user_runtime import strategy_directories
-    from app.strategy import config as strategy_config
-    from app.strategy.engine import StrategyEngine
-    repo, _ = runtime
-    engine = StrategyEngine(strategy_dirs=strategy_directories(repo.store.data_dir),
-                            declarative_dirs=[user_data_dir(repo.store.data_dir) / "strategies" / "composite"],
-                            override_loader=lambda sid: strategy_config.load_override(repo.store.data_dir, sid))
-    ids = config.get("strategy_ids", []) or ([config["strategy_id"]] if config.get("strategy_id") else [])
-    overrides = {sid: (strategy_config.load_override(repo.store.data_dir, sid) if task["kind"] == "mining"
-                      else config.get("overrides")) or {} for sid in ids}
-    params = config.get("params") or config.get("base_params") or {}
-    names, events = strategy_requirements(engine, ids, overrides, {sid: params for sid in ids})
-    if config.get("param_grid"):
-        from app.backtest.optimizer import expand_param_grid
-        for sid in ids:
-            for combo in expand_param_grid(engine.get(sid).meta.get("params", []), config["param_grid"]):
-                extra, extra_events = strategy_requirements(engine, [sid], overrides, {sid: {**params, **combo}})
-                names.update(extra)
-                events.update(extra_events)
-    names |= financial_factors(config.get("factor_names", []))
-    if not names and not events:
-        return
-    if progress_cb:
-        progress_cb({"phase": "financials", "label": "准备任务所需财务数据", "done": 0, "total": 1}
-                    if task["kind"] == "mining"
-                    else {"day": 0, "total": 1, "date": "准备任务所需财务数据"})
-    from app.services.mining_preflight import enriched_partition_dates
-    days = enriched_partition_dates(repo.store.data_dir, asset_type)
-    if not days:
-        return
-    start = date.fromisoformat(config["start"]) if config.get("start") else days[0]
-    end = date.fromisoformat(config["end"]) if config.get("end") else days[-1]
-    frame = BacktestEngine(repo).load_panel(config.get("symbols"), start, end, columns=["symbol", "date"])
-    from app.services.auth import require_current_session
-    from app.services.user_context import current_user
-    owner = current_user(required=False)
-    before_write = require_current_session if owner and owner.session_token else None
-    prepare_factors(repo.store.data_dir, frame, names, cancel_event=cancel_event, before_write=before_write)
-    prepare_strategies(repo, engine, ids, frame, end, overrides_map=overrides,
-                       params_map={sid: params for sid in ids}, cancel_event=cancel_event, before_write=before_write)

@@ -4,8 +4,8 @@ from datetime import date
 
 import polars as pl
 
-from app.backtest.matrix import build_market_data_matrix
 from app.strategy.builtin import high_turnover_surge
+from app.strategy.matrix import build_market_data_matrix
 
 
 def test_high_turnover_surge_uses_percent_value_turnover_rate():

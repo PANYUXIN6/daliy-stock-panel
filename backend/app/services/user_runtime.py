@@ -87,12 +87,9 @@ class UserRuntimeRegistry:
                     {item['id']: item['name'] for item in engine.list_strategies()},
                 )
                 monitor.set_rules(monitor_rules.load_all(root))
-                from app.services.mining_manager import MiningJobManager
-                mining_manager = MiningJobManager(root)
                 runtime.strategy_engine = engine
                 runtime.monitor_engine = monitor
                 runtime.paper_monitor_engine = paper_monitor
-                runtime.mining_manager = mining_manager
                 runtime.sector_monitor_service = sector
                 with self._lock:
                     self._runtimes[user.id] = runtime
@@ -112,26 +109,15 @@ class UserRuntimeRegistry:
 
     def stop_user(self, uid: str):
         with self._lock:
-            runtime = self._runtimes.get(uid)
+            self._runtimes.get(uid)
             self._bg_cache_result = None
             self._bg_cache_sig = None
-        if runtime is not None:
-            runtime.mining_manager.shutdown()
 
     def forget_user(self, uid: str):
         with self._lock:
             self._runtimes.pop(uid, None)
             self._bg_cache_result = None
             self._bg_cache_sig = None
-
-    def recover_interrupted(self):
-        # Recovery needs persisted manifests, not an engine per registered account.
-        from app.services.auth import AuthError, get_store
-        from app.services.mining_jobs import MiningRunStore
-        root = self.state.repo.store.data_dir
-        for row in get_store(root).list_active_users():
-            with suppress(AuthError), user_scope(UserContext(row['id'], row['role'], root)):
-                MiningRunStore(root).recover_interrupted()
 
     def _background_active_sig(
         self, root: Path, user_ids: tuple[str, ...], hooks: tuple,
@@ -211,15 +197,10 @@ class UserRuntimeRegistry:
         return result
 
     def shutdown(self):
-        from app.services.auth import AuthError
         with self._lock:
-            runtimes = list(self._runtimes.values())
-        for runtime in runtimes:
-            try:
-                with user_scope(runtime.user):
-                    runtime.mining_manager.shutdown()
-            except AuthError:
-                continue  # Deletion already stopped this runtime; never recreate its files.
+            self._runtimes.clear()
+            self._bg_cache_result = None
+            self._bg_cache_sig = None
 
     def active(self):
         from app.services.auth import AuthError, get_store

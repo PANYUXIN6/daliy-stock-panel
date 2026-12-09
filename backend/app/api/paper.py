@@ -72,25 +72,8 @@ def _resolve_asset_type(request: Request, symbol: str) -> str:
 
 
 def _last_close(data_dir: Path, symbol: str, asset_type: str) -> float | None:
-    """最近收盘价 (amount 折算参考价)。读最新分区日 raw close。"""
-    base = paper._daily_path(data_dir, asset_type)
-    if not base.exists():
-        return None
-    try:
-        import polars as pl
-        df = (
-            pl.scan_parquet((base / "**" / "*.parquet").as_posix())
-            .filter(pl.col("symbol") == symbol)
-            .sort("date")
-            .select(pl.col("close").last())
-            .collect()
-        )
-    except Exception:
-        logger.exception("paper trading last close read failed: %s", symbol)
-        return None
-    if df.is_empty() or df["close"][0] is None:
-        return None
-    return float(df["close"][0])
+    """最近收盘价 (amount 折算参考价)。按 date=* 倒序有界读取最近有效日 raw close。"""
+    return paper.latest_close(data_dir, symbol, asset_type)
 
 
 @router.get("/accounts")
@@ -319,13 +302,10 @@ def rebuild(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
 @router.post("/freeze")
 def freeze(request: Request, frozen: bool = True, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     """冻结/解冻账户: 冻结后拒绝新订单, 持仓只读。"""
-    data_dir = _data_dir(request)
-    acc_id = _acc(request, account)
-    acc = paper.get_account(data_dir, acc_id)
-    if acc is None:
-        raise HTTPException(status_code=400, detail="尚未创建模拟账户")
-    acc["status"] = "frozen" if frozen else "active"
-    paper.save_account(data_dir, acc, acc_id)
+    try:
+        acc = paper.freeze_account(_data_dir(request), frozen=frozen, account_id=_acc(request, account))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     return {"account": acc}
 
 
@@ -372,7 +352,10 @@ def create_auto_rule(request: Request, body: AutoRuleModel, account: str = Query
 @router.post("/auto_rules/{rule_id}/enabled")
 def set_auto_rule_enabled(request: Request, rule_id: str, enabled: bool, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     from app.strategy import paper_auto
-    rule = paper_auto.set_enabled(_data_dir(request), rule_id, enabled, _acc(request, account))
+    try:
+        rule = paper_auto.set_enabled(_data_dir(request), rule_id, enabled, _acc(request, account))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     if rule is None:
         raise HTTPException(status_code=404, detail=f"规则不存在: {rule_id}")
     return {"rule": rule}
@@ -381,7 +364,11 @@ def set_auto_rule_enabled(request: Request, rule_id: str, enabled: bool, account
 @router.delete("/auto_rules/{rule_id}")
 def delete_auto_rule(request: Request, rule_id: str, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     from app.strategy import paper_auto
-    if not paper_auto.delete_auto_rule(_data_dir(request), rule_id, _acc(request, account)):
+    try:
+        deleted = paper_auto.delete_auto_rule(_data_dir(request), rule_id, _acc(request, account))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if not deleted:
         raise HTTPException(status_code=404, detail=f"规则不存在: {rule_id}")
     return {"ok": True}
 

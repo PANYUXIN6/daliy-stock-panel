@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 from itertools import groupby
 from pathlib import Path
 from types import MappingProxyType
@@ -16,7 +17,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from app.services.financial_versions import read_versions
+from app.services.financial_versions import read_versions, version_path
 
 logger = logging.getLogger(__name__)
 
@@ -33,11 +34,43 @@ FUNDAMENTAL_FACTORS: dict[str, dict[str, Any]] = {
 }
 
 FUNDAMENTAL_FACTOR_NAMES = frozenset(FUNDAMENTAL_FACTORS)
+_VERSION_TABLES = ("metrics", "income", "balance_sheet")
+_SNAPSHOT_LOCK = threading.RLock()
+_SNAPSHOT_CACHE: dict[str, tuple[tuple, pl.DataFrame | None]] = {}
+
+
+def _versions_signature(data_dir: Path) -> tuple:
+    root = data_dir.resolve()
+    parts = []
+    for table in _VERSION_TABLES:
+        path = version_path(root, table)
+        try:
+            st = path.stat()
+            parts.append((table, st.st_mtime_ns, st.st_size))
+        except OSError:
+            parts.append((table, None, None))
+    return (str(root), tuple(parts))
+
+
+def clear_fundamental_snapshot_cache() -> None:
+    with _SNAPSHOT_LOCK:
+        _SNAPSHOT_CACHE.clear()
 
 
 def load_fundamental_snapshot(data_dir: Path | None) -> pl.DataFrame | None:
     """重建按版本生效的指标事件，不从旧浏览文件或 mtime 推断可用时间。"""
     if data_dir is None:
+        return None
+    root = Path(data_dir)
+    sig = _versions_signature(root)
+    cache_key = sig[0]
+    with _SNAPSHOT_LOCK:
+        cached = _SNAPSHOT_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    if all(mtime is None for _, mtime, _ in sig[1]):
+        with _SNAPSHOT_LOCK:
+            _SNAPSHOT_CACHE[cache_key] = (sig, None)
         return None
     try:
         events = []
@@ -46,12 +79,25 @@ def load_fundamental_snapshot(data_dir: Path | None) -> pl.DataFrame | None:
             "availability_basis", "disclosure_type", "bps_basis", "revenue", "operating_cost",
             "net_income", "net_income_attributable", "total_assets", "total_liabilities",
         }
-        for table in ("metrics", "income", "balance_sheet"):
-            frame = read_versions(data_dir, table, needed)
-            for row in frame.iter_rows(named=True):
-                if (row.get("available_date") and row.get("symbol") and row.get("period_end")
-                        and row.get("disclosure_type") in {"formal", "unknown"}):
-                    events.append({**row, "_table": table})
+        required_filter_cols = {"available_date", "symbol", "period_end", "disclosure_type"}
+        for table in _VERSION_TABLES:
+            frame = read_versions(root, table, needed)
+            if frame.is_empty() or not (required_filter_cols <= set(frame.columns)):
+                continue
+            filtered = frame.filter(
+                pl.col("available_date").is_not_null()
+                & (pl.col("available_date").cast(pl.String) != "")
+                & pl.col("symbol").is_not_null()
+                & (pl.col("symbol").cast(pl.String) != "")
+                & pl.col("period_end").is_not_null()
+                & (pl.col("period_end").cast(pl.String) != "")
+                & pl.col("disclosure_type").is_in(["formal", "unknown"])
+            )
+            if filtered.is_empty():
+                continue
+            for row in filtered.iter_rows(named=True):
+                row["_table"] = table
+                events.append(row)
     except (OSError, pl.exceptions.PolarsError) as exc:
         logger.warning("读取财务版本失败: %s", exc, exc_info=True)
         return None
@@ -59,7 +105,7 @@ def load_fundamental_snapshot(data_dir: Path | None) -> pl.DataFrame | None:
     events.sort(key=lambda r: (r["symbol"], r["source"], r["available_date"],
                                r["observed_at"], r["period_end"], r["_table"]))
     for (symbol, source), source_events in groupby(events, lambda r: (r["symbol"], r["source"])):
-        state = {table: {} for table in ("metrics", "income", "balance_sheet")}
+        state = {table: {} for table in _VERSION_TABLES}
         for available, daily in groupby(source_events, lambda r: r["available_date"]):
             for event in daily:
                 state[event["_table"]][event["period_end"]] = event
@@ -87,7 +133,10 @@ def load_fundamental_snapshot(data_dir: Path | None) -> pl.DataFrame | None:
                     values[column] = value
             rows.append({"symbol": symbol, "source": source, "period_end": period,
                          "announce_date": available, "availability_basis": ",".join(sorted(basis)), **values})
-    return _report_events(pl.DataFrame(rows, infer_schema_length=None)) if rows else None
+    result = _report_events(pl.DataFrame(rows, infer_schema_length=None)) if rows else None
+    with _SNAPSHOT_LOCK:
+        _SNAPSHOT_CACHE[cache_key] = (sig, result)
+    return result
 
 
 def _number(value) -> float | None:
@@ -163,23 +212,27 @@ def attach_fundamental_factors(
     # 公告当日取到「尚未生效」的新一期并被门控置 null, 打断上一期的前向填充,
     # 与矩阵路径 (searchsorted side="right") 不一致。
     right = (
-        snapshot.select(["symbol", "_announce", *columns])
-        .with_columns(pl.col("_announce").dt.offset_by("1d").alias("_effective"))
-        .sort(["symbol", "_effective"])
+        snapshot.select([
+            pl.col("symbol"),
+            pl.col("_announce").alias("_fund_tmp_announce"),
+            *[pl.col(c).alias(f"_fund_tmp_{c}") for c in columns],
+        ])
+        .with_columns(pl.col("_fund_tmp_announce").dt.offset_by("1d").alias("_fund_tmp_effective"))
+        .sort(["symbol", "_fund_tmp_effective"])
     )
     joined = panel.join_asof(
         right,
         left_on="date",
-        right_on="_effective",
+        right_on="_fund_tmp_effective",
         by="symbol",
         strategy="backward",
         check_sortedness=False,  # 双侧均已按 (symbol, key) 排序, 免除逐组检查开销
     )
-    announced = pl.col("_announce").is_not_null() & (pl.col("date") > pl.col("_announce"))
+    announced = pl.col("_fund_tmp_announce").is_not_null() & (pl.col("date") > pl.col("_fund_tmp_announce"))
     expressions = []
     for name in missing_columns:
         spec = FUNDAMENTAL_FACTORS[name]
-        source = pl.col(spec["column"])
+        source = pl.col(f"_fund_tmp_{spec['column']}")
         if spec["price_ratio"]:
             value = (
                 pl.when(source > 0)
@@ -191,7 +244,8 @@ def attach_fundamental_factors(
         expressions.append(
             pl.when(announced).then(value).otherwise(None).alias(name)
         )
-    return joined.with_columns(expressions).drop("_effective")
+    drop_cols = ["_fund_tmp_effective", "_fund_tmp_announce", *(f"_fund_tmp_{c}" for c in columns)]
+    return joined.with_columns(expressions).drop(drop_cols)
 
 
 def build_fundamental_matrices(
@@ -225,12 +279,13 @@ def build_fundamental_matrices(
         FUNDAMENTAL_FACTORS[name]["column"]: np.full(shape, np.nan, dtype=np.float32)
         for name in requested
     }
-    announce_text = snapshot["announce_date"].str.slice(0, 10)
+    announce_list = snapshot["announce_date"].str.slice(0, 10).to_list()
+    column_lists = {column: snapshot[column].to_list() for column in raw_columns}
     for row_index, symbol in enumerate(snapshot["symbol"].to_list()):
         column_index = asset_index.get(symbol)
         if column_index is None:
             continue
-        announce = announce_text[row_index]
+        announce = announce_list[row_index]
         if announce is None:
             continue
         # 公告日之后 (严格大于) 的首个时间行索引
@@ -238,7 +293,7 @@ def build_fundamental_matrices(
         if start >= shape[0]:
             continue
         for column, target in raw_columns.items():
-            value = snapshot[column][row_index]
+            value = column_lists[column][row_index]
             numeric = float("nan") if value is None else float(value)
             # 新一期该指标为空时必须覆盖旧值为 NaN: 跳过写入会让同一行混用两期
             # 报告 (bps 取新期、roe 停在上一期), 与 polars 侧 join_asof 只认

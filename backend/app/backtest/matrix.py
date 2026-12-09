@@ -3807,10 +3807,14 @@ def _build_basic_filter_mask_uncached(market: MarketDataMatrix, config: dict) ->
         mask &= close <= float(config["price_max"])
 
     raw_close = market.fields.get("raw_close", close)
-    _apply_bound(mask, raw_close * _optional_field(market, "total_shares"), config, "market_cap")
-    _apply_bound(mask, raw_close * _optional_field(market, "float_shares"), config, "float_cap")
-    _apply_bound(mask, _required_field_for_bound(market, config, "amount"), config, "amount")
-    _apply_bound(mask, _optional_field(market, "turnover_rate"), config, "turnover")
+    if "total_shares" in market.fields:
+        _apply_bound(mask, raw_close * market.fields["total_shares"], config, "market_cap")
+    if "float_shares" in market.fields:
+        _apply_bound(mask, raw_close * market.fields["float_shares"], config, "float_cap")
+    if config.get("amount_min") is not None or config.get("amount_max") is not None:
+        _apply_bound(mask, market.field("amount"), config, "amount")
+    if "turnover_rate" in market.fields:
+        _apply_bound(mask, market.fields["turnover_rate"], config, "turnover")
 
     if config.get("exclude_st"):
         asset_mask = np.array(
@@ -4279,50 +4283,145 @@ def _compute_matrix_feature(market: MarketDataMatrix, name: str) -> np.ndarray:
     raise ValueError(f"unsupported matrix feature: {name}")
 
 
-def _matrix_rolling_skew(values: np.ndarray, window: int) -> np.ndarray:
-    valid = np.isfinite(values)
-    first = valid_rolling_mean(values, valid, window)
-    second = valid_rolling_mean(np.square(values, dtype=np.float32), valid, window)
-    third = valid_rolling_mean(
-        (values * values * values).astype(np.float32), valid, window
-    )
-    variance = second - np.square(first, dtype=np.float32)
-    central_third = (
-        third
-        - np.float32(3.0) * first * second
-        + np.float32(2.0) * np.power(first, 3)
-    )
-    out = _matrix_ratio(central_third, np.sqrt(np.power(variance, 3)))
-    out[np.isfinite(variance) & (variance <= 0)] = np.nan
+@njit(cache=True, nogil=True, parallel=True)
+def _valid_rolling_skew_kernel(
+    source: np.ndarray,
+    valid: np.ndarray,
+    offsets: np.ndarray,
+    rows: np.ndarray,
+    window: int,
+) -> np.ndarray:
+    out = np.full(source.shape, np.nan, dtype=np.float32)
+    window_value = float(window)
+    for asset_id in prange(source.shape[1]):
+        start = int(offsets[asset_id])
+        stop = int(offsets[asset_id + 1])
+        ring = np.empty(window, dtype=np.float64)
+        seen = 0
+        for position in range(start, stop):
+            row = int(rows[position])
+            value = float(source[row, asset_id])
+            if not valid[row, asset_id] or not np.isfinite(value):
+                continue
+            ring[seen % window] = value
+            seen += 1
+            if seen < window:
+                continue
+            first_val = ring[0]
+            all_same = True
+            total = 0.0
+            for offset in range(window):
+                v = ring[offset]
+                total += v
+                if v != first_val:
+                    all_same = False
+            if all_same:
+                continue
+            mean = total / window_value
+            m2 = 0.0
+            m3 = 0.0
+            for offset in range(window):
+                d = ring[offset] - mean
+                d2 = d * d
+                m2 += d2
+                m3 += d2 * d
+            variance = m2 / window_value
+            if variance > 0.0:
+                central_third = m3 / window_value
+                out[row, asset_id] = central_third / (variance * np.sqrt(variance))
     return out
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def _valid_rolling_corr_kernel(
+    left: np.ndarray,
+    right: np.ndarray,
+    valid: np.ndarray,
+    offsets: np.ndarray,
+    rows: np.ndarray,
+    window: int,
+) -> np.ndarray:
+    out = np.full(left.shape, np.nan, dtype=np.float32)
+    window_value = float(window)
+    for asset_id in prange(left.shape[1]):
+        start = int(offsets[asset_id])
+        stop = int(offsets[asset_id + 1])
+        ring_x = np.empty(window, dtype=np.float64)
+        ring_y = np.empty(window, dtype=np.float64)
+        seen = 0
+        for position in range(start, stop):
+            row = int(rows[position])
+            xv = float(left[row, asset_id])
+            yv = float(right[row, asset_id])
+            if not valid[row, asset_id] or not np.isfinite(xv) or not np.isfinite(yv):
+                continue
+            slot = seen % window
+            ring_x[slot] = xv
+            ring_y[slot] = yv
+            seen += 1
+            if seen < window:
+                continue
+            first_x = ring_x[0]
+            first_y = ring_y[0]
+            same_x = True
+            same_y = True
+            sum_x = 0.0
+            sum_y = 0.0
+            for offset in range(window):
+                x = ring_x[offset]
+                y = ring_y[offset]
+                sum_x += x
+                sum_y += y
+                if x != first_x:
+                    same_x = False
+                if y != first_y:
+                    same_y = False
+            if same_x or same_y:
+                continue
+            mx = sum_x / window_value
+            my = sum_y / window_value
+            sxx = 0.0
+            syy = 0.0
+            sxy = 0.0
+            for offset in range(window):
+                dx = ring_x[offset] - mx
+                dy = ring_y[offset] - my
+                sxx += dx * dx
+                syy += dy * dy
+                sxy += dx * dy
+            if sxx > 0.0 and syy > 0.0:
+                corr = sxy / np.sqrt(sxx * syy)
+                if corr > 1.0:
+                    corr = 1.0
+                elif corr < -1.0:
+                    corr = -1.0
+                out[row, asset_id] = corr
+    return out
+
+
+def _matrix_rolling_skew(values: np.ndarray, window: int) -> np.ndarray:
+    source = np.asarray(values, dtype=np.float32)
+    valid = np.isfinite(source)
+    index = _resolve_valid_bar_index(source, valid, None)
+    return run_numba_parallel(
+        lambda: _valid_rolling_skew_kernel(
+            source, valid, index.offsets, index.rows, int(window)
+        )
+    )
 
 
 def _matrix_rolling_corr(
     left: np.ndarray, right: np.ndarray, valid_mask: np.ndarray, window: int
 ) -> np.ndarray:
-    valid = valid_mask & np.isfinite(left) & np.isfinite(right)
-    product = (left * right).astype(np.float32)
-    mean_left = valid_rolling_mean(left, valid, window)
-    mean_right = valid_rolling_mean(right, valid, window)
-    mean_product = valid_rolling_mean(product, valid, window)
-    mean_left_sq = valid_rolling_mean(
-        np.square(left, dtype=np.float32), valid, window
+    left_arr = np.asarray(left, dtype=np.float32)
+    right_arr = np.asarray(right, dtype=np.float32)
+    valid = np.asarray(valid_mask, dtype=bool) & np.isfinite(left_arr) & np.isfinite(right_arr)
+    index = _resolve_valid_bar_index(left_arr, valid, None)
+    return run_numba_parallel(
+        lambda: _valid_rolling_corr_kernel(
+            left_arr, right_arr, valid, index.offsets, index.rows, int(window)
+        )
     )
-    mean_right_sq = valid_rolling_mean(
-        np.square(right, dtype=np.float32), valid, window
-    )
-    covariance = mean_product - mean_left * mean_right
-    variance_left = mean_left_sq - np.square(mean_left, dtype=np.float32)
-    variance_right = mean_right_sq - np.square(mean_right, dtype=np.float32)
-    denominator = np.sqrt(variance_left * variance_right)
-    out = _matrix_ratio(covariance, denominator)
-    degenerate = (
-        np.isfinite(variance_left)
-        & np.isfinite(variance_right)
-        & ((variance_left <= 0) | (variance_right <= 0))
-    )
-    out[degenerate] = np.nan
-    return out
 
 
 def _matrix_ema(values: np.ndarray, valid: np.ndarray, period: int) -> np.ndarray:
@@ -4409,9 +4508,9 @@ def _required_field_for_bound(
 def _apply_bound(mask: np.ndarray, values: np.ndarray, config: dict, prefix: str) -> None:
     minimum = config.get(f"{prefix}_min")
     maximum = config.get(f"{prefix}_max")
-    if minimum is not None and np.isfinite(values).any():
+    if minimum is not None:
         mask &= values >= float(minimum)
-    if maximum is not None and np.isfinite(values).any():
+    if maximum is not None:
         mask &= values <= float(maximum)
 
 

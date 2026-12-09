@@ -240,9 +240,15 @@ def _trial_nonempty(request: Request, formula: str, asset_type: str = "stock") -
         raise HTTPException(status_code=400, detail={"errors": [e.to_dict() for e in compiled.errors]})
     from app.api.backtest import _get_engine
     from app.backtest.factor import FactorBacktestService
+    from app.factors.registry import factor_dependencies
 
     calendar_days = int((compiled.warmup_bars + 40) * 1.6) + 15
     base_columns = ["symbol", "date", "open", "high", "low", "close", "volume", "amount", "turnover_rate"]
+    deps = set(compiled.dependencies) | set(factor_dependencies(compiled.referenced_factors)) | set(compiled.referenced_factors)
+    if "pb_latest" in compiled.referenced_factors or "pb_latest" in compiled.dependencies:
+        deps.add("raw_close")
+    for extra in sorted(deps - set(base_columns)):
+        base_columns.append(extra)
     engine = _get_engine(request)
     panel = engine.load_panel(None, cn_today() - timedelta(days=calendar_days), cn_today(), columns=base_columns, asset_type=asset_type)
     if panel.is_empty():

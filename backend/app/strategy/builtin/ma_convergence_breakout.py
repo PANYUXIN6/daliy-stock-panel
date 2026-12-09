@@ -79,10 +79,15 @@ class MAConvergenceBreakoutMatrixStrategy:
 
         # 粘合: 近 squeeze_days 日 (含昨日, 不含今日) 带宽持续低于阈值
         days = max(2, int(params.get("squeeze_days", 5)))
-        tight = spread <= float(params.get("spread_pct_max", 2.5))
-        squeeze = shift(tight, 1).astype(bool)
+        valid_close = np.isfinite(market.close)
+        tight = np.where(
+            np.isfinite(spread),
+            spread <= float(params.get("spread_pct_max", 2.5)),
+            False,
+        ).astype(np.float32)
+        squeeze = shift(tight, 1, valid_close) == 1.0
         for k in range(2, days + 1):
-            squeeze &= shift(tight, k).astype(bool)
+            squeeze &= shift(tight, k, valid_close) == 1.0
 
         # 今日变盘: 放量阳线脱离粘合带, 收盘站上三线上方
         entry = squeeze & (market.close > band_top)

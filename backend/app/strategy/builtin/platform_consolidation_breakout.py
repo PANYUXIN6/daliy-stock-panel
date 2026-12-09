@@ -7,6 +7,8 @@ from app.backtest.matrix import (
     SignalMatrix,
     make_signal_matrix,
     matrix_feature,
+    valid_rolling_max,
+    valid_rolling_min,
 )
 from app.backtest.matrix import (
     valid_shift as shift,
@@ -71,12 +73,10 @@ class PlatformConsolidationBreakoutMatrixStrategy:
     def compute_signals(self, market: MarketDataMatrix, params: dict) -> SignalMatrix:
         days = max(4, int(params.get("platform_days", 10)))
 
-        # 平台区间: 前 days 日 (不含今日) 的最高/最低 (滚动窗口平移)
-        prior_high = shift(market.high, 1)
-        prior_low = shift(market.low, 1)
-        for k in range(2, days + 1):
-            prior_high = np.fmax(prior_high, shift(market.high, k))
-            prior_low = np.fmin(prior_low, shift(market.low, k))
+        # 平台区间: 前 days 日 (不含今日) 的最高/最低; 严格传播 NaN, 防止新股绕过平台天数
+        valid_close = np.isfinite(market.close)
+        prior_high = shift(valid_rolling_max(market.high, valid_close, days), 1, valid_close)
+        prior_low = shift(valid_rolling_min(market.low, valid_close, days), 1, valid_close)
         range_pct = (prior_high - prior_low) / market.close * 100.0
 
         # 平台成立 + 今日放量突破平台上沿

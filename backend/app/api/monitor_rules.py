@@ -157,13 +157,16 @@ def get_options(request: Request):
         {"key": key, "label": label}
         for key, label in INTRADAY_SIGNAL_LABELS.items()
     )
-    # 自定义信号列 (csg_)
+    # 自定义信号列 (日线 csg_ / 盘中 csgi_)
     custom_sigs = []
     try:
+        from app.strategy.custom_signals import INTRADAY_PREFIX, PREFIX, TIMEFRAME_INTRADAY
+
         for cs in load_csg(_data_dir(request)):
             if cs.get("enabled") is not False:
+                prefix = INTRADAY_PREFIX if cs.get("timeframe") == TIMEFRAME_INTRADAY else PREFIX
                 custom_sigs.append({
-                    "key": f"csg_{cs['id']}",
+                    "key": f"{prefix}{cs['id']}",
                     "label": cs.get("name", cs["id"]),
                 })
     except Exception:
@@ -306,15 +309,21 @@ def save_rule(req: RuleModel, request: Request):
     else:
         rule = monitor_rules.normalize(req.model_dump(exclude={"managed_by"}))
         rule = _reconcile_index_asset_type(rule, request.app.state.repo)
-        # 连板梯队封单监控 (type=ladder) 依赖五档盘口数据, 需 Pro+ (DEPTH5_BATCH 能力)。
-        # 无能力时拒绝创建, 避免规则存了却永远无法触发。
+        # 连板梯队封单监控 (type=ladder) 依赖五档盘口能力, 统一按能力矩阵 depth5.usable 门控
         if rule.get("type") == "ladder":
-            from app.tickflow.capabilities import Cap
-            capset = getattr(request.app.state, "capabilities", None)
-            if capset is None or not capset.has(Cap.DEPTH5_BATCH):
+            from app.data_providers.capabilities import build_capability_matrix
+            from app.services import preferences as _prefs
+            from app.tickflow.policy import base_tier_name
+
+            matrix = build_capability_matrix(
+                {"depth5_data_provider": _prefs.get_depth5_data_provider()},
+                tickflow_tier=base_tier_name(),
+            )
+            depth5_cap = next((cap for cap in matrix["capabilities"] if cap["id"] == "depth5"), None)
+            if not depth5_cap or not depth5_cap.get("usable"):
                 raise HTTPException(
                     status_code=403,
-                    detail="封单监控需要 Pro+ 套餐 (批量五档能力),请升级后在「设置」页配置",
+                    detail="封单监控需要五档盘口能力，请在「设置 → 数据源」配置支持五档盘口的数据源",
                 )
         if rule.get("type") == "strategy":
             from app.strategy.engine import StrategyDataContext
@@ -441,15 +450,15 @@ _DEMO_RULES_TEMPLATE = [
     ("个股信号 · 宁德金叉", "signal", "symbols", ["300750.SZ"],
      [{"field": "signal_ma_golden_5_20", "op": "truth"}], "or", "info"),
     ("价格 · 平安跌幅监控", "price", "symbols", ["000001.SZ"],
-     [{"field": "change_pct", "op": "<", "value": -0.03}], "or", "warn", "warn"),
+     [{"field": "change_pct", "op": "<", "value": -0.03}], "or", "warn"),
     ("价格 · 比亚迪RSI超卖", "price", "symbols", ["002594.SZ"],
-     [{"field": "rsi_14", "op": "<", "value": 30}], "and", "warn", "warn"),
+     [{"field": "rsi_14", "op": "<", "value": 30}], "and", "warn"),
     ("市场异动 · 全市场涨停", "market", "all", [],
-     [{"field": "signal_limit_up", "op": "truth"}], "or", "critical", "critical"),
+     [{"field": "signal_limit_up", "op": "truth"}], "or", "critical"),
     ("市场异动 · 全市场炸板", "market", "all", [],
-     [{"field": "signal_broken_limit_up", "op": "truth"}], "or", "warn", "warn"),
+     [{"field": "signal_broken_limit_up", "op": "truth"}], "or", "warn"),
     ("市场异动 · 跌幅超5%", "market", "all", [],
-     [{"field": "change_pct", "op": "<", "value": -0.05}], "or", "warn", "warn"),
+     [{"field": "change_pct", "op": "<", "value": -0.05}], "or", "warn"),
     ("个股信号 · 茅台跌破MA20", "signal", "symbols", ["600519.SH"],
      [{"field": "signal_ma20_breakdown", "op": "truth"}], "or", "info"),
 ]
@@ -467,7 +476,7 @@ def seed_demo_rules(request: Request):
     ts = int(_time.time() * 1000)
     created = []
     i = 0
-    for (name, rtype, scope, symbols, conditions, logic, _severity, sev) in _DEMO_RULES_TEMPLATE:
+    for (name, rtype, scope, symbols, conditions, logic, sev) in _DEMO_RULES_TEMPLATE:
         rule_id = f"demo_{ts}_{i}"
         rule = _demo_rule(rule_id, name, rtype, scope, symbols, conditions, logic, 3600, sev)
         monitor_rules.save_one(_data_dir(request), rule)

@@ -89,8 +89,12 @@ def _support_resistance(df: pl.DataFrame, bins: int = 40) -> list[dict]:
     if df.is_empty() or "volume" not in df.columns or df.height < 20:
         return []
 
-    hi = float(df["high"].max())
-    lo = float(df["low"].min())
+    hi_raw = df["high"].max()
+    lo_raw = df["low"].min()
+    if not _ok(hi_raw) or not _ok(lo_raw):
+        return []
+    hi = float(hi_raw)
+    lo = float(lo_raw)
     if not (hi > lo > 0):
         return []
 
@@ -112,7 +116,7 @@ def _support_resistance(df: pl.DataFrame, bins: int = 40) -> list[dict]:
     # 顺序: 从老(i=0)到新(i=n-1)。每日先把存量按 (1 - turnover) 衰减, 再叠加当日新增。
     chips = [0.0] * bins
     for i in range(n):
-        t = float(turnovers[i] or 0)
+        t = float(turnovers[i]) if _ok(turnovers[i]) else 0.0
         # 换手率正常 0~100, 异常值(负/超大)钳制到 [0, 1] 区间比例
         decay_ratio = 1.0 - max(0.0, min(t, 100.0)) / 100.0
 
@@ -122,10 +126,10 @@ def _support_resistance(df: pl.DataFrame, bins: int = 40) -> list[dict]:
                 chips[k] *= decay_ratio
 
         # 2) 当日新增成交按 high~low 区间分摊到对应价位桶
-        v = vols[i] or 0
-        if v > 0:
-            k_low = min(int((lows[i] - lo) / step), bins - 1)
-            k_high = min(int((highs[i] - lo) / step), bins - 1)
+        v = float(vols[i]) if _ok(vols[i]) else 0.0
+        if v > 0 and _ok(lows[i]) and _ok(highs[i]):
+            k_low = min(int((float(lows[i]) - lo) / step), bins - 1)
+            k_high = min(int((float(highs[i]) - lo) / step), bins - 1)
             if k_low > k_high:
                 k_low, k_high = k_high, k_low
             if k_high < 0 or k_low >= bins:
@@ -146,7 +150,10 @@ def _support_resistance(df: pl.DataFrame, bins: int = 40) -> list[dict]:
     def bin_mid(bin_id: int) -> float:
         return (edges[bin_id] + edges[bin_id + 1]) / 2
 
-    close = float(df.tail(1)["close"][0])
+    close_raw = df.tail(1)["close"][0] if "close" in df.columns else None
+    if not _ok(close_raw):
+        return []
+    close = float(close_raw)
 
     out: list[dict] = []
     # POC: 当前筹码量最大的桶(最多人持仓的成本区)
@@ -226,7 +233,8 @@ def _extreme_levels(df: pl.DataFrame) -> list[dict]:
     """
     if df.is_empty():
         return []
-    close = float(df.tail(1)["close"][0]) if "close" in df.columns else None
+    close_raw = df.tail(1)["close"][0] if "close" in df.columns else None
+    close = float(close_raw) if _ok(close_raw) else None
     out: list[dict] = []
 
     # —— 历史极值(只取 60 / 250,避免中间档冗余)——
@@ -234,13 +242,13 @@ def _extreme_levels(df: pl.DataFrame) -> list[dict]:
         if df.height < n:
             continue
         sub = df.tail(n)
-        hi = float(sub["high"].max())
-        lo = float(sub["low"].min())
-        if _ok(hi):
-            out.append({"value": round(hi, 2), "label": f"{n}日新高",
+        hi_raw = sub["high"].max()
+        lo_raw = sub["low"].min()
+        if _ok(hi_raw):
+            out.append({"value": round(float(hi_raw), 2), "label": f"{n}日新高",
                         "type": "extreme", "side": "resistance", "strength": "strong"})
-        if _ok(lo):
-            out.append({"value": round(lo, 2), "label": f"{n}日新低",
+        if _ok(lo_raw):
+            out.append({"value": round(float(lo_raw), 2), "label": f"{n}日新低",
                         "type": "extreme", "side": "support", "strength": "strong"})
 
     # —— 近期 swing 高低点(每侧只取距当前价最近的 2 个,避免点位爆炸)——
@@ -251,10 +259,14 @@ def _extreme_levels(df: pl.DataFrame) -> list[dict]:
         swing_highs: list[float] = []
         swing_lows: list[float] = []
         for i in range(win, len(highs) - win):
-            if highs[i] == max(highs[i - win:i + win + 1]):
-                swing_highs.append(float(highs[i]))
-            if lows[i] == min(lows[i - win:i + win + 1]):
-                swing_lows.append(float(lows[i]))
+            if _ok(highs[i]):
+                window_h = [float(x) for x in highs[i - win:i + win + 1] if _ok(x)]
+                if window_h and float(highs[i]) == max(window_h):
+                    swing_highs.append(float(highs[i]))
+            if _ok(lows[i]):
+                window_l = [float(x) for x in lows[i - win:i + win + 1] if _ok(x)]
+                if window_l and float(lows[i]) == min(window_l):
+                    swing_lows.append(float(lows[i]))
 
         # 聚合 ±1% 相近价位,再按距当前价排序取最近 2 个
         agg_h = _aggregate_levels(swing_highs, 0.01)
@@ -302,10 +314,12 @@ def _keltner_band(
     if df.is_empty() or df.height < 20 or "atr_14" not in df.columns:
         return []
     last = df.tail(1)
-    close = float(last["close"][0]) if "close" in df.columns else 0
-    atr = float(last["atr_14"][0])
-    if not close or not _ok(atr):
+    close_raw = last["close"][0] if "close" in df.columns else None
+    atr_raw = last["atr_14"][0]
+    if not _ok(close_raw) or not _ok(atr_raw):
         return []
+    close = float(close_raw)
+    atr = float(atr_raw)
 
     ma_val = _ma_value(df, ma_col, window)
     if ma_val is None:
@@ -329,9 +343,10 @@ def _boll_channel(df: pl.DataFrame) -> list[dict]:
     if df.is_empty() or "boll_upper" not in df.columns or "boll_lower" not in df.columns:
         return []
     last = df.tail(1)
-    close = float(last["close"][0]) if "close" in df.columns else 0
-    if not close:
+    close_raw = last["close"][0] if "close" in df.columns else None
+    if not _ok(close_raw):
         return []
+    close = float(close_raw)
     bu = last["boll_upper"][0]
     bl = last["boll_lower"][0]
     if not _ok(bu) or not _ok(bl):
@@ -384,10 +399,12 @@ def _atr_stops(df: pl.DataFrame) -> list[dict]:
     if df.is_empty() or "atr_14" not in df.columns:
         return []
     last = df.tail(1)
-    close = float(last["close"][0])
-    atr = float(last["atr_14"][0])
-    if not _ok(close) or not _ok(atr):
+    close_raw = last["close"][0] if "close" in df.columns else None
+    atr_raw = last["atr_14"][0]
+    if not _ok(close_raw) or not _ok(atr_raw):
         return []
+    close = float(close_raw)
+    atr = float(atr_raw)
 
     def lv(v: float, label: str, side: str, strength: str) -> dict:
         return {"value": round(v, 2), "label": label, "type": "atr_stop",
@@ -419,7 +436,10 @@ def _gap_levels(df: pl.DataFrame, lookback: int = 120) -> list[dict]:
     if df.is_empty() or df.height < 5:
         return []
     sub = df.tail(lookback) if df.height > lookback else df
-    close = float(df.tail(1)["close"][0])
+    close_raw = df.tail(1)["close"][0] if "close" in df.columns else None
+    if not _ok(close_raw):
+        return []
+    close = float(close_raw)
     highs = sub["high"].to_list()
     lows = sub["low"].to_list()
 
@@ -447,7 +467,7 @@ def _gap_levels(df: pl.DataFrame, lookback: int = 120) -> list[dict]:
         for i, g_lo, g_hi in gaps:
             filled = False
             for j in range(i + 1, len(highs)):
-                if lows[j] <= g_hi and highs[j] >= g_lo:
+                if _ok(lows[j]) and _ok(highs[j]) and float(lows[j]) <= g_hi and float(highs[j]) >= g_lo:
                     filled = True
                     break
             if not filled:
@@ -481,15 +501,20 @@ def _fibonacci_levels(df: pl.DataFrame, window: int = 120) -> list[dict]:
     if df.is_empty() or df.height < 10:
         return []
     sub = df.tail(window) if df.height > window else df
-    close = float(df.tail(1)["close"][0])
+    close_raw = df.tail(1)["close"][0] if "close" in df.columns else None
+    if not _ok(close_raw):
+        return []
+    close = float(close_raw)
 
     highs = sub["high"].to_list()
     lows = sub["low"].to_list()
-    hi_pos = highs.index(max(highs))
-    lo_pos = lows.index(min(lows))
-    hi_val = float(highs[hi_pos])
-    lo_val = float(lows[lo_pos])
-    if not _ok(hi_val) or not _ok(lo_val) or hi_val <= lo_val:
+    valid_highs = [(idx, float(v)) for idx, v in enumerate(highs) if _ok(v)]
+    valid_lows = [(idx, float(v)) for idx, v in enumerate(lows) if _ok(v)]
+    if not valid_highs or not valid_lows:
+        return []
+    hi_pos, hi_val = max(valid_highs, key=lambda pair: pair[1])
+    lo_pos, lo_val = min(valid_lows, key=lambda pair: pair[1])
+    if hi_val <= lo_val:
         return []
 
     ratios = [0.236, 0.382, 0.5, 0.618, 0.786]
@@ -524,9 +549,10 @@ def _round_numbers(df: pl.DataFrame, pct: float = 0.10, max_count: int = 8) -> l
     """
     if df.is_empty():
         return []
-    close = float(df.tail(1)["close"][0])
-    if not _ok(close):
+    close_raw = df.tail(1)["close"][0] if "close" in df.columns else None
+    if not _ok(close_raw):
         return []
+    close = float(close_raw)
 
     if close < 10:
         step = 0.5
@@ -571,23 +597,19 @@ def compute_levels(df: pl.DataFrame) -> dict[str, list[dict]]:
     if df.is_empty():
         return {k: [] for k in LEVEL_TYPES}
 
-    try:
-        return {
-            "sr": _support_resistance(df),
-            "pivot": _pivot_points(df),
-            "extreme": _extreme_levels(df),
-            "boll": _boll_channel(df),
-            "keltner_s": _keltner_short(df),
-            "keltner_m": _keltner_mid(df),
-            "keltner_l": _keltner_long(df),
-            "atr_stop": _atr_stops(df),
-            "gap": _gap_levels(df),
-            "fib": _fibonacci_levels(df),
-            "round": _round_numbers(df),
-        }
-    except Exception as e:  # noqa: BLE001
-        logger.warning("compute_levels failed: %s", e)
-        return {k: [] for k in LEVEL_TYPES}
+    return {
+        "sr": _support_resistance(df),
+        "pivot": _pivot_points(df),
+        "extreme": _extreme_levels(df),
+        "boll": _boll_channel(df),
+        "keltner_s": _keltner_short(df),
+        "keltner_m": _keltner_mid(df),
+        "keltner_l": _keltner_long(df),
+        "atr_stop": _atr_stops(df),
+        "gap": _gap_levels(df),
+        "fib": _fibonacci_levels(df),
+        "round": _round_numbers(df),
+    }
 
 
 def summarize_levels(levels: dict[str, list[dict]], close: float | None) -> str:

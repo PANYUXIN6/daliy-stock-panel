@@ -62,13 +62,21 @@ def _data_dir(request: Request) -> Path:
 def _invalidate_strategy_runtime(request: Request, strategy_id: str | None = None) -> None:
     from app.services import strategy_cache
 
-    strategy_cache.clear_cache(_data_dir(request), strategy_id, invalidate_manual=False)
     runtime = runtime_for(request)
+    target_ids: list[str | None] = [strategy_id]
+    if strategy_id is not None:
+        for dep in runtime.strategy_engine.find_dependents(strategy_id):
+            if dep not in target_ids:
+                target_ids.append(dep)
+    data_dir = _data_dir(request)
+    for sid in target_ids:
+        strategy_cache.clear_cache(data_dir, sid, invalidate_manual=False)
     runtime.strategy_engine.clear_realtime_matrices()
     for name in ("monitor_engine", "paper_monitor_engine"):
         monitor_engine = getattr(runtime, name, None)
         if monitor_engine is not None:
-            monitor_engine.invalidate_strategy_state(strategy_id)
+            for sid in target_ids:
+                monitor_engine.invalidate_strategy_state(sid)
 
 
 def _missing_custom_signals(data_dir: Path, required_features) -> list[str]:
@@ -446,10 +454,11 @@ def run_all(req: RunAllRequest, request: Request):
 @router.post("/config")
 def save_config(req: SaveConfigRequest, request: Request):
     engine = _get_engine(request)
-    _get_public_strategy(engine, req.strategy_id)
+    strategy = _get_public_strategy(engine, req.strategy_id)
 
-    _validate_overlay_config(req.overrides, engine.get(req.strategy_id))
+    _validate_overlay_config(req.overrides, strategy)
     _validate_scoring_config(req.overrides)
+    _validate_children_config(req.overrides, strategy, engine)
     # 剥离与策略默认值相同的字段，只保存用户真正修改过的值
     overrides = _strip_defaults(req.strategy_id, req.overrides, engine)
 
@@ -461,12 +470,13 @@ def save_config(req: SaveConfigRequest, request: Request):
 @router.patch("/config")
 def patch_config(req: SaveConfigRequest, request: Request):
     engine = _get_engine(request)
-    _get_public_strategy(engine, req.strategy_id)
+    strategy = _get_public_strategy(engine, req.strategy_id)
     data_dir = _data_dir(request)
     overrides = strategy_config.load_override(data_dir, req.strategy_id)
     overrides.update(req.overrides)
-    _validate_overlay_config(overrides, engine.get(req.strategy_id))
+    _validate_overlay_config(overrides, strategy)
     _validate_scoring_config(overrides)
+    _validate_children_config(overrides, strategy, engine)
     strategy_config.save_override(
         data_dir,
         req.strategy_id,
@@ -474,6 +484,42 @@ def patch_config(req: SaveConfigRequest, request: Request):
     )
     _invalidate_strategy_runtime(request, req.strategy_id)
     return {"ok": True}
+
+
+def _validate_children_config(overrides: dict, strategy: StrategyDef, engine: StrategyEngine) -> None:
+    if "children" not in overrides or overrides["children"] is None:
+        return
+    from dataclasses import replace
+
+    from app.strategy.engine import _parse_composite_children
+
+    if strategy.composite is None:
+        raise HTTPException(status_code=400, detail="非叠加策略不允许 children 配置")
+    try:
+        children = _parse_composite_children(overrides["children"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if any(not math.isfinite(child.weight) for child in children.children):
+        raise HTTPException(status_code=400, detail="叠加策略权重必须为有限数值")
+    sid = str(strategy.meta.get("id") or "")
+    child_defs: dict[str, StrategyDef] = {}
+    for child in children.children:
+        if child.strategy_id == sid:
+            raise HTTPException(status_code=400, detail="叠加策略不能引用自身")
+        try:
+            child_def = engine.get(child.strategy_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"子策略不存在: {child.strategy_id}") from exc
+        if child_def.composite is not None:
+            raise HTTPException(status_code=400, detail=f"不支持嵌套叠加策略: {child.strategy_id}")
+        child_defs[child.strategy_id] = child_def
+    error = StrategyEngine._validate_composite_references(
+        sid,
+        replace(strategy, composite=children),
+        child_defs,
+    )
+    if error:
+        raise HTTPException(status_code=400, detail=error)
 
 
 def _validate_overlay_config(overrides: dict, strategy: StrategyDef) -> None:

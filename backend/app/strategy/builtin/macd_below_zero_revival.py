@@ -7,6 +7,7 @@ from app.backtest.matrix import (
     SignalMatrix,
     make_signal_matrix,
     matrix_feature,
+    valid_rolling_min,
 )
 from app.backtest.matrix import (
     valid_shift as shift,
@@ -64,17 +65,16 @@ class MACDBelowZeroRevivalMatrixStrategy:
         revive = max(3, int(params.get("revive_days", 10)))
         dif = matrix_feature(market, "macd_dif")
 
-        # 阶段新低: 今日收盘 <= 前 win 日 (不含今日) 的最低收盘
-        prior_min = shift(market.close, 1)
-        for k in range(2, win + 1):
-            prior_min = np.fmin(prior_min, shift(market.close, k))
+        # 阶段新低: 今日收盘 <= 前 win 日 (不含今日) 的最低收盘; 严格传播 NaN, 防止新股绕过窗口
+        valid_close = np.isfinite(market.close)
+        prior_min = shift(valid_rolling_min(market.close, valid_close, win), 1, valid_close)
         new_low = market.close <= prior_min
 
         # 零下 + DIF 较 revive 日前抬升 (动能拒绝新低)
-        entry = new_low & (dif < 0) & (dif > shift(dif, revive))
+        entry = new_low & (dif < 0) & (dif > shift(dif, revive, valid_close))
 
         # 出场: DIF 上穿零轴 (修复完成)
-        exit_ = (dif > 0) & (shift(dif, 1) <= 0)
+        exit_ = (dif > 0) & (shift(dif, 1, valid_close) <= 0)
         return make_signal_matrix(
             market.shape,
             entry=entry.astype(np.uint8),

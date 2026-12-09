@@ -647,24 +647,34 @@ def test_legacy_single_account_layout_migrates(tmp_path, monkeypatch):
 
 # ── V3 补全: 结算成交留痕 / 自动跟单下单事件 ──────────
 def test_day_fill_events_returns_todays_fills(tmp_path, monkeypatch):
-    """day_fill_events: 只取指定交易日、kind=fill 的台账行, 转 AlertEvent 同构事件。"""
+    """day_fill_events: 返回当日盘后结算成交 (排除盘中已记录成交避免重复落盘)。"""
     day = date(2026, 9, 24)
     monkeypatch.setattr(paper, "cn_today", lambda: day)
-    _write_daily(tmp_path, [(day - timedelta(days=1), 10.0, 10.0)])
+    monkeypatch.setattr(paper, "cn_now", lambda: datetime(2026, 9, 24, 10, 0, tzinfo=CN_TZ))
+    _write_daily(tmp_path, [(day - timedelta(days=1), 10.0, 10.0), (day, 10.0, 10.2)])
     _cap_account(tmp_path)
 
     # 当日无成交 → 空列表
     assert paper.day_fill_events(tmp_path, day.isoformat()) == []
 
+    # 盘中即时成交已由 evaluate_intraday 返回, day_fill_events 不重复输出
     _, err = paper.create_order(tmp_path, SYM, "buy", qty=1000, ref_price=10.0)
     assert err is None
     assert len(paper.evaluate_intraday(tmp_path, {SYM: 10.0})) == 1
+    assert paper.day_fill_events(tmp_path, day.isoformat()) == []
+
+    # 盘后结算成交由 day_fill_events 返回
+    _, err2 = paper.create_order(tmp_path, SYM, "buy", qty=500, order_type="close", ref_price=10.2)
+    assert err2 is None
+    settled = paper.settle_day(tmp_path, day.isoformat())
+    assert settled["filled"] == 1
 
     events = paper.day_fill_events(tmp_path, day.isoformat())
     assert len(events) == 1
     ev = events[0]
     assert ev["source"] == "paper" and ev["type"] == "fill" and ev["severity"] == "info"
-    assert ev["symbol"] == SYM and ev["side"] == "buy" and ev["qty"] == 1000
+    assert ev["symbol"] == SYM and ev["side"] == "buy" and ev["qty"] == 500
+    assert ev["change_pct"] is None
     assert isinstance(ev["ts"], int) and ev["ts"] > 0
     assert "买入成交" in ev["message"]
     # 幂等 (结算重跑同日不重复追加事件)

@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -35,6 +37,41 @@ _HISTORY_INPUT_COLS = (
     "symbol", "date", "open", "high", "low", "close", "volume", "amount",
     "raw_close", "raw_high", "raw_low", "turnover_rate", "quote_ts",
 )
+
+
+# 已知盘面历史已耗尽（如次新股/无更早分区）的短窗口标的缓存，避免每 120s 或实时
+# generation 刷新都因次新股行数 < lookback_days+1 架空 0ms repo 内存缓存。
+_EXHAUSTED_LOCK = threading.RLock()
+_EXHAUSTED_SHORT_SYMBOLS: OrderedDict[tuple, dict[str, int]] = OrderedDict()
+_EXHAUSTED_MAX_ENTRIES = 32
+
+
+def _enriched_dir_mtime(enriched_dir: Path) -> int | None:
+    try:
+        return enriched_dir.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _filter_recent_ipo_symbols(
+    short_counts: dict[str, int],
+    instruments: pl.DataFrame | None,
+    target_date: date,
+    lookback_days: int,
+) -> set[str]:
+    """自然日上市不足 lookback_days + 1 天的次新股在磁盘上不可能有更多交易日。"""
+    if not short_counts or instruments is None or instruments.is_empty() or "listing_date" not in instruments.columns:
+        return set()
+    from app.price_limits import parse_listing_date
+
+    sub = instruments.filter(pl.col("symbol").is_in(list(short_counts))).select("symbol", "listing_date")
+    recent: set[str] = set()
+    min_days = lookback_days + 1
+    for sym, raw_dt in sub.iter_rows():
+        listed = parse_listing_date(raw_dt)
+        if listed is not None and (target_date - listed).days < min_days:
+            recent.add(str(sym))
+    return recent
 
 
 def _join_instruments(frame: pl.DataFrame, instruments: pl.DataFrame) -> pl.DataFrame:
@@ -303,19 +340,35 @@ class ScreenerService:
         t0 = time.perf_counter()
         cached = None
         short_symbols = []
+        exhausted_key = (
+            str(self.repo.store.data_dir.resolve()),
+            self.asset_type,
+            target_date,
+            lookback_days,
+            _enriched_dir_mtime(self.repo.store.data_dir / self._enriched_dirname),
+        )
         if self.asset_type == "stock":
             cached = self.repo.get_enriched_history(target_date, lookback_days)
             if cached is not None and not cached.is_empty():
-                short_symbols = (
+                short_df = (
                     cached.group_by("symbol").len()
-                    .filter(pl.col("len") < lookback_days + 1)["symbol"].to_list()
+                    .filter(pl.col("len") < lookback_days + 1)
                 )
+                short_counts = {str(sym): int(cnt) for sym, cnt in short_df.iter_rows()}
                 # JOIN instruments (repo 缓存不含 name 等列)
                 instruments = self.repo.get_instruments_asset(self.asset_type)
                 if instruments is not None and not instruments.is_empty() and "name" not in cached.columns:
                     inst_cols = [c for c in ["symbol", "name", "total_shares", "float_shares"]
                                  if c in instruments.columns]
                     cached = cached.join(instruments.select(inst_cols), on="symbol", how="left")
+                if short_counts:
+                    recent_ipos = _filter_recent_ipo_symbols(short_counts, instruments, target_date, lookback_days)
+                    with _EXHAUSTED_LOCK:
+                        known_exhausted = _EXHAUSTED_SHORT_SYMBOLS.get(exhausted_key, {})
+                    short_symbols = [
+                        sym for sym, cnt in short_counts.items()
+                        if sym not in recent_ipos and cnt < known_exhausted.get(sym, lookback_days + 1)
+                    ]
                 if not short_symbols:
                     elapsed = (time.perf_counter() - t0) * 1000
                     logger.info("_load_enriched_history(%s, %d): repo cache hit, %.1fms, %d rows",
@@ -331,11 +384,11 @@ class ScreenerService:
                 raise ValueError("全市场历史指标缓存尚未就绪，请稍后查询。")
             return history
         return _history_cache.get_or_compute(
-            cache_key, lambda: self._compute_history(target_date, lookback_days, cached, short_symbols),
+            cache_key, lambda: self._compute_history(target_date, lookback_days, cached, short_symbols, exhausted_key),
             cache_if=lambda frame: not frame.is_empty() and frame is not cached,
         )
 
-    def _compute_history(self, target_date, lookback_days, cached, short_symbols):
+    def _compute_history(self, target_date, lookback_days, cached, short_symbols, exhausted_key=None):
         t0 = time.perf_counter()
         # 优先级 3: scan_parquet + compute_indicators (慢路径, ~5s)
         logger.warning("_load_enriched_history cache miss, computing indicators (%s, %d)...",
@@ -373,6 +426,24 @@ class ScreenerService:
                     .sort(["symbol", "date"])
                     .group_by("symbol", maintain_order=True).tail(lookback_days + warmup + 1)
                 )
+                if exhausted_key is not None and short_symbols:
+                    actual_counts = {
+                        str(sym): int(cnt)
+                        for sym, cnt in df_hist.group_by("symbol").len().iter_rows()
+                    }
+                    newly_exhausted = {
+                        sym: actual_counts.get(sym, 0)
+                        for sym in short_symbols
+                        if actual_counts.get(sym, 0) < lookback_days + 1
+                    }
+                    if newly_exhausted:
+                        with _EXHAUSTED_LOCK:
+                            existing_map = dict(_EXHAUSTED_SHORT_SYMBOLS.get(exhausted_key, {}))
+                            existing_map.update(newly_exhausted)
+                            _EXHAUSTED_SHORT_SYMBOLS[exhausted_key] = existing_map
+                            _EXHAUSTED_SHORT_SYMBOLS.move_to_end(exhausted_key)
+                            while len(_EXHAUSTED_SHORT_SYMBOLS) > _EXHAUSTED_MAX_ENTRIES:
+                                _EXHAUSTED_SHORT_SYMBOLS.popitem(last=False)
             else:
                 df_hist = lf.filter(pl.col("date") >= start).sort(["symbol", "date"]).collect()
                 short_symbols = (

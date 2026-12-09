@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from abc import ABC, abstractmethod
 from functools import lru_cache
 from io import BytesIO
@@ -16,6 +17,8 @@ _MAX_PIXELS = 12_000_000
 _MAX_EDGE = 2000
 # 过窄时适度放大，提升小字识别率
 _MIN_WIDTH = 1400
+# 放大后单边高度上限，防止窄长图放大导致 OOM
+_MAX_RESIZED_HEIGHT = 8000
 
 
 class OcrProvider(ABC):
@@ -58,13 +61,17 @@ def preprocess_for_ocr(image_bytes: bytes) -> Image.Image:
     # 暗底白字 → 白底黑字，Tesseract 更稳
     inverted = ImageOps.invert(gray)
     contrasted = ImageEnhance.Contrast(inverted).enhance(1.8)
-    # 小字适度放大
+    # 小字适度放大（同时约束总像素 <= _MAX_PIXELS 及高度上限，防窄长图放大 OOM）
     w, h = contrasted.size
-    if w < _MIN_WIDTH:
-        scale = _MIN_WIDTH / w
-        contrasted = contrasted.resize(
-            (int(w * scale), int(h * scale)), Image.Resampling.LANCZOS
-        )
+    if w > 0 and h > 0 and w < _MIN_WIDTH:
+        max_pixel_scale = math.sqrt(_MAX_PIXELS / (w * h))
+        max_height_scale = _MAX_RESIZED_HEIGHT / h
+        scale = min(_MIN_WIDTH / w, max_pixel_scale, max_height_scale)
+        if scale > 1.0:
+            new_w = max(1, int(w * scale))
+            new_h = max(1, int(h * scale))
+            if new_w * new_h <= _MAX_PIXELS:
+                contrasted = contrasted.resize((new_w, new_h), Image.Resampling.LANCZOS)
     return contrasted
 
 

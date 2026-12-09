@@ -1,7 +1,6 @@
 """Screener API。"""
 from __future__ import annotations
 
-import contextlib
 import glob as _glob
 import logging
 import math
@@ -752,6 +751,10 @@ def _run_all_progressive(
         )
         # 逐策略 run_all 不会把矩阵回写 context.market → 每个矩阵策略都会重建
         # 全市场矩阵 (小服务器上单次数秒到十余秒)。这里按字段并集一次建好复用;
+        # 外层单次注入用户自定义信号，避免逐策略 28 次重复执行 apply_user_context
+        if hasattr(context, "timeframe") and not getattr(context, "user_context_applied", False):
+            from app.strategy.custom_signals import apply_user_context
+            context = replace(apply_user_context(context), user_context_applied=True)
         # FakeEngine 等无该方法的实现跳过 (保持旧行为)。
         if getattr(context, "market", None) is None:
             build_matrix = getattr(engine, "build_shared_matrix", None)
@@ -766,7 +769,33 @@ def _run_all_progressive(
                     context = replace(context, market=matrix)
         all_results: dict[str, dict] = {}
         elapsed_map: dict[str, float] = {}
-        for sid in ordered_ids:
+        pending_flush: dict[str, dict] = {}
+        job_started = time.monotonic()
+        last_flush = job_started
+        flush_batch_size = 6
+        flush_interval_s = 1.5
+
+        def _flush_pending() -> None:
+            nonlocal last_flush
+            if not pending_flush:
+                return
+            batch = dict(pending_flush)
+            pending_flush.clear()
+            handle.checkpoint()
+            try:
+                strategy_cache.write_cache(data_dir, str(as_of), batch)
+            except Exception:  # noqa: BLE001 -- 单策略及缓存写入失败已记录warning并按既有任务契约反馈
+                logger.warning("run_all 渐进写入缓存失败: %s", list(batch), exc_info=True)
+                for failed_sid in batch:
+                    handle.fail_one(failed_sid, "策略结果保存失败，请重试")
+                return
+            for ok_sid, ok_payload in batch.items():
+                all_results[ok_sid] = ok_payload
+                handle.complete(ok_sid, {k: v for k, v in ok_payload.items() if k != "rows"})
+            last_flush = time.monotonic()
+
+        total_count = len(ordered_ids)
+        for idx, sid in enumerate(ordered_ids):
             handle.checkpoint()
             t0 = time.perf_counter()
             # 逐策略隔离: 单个策略崩溃 (如自定义代码的数据类型错误) 只记
@@ -805,20 +834,18 @@ def _run_all_progressive(
                 if w:
                     payload["warnings"] = w
             elapsed_map[sid] = (time.perf_counter() - t0) * 1000
-            # 逐策略增量落盘 (write_cache 同日按 sid 合并), 前端轮询即可逐个看到
-            handle.checkpoint()
-            try:
-                strategy_cache.write_cache(data_dir, str(as_of), {sid: payload})
-            except Exception:  # noqa: BLE001 -- 单策略及缓存写入失败已记录warning并按既有任务契约反馈
-                logger.warning("run_all 渐进写入缓存失败: %s", sid, exc_info=True)
-                handle.fail_one(sid, "策略结果保存失败，请重试")
-                continue
-            all_results[sid] = payload
-            handle.complete(sid, {k: v for k, v in payload.items() if k != "rows"})
-        # 收尾: 与旧版口径一致的整体重写 + 耗时落盘供下次排序
-        if all_results:
-            with contextlib.suppress(Exception):
-                strategy_cache.write_cache(data_dir, str(as_of), all_results)
+            pending_flush[sid] = payload
+            now_mono = time.monotonic()
+            in_first_return = first_return_s > 0 and idx < 2 and (now_mono - job_started) < first_return_s
+            if (
+                in_first_return
+                or len(pending_flush) >= flush_batch_size
+                or (now_mono - last_flush) >= flush_interval_s
+                or idx == total_count - 1
+            ):
+                _flush_pending()
+        # 刷出末尾剩余（若最后一个策略失败导致前面尚有未落盘批次），不再重复全量覆写
+        _flush_pending()
         strategy_run_queue.record_run_timings(data_dir, elapsed_map)
 
     handle = strategy_run_queue.MANAGER.get_or_submit(key, ordered_ids, job)

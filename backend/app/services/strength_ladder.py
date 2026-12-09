@@ -9,7 +9,7 @@ from datetime import date
 
 import polars as pl
 
-from app.indicators.abnormal_rules import benchmark_key
+from app.price_limits import polars_is_risk_warning_name
 from app.services.screener import ScreenerService
 
 NEAR_HIGH_RATIO = 0.995
@@ -22,18 +22,17 @@ def _filter_pure_universe(frame: pl.DataFrame) -> pl.DataFrame:
     """统一收敛至沪深主板(60/00)+创业板(30)非 ST 普通 A 股。"""
     if frame.is_empty() or "symbol" not in frame.columns:
         return frame
-    has_name = "name" in frame.columns
-    has_st = "is_st" in frame.columns
-    cols = ["symbol"] + (["name"] if has_name else []) + (["is_st"] if has_st else [])
-    keep = [
-        bool(
-            row.get("symbol")
-            and not (has_st and row.get("is_st") is True)
-            and benchmark_key(str(row["symbol"]).upper(), row.get("name") if has_name else None) is not None
+    cond = (
+        pl.col("symbol").is_not_null()
+        & pl.col("symbol").cast(pl.String).str.to_uppercase().str.contains(
+            r"^(60\d{4}\.SH|00\d{4}\.SZ|30\d{4}\.SZ)$"
         )
-        for row in frame.select(cols).iter_rows(named=True)
-    ]
-    return frame.filter(pl.Series("_keep", keep))
+    )
+    if "is_st" in frame.columns:
+        cond = cond & ~pl.col("is_st").fill_null(False)
+    if "name" in frame.columns:
+        cond = cond & ~polars_is_risk_warning_name(pl.col("name"))
+    return frame.filter(cond)
 
 
 def build_strength_ladder(frame: pl.DataFrame, as_of: date | None) -> dict:

@@ -103,9 +103,11 @@ def test_numeric_only_specs(data_dir):
 
 
 def test_ensure_synced_registers_and_unregisters(data_dir):
+    from app.factors import registry as _registry
+
     _mk_config(data_dir)
-    assert get_factor(COL) is None
-    ext_factors.ensure_synced(data_dir)
+    assert COL not in _registry._REGISTRY
+    # get_factor("ext_...") 惰性触发同步
     assert get_factor(COL) is not None
     assert COL in custom_signals.allowed_fields()  # 信号字段白名单自动并入
     # 删除配置 → 下次同步注销

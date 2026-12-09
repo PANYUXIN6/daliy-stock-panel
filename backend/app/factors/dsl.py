@@ -320,6 +320,8 @@ def _check_call(node: dict, errors: list[DslError]) -> dict[str, float]:
         return {}
     constants: dict[str, float] = {}
     for index, const_name in enumerate(const_names):
+        if n_expr + index >= len(args):
+            continue
         arg = args[n_expr + index]
         value = _const_value(arg)
         if value is None:
@@ -421,7 +423,7 @@ def _rolling_apply(inner: pl.Expr, op: str, n: int, extra: dict[str, float]) -> 
     raise AssertionError(op)
 
 
-def _compile_node(node: dict) -> tuple[pl.Expr | None, bool, bool]:
+def _compile_node(node: dict, *, in_ts_context: bool = False) -> tuple[pl.Expr | None, bool, bool]:
     """返回 (expr, needs_symbol_window, is_bool)。
 
     needs_symbol_window=True 表示该子树含 ts 窗口逻辑但尚未挂 over;
@@ -434,52 +436,56 @@ def _compile_node(node: dict) -> tuple[pl.Expr | None, bool, bool]:
         # 基准列/base 因子/虚拟因子统一以列引用; 虚拟因子由调用方物化 (运行期缺列 fail-closed)
         return pl.col(node["value"]), False, False
     if kind == "unary":
-        operand, needs_window, _ = _compile_node(node["children"][0])
+        operand, needs_window, _ = _compile_node(node["children"][0], in_ts_context=in_ts_context)
         if operand is None:
             return None, False, False
         return -operand, needs_window, False
     if kind == "bin":
         op = node["value"]
-        left, left_window, _ = _compile_node(node["children"][0])
-        right, right_window, _ = _compile_node(node["children"][1])
+        left, left_window, _ = _compile_node(node["children"][0], in_ts_context=in_ts_context)
+        right, right_window, _ = _compile_node(node["children"][1], in_ts_context=in_ts_context)
         if left is None or right is None:
             return None, False, False
-        if left_window:
-            left = left.over("symbol")
-        if right_window:
-            right = right.over("symbol")
+        if in_ts_context:
+            needs_window = left_window or right_window
+        else:
+            if left_window:
+                left = left.over("symbol")
+            if right_window:
+                right = right.over("symbol")
+            needs_window = False
         if op == "+":
-            return left + right, False, False
+            return left + right, needs_window, False
         if op == "-":
-            return left - right, False, False
+            return left - right, needs_window, False
         if op == "*":
-            return left * right, False, False
+            return left * right, needs_window, False
         if op == "/":
-            return _safe_div(left, right), False, False
+            return _safe_div(left, right), needs_window, False
         if op in _CMP_METHOD:
-            return getattr(left, _CMP_METHOD[op])(right), False, True
+            return getattr(left, _CMP_METHOD[op])(right), needs_window, True
         if op == "and":
-            return left & right, False, True
+            return left & right, needs_window, True
         if op == "or":
-            return left | right, False, True
+            return left | right, needs_window, True
         return None, False, False
     if kind == "call":
-        return _compile_call(node)
+        return _compile_call(node, in_ts_context=in_ts_context)
     return None, False, False
 
 
-def _compile_call(node: dict) -> tuple[pl.Expr | None, bool, bool]:
+def _compile_call(node: dict, *, in_ts_context: bool = False) -> tuple[pl.Expr | None, bool, bool]:
     name = node["value"]
     children = node["children"]
     constants: dict[str, float] = node.get("_constants", {})
     n_expr, _ = OPERATORS[name]
 
     if name in TS_OPERATORS:
-        inner, _, _ = _compile_node(children[0])
+        inner, _, _ = _compile_node(children[0], in_ts_context=True)
         if inner is None:
             return None, False, False
         if name in ("ts_corr", "ts_cov"):
-            second, _, _ = _compile_node(children[1])
+            second, _, _ = _compile_node(children[1], in_ts_context=True)
             if second is None:
                 return None, False, False
             n = int(constants.get("n", 0))
@@ -493,7 +499,7 @@ def _compile_call(node: dict) -> tuple[pl.Expr | None, bool, bool]:
         return expr, True, False
 
     if name in CROSS_OPERATORS:
-        inner, inner_window, _ = _compile_node(children[0])
+        inner, inner_window, _ = _compile_node(children[0], in_ts_context=False)
         if inner is None:
             return None, False, False
         if inner_window:
@@ -511,47 +517,58 @@ def _compile_call(node: dict) -> tuple[pl.Expr | None, bool, bool]:
         return inner.clip(mean - k * std, mean + k * std), False, False
 
     if name == "if_else":
-        cond, cond_window, _ = _compile_node(children[0])
-        then_expr, then_window, _ = _compile_node(children[1])
-        else_expr, else_window, _ = _compile_node(children[2])
+        cond, cond_window, _ = _compile_node(children[0], in_ts_context=in_ts_context)
+        then_expr, then_window, _ = _compile_node(children[1], in_ts_context=in_ts_context)
+        else_expr, else_window, _ = _compile_node(children[2], in_ts_context=in_ts_context)
         if cond is None or then_expr is None or else_expr is None:
             return None, False, False
-        if cond_window:
-            cond = cond.over("symbol")
-        if then_window:
-            then_expr = then_expr.over("symbol")
-        if else_window:
-            else_expr = else_expr.over("symbol")
-        return pl.when(cond).then(then_expr).otherwise(else_expr), False, False
+        if in_ts_context:
+            needs_window = cond_window or then_window or else_window
+        else:
+            if cond_window:
+                cond = cond.over("symbol")
+            if then_window:
+                then_expr = then_expr.over("symbol")
+            if else_window:
+                else_expr = else_expr.over("symbol")
+            needs_window = False
+        return pl.when(cond).then(then_expr).otherwise(else_expr), needs_window, False
 
     args: list[pl.Expr | None] = []
     arg_windows: list[bool] = []
     for index in range(n_expr):
-        arg, arg_window, _ = _compile_node(children[index])
+        arg, arg_window, _ = _compile_node(children[index], in_ts_context=in_ts_context)
         args.append(arg)
         arg_windows.append(arg_window)
     if any(arg is None for arg in args):
         return None, False, False
-    resolved: list[pl.Expr] = []
-    for arg, arg_window in zip(args, arg_windows, strict=True):
-        resolved.append(arg.over("symbol") if arg_window else arg)
+    if in_ts_context:
+        resolved = [arg for arg in args if arg is not None]
+        needs_window = any(arg_windows)
+    else:
+        resolved = [
+            arg.over("symbol") if arg_window else arg
+            for arg, arg_window in zip(args, arg_windows, strict=True)
+            if arg is not None
+        ]
+        needs_window = False
     first = resolved[0]
     if name == "log":
-        return pl.when(first > 0).then(first.log()).otherwise(None), False, False
+        return pl.when(first > 0).then(first.log()).otherwise(None), needs_window, False
     if name == "abs":
-        return first.abs(), False, False
+        return first.abs(), needs_window, False
     if name == "sign":
-        return first.sign(), False, False
+        return first.sign(), needs_window, False
     if name == "sqrt":
-        return pl.when(first >= 0).then(first.sqrt()).otherwise(None), False, False
+        return pl.when(first >= 0).then(first.sqrt()).otherwise(None), needs_window, False
     if name == "power":
-        return first.pow(constants.get("c", 1.0)), False, False
+        return first.pow(constants.get("c", 1.0)), needs_window, False
     if name == "clamp":
-        return first.clip(constants.get("lo"), constants.get("hi")), False, False
+        return first.clip(constants.get("lo"), constants.get("hi")), needs_window, False
     if name == "min":
-        return pl.min_horizontal(*resolved), False, False
+        return pl.min_horizontal(*resolved), needs_window, False
     if name == "max":
-        return pl.max_horizontal(*resolved), False, False
+        return pl.max_horizontal(*resolved), needs_window, False
     return None, False, False
 
 
@@ -719,14 +736,18 @@ def compile_formula(text: str) -> CompiledFormula:
     # 运行期帧变换: 检查全部引用列 (基准依赖 + 引用因子) 存在, 否则 None (E013 fail-closed)
     required_columns = set(dependencies) | set(referenced_factors)
     staged_exprs = temp_exprs  # 依赖顺序已排
+    temp_aliases = [item["alias"] for item in reversed(temp_roots)]
 
     def frame_transform(frame: pl.DataFrame) -> pl.DataFrame | None:
         if not required_columns.issubset(set(frame.columns)):
             return None
         result = frame
-        if staged_exprs:
-            result = result.with_columns(staged_exprs)
-        return result.with_columns(compiled.alias(FACTOR_COLUMN))
+        for expr in staged_exprs:
+            result = result.with_columns(expr)
+        result = result.with_columns(compiled.alias(FACTOR_COLUMN))
+        if temp_aliases:
+            result = result.drop(temp_aliases)
+        return result
 
     return CompiledFormula(
         ok=True,

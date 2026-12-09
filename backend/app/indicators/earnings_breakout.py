@@ -14,9 +14,18 @@ def upward_gap_expr() -> pl.Expr:
 
 
 def _pullback_prices(bars: pl.DataFrame) -> pl.DataFrame:
-    return compute_indicators(bars.sort("date"), needed={"bull_bear_line", "ma20"}).with_columns(
+    return compute_indicators(bars.sort("date"), needed={"bull_bear_line", "ma20"}, assume_sorted=True).with_columns(
         (pl.col("close") > pl.col("close").shift(1)).fill_null(False)
         .cast(pl.Float64).rolling_sum(12, min_samples=1).truediv(12).mul(100).alias("_eg_psy"),
+    )
+
+
+def _pullback_prices_vectorized(bars: pl.DataFrame) -> pl.DataFrame:
+    ordered = bars.sort(["symbol", "date"])
+    return compute_indicators(ordered, needed={"bull_bear_line", "ma20"}, assume_sorted=True).with_columns(
+        (pl.col("close") > pl.col("close").shift(1).over("symbol")).fill_null(False)
+        .cast(pl.Float64).rolling_sum(12, min_samples=1).over("symbol")
+        .truediv(12).mul(100).alias("_eg_psy"),
     )
 
 
@@ -27,18 +36,26 @@ def _pullback_common() -> pl.Expr:
             & (pl.col("close") > pl.col("open")))
 
 
+def _pullback_common_over_symbol() -> pl.Expr:
+    line, ma20 = pl.col("bull_bear_line"), pl.col("ma20")
+    return ((pl.col("_eg_psy") <= 50) & (pl.col("close") > line)
+            & ((line > line.shift(1).over("symbol")) | (ma20 > ma20.shift(1).over("symbol")))
+            & (pl.col("close") > pl.col("open")))
+
+
 def pullback_price_candidates(
     bars: pl.DataFrame, targets: pl.DataFrame, *, prepared: dict[str, pl.DataFrame] | None = None,
 ) -> pl.DataFrame:
     """仅依据回踩共同价格条件筛候选；不需要财报，不修改最终信号口径。"""
-    frames = []
-    for group in filter_halt_days(bars).partition_by("symbol", maintain_order=True):
-        prices = _pullback_prices(group)
-        if prepared is not None:
-            prepared[str(group["symbol"][0])] = prices
-        eligible = prices.filter(_pullback_common()).select("symbol", "date")
-        frames.append(eligible.join(targets.select("symbol", "date").unique(), on=["symbol", "date"], how="semi"))
-    return pl.concat(frames) if frames else targets.select("symbol", "date").head(0)
+    valid = filter_halt_days(bars)
+    if valid.is_empty() or targets.is_empty():
+        return targets.select("symbol", "date").head(0)
+    prices = _pullback_prices_vectorized(valid)
+    if prepared is not None:
+        for group in prices.partition_by("symbol", maintain_order=True):
+            prepared[str(group["symbol"][0])] = group
+    eligible = prices.filter(_pullback_common_over_symbol()).select("symbol", "date")
+    return eligible.join(targets.select("symbol", "date").unique(), on=["symbol", "date"], how="semi")
 
 
 def compute_earnings_breakout(bars: pl.DataFrame, event_dates: set[date]) -> pl.DataFrame:

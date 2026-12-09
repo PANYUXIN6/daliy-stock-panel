@@ -291,8 +291,10 @@ def test_manual_generation_prepares_only_when_needed_then_publishes(manual_runti
         store.save_readiness(str(state.day), {'complete': False})
     if initial == 'changed':
         bump_enriched_generation(state.root, 'stock')
+    from app.services import job_runner
+
     refreshed = Mock()
-    monkeypatch.setattr(pipeline, 'finalize_market_data', refreshed)
+    monkeypatch.setattr(job_runner, 'finalize_market_data', refreshed)
     caps = object()
     quote_service = SimpleNamespace(paused=nullcontext)
 
@@ -331,8 +333,10 @@ def test_manual_preparation_failure_never_publishes_and_refreshes_partial_data(m
     state, registry, _, _ = manual_runtime
     store = EveningReportStore(state.root)
     store.save_readiness(str(state.day), {'complete': False})
+    from app.services import job_runner
+
     refreshed = Mock()
-    monkeypatch.setattr(pipeline, 'finalize_market_data', refreshed)
+    monkeypatch.setattr(job_runner, 'finalize_market_data', refreshed)
 
     def prepare(*args, on_progress, **kwargs):
         on_progress('sync_daily', 45, '准备正式行情')
@@ -397,7 +401,9 @@ def test_manual_preparation_requires_confirmed_calendar_after_refresh(manual_run
     prepared = Mock(side_effect=prepare)
     monkeypatch.setattr(trading_day, 'sync_calendar', refreshed)
     monkeypatch.setattr(daily_pipeline, 'run_now', prepared)
-    monkeypatch.setattr(pipeline, 'finalize_market_data', lambda *a: None)
+    from app.services import job_runner
+
+    monkeypatch.setattr(job_runner, 'finalize_market_data', lambda *a: None)
     async def run():
         result = await jobs.trigger(state.repo, day=state.day, capset=object())
         await drain_tasks()
@@ -600,8 +606,10 @@ def test_capacity_queued_evening_can_cancel_without_computing(task_runtime, monk
 def test_historical_request_returns_existing_original_or_unpublished_without_submitting(manual_runtime, monkeypatch):
     state, _, _, _ = manual_runtime
     store = EveningReportStore(state.root)
+    from app.services import job_runner
+
     submit = AsyncMock()
-    monkeypatch.setattr(pipeline, '_submit_job', submit)
+    monkeypatch.setattr(job_runner, 'submit_job', submit)
     monkeypatch.setattr(jobs, 'cn_now', lambda: state.now + timedelta(days=1))
     date_key = str(state.day)
     missing = asyncio.run(jobs.trigger(state.repo, day=state.day))

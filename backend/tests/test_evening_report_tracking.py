@@ -275,8 +275,10 @@ def test_tracking_notification_failure_retries_after_restart_without_duplicate_r
 def test_derived_request_key_is_stable_for_same_report_and_market_input(history, monkeypatch):
     from unittest.mock import AsyncMock
     report = history.publish(0)
+    from app.services import job_runner
+
     submit = AsyncMock(return_value={'job_id': 'queued'})
-    monkeypatch.setattr(pipeline, '_submit_job', submit)
+    monkeypatch.setattr(job_runner, 'submit_job', submit)
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=history.root))
     asyncio.run(jobs._queue_tracking(repo, report['date']))
     original_key = submit.call_args.kwargs['request_key']
@@ -303,8 +305,10 @@ def tracking_scheduler(history, monkeypatch):
     # 00:30 Beijing is the previous UTC date. Cancellation follows Beijing days.
     finished = now.replace(hour=0, minute=30).astimezone(UTC).isoformat()
     monkeypatch.setattr(pipeline_jobs, '_now_iso', lambda: finished)
+    from app.services import job_runner
+
     submit = AsyncMock(return_value={'job_id': 'queued'})
-    monkeypatch.setattr(pipeline, '_submit_job', submit)
+    monkeypatch.setattr(job_runner, 'submit_job', submit)
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=history.root))
     asyncio.run(jobs._queue_tracking(repo, day))
     key = submit.call_args.kwargs['request_key']

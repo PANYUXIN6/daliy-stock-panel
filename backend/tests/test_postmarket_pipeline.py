@@ -512,8 +512,10 @@ def schedule(tmp_path, monkeypatch):
     monkeypatch.setattr(daily_pipeline, "_get_app_state", lambda: SimpleNamespace(capabilities=object(), quote_service=None))
     store = JobStore(store_dir=tmp_path / "jobs")
     monkeypatch.setattr(pipeline_jobs, "job_store", store)
+    from app.services import job_runner
+
     submit = AsyncMock(return_value={"job_id": "new"})
-    monkeypatch.setattr(pipeline, "trigger_pipeline_job", submit)
+    monkeypatch.setattr(job_runner, "trigger_pipeline_job", submit)
     return repo, now, store, submit
 
 

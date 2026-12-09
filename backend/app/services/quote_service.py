@@ -37,7 +37,7 @@ from datetime import time as dt_time
 
 import polars as pl
 
-from app.market_time import CN_TZ, cn_now, cn_today
+from app.market_time import CN_TZ, cn_now, cn_today, in_continuous_session
 from app.parquet import scan_daily_parquet
 from app.polars_guard import guarded_collect
 from app.services.external_notifications import allowed as external_notifications_allowed
@@ -1322,11 +1322,8 @@ class QuoteService:
         本地日历未知或休市时不评估。
         """
         now = cn_now()
-        t = now.time()
-        morning = dt_time(9, 30) <= t <= dt_time(11, 30)
-        afternoon = dt_time(13, 0) <= t <= dt_time(15, 0)
         from app.services import trading_day
-        return trading_day.is_trading_day(now) is True and (morning or afternoon)
+        return in_continuous_session(now) and trading_day.is_trading_day(now) is True
 
     @staticmethod
     def _save_enabled(enabled: bool) -> None:

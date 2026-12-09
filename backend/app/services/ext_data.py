@@ -13,7 +13,7 @@ from typing import Literal
 
 import polars as pl
 
-from app.market_time import cn_today
+from app.market_time import CN_TZ, cn_today
 from app.services.fs_utils import atomic_write_parquet, atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -918,3 +918,170 @@ def rows_to_parquet(
         lookup=lookup,
         _symbol_normalized="symbol" in df.columns,
     )
+
+
+# ---------------------------------------------------------------------------
+# 扩展表读取、过滤与排序（纯服务层逻辑，不依赖 HTTP）
+# ---------------------------------------------------------------------------
+
+
+def ext_data_dir(config: ExtConfig, data_dir: Path) -> Path:
+    """返回扩展数据的数据目录（snapshot=根目录, timeseries=timeseries 子目录）。"""
+    cfg_dir = data_dir / "ext_data" / config.id
+    return cfg_dir / "timeseries" if config.mode == "timeseries" else cfg_dir
+
+
+def parse_partition_date(raw: str) -> str:
+    """把 `date` 入参规范成 `YYYY-MM-DD` 分区名，防止路径穿越。"""
+    try:
+        return date.fromisoformat(raw).isoformat()
+    except ValueError as exc:
+        raise ValueError(f"日期格式错误: {raw}") from exc
+
+
+def _latest_sync_from_partitions(base: Path) -> str | None:
+    """从 date=xxx 分区目录中找到最新分区的修改时间（北京墙钟）。"""
+    latest_ts: float = 0
+    latest_date: str | None = None
+    for d in base.iterdir():
+        if d.is_dir() and d.name.startswith("date="):
+            for f in d.glob("*.parquet"):
+                mtime = f.stat().st_mtime
+                if mtime > latest_ts:
+                    latest_ts = mtime
+                    latest_date = d.name[5:]
+    if latest_date and latest_ts > 0:
+        ts = datetime.fromtimestamp(latest_ts, tz=CN_TZ).strftime("%H:%M:%S")
+        return f"{latest_date} {ts}"
+    return latest_date
+
+
+def latest_sync_date(config: ExtConfig, data_dir: Path) -> str | None:
+    """扫描数据文件，返回该扩展配置的最新同步时间（北京墙钟，含时分秒）。"""
+    if config.mode == "snapshot":
+        p = data_dir / "ext_data" / config.id / "part.parquet"
+        if p.exists():
+            return datetime.fromtimestamp(p.stat().st_mtime, tz=CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        old = data_dir / "instruments_ext"
+        if old.exists():
+            return _latest_sync_from_partitions(old)
+        return None
+
+    base = ext_data_dir(config, data_dir)
+    if not base.exists():
+        base = data_dir / "kline_ext"
+    if not base.exists():
+        return None
+    return _latest_sync_from_partitions(base)
+
+
+def ext_date_range(config: ExtConfig, data_dir: Path) -> list[str] | None:
+    """返回时序型扩展数据的日期范围 [最早, 最新]。"""
+    if config.mode != "timeseries":
+        return None
+    base = ext_data_dir(config, data_dir)
+    if not base.exists():
+        base = data_dir / "kline_ext"
+    if not base.exists():
+        return None
+    dates = [d.name[5:] for d in base.iterdir() if d.is_dir() and d.name.startswith("date=")]
+    if not dates:
+        return None
+    dates.sort()
+    return [dates[0], dates[-1]]
+
+
+def read_ext_dataframe(
+    config: ExtConfig,
+    data_dir: Path,
+    snapshot_date: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> tuple[pl.DataFrame, str | None]:
+    """读取扩展表数据（非法日期或不支持的范围抛 ValueError）。
+
+    - snapshot: 当前快照（不支持日期范围）。
+    - timeseries + snapshot_date: 单日分区。
+    - timeseries + start_date/end_date: 范围内全部分区 diagonal concat，active_date 返回 "首..末"。
+    """
+    cfg_dir = data_dir / "ext_data" / config.id
+
+    if config.mode == "snapshot":
+        if start_date or end_date:
+            raise ValueError("快照模式无历史分区, 不支持日期范围查询")
+        path = cfg_dir / "part.parquet"
+        if not path.exists():
+            return pl.DataFrame(), None
+        return pl.read_parquet(path), latest_sync_date(config, data_dir)
+
+    base = cfg_dir / "timeseries"
+    if not base.exists():
+        return pl.DataFrame(), None
+
+    if snapshot_date:
+        day = parse_partition_date(snapshot_date)
+        path = base / f"date={day}" / "part.parquet"
+        if not path.exists():
+            return pl.DataFrame(), day
+        return pl.read_parquet(path), day
+
+    partitions = sorted(
+        d for d in base.iterdir()
+        if d.is_dir() and d.name.startswith("date=") and (d / "part.parquet").exists()
+    )
+    if not partitions:
+        return pl.DataFrame(), None
+
+    if start_date or end_date:
+        lo = parse_partition_date(start_date) if start_date else None
+        hi = parse_partition_date(end_date) if end_date else None
+        if lo and hi and lo > hi:
+            raise ValueError(f"start_date {lo} 晚于 end_date {hi}")
+        selected = [
+            d for d in partitions
+            if (not lo or d.name[5:] >= lo) and (not hi or d.name[5:] <= hi)
+        ]
+        if not selected:
+            return pl.DataFrame(), None
+        frames = []
+        for d in selected:
+            f = pl.read_parquet(d / "part.parquet")
+            day = d.name[5:]
+            if "date" not in f.columns:
+                f = f.with_columns(pl.lit(day).alias("date"))
+            elif "data_date" not in f.columns:
+                f = f.with_columns(pl.lit(day).alias("data_date"))
+            frames.append(f)
+        df = pl.concat(frames, how="diagonal") if len(frames) > 1 else frames[0]
+        return df, f"{selected[0].name[5:]}..{selected[-1].name[5:]}"
+
+    latest = partitions[-1]
+    return pl.read_parquet(latest / "part.parquet"), latest.name[5:]
+
+
+def apply_row_filters(df: pl.DataFrame, filters: list[str] | None) -> pl.DataFrame:
+    """等值过滤: 每个条目 `field:v1|v2` (值间 OR); 多条目间 AND; 按字符串比较。"""
+    if not filters:
+        return df
+    for entry in filters:
+        field, sep, raw_values = entry.partition(":")
+        field = field.strip()
+        values = [v for v in (raw_values.split("|") if sep else []) if v != ""]
+        if not field or not values:
+            raise ValueError(f"过滤条件格式错误 (应为 字段:值1|值2): {entry}")
+        if field not in df.columns:
+            raise ValueError(f"过滤字段不存在: {field} (可用: {df.columns})")
+        df = df.filter(pl.col(field).cast(pl.Utf8).is_in(values))
+    return df
+
+
+def apply_row_sort(df: pl.DataFrame, sort: str | None) -> pl.DataFrame:
+    """排序: `field` 升序 / `field:desc` 降序; 未知字段抛 ValueError。"""
+    if not sort:
+        return df
+    field, _, direction = sort.partition(":")
+    field = field.strip()
+    descending = direction.strip().lower() == "desc"
+    if field not in df.columns:
+        raise ValueError(f"排序字段不存在: {field} (可用: {df.columns})")
+    return df.sort(field, descending=descending, nulls_last=True)

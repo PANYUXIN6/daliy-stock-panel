@@ -221,9 +221,8 @@ def _require_preparation_time(day: date) -> None:
 def _prepare_and_generate(repo, quote_service, capset, day: date, *,
                           progress, automatic: bool, diagnostics: bool,
                           force: bool = False) -> dict:
-    from app.api.pipeline import finalize_market_data
     from app.jobs import daily_pipeline
-    from app.services import trading_day
+    from app.services import job_runner, trading_day
 
     data_dir = repo.store.data_dir
     if not force and EveningReportStore(data_dir).has_original(day.isoformat()):
@@ -254,7 +253,7 @@ def _prepare_and_generate(repo, quote_service, capset, day: date, *,
                                    postmarket=True, target_date=day, evening_only=True)
         finally:
             # Preparation may have written data even when acceptance or cancellation fails.
-            finalize_market_data(repo, quote_service)
+            job_runner.finalize_market_data(repo, quote_service)
         progress('evening_report', 75, '必要数据验收完成，开始生成每日晚报…')
         require_ready(data_dir, day)
     return generate(repo, day, progress=progress, diagnostics=diagnostics, capset=capset, force=force)
@@ -262,7 +261,7 @@ def _prepare_and_generate(repo, quote_service, capset, day: date, *,
 
 async def trigger(repo, quote_service=None, *, day: date, revision: bool = False, automatic: bool = False,
                   diagnostics: bool = False, capset=None, force: bool = False) -> dict:
-    from app.api.pipeline import _submit_job
+    from app.services import job_runner
 
     data_dir = repo.store.data_dir
     store = EveningReportStore(data_dir)
@@ -297,7 +296,7 @@ async def trigger(repo, quote_service=None, *, day: date, revision: bool = False
             raise HTTPException(status_code=409, detail=str(exc)) from exc
     context = copy_context()
     key = f'evening_report:{day}:live'
-    result = await _submit_job(
+    result = await job_runner.submit_job(
         repo, quote_service,
         lambda progress: lambda: context.run(_prepare_and_generate, repo, quote_service, capset, day,
                                              progress=progress,
@@ -348,7 +347,7 @@ async def after_job(repo, job: dict) -> None:
 
 
 async def _queue_tracking(repo, day: str) -> dict | None:
-    from app.api.pipeline import _submit_job
+    from app.services import job_runner
     from app.services.evening_report_tracking import refresh_after_publication, refresh_completed
     from app.services.pipeline_jobs import job_store
 
@@ -387,9 +386,9 @@ async def _queue_tracking(repo, day: str) -> dict | None:
         return lambda: refresh_after_publication(data_dir, day, cancel_check=check, request_key=key)
 
     try:
-        return await _submit_job(repo, None, make_run, request_key=key,
-                                 datasets=['evening_report_tracking'], finalize=lambda: None,
-                                 pause_quotes=False)
+        return await job_runner.submit_job(repo, None, make_run, request_key=key,
+                                           datasets=['evening_report_tracking'], finalize=lambda: None,
+                                           pause_quotes=False)
     except HTTPException:
         logger.exception('晚报已保留，观察历史派生任务暂未取得执行槽，后续盘后任务将重试')
         return None
@@ -403,7 +402,7 @@ def _later(first: str | None, second: str | None) -> bool:
 
 async def run_retention(repo) -> dict | None:
     """Daily bounded maintenance, serialized with collection and publication."""
-    from app.api.pipeline import _submit_job
+    from app.services import job_runner
     from app.services.evening_report_tracking import prune_tracking
     from app.services.pipeline_jobs import job_store
 
@@ -429,8 +428,8 @@ async def run_retention(repo) -> dict | None:
         return run
 
     try:
-        return await _submit_job(repo, None, make_run, request_key=key, datasets=[],
-                                 finalize=lambda: None, pause_quotes=False)
+        return await job_runner.submit_job(repo, None, make_run, request_key=key, datasets=[],
+                                           finalize=lambda: None, pause_quotes=False)
     except HTTPException as exc:
         if exc.status_code != 409:
             raise

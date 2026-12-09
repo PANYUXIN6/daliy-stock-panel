@@ -1369,50 +1369,16 @@ def _push_phase_change_alert(data_dir) -> None:
 def _run_tracked(fn, job_label: str) -> bool:
     """调度触发时包装 JobStore 跟踪，确保同步历史有记录。
 
-    单飞: 若已有活跃(pending∨running)任务(手动同步中), 本次调度直接跳过, 不并发。
-    重任务执行槽: 再挡一层僵尸并发(reap 后线程仍活时不得并行写 parquet)。
+    单飞与重任务执行槽委托给 `services.job_runner.run_tracked_sync`。
     返回 True 仅表示任务已成功并且执行槽已释放。
     """
-    from app.services.pipeline_jobs import (
-        JobCancelledError,
-        job_store,
-        release_run_slot,
-        run_with_capacity,
-        try_acquire_run_slot,
-    )
+    from app.services.job_runner import run_tracked_sync
     from app.services.trading_day import is_trading_day
+
     if is_trading_day() is not True:
         logger.info("scheduled %s skipped: local calendar not trading/ready", job_label)
         return False
-
-    job_id, is_new = job_store.create()
-    if not is_new:
-        logger.info("scheduled %s 跳过: 已有活跃任务在运行 (job_id=%s)", job_label, job_id)
-        return False
-    if not try_acquire_run_slot(job_id):
-        logger.warning("scheduled %s 跳过: 重任务执行槽被占用(疑似上次任务卡死)", job_label)
-        job_store.fail(job_id, f"scheduled {job_label} skipped: 已有数据任务在运行")
-        return False
-
-    def progress(stage: str, pct: int, msg: str, stage_pct: int | None = None,
-                 skip_log: bool = False, **task_fields) -> None:
-        job_store.progress(job_id, stage, pct, msg, stage_pct=stage_pct, skip_log=skip_log, **task_fields)
-
-    succeeded = False
-    try:
-        result = run_with_capacity(job_id, lambda: fn(on_progress=progress))
-        job_store.succeed(job_id, result)
-        succeeded = True
-        logger.info("scheduled %s completed: job_id=%s", job_label, job_id)
-    except JobCancelledError:
-        # 已由 terminate() 标记失败(卡死/手动取消), 拉取线程在分块回调处自行退出
-        logger.warning("scheduled %s cancelled: job_id=%s", job_label, job_id)
-    except Exception:
-        logger.exception("scheduled %s failed: job_id=%s", job_label, job_id)
-        job_store.fail(job_id, f"scheduled {job_label} failed")
-    finally:
-        release_run_slot(job_id)
-    return succeeded
+    return run_tracked_sync(fn, job_label)
 
 
 # ================================================================

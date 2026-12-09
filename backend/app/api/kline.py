@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures as _cf
 import gzip
 import json
 import logging
@@ -24,28 +23,23 @@ from app.price_limits import (
     price_limit_pct,
 )
 from app.services import kline_sync, minute_adjust, trading_day
+from app.services.fs_utils import sanitize_json_value
+from app.services.job_runner import (
+    _long_task_executor,
+    finalize_market_data,
+    submit_job,
+)
 from app.services.ordinary_minute import minute_allowed as _minute_allowed
 from app.services.pipeline_jobs import JobBusyError
 
 logger = logging.getLogger(__name__)
-_tasks: set[asyncio.Task] = set()
 
 router = APIRouter(prefix="/api/kline", tags=["kline"])
 
 
 def _json_safe(obj):
-    """把 nan/inf 换成 None, 保证 JSON 合法。
-
-    gzip 路径原先 allow_nan=True, 会写出前端 JSON.parse 不能吃的 NaN/Infinity;
-    未压缩路径走 Starlette allow_nan=False, 遇到非有限浮点整段 500。
-    """
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {k: _json_safe(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_json_safe(v) for v in obj]
-    return obj
+    """把 nan/inf 换成 None, 保证 JSON 合法（委托 fs_utils.sanitize_json_value）。"""
+    return sanitize_json_value(obj)
 
 
 def _gzip_payload(request: Request, payload: dict, *, pref_key: str) -> dict | Response:
@@ -739,11 +733,10 @@ async def fetch_minute(request: Request, body: dict):
     if not _minute_allowed(capset):
         raise HTTPException(status_code=403, detail="分钟数据能力不可用，请在数据源设置中配置")
 
-    from app.api.pipeline import _submit_job
     from app.services.ordinary_minute import fetch_missing_symbol_minutes
 
     asset_type = repo.resolve_asset_type(symbol)
-    result = await _submit_job(
+    result = await submit_job(
         repo, getattr(request.app.state, "quote_service", None),
         lambda progress: lambda: fetch_missing_symbol_minutes(repo, capset, symbol, trade_date, progress),
         request_key=f"minute_fetch:{asset_type}:{symbol}:{trade_date}", datasets=["minute"],
@@ -766,7 +759,6 @@ def get_minute_fetch_job(job_id: str):
 
 
 async def _sync_daily_job(request: Request, symbols: list[str], days: int) -> dict:
-    from app.api.pipeline import _submit_job
     repo = request.app.state.repo
     capset = request.app.state.capabilities
 
@@ -782,8 +774,8 @@ async def _sync_daily_job(request: Request, symbols: list[str], days: int) -> di
             return {"symbols": symbols, "rows_written": rows, "zero_row_symbols": zero}
         return run
 
-    return await _submit_job(repo, getattr(request.app.state, "quote_service", None), make_run,
-                             request_key=f"daily:{','.join(sorted(set(symbols)))}:{days}", datasets=["daily"])
+    return await submit_job(repo, getattr(request.app.state, "quote_service", None), make_run,
+                            request_key=f"daily:{','.join(sorted(set(symbols)))}:{days}", datasets=["daily"])
 
 
 @router.post("/sync")
@@ -829,17 +821,7 @@ async def sync_minute(request: Request):
 
 async def trigger_minute_sync(repo, capset, *, override_days=None, extend_flag=None) -> dict:
     """触发分钟K同步/向前扩展后台任务(HTTP 端点与 AI 助手共用同一条触发路径)。"""
-    import asyncio
-
     from app.api.data import invalidate_storage_cache
-    from app.services.collection_status import collection_context
-    from app.services.pipeline_jobs import (
-        JobCancelledError,
-        job_store,
-        release_run_slot,
-        run_with_capacity,
-        try_acquire_run_slot,
-    )
     from app.services.preferences import get_minute_sync_days
     from app.tickflow.pools import get_pool
 
@@ -849,38 +831,34 @@ async def trigger_minute_sync(repo, capset, *, override_days=None, extend_flag=N
     extend_backward = bool(extend_flag) or days >= 365
     # 默认范围在任务提交时固定, 排队期间修改设置不改变本次实际拉取范围。
     context_key = f"minute_batch:{days}:{extend_backward}"
-    context = collection_context(context_key, repo)
-    # 分钟K全市场同步是长任务(数据量是日K的 ~240 倍),用更宽松的卡死阈值
-    try:
-        job_id, is_new = job_store.create(long_running=True, request_key=f"minute_batch:{override_days}:{bool(extend_flag)}")
-    except JobBusyError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if not is_new:
-        return {"status": "reused", "job_id": job_id}
+    wrote_rows = False
 
-    async def task() -> None:
-        if not try_acquire_run_slot(job_id):
-            job_store.fail(job_id, "已有数据任务在运行(或上一次任务卡死未结束),请稍后再试")
-            return
-        loop = asyncio.get_event_loop()
+    def on_persist(rows: int) -> None:
+        nonlocal wrote_rows
+        wrote_rows = wrote_rows or rows > 0
 
-        def progress(stage: str, pct: int, msg: str) -> None:
-            job_store.progress(job_id, stage, pct, msg)
+    def finalize() -> None:
+        if wrote_rows:
+            # 分块已落盘即对读者发布，失败/取消不撤回已完成的块。
+            from app.jobs.daily_pipeline import _refresh_single_view
+            from app.services.shared_runtime import publish_data_update
 
-        wrote_rows = False
+            _refresh_single_view(repo, "kline_minute")
+            publish_data_update(repo.store.data_dir, ["minute"])
+            invalidate_storage_cache()
 
-        def on_persist(rows: int) -> None:
+    def make_run(progress):
+        def _run() -> dict:
             nonlocal wrote_rows
-            wrote_rows = wrote_rows or rows > 0
+            from app.services.ordinary_minute import MINUTE_COLLECTION_LOCK
 
-        try:
             progress("sync_minute", 5, "解析标的池…")
             universe = sorted(set(get_pool("watchlist")) | set(get_pool("CN_Equity_A")))
-            # 补充 instruments 全量标的，覆盖北交所、新股等
             inst_path = repo.store.data_dir / "instruments" / "instruments.parquet"
             if inst_path.exists():
                 with suppress(Exception):
                     import polars as pl
+
                     inst = pl.read_parquet(inst_path, columns=["symbol"])
                     universe = sorted(set(universe) | set(inst["symbol"].to_list()))
             # 全市场股票任务排除指数，指数由普通分钟采集写入独立分区。
@@ -889,53 +867,32 @@ async def trigger_minute_sync(repo, capset, *, override_days=None, extend_flag=N
             progress("sync_minute", 10, f"标的池 {len(universe)} 只")
 
             def _on_chunk(done: int, total: int, seg_label: str) -> None:
-                # 进度映射: 10% (标的池解析完) → 95%, 留 5% 给写入+刷新
                 pct = 10 + int((done / max(total, 1)) * 85)
                 progress("sync_minute", pct, f"拉取分钟K… {done}/{total} 批 [{seg_label}]")
 
-            def _run():
-                nonlocal wrote_rows
-                from app.services.ordinary_minute import MINUTE_COLLECTION_LOCK
-                try:
-                    with MINUTE_COLLECTION_LOCK:
-                        progress("sync_minute", 10, "开始采集分钟K…")
-                        written = kline_sync.sync_and_persist_minute(
-                            universe, repo, capset, days=days,
-                            extend_backward=extend_backward,
-                            on_chunk_done=_on_chunk,
-                            on_persist=on_persist,
-                        )
-                        wrote_rows = wrote_rows or written > 0
-                        return written
-                finally:
-                    if wrote_rows:
-                        # 分块已落盘即对读者发布，失败/取消不撤回已完成的块。
-                        from app.jobs.daily_pipeline import _refresh_single_view
-                        from app.services.shared_runtime import publish_data_update
-                        _refresh_single_view(repo, "kline_minute")
-                        publish_data_update(repo.store.data_dir, ["minute"])
-                        invalidate_storage_cache()
-
-            written = await loop.run_in_executor(_long_task_executor, run_with_capacity, job_id, _run)
+            with MINUTE_COLLECTION_LOCK:
+                progress("sync_minute", 10, "开始采集分钟K…")
+                written = kline_sync.sync_and_persist_minute(
+                    universe, repo, capset, days=days,
+                    extend_backward=extend_backward,
+                    on_chunk_done=_on_chunk,
+                    on_persist=on_persist,
+                )
+                wrote_rows = wrote_rows or written > 0
             progress("done", 100, f"分钟 K 同步完成,{written} 行")
-            result = {"minute_rows": written, "universe_size": len(universe)}
-            if context == collection_context(context_key, repo):
-                result["collection_context"] = context
-            job_store.succeed(job_id, result)
-            invalidate_storage_cache()
-        except JobCancelledError:
-            # 已由 terminate() 标记失败, 拉取线程在分块回调处自行退出
-            invalidate_storage_cache()
-        except Exception as e:  # noqa: BLE001
-            job_store.fail(job_id, str(e))
-            invalidate_storage_cache()
-        finally:
-            release_run_slot(job_id)
+            return {"minute_rows": written, "universe_size": len(universe)}
 
-    running = asyncio.create_task(task())
-    _tasks.add(running)
-    running.add_done_callback(_tasks.discard)
-    return {"status": "started", "job_id": job_id}
+        return _run
+
+    result = await submit_job(
+        repo, None, make_run,
+        request_key=f"minute_batch:{override_days}:{bool(extend_flag)}",
+        context_key=context_key,
+        finalize=finalize,
+        pause_quotes=False,
+        long_running=True,
+    )
+    return {"status": "reused" if result["reused"] else "started", "job_id": result["job_id"]}
 
 
 @router.post("/sync_minute_single")
@@ -965,10 +922,9 @@ async def sync_minute_single(request: Request, body: dict):
     if not _minute_allowed(capset):
         raise HTTPException(status_code=403, detail="分钟数据能力不可用")
 
-    from app.api.pipeline import _submit_job
     from app.services.ordinary_minute import sync_symbol_minutes
     days = requested_days if requested_days is not None else get_minute_sync_days()
-    result = await _submit_job(
+    result = await submit_job(
         repo, getattr(request.app.state, "quote_service", None),
         lambda progress: lambda: sync_symbol_minutes(repo, capset, symbol, days, progress),
         request_key=f"minute:{symbol}:{days}", datasets=["minute"],
@@ -986,8 +942,6 @@ async def minute_migrate(request: Request):
     - 失败不标记, 可重复调用续跑 (已换算分区二次运行为 no-op)。
     返回 { partitions, converted_symbols, skipped_no_daily, failed, marked }。
     """
-    import asyncio
-
     repo = request.app.state.repo
     loop = asyncio.get_event_loop()
     stats = await loop.run_in_executor(
@@ -1077,11 +1031,10 @@ async def repair_daily(request: Request):
         if not capset.has(Cap.KLINE_DAILY_BATCH):
             raise HTTPException(status_code=403, detail="当前数据源未提供批量日线能力，请在设置中配置支持日线的数据源")
 
-        from app.api.pipeline import _submit_job, finalize_market_data
         from app.services.repair_daily import run_repair_daily
 
         quote_service = getattr(request.app.state, "quote_service", None)
-        result = await _submit_job(
+        result = await submit_job(
             repo, quote_service,
             lambda progress: lambda: run_repair_daily(repo, capset, start_date, on_progress=progress),
             request_key=f"daily_repair:{start_date.isoformat()}",
@@ -1103,92 +1056,53 @@ async def rebuild_enriched(request: Request):
 
     返回 job_id,可轮询 /api/pipeline/jobs 查看进度。
     """
-    import asyncio
     try:
         repo = request.app.state.repo
 
-        from app.api.data import invalidate_storage_cache
-        from app.services.pipeline_jobs import (
-            JobCancelledError,
-            job_store,
-            release_run_slot,
-            run_with_capacity,
-            try_acquire_run_slot,
-        )
-
-        job_id, is_new = job_store.create(request_key="enriched_rebuild")
-        if not is_new:
-            return {"status": "reused", "job_id": job_id}
-
-        async def task() -> None:
-            if not try_acquire_run_slot(job_id):
-                job_store.fail(job_id, "已有数据任务在运行(或上一次任务卡死未结束),请稍后再试")
-                return
-            loop = asyncio.get_event_loop()
-
-            def progress(stage: str, pct: int, msg: str,
-                         stage_pct: int | None = None, skip_log: bool = False) -> None:
-                job_store.progress(job_id, stage, pct, msg,
-                                   stage_pct=stage_pct, skip_log=skip_log)
-
-            try:
-                progress("rebuild_enriched", 10, "全量计算 enriched…")
+        def make_run(progress):
+            def _run() -> dict:
                 from app.indicators.pipeline import run_pipeline
+
+                progress("rebuild_enriched", 10, "全量计算 enriched…")
 
                 def _batch_progress(cur: int, tot: int) -> None:
                     pct = 10 + int(85 * cur / tot)
-                    progress("rebuild_enriched", pct,
-                             f"计算指标 批次 {cur}/{tot}",
-                             stage_pct=int(100 * cur / tot), skip_log=True)
+                    progress(
+                        "rebuild_enriched", pct,
+                        f"计算指标 批次 {cur}/{tot}",
+                        stage_pct=int(100 * cur / tot), skip_log=True,
+                    )
 
-                written = await loop.run_in_executor(
-                    _long_task_executor, run_with_capacity, job_id,
-                    lambda: run_pipeline(on_batch_done=_batch_progress),
-                )
-
+                written = run_pipeline(on_batch_done=_batch_progress)
                 enriched_dir = repo.store.data_dir / "kline_daily_enriched"
                 enriched_days = len(list(enriched_dir.glob("date=*"))) if enriched_dir.exists() else 0
 
-                # 刷新视图
                 d = repo.store.data_dir.as_posix()
-                for view_name, glob in [
-                    ("kline_enriched", f"{d}/kline_daily_enriched/**/*.parquet"),
-                ]:
-                    try:
-                        repo.db.execute(
-                            f"CREATE OR REPLACE VIEW {view_name} AS "
-                            f"SELECT * FROM read_parquet('{glob}', union_by_name=true)"
-                        )
-                    except Exception:
-                        logger.exception("enriched view refresh failed")
+                try:
+                    repo.db.execute(
+                        "CREATE OR REPLACE VIEW kline_enriched AS "
+                        f"SELECT * FROM read_parquet('{d}/kline_daily_enriched/**/*.parquet', union_by_name=true)"
+                    )
+                except Exception:
+                    logger.exception("enriched view refresh failed")
 
                 progress("rebuild_enriched", 100, f"完成,覆盖 {enriched_days} 天")
-                job_store.succeed(job_id, {
-                    "enriched_days": enriched_days,
-                    "enriched_rows": written,
-                })
-                invalidate_storage_cache()
-            except JobCancelledError:
-                # 已由 terminate() 标记失败, 拉取线程在分块回调处自行退出
-                invalidate_storage_cache()
-            except Exception as e:
-                logger.exception("rebuild_enriched failed: job_id=%s", job_id)
-                job_store.fail(job_id, str(e))
-                invalidate_storage_cache()
-            finally:
-                release_run_slot(job_id)
+                return {"enriched_days": enriched_days, "enriched_rows": written}
 
-        running = asyncio.create_task(task())
-        _tasks.add(running)
-        running.add_done_callback(_tasks.discard)
-        return {"status": "started", "job_id": job_id}
+            return _run
+
+        result = await submit_job(
+            repo, None, make_run,
+            request_key="enriched_rebuild",
+            finalize=lambda: None,
+            pause_quotes=False,
+        )
+        return {"status": "reused" if result["reused"] else "started", "job_id": result["job_id"]}
+    except HTTPException:
+        raise
     except JobBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as e:
         import traceback as _tb
         logger.error("rebuild_enriched error: %s\n%s", e, _tb.format_exc())
         raise HTTPException(status_code=500, detail=str(e)) from e
-
-
-# 长时间任务专用线程池（隔离于 FastAPI 默认线程池，防止阻塞请求处理）
-_long_task_executor = _cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="long-task")

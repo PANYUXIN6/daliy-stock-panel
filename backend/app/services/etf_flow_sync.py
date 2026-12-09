@@ -325,7 +325,7 @@ def sync_board(repo, capset, *, days: int = 22, full_history: bool = False, prog
 
 
 async def submit(repo, capset, quote_service=None, *, days: int = 22, full_history: bool = False):
-    from app.api.pipeline import _submit_job
+    from app.services.job_runner import submit_job
 
     def make_run(progress, cancel_event):
         def check():
@@ -337,8 +337,8 @@ async def submit(repo, capset, quote_service=None, *, days: int = 22, full_histo
         repo.refresh_index_views()
         publish_data_update(repo.store.data_dir, ["etf_flow", "daily", "minute"])
 
-    return await _submit_job(repo, quote_service, make_run, request_key=JOB_KEY,
-                             with_cancel_event=True, finalize=finalize)
+    return await submit_job(repo, quote_service, make_run, request_key=JOB_KEY,
+                            with_cancel_event=True, finalize=finalize)
 
 
 async def run_scheduled(repo):

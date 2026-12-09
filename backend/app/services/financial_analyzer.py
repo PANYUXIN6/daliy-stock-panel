@@ -16,6 +16,7 @@ import polars as pl
 
 from app.services.ai_prompt_data import TABLE_FORMAT_HINT, tabular_records
 from app.services.financial_sync import FINANCIAL_TABLES, get_financial_df
+from app.services.fs_utils import sanitize_records
 
 logger = logging.getLogger(__name__)
 
@@ -42,19 +43,7 @@ def _load_stock_financials(data_dir: Path, symbol: str) -> dict[str, list[dict]]
         if "period_end" in df.columns:
             df = df.sort("period_end", descending=True).head(_MAX_PERIODS)
         # 清洗 NaN/Inf,转成 JSON 安全的 dict 列表
-        rows = []
-        for rec in df.to_dicts():
-            clean = {}
-            for k, v in rec.items():
-                if k == "symbol":
-                    continue  # 不需要重复回传 symbol
-                if isinstance(v, float):
-                    import math
-                    clean[k] = None if not math.isfinite(v) else v
-                else:
-                    clean[k] = v
-            rows.append(clean)
-        result[table] = rows
+        result[table] = sanitize_records(df.to_dicts(), exclude_keys=("symbol",))
     return result
 
 

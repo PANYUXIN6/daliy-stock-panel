@@ -5,10 +5,22 @@ import polars as pl
 
 from app.indicators.pipeline import filter_halt_days
 
-DAILY_COLS = ["symbol", "date", "open", "high", "low", "close", "volume", "amount", "quote_ts"]
+CANONICAL_DAILY_COLS = ["symbol", "date", "open", "high", "low", "close", "volume", "amount"]
+DAILY_COLS = [*CANONICAL_DAILY_COLS, "quote_ts"]
 ADJ_FACTOR_COLS = ["symbol", "trade_date", "ex_factor"]
 ADJ_DETAIL_COLS = ("dividend", "bonus", "allot", "allot_price", "prev_close")
 INSTRUMENT_COLS = ["symbol", "name", "code", "exchange", "asset_type", "source"]
+
+
+def _safe_rename_map(columns: list[str], mapping: tuple[tuple[str, str], ...]) -> dict[str, str]:
+    """按优先级生成不冲突的重命名映射，避免源与目标列同时存在时触发 DuplicateError。"""
+    taken = set(columns)
+    effective: dict[str, str] = {}
+    for src, dst in mapping:
+        if src in taken and dst not in taken:
+            effective[src] = dst
+            taken.add(dst)
+    return effective
 
 
 def to_polars(data) -> pl.DataFrame:
@@ -32,19 +44,30 @@ def to_polars(data) -> pl.DataFrame:
         return pl.DataFrame()
 
 
-def normalize_daily(data, default_symbol: str | None = None, source: str = "tickflow") -> pl.DataFrame:
+def normalize_daily(
+    data,
+    default_symbol: str | None = None,
+    source: str = "tickflow",
+    *,
+    coverage=None,
+    include_quote_ts: bool = True,
+) -> pl.DataFrame:
     df = to_polars(data)
     if df.is_empty():
         return df
-    rename_map = {
-        "ts_code": "symbol",
-        "trade_date": "date",
-        "datetime": "date",
-        "vol": "volume",
-        "amt": "amount",
-        "timestamp": "quote_ts",
-    }
-    df = df.rename({k: v for k, v in rename_map.items() if k in df.columns})
+    rename_map = _safe_rename_map(
+        df.columns,
+        (
+            ("ts_code", "symbol"),
+            ("trade_date", "date"),
+            ("datetime", "date"),
+            ("vol", "volume"),
+            ("amt", "amount"),
+            ("timestamp", "quote_ts"),
+        ),
+    )
+    if rename_map:
+        df = df.rename(rename_map)
     if "symbol" not in df.columns and default_symbol:
         df = df.with_columns(pl.lit(default_symbol).alias("symbol"))
     if "date" in df.columns and df.schema["date"] != pl.Date:
@@ -55,8 +78,13 @@ def normalize_daily(data, default_symbol: str | None = None, source: str = "tick
     for col in ("open", "high", "low", "close", "volume", "amount"):
         if col in df.columns:
             df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
+    if {"symbol", "date"} <= set(df.columns):
+        df = df.unique(["symbol", "date"], keep="last", maintain_order=True)
+    if coverage is not None:
+        coverage.observe(df)
     df = filter_halt_days(df)
-    keep = [c for c in DAILY_COLS if c in df.columns]
+    target_cols = DAILY_COLS if include_quote_ts else CANONICAL_DAILY_COLS
+    keep = [c for c in target_cols if c in df.columns]
     return df.select(keep) if keep else pl.DataFrame()
 
 
@@ -64,17 +92,14 @@ def normalize_adj_factors(data, source: str = "tickflow") -> pl.DataFrame:
     df = to_polars(data)
     if df.is_empty():
         return df
-    rename_map = {
-        "timestamp": "trade_date",
-        "date": "trade_date",
-        "adj_factor": "ex_factor",
-    }
-    effective_rename = {}
-    taken = set(df.columns)
-    for src, dst in rename_map.items():
-        if src in df.columns and dst not in taken:
-            effective_rename[src] = dst
-            taken.add(dst)
+    effective_rename = _safe_rename_map(
+        df.columns,
+        (
+            ("timestamp", "trade_date"),
+            ("date", "trade_date"),
+            ("adj_factor", "ex_factor"),
+        ),
+    )
     if effective_rename:
         df = df.rename(effective_rename)
     if "trade_date" in df.columns:
@@ -99,7 +124,8 @@ def normalize_adj_factors(data, source: str = "tickflow") -> pl.DataFrame:
     if not all(c in df.columns for c in ADJ_FACTOR_COLS):
         return pl.DataFrame()
     keep = [*ADJ_FACTOR_COLS, *(c for c in ADJ_DETAIL_COLS if c in df.columns)]
-    return df.select(keep).drop_nulls(subset=ADJ_FACTOR_COLS)
+    df = df.select(keep).drop_nulls(subset=ADJ_FACTOR_COLS)
+    return df.unique(subset=["symbol", "trade_date"], keep="last", maintain_order=True)
 
 
 def normalize_instruments(rows: list[dict], asset_type: str, source: str = "tickflow") -> pl.DataFrame:

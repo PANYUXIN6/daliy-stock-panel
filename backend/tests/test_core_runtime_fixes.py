@@ -362,7 +362,7 @@ def test_job_store_max_jobs_eviction_protects_today_and_outcome_cancelled(tmp_pa
     async def _none_evening(_repo): return None
     monkeypatch.setattr("app.services.evening_report_jobs.run_scheduled", _none_evening)
     called = []
-    monkeypatch.setattr("app.api.pipeline.trigger_pipeline_job", lambda *a, **kw: called.append(True))
+    monkeypatch.setattr("app.services.job_runner.trigger_pipeline_job", lambda *a, **kw: called.append(True))
     res = asyncio.run(postmarket.run_scheduled(SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))))
     assert res is None and called == []
 

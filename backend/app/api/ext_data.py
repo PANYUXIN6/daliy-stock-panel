@@ -18,7 +18,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from app.db_safe import is_valid_ext_ident
-from app.market_time import CN_TZ, cn_today
+from app.market_time import cn_today
 from app.services import ext_config_transfer, minute_adjust
 from app.services.ext_data import (
     ExtConfig,
@@ -26,18 +26,26 @@ from app.services.ext_data import (
     ExtField,
     PullConfig,
     apply_config_mapping,
+    apply_row_filters,
+    apply_row_sort,
     detect_symbol_candidates,
     ensure_utf8_csv,
     ext_api_key_field,
+    ext_data_dir,
+    ext_date_range,
     fix_symbol_format,
     get_ext_api_key,
     infer_fields_from_df,
+    latest_sync_date,
+    parse_partition_date,
+    read_ext_dataframe,
     rows_to_parquet,
     write_ext_parquet,
 )
 from app.services.ext_data_schema import CreateExtReq, FieldDef, PullConfigReq
 from app.services.ext_data_schema import PullAuthReq as PullAuthReq
 from app.services.ext_pull import _request_json, fetch_and_ingest, pull_scheduler
+from app.services.fs_utils import sanitize_json_value, sanitize_records
 from app.services.snapshot_cache import SnapshotCache
 
 logger = logging.getLogger(__name__)
@@ -189,16 +197,9 @@ def _filter_dimension_member_rows(df: pl.DataFrame, field: str, value: str) -> p
     )
 
 
-def _ext_data_dir(config: ExtConfig, data_dir: Path) -> Path:
-    """返回扩展数据的数据目录。
-
-    - snapshot: data/ext_data/{id}/（part.parquet 与 config.json 同级）
-    - timeseries: data/ext_data/{id}/timeseries/
-    """
-    cfg_dir = data_dir / "ext_data" / config.id
-    if config.mode == "timeseries":
-        return cfg_dir / "timeseries"
-    return cfg_dir
+_ext_data_dir = ext_data_dir
+_latest_sync_date = latest_sync_date
+_date_range = ext_date_range
 
 
 def _parquet_glob(config: ExtConfig, data_dir: Path) -> str:
@@ -214,25 +215,15 @@ def _parquet_glob(config: ExtConfig, data_dir: Path) -> str:
 
 
 def _safe_json_value(value):
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    if isinstance(value, (date, datetime)):
-        return value.isoformat()
-    return value
+    return sanitize_json_value(value, isoformat_dates=True)
 
 
 def _partition_date(raw: str) -> str:
-    """把 `date` 入参规范成 `YYYY-MM-DD` 分区名。
-
-    这个值直接拼进分区目录名 (`timeseries/date=<value>`), 所以非法值不只是格式问题:
-    `date=x/../../../../kline_daily` 会让读取路径离开 `ext_data/<id>/timeseries/`。
-    同一文件的 `/sync`、`/ingest`、`/backfill` 都先 `date.fromisoformat` 再用, 只有
-    `/rows` 和 `/dimension-members` 走的这条路把原始字符串直接拼进了路径。
-    """
+    """把 `date` 入参规范成 `YYYY-MM-DD` 分区名，非法值转 400。"""
     try:
-        return date.fromisoformat(raw).isoformat()
+        return parse_partition_date(raw)
     except ValueError as e:
-        raise HTTPException(400, f"日期格式错误: {raw}") from e
+        raise HTTPException(400, str(e)) from e
 
 
 def _read_ext_dataframe(
@@ -242,72 +233,11 @@ def _read_ext_dataframe(
     start_date: str | None = None,
     end_date: str | None = None,
 ) -> tuple[pl.DataFrame, str | None]:
-    """读取扩展表数据。
-
-    - snapshot: 当前快照 (不支持日期范围)。
-    - timeseries + snapshot_date: 单日分区 (历史行为)。
-    - timeseries + start_date/end_date (可只给一端): 范围内全部分区 concat,
-      active_date 返回 "首..末"。date 与范围同时给出时 date 优先。
-    """
-    cfg_dir = data_dir / "ext_data" / config.id
-
-    if config.mode == "snapshot":
-        if start_date or end_date:
-            raise HTTPException(400, "快照模式无历史分区, 不支持日期范围查询")
-        path = cfg_dir / "part.parquet"
-        if not path.exists():
-            return pl.DataFrame(), None
-        return pl.read_parquet(path), _latest_sync_date(config, data_dir)
-
-    base = cfg_dir / "timeseries"
-    if not base.exists():
-        return pl.DataFrame(), None
-
-    if snapshot_date:
-        day = _partition_date(snapshot_date)
-        path = base / f"date={day}" / "part.parquet"
-        if not path.exists():
-            return pl.DataFrame(), day
-        return pl.read_parquet(path), day
-
-    partitions = sorted(
-        d for d in base.iterdir()
-        if d.is_dir() and d.name.startswith("date=") and (d / "part.parquet").exists()
-    )
-    if not partitions:
-        return pl.DataFrame(), None
-
-    if start_date or end_date:
-        lo = _partition_date(start_date) if start_date else None
-        hi = _partition_date(end_date) if end_date else None
-        if lo and hi and lo > hi:
-            raise HTTPException(400, f"start_date {lo} 晚于 end_date {hi}")
-        # ISO 日期字符串字典序 == 时间序, 分区名直接比较
-        selected = [
-            d for d in partitions
-            if (not lo or d.name[5:] >= lo) and (not hi or d.name[5:] <= hi)
-        ]
-        if not selected:
-            return pl.DataFrame(), None
-        # 每分区补行级日期列 (分区名): 表自带 date 列则用 data_date, 两者都有不再加。
-        # 没有它, 范围合并后消费方无法区分行来自哪一天。
-        frames = []
-        for d in selected:
-            f = pl.read_parquet(d / "part.parquet")
-            day = d.name[5:]
-            if "date" not in f.columns:
-                f = f.with_columns(pl.lit(day).alias("date"))
-            elif "data_date" not in f.columns:
-                f = f.with_columns(pl.lit(day).alias("data_date"))
-            frames.append(f)
-        # diagonal: 各分区 schema 可能不一致 (配置中途加字段 → 早期分区少列),
-        # 缺列自动补 null 并取超类型; 单分区时无需 concat
-        df = pl.concat(frames, how="diagonal") if len(frames) > 1 else frames[0]
-        return df, f"{selected[0].name[5:]}..{selected[-1].name[5:]}"
-
-    latest = partitions[-1]
-    latest_date = latest.name[5:]
-    return pl.read_parquet(latest / "part.parquet"), latest_date
+    """委托 services.ext_data.read_ext_dataframe，将 ValueError 映射为 HTTP 400。"""
+    try:
+        return read_ext_dataframe(config, data_dir, snapshot_date, start_date, end_date)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 def _with_instrument_name(df: pl.DataFrame, data_dir: Path) -> pl.DataFrame:
@@ -325,78 +255,6 @@ def _with_instrument_name(df: pl.DataFrame, data_dir: Path) -> pl.DataFrame:
         logger.exception("instrument name decoration failed")
         return df
     return df
-
-
-def _latest_sync_date(config: ExtConfig, data_dir: Path) -> str | None:
-    """扫描数据文件，返回该扩展配置的最新同步时间（北京墙钟, 含时分秒）。
-
-    - snapshot: 直接取 ext_data/{id}/part.parquet 的 mtime
-    - timeseries: 扫描 ext_data/{id}/timeseries/date=xxx 分区目录
-
-    用北京时间而非宿主机时钟: 前端 ExtDataStatCard 原样展示这串裸时间,
-    容器默认 UTC 时会比同一页拉取面板里的 pull.last_run(带时区 ISO,
-    浏览器按本地时区渲染)整整差一个时区。
-    """
-    from datetime import datetime
-
-    if config.mode == "snapshot":
-        # 快照: part.parquet 与 config.json 同级
-        p = data_dir / "ext_data" / config.id / "part.parquet"
-        if p.exists():
-            ts = datetime.fromtimestamp(p.stat().st_mtime, tz=CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
-            return ts
-        # 兼容旧路径
-        old = data_dir / "instruments_ext"
-        if old.exists():
-            return _latest_sync_from_partitions(old)
-        return None
-
-    # 时序: 扫描 timeseries/date=xxx
-    base = _ext_data_dir(config, data_dir)
-    if not base.exists():
-        # 兼容旧路径
-        base = data_dir / "kline_ext"
-    if not base.exists():
-        return None
-    return _latest_sync_from_partitions(base)
-
-
-def _latest_sync_from_partitions(base: Path) -> str | None:
-    """从 date=xxx 分区目录中找到最新分区的修改时间 (北京墙钟)。"""
-    from datetime import datetime
-    latest_ts: float = 0
-    latest_date: str | None = None
-    for d in base.iterdir():
-        if d.is_dir() and d.name.startswith("date="):
-            for f in d.glob("*.parquet"):
-                mtime = f.stat().st_mtime
-                if mtime > latest_ts:
-                    latest_ts = mtime
-                    latest_date = d.name[5:]
-    if latest_date and latest_ts > 0:
-        ts = datetime.fromtimestamp(latest_ts, tz=CN_TZ).strftime("%H:%M:%S")
-        return f"{latest_date} {ts}"
-    return latest_date
-
-
-def _date_range(config: ExtConfig, data_dir: Path) -> list[str] | None:
-    """返回时序型扩展数据的日期范围 [最早, 最新]。"""
-    if config.mode != "timeseries":
-        return None
-    base = _ext_data_dir(config, data_dir)
-    if not base.exists():
-        # 兼容旧路径
-        base = data_dir / "kline_ext"
-    if not base.exists():
-        return None
-    dates: list[str] = []
-    for d in base.iterdir():
-        if d.is_dir() and d.name.startswith("date="):
-            dates.append(d.name[5:])
-    if len(dates) < 1:
-        return None
-    dates.sort()
-    return [dates[0], dates[-1]]
 
 
 @router.get("")
@@ -417,8 +275,8 @@ def list_configs(request: Request):
 async def sync_classifications(request: Request):
     """板块分类作为一个后台任务同步, 保留原单表接口供维护使用。"""
     from app.api.data import invalidate_storage_cache
-    from app.api.pipeline import _submit_job
     from app.services.ext_presets import sync_classifications as run_classifications
+    from app.services.job_runner import submit_job
 
     repo = request.app.state.repo
     written: dict[str, int] = {}
@@ -430,7 +288,7 @@ async def sync_classifications(request: Request):
         else:
             repo.refresh_cache()
 
-    return await _submit_job(
+    return await submit_job(
         repo, getattr(request.app.state, "quote_service", None),
         lambda progress: lambda: asyncio.run(run_classifications(_data_dir(request), written, progress)),
         request_key="classifications", finalize=finalize,
@@ -521,35 +379,19 @@ def delete_config(request: Request, config_id: str):
 
 
 def _apply_row_filters(df: pl.DataFrame, filters: list[str] | None) -> pl.DataFrame:
-    """等值过滤: 每个条目 `field:v1|v2` (值间 OR); 多条目间 AND; 按字符串比较。
-
-    数值列的等值匹配走字符串口径 (1 → "1", 1.0 → "1.0"), 覆盖二开最常见的
-    "维度取值筛选"场景; 区间/模糊匹配暂不做, 留给真实需求出现。
-    """
-    if not filters:
-        return df
-    for entry in filters:
-        field, sep, raw_values = entry.partition(":")
-        field = field.strip()
-        values = [v for v in (raw_values.split("|") if sep else []) if v != ""]
-        if not field or not values:
-            raise HTTPException(400, f"过滤条件格式错误 (应为 字段:值1|值2): {entry}")
-        if field not in df.columns:
-            raise HTTPException(400, f"过滤字段不存在: {field} (可用: {df.columns})")
-        df = df.filter(pl.col(field).cast(pl.Utf8).is_in(values))
-    return df
+    """委托 services.ext_data.apply_row_filters，将 ValueError 映射为 HTTP 400。"""
+    try:
+        return apply_row_filters(df, filters)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 def _apply_row_sort(df: pl.DataFrame, sort: str | None) -> pl.DataFrame:
-    """排序: `field` 升序 / `field:desc` 降序; 未知字段 400。"""
-    if not sort:
-        return df
-    field, _, direction = sort.partition(":")
-    field = field.strip()
-    descending = direction.strip().lower() == "desc"
-    if field not in df.columns:
-        raise HTTPException(400, f"排序字段不存在: {field} (可用: {df.columns})")
-    return df.sort(field, descending=descending, nulls_last=True)
+    """委托 services.ext_data.apply_row_sort，将 ValueError 映射为 HTTP 400。"""
+    try:
+        return apply_row_sort(df, sort)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 # 模块级常量避免 B008 (参数默认值内的函数调用); 语义与行内 Query(...) 完全一致
@@ -597,9 +439,7 @@ def list_rows(
         if keep:
             df = df.select(list(dict.fromkeys(keep)))
 
-    rows = []
-    for row in df.to_dicts():
-        rows.append({k: _safe_json_value(v) for k, v in row.items()})
+    rows = sanitize_records(df.to_dicts(), isoformat_dates=True)
 
     return {
         "id": config.id,
@@ -1414,10 +1254,7 @@ async def detect_url(body: DetectUrlReq):
 
     df = _clean_col_names(df)
     symbol_candidates, code_candidates = detect_symbol_candidates(df)
-    preview = [
-        {k: _safe_json_value(v) for k, v in row.items()}
-        for row in df.head(10).to_dicts()
-    ]
+    preview = sanitize_records(df.head(10).to_dicts(), isoformat_dates=True)
 
     return {
         "status": "ok",

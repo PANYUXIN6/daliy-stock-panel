@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import shutil
 import threading
 import uuid
@@ -23,6 +22,7 @@ from typing import Literal
 import polars as pl
 
 from app.config import settings
+from app.services.fs_utils import atomic_write_parquet, atomic_write_text
 from app.services.private_storage import private_path
 
 logger = logging.getLogger(__name__)
@@ -103,9 +103,7 @@ def _write_entries(df: pl.DataFrame) -> None:
                 shutil.copy(p, p.with_suffix(p.suffix + ".bak"))
         except OSError as e:
             logger.warning("watchlist backup before migration failed: %s", e)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    df.select(list(_ENTRY_SCHEMA)).write_parquet(tmp)
-    os.replace(tmp, p)
+    atomic_write_parquet(df.select(list(_ENTRY_SCHEMA)), p)
     _REVISION += 1
 
 
@@ -136,9 +134,7 @@ def _write_groups(groups: list[dict]) -> None:
     global _REVISION
     p = _groups_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(groups, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
+    atomic_write_text(p, json.dumps(groups, ensure_ascii=False, indent=2))
     _REVISION += 1
 
 

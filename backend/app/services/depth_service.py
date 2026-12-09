@@ -22,15 +22,14 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import threading
 import time
 from datetime import date
-from datetime import time as dt_time
 
 import polars as pl
 
-from app.market_time import cn_now, cn_today
+from app.market_time import cn_now, cn_today, in_continuous_session
+from app.services.fs_utils import atomic_write_parquet
 from app.tickflow.capabilities import Cap
 from app.tickflow.rate_limits import (
     apply_safety_rpm,
@@ -395,10 +394,7 @@ class DepthService:
         ds = today.isoformat()
         out = self._repo.store.data_dir / "depth5" / f"date={ds}" / "part.parquet"
         out.parent.mkdir(parents=True, exist_ok=True)
-        # 原子写: 先写临时文件再 os.replace, 避免读侧 (get_sealed_map) 读到半写 parquet
-        tmp = out.with_name(out.name + ".tmp")
-        df.write_parquet(tmp)
-        os.replace(tmp, out)
+        atomic_write_parquet(df, out)
         self._persisted_date = today
         logger.info("depth sealed 落盘: %d 行 → %s", df.height, out)
 
@@ -653,8 +649,5 @@ class DepthService:
         与 quote_service._is_continuous_trading 窗口定义保持一致。
         """
         now = cn_now()
-        t = now.time()
-        morning = dt_time(9, 30) <= t <= dt_time(11, 30)
-        afternoon = dt_time(13, 0) <= t <= dt_time(15, 0)
         from app.services import trading_day
-        return trading_day.is_trading_day(now) is True and (morning or afternoon)
+        return in_continuous_session(now) and trading_day.is_trading_day(now) is True

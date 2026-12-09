@@ -16,8 +16,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import secrets
 import threading
 import uuid
 from collections.abc import Callable
@@ -27,6 +25,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from time import time_ns
 from typing import Any, Literal, TypeVar
+
+from app.services.fs_utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
@@ -157,16 +157,12 @@ class JobStore:
     def _write_file(self, job: dict[str, Any]) -> None:
         """将 job 快照写入独立 JSON 文件(在锁外执行, 经 _io_lock 保序)。"""
         path = self._store_dir / f"{job['id']}.json"
-        tmp = self._store_dir / f".{job['id']}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
         payload = json.dumps(job, ensure_ascii=False, indent=None)
         with self._io_lock:
             try:
-                tmp.write_text(payload, encoding="utf-8")
-                os.replace(tmp, path)
+                atomic_write_text(path, payload)
             except (OSError, UnicodeError, TypeError, ValueError):
                 logger.warning("failed to write job file %s", path, exc_info=True)
-                with suppress(OSError):
-                    tmp.unlink()
 
     def _flush_snapshot(self, job_id: str, seq: int, snapshot: dict[str, Any]) -> None:
         try:

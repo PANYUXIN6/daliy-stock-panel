@@ -118,7 +118,10 @@ export function Modal({
     return () => {
       cancelAnimationFrame(raf)
       document.removeEventListener('keydown', onKeyDown, true)
-      if (panel) modalStack.splice(modalStack.indexOf(panel), 1)
+      if (panel) {
+        const idx = modalStack.indexOf(panel)
+        if (idx >= 0) modalStack.splice(idx, 1)
+      }
       // 还原焦点
       prevActive?.focus?.()
     }

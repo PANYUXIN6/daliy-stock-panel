@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { cnDateTimeFromUtc, fmtBigNum } from './format'
+import { cnDateTimeFromUtc, cnNowParts, cnToday, fmtBigNum, isCnTradingHours, shiftCnDate } from './format'
 
 describe('fmtBigNum: 大数单位显示', () => {
   it('现金流金额保留负号并换算为亿', () => {
@@ -54,5 +54,31 @@ describe('cnDateTimeFromUtc: naive UTC 串 → 北京时间', () => {
     for (const v of ['', '   ', null, undefined, 'garbage', 'not-a-date']) {
       expect(cnDateTimeFromUtc(v)).toBe('')
     }
+  })
+})
+
+describe('cnToday / cnNowParts / shiftCnDate / isCnTradingHours', () => {
+  it('cnToday 与 cnNowParts 固定使用 Asia/Shanghai 不受 UTC 跨日影响', () => {
+    const utcLate = new Date('2026-10-21T16:30:05Z') // 北京 2026-10-22 00:30:05
+    expect(cnToday(utcLate)).toBe('2026-10-22')
+    expect(cnNowParts(utcLate)).toEqual({
+      year: 2026, month: 10, day: 22, hour: 0, minute: 30, second: 5, date: '2026-10-22',
+    })
+  })
+
+  it('shiftCnDate 月末钳位避免 10-31 减 6 个月溢出到 05-01', () => {
+    expect(shiftCnDate('2026-10-31', { months: -6 })).toBe('2026-04-30')
+    expect(shiftCnDate('2024-02-29', { years: -1 })).toBe('2023-02-28')
+    expect(shiftCnDate('2026-03-31', { months: -1 })).toBe('2026-02-28')
+  })
+
+  it('isCnTradingHours 按北京时间工作日交易时段判定', () => {
+    // 2026-10-22 为周四
+    expect(isCnTradingHours(new Date('2026-10-22T09:30:00+08:00'))).toBe(true)
+    expect(isCnTradingHours(new Date('2026-10-22T12:00:00+08:00'))).toBe(false)
+    expect(isCnTradingHours(new Date('2026-10-22T15:00:00+08:00'))).toBe(true)
+    expect(isCnTradingHours(new Date('2026-10-22T20:00:00+08:00'))).toBe(false)
+    // 2026-10-24 为周六
+    expect(isCnTradingHours(new Date('2026-10-24T10:30:00+08:00'))).toBe(false)
   })
 })

@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api, type KlineRow } from '@/lib/api'
+import { cnToday, isCnTradingHours } from '@/lib/format'
 import { QK } from '@/lib/queryKeys'
 import { useTheme } from '@/lib/theme'
 import { klineDailyQueryOptions } from '@/lib/kline'
@@ -174,12 +175,17 @@ export function StockDailyKChart({
   // 查询配置统一来自 klineDailyQueryOptions, 与 StockPanel 信息条/邻近预取共享同一 cache key (只发一次请求)
   const kline = useQuery({ ...klineDailyQueryOptions(symbol, dateRange, extColumns), enabled: !!symbol && isDaily && !boxView.rangeError })
 
+  const { data: quoteStatus } = useQuery<{ is_trading_hours?: boolean } | null>({ queryKey: QK.quoteStatus, queryFn: () => null, enabled: false })
+  const isTrading = quoteStatus?.is_trading_hours ?? isCnTradingHours()
   const earnings = useQuery({
     queryKey: QK.earningsBreakout(symbol, dateRange.start, dateRange.end),
     queryFn: ({ signal }) => api.klineEarningsBreakout(symbol, dateRange, signal),
     enabled: showEarnings && !!symbol && isDaily,
     staleTime: 30_000,
-    refetchInterval: showEarnings && isDaily && dateRange.end >= getDefaultRange().end ? 30_000 : false,
+    refetchInterval: () => {
+      const trading = quoteStatus?.is_trading_hours ?? isCnTradingHours()
+      return showEarnings && isDaily && isTrading && trading && dateRange.end >= cnToday() ? 30_000 : false
+    },
   })
   const report = !earnings.isError && earnings.data?.symbol === symbol ? earnings.data : undefined
   const gapsQuery = useQuery({
@@ -187,7 +193,10 @@ export function StockDailyKChart({
     queryFn: ({ signal }) => api.klineGaps(symbol, dateRange.end, signal),
     enabled: !!symbol && isDaily,
     staleTime: 30_000,
-    refetchInterval: isDaily && dateRange.end >= getDefaultRange().end ? 30_000 : false,
+    refetchInterval: () => {
+      const trading = quoteStatus?.is_trading_hours ?? isCnTradingHours()
+      return isDaily && isTrading && trading && dateRange.end >= cnToday() ? 30_000 : false
+    },
   })
   const gapReport = !gapsQuery.isError && gapsQuery.data?.symbol === symbol ? gapsQuery.data : undefined
   const earningsMarkers = useMemo<ChartMarker[]>(() => showEarnings && report ? [

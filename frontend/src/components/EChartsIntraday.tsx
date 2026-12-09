@@ -1,4 +1,4 @@
-import { pricePrecision } from '@/lib/format'
+import { fmtBigNum, pricePrecision } from '@/lib/format'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import * as echarts from 'echarts'
 import type { ECharts, EChartsOption } from 'echarts'
@@ -31,13 +31,6 @@ interface Props {
   priceLines?: { value: number; label?: string; color?: string }[]
   showLimitLines?: boolean
   showAvgLine?: boolean
-}
-
-function fmtAmt(v: number | null | undefined): string {
-  if (v == null || !Number.isFinite(v)) return '—'
-  if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}亿`
-  if (v >= 10_000) return `${(v / 10_000).toFixed(0)}万`
-  return v.toFixed(0)
 }
 
 function isValidPrice(v: number | null | undefined): v is number {
@@ -403,7 +396,6 @@ export function EChartsIntraday({
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<ECharts | null>(null)
   const roRef = useRef<ResizeObserver | null>(null)
-  const moRef = useRef<MutationObserver | null>(null)
   const priceDoubleClickHandlerRef = useRef<((event: { offsetX: number; offsetY: number }) => void) | null>(null)
   const dataRef = useRef(data)
   dataRef.current = data
@@ -441,19 +433,8 @@ export function EChartsIntraday({
     if (!chart) {
       chart = echarts.init(el, undefined, { renderer: 'canvas' })
       chartRef.current = chart
-      // 强制 canvas 使用十字光标，覆盖 ECharts 默认的 pointer
-      const forceCursor = () => {
-        const canvases = el.querySelectorAll('canvas')
-        canvases.forEach(c => { c.style.setProperty('cursor', 'crosshair', 'important') })
-      }
-      forceCursor()
-      // MutationObserver: ECharts 内部可能重建/修改 canvas 属性，持续强制 cursor
-      const mo = new MutationObserver(forceCursor)
-      mo.observe(el, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] })
-      moRef.current = mo
       roRef.current = new ResizeObserver(() => {
         chart!.resize()
-        forceCursor()
       })
       roRef.current.observe(el)
 
@@ -525,11 +506,9 @@ export function EChartsIntraday({
       if (priceDoubleClickHandlerRef.current) {
         chartRef.current?.getZr().off('dblclick', priceDoubleClickHandlerRef.current)
       }
-      moRef.current?.disconnect()
       roRef.current?.disconnect()
       chartRef.current?.dispose()
       chartRef.current = null
-      moRef.current = null
       roRef.current = null
     }
   }, [])
@@ -606,12 +585,12 @@ export function EChartsIntraday({
               <span className="text-muted">{hovered ? '量' : '累计量'}</span>
               <span className="text-secondary">{d.volume.toFixed(0)}</span>
               <span className="text-muted">{hovered ? '额' : '累计额'}</span>
-              <span className="text-secondary">{fmtAmt(d.amount)}</span>
+              <span className="text-secondary">{fmtBigNum(d.amount)}</span>
             </>
           )}
         </div>
       </div>
-      <div ref={containerRef} className="w-full" style={{ height: height - 42, cursor: 'crosshair' }} />
+      <div ref={containerRef} className="w-full [&_canvas]:!cursor-crosshair" style={{ height: height - 42, cursor: 'crosshair' }} />
     </div>
   )
 }

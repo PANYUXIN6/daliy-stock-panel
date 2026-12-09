@@ -429,7 +429,7 @@ function buildSubInfoGraphics(
       id: `sub-sep-${key}`,
       type: 'line',
       shape: { x1: 0, y1: curTop, x2: 2000, y2: curTop },
-      style: { stroke: 'rgba(255,255,255,0.08)', lineWidth: 1 },
+      style: { stroke: CT().border, lineWidth: 1 },
       silent: true, z: 0,
     })
     graphics.push({
@@ -636,6 +636,32 @@ function buildBoxOscillationSeries(boxes: BoxOscillation[] | undefined, dates: s
   }, ...references]
 }
 
+function buildLinkedPriceMarkLine(linkedPrice: number | null | undefined, digits: number) {
+  return {
+    silent: true,
+    symbol: 'none',
+    animation: false,
+    data: linkedPrice != null ? [{
+      yAxis: linkedPrice,
+      lineStyle: { color: '#3B82F6', type: 'dashed', width: 1, opacity: 0.7 },
+      label: {
+        show: true,
+        formatter: linkedPrice.toFixed(digits),
+        position: 'insideEndTop',
+        color: '#3B82F6',
+        fontSize: 10,
+        fontFamily: 'JetBrains Mono, monospace',
+        backgroundColor: CT().tooltipBg,
+        borderColor: '#3B82F6',
+        borderWidth: 1,
+        padding: [1, 4],
+        borderRadius: 2,
+      },
+      symbol: 'none',
+    }] : [],
+  }
+}
+
 function buildOption(
   data: OHLC[],
   dates: string[],
@@ -828,27 +854,6 @@ function buildOption(
       return { yAxis: line.value, lineStyle, label, symbol: 'none' }
     })
 
-  if (linkedPrice != null) {
-    markLineData.push({
-      yAxis: linkedPrice,
-      lineStyle: { color: '#3B82F6', type: 'dashed', width: 1, opacity: 0.7 },
-      label: {
-        show: true,
-        formatter: linkedPrice.toFixed(digits),
-        position: 'insideEndTop',
-        color: '#3B82F6',
-        fontSize: 10,
-        fontFamily: 'JetBrains Mono, monospace',
-        backgroundColor: CT().tooltipBg,
-        borderColor: '#3B82F6',
-        borderWidth: 1,
-        padding: [1, 4],
-        borderRadius: 2,
-      },
-      symbol: 'none',
-    })
-  }
-
   series.push({
     name: 'K', type: 'candlestick', data: candleData,
     animation: false,
@@ -860,6 +865,17 @@ function buildOption(
     markPoint: markPointData.length > 0 ? { data: markPointData, animation: false } : undefined,
     markArea: markAreaData.length > 0 ? { silent: true, data: markAreaData } : undefined,
     markLine: markLineData.length > 0 ? { silent: true, symbol: 'none', data: markLineData, animation: false } : undefined,
+  })
+  // 独立静默序列承载分时联动价位线，悬停更新走增量 setOption 避免整图重绘
+  series.push({
+    id: '__linked-price',
+    name: '__linked-price',
+    type: 'line',
+    data: [],
+    silent: true,
+    animation: false,
+    tooltip: { show: false },
+    markLine: buildLinkedPriceMarkLine(linkedPrice, digits),
   })
 
   const gapAreas = (priceGaps ?? []).filter(gap => gap.date <= dates[dates.length - 1] && gap.upper > gap.lower).map(gap => {
@@ -1072,6 +1088,9 @@ function buildOption(
 }
 
 
+const EMPTY_INDICATORS: string[] = []
+const DEFAULT_VOLUME_COMPARE: VolumeCompareConfig = { enabled: true, days: 1 }
+
 export function EChartsCandlestick({
   assetType,
   data,
@@ -1091,8 +1110,8 @@ export function EChartsCandlestick({
   onDateClick,
   onPriceDoubleClick,
   visibleBars = 60,
-  activeIndicators = [],
-  volumeCompare = { enabled: true, days: 1 },
+  activeIndicators = EMPTY_INDICATORS,
+  volumeCompare = DEFAULT_VOLUME_COMPARE,
   addedDate,
 }: Props) {
   const digits = pricePrecision(assetType)
@@ -1105,6 +1124,9 @@ export function EChartsCandlestick({
   onDateClickRef.current = onDateClick
   const onPriceDoubleClickRef = useRef(onPriceDoubleClick)
   onPriceDoubleClickRef.current = onPriceDoubleClick
+  const linkedPriceRef = useRef(linkedPrice)
+  linkedPriceRef.current = linkedPrice
+  const prevLinkedPriceRef = useRef<number | null | undefined>(linkedPrice)
   // 主题: buildOption/信息栏内部通过 CT() 动态取调色板, 这里只负责切换时触发重建
   const theme = useTheme()
 
@@ -1266,7 +1288,7 @@ export function EChartsCandlestick({
     hoverActiveRef.current = false
   }, [_symbol, data.length])
 
-  // ===== 初始化 chart (只在 chartHeight 变化时重建) =====
+  // ===== 初始化 chart（仅挂载/卸载时创建与销毁，高度变更走 resize 避免闪烁重建） =====
   useEffect(() => {
     const el = containerRef.current
     const hoverEl = hoverSurfaceRef.current
@@ -1347,17 +1369,24 @@ export function EChartsCandlestick({
     }
     chart.getZr().on('dblclick', handlePriceDoubleClick)
 
-    // dataZoom → 只更新 ref，不触发 React re-render
+    // dataZoom → 优先直读事件参数避免 chart.getOption() 深拷贝；缺失时再回退读取
     // compact 变化时需要增量更新 markPoint
-    chart.on('dataZoom', () => {
-      const opt = chart.getOption() as any
-      const zoom = opt?.dataZoom?.[0]
-      if (!zoom) return
-      userZoomRef.current = { start: zoom.start, end: zoom.end }
+    chart.on('dataZoom', (params?: any) => {
+      const batchItem = params?.batch?.[0] ?? params
+      let start = typeof batchItem?.start === 'number' ? batchItem.start : undefined
+      let end = typeof batchItem?.end === 'number' ? batchItem.end : undefined
+      if (start === undefined || end === undefined) {
+        const opt = chart.getOption() as any
+        const zoom = opt?.dataZoom?.[0]
+        if (!zoom) return
+        start = zoom.start
+        end = zoom.end
+      }
+      userZoomRef.current = { start, end }
 
       const d = dataRef.current
       const total = d.length
-      const visibleCount = Math.round(total * (zoom.end - zoom.start) / 100)
+      const visibleCount = Math.round(total * (end - start) / 100)
       const newCompact = visibleCount > COMPACT_THRESHOLD
       if (newCompact !== compactRef.current) {
         compactRef.current = newCompact
@@ -1379,7 +1408,12 @@ export function EChartsCandlestick({
       chart.dispose()
       chartRef.current = null
     }
-  }, [chartHeight]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 副图增减导致高度变化时仅就地 resize，不销毁重建 ECharts 实例
+  useEffect(() => {
+    chartRef.current?.resize({ height: chartHeight })
+  }, [chartHeight])
 
   // 缩放跨过紧凑阈值时，仅增量更新标签，不重建整张图。
   function updateCompactPresentation() {
@@ -1464,7 +1498,7 @@ export function EChartsCandlestick({
       showMA, compactRef.current,
       activeIndicators, chartHeight,
       infoIdxRef.current,
-      linkedPrice,
+      linkedPriceRef.current,
       volumeCompare,
       addedDate,
       priceGaps,
@@ -1487,7 +1521,21 @@ export function EChartsCandlestick({
     if (infoEl) {
       infoEl.innerHTML = getInfoBarHTML()
     }
-  }, [data, markers, ranges, priceLines, priceGaps, boxes, linkedPrice, showMA, showMarkersProp, activeIndicators, volumeCompare, addedDate, chartHeight, dates, dateIndexMap, initialZoom, getInfoBarHTML, theme, digits])
+  }, [data, markers, ranges, priceLines, priceGaps, boxes, showMA, showMarkersProp, activeIndicators, volumeCompare, addedDate, chartHeight, dates, dateIndexMap, initialZoom, getInfoBarHTML, theme, digits])
+
+  // 分时联动价位线变化时仅增量更新独立序列，避免鼠标移动触发全量 buildOption + setOption(true)
+  useEffect(() => {
+    if (prevLinkedPriceRef.current === linkedPrice) return
+    prevLinkedPriceRef.current = linkedPrice
+    const chart = chartRef.current
+    if (!chart) return
+    chart.setOption({
+      series: [{
+        id: '__linked-price',
+        markLine: buildLinkedPriceMarkLine(linkedPrice, digits),
+      }],
+    })
+  }, [linkedPrice, digits])
 
   // 渲染信息栏容器 (内容由 JS 直接写入)
   const initialHTML = useMemo(() => {

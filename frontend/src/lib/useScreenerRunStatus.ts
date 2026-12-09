@@ -16,18 +16,21 @@ export function useScreenerRunStatus(asset: 'stock' | 'etf', asOf: string) {
   })
   const tasks = summary.data?.tasks ?? {}
   const completion = JSON.stringify(Object.entries(summary.data?.results ?? {}).map(([sid, r]) => [sid, r.computed_at]))
-  const published = useRef('')
+  const published = useRef<{ scope: string; completion: string } | null>(null)
   useEffect(() => {
-    const version = `${scope}|${completion}`
-    if (published.current === version) return
-    published.current = version
-    void qc.invalidateQueries({ queryKey: QK.screenerCachedRoot })
-  }, [scope, completion, qc])
+    if (!summary.data) return
+    const prev = published.current
+    published.current = { scope, completion }
+    // 仅当同一 scope 的结果版本实际变化（新任务产出快照）时失效缓存，避免首屏挂载重复失效
+    if (prev && prev.scope === scope && prev.completion !== completion) {
+      void qc.invalidateQueries({ queryKey: QK.screenerCachedRoot })
+    }
+  }, [scope, completion, summary.data, qc])
 
-  const updateTask = useCallback(async (task: ScreenerTaskStatus, requestedAsset: string) => {
-    const queryKey = [QK.screenerTasksRoot[0], requestedAsset]
+  const updateTask = useCallback(async (task: ScreenerTaskStatus, requestedAsset: string, requestedAsOf: string) => {
+    const queryKey = QK.screenerTasks(requestedAsset, requestedAsOf)
     await qc.cancelQueries({ queryKey })
-    qc.setQueriesData<ScreenerTasksSummary>({ queryKey }, previous => ({
+    qc.setQueryData<ScreenerTasksSummary>(queryKey, previous => ({
       as_of: null, results: {}, today_ever_counts: {}, updated_at: null,
       ...previous, tasks: { ...previous?.tasks, [task.metadata.strategy_id]: task },
     }))
@@ -40,14 +43,14 @@ export function useScreenerRunStatus(asset: 'stock' | 'etf', asOf: string) {
     setLocal(previous => ({ ...previous, [key]: { pending: true } }))
     try {
       const response = await api.screenerSubmitTask(sid, asset, asOf || undefined)
-      if (response.task) await updateTask(response.task, asset)
+      if (response.task) await updateTask(response.task, asset, asOf)
       setLocal(previous => ({ ...previous, [key]: { notice: response.notice } }))
-      await qc.invalidateQueries({ queryKey: QK.screenerTasksRoot })
+      await qc.invalidateQueries({ queryKey: QK.screenerTasks(asset, asOf) })
       await qc.invalidateQueries({ queryKey: QK.screenerCachedRoot })
     } catch (error) {
       setLocal(previous => ({ ...previous, [key]: { error: String((error as Error).message ?? error) } }))
       // 提交响应丢失并不等于任务未受理；只读恢复，绝不自动再次提交。
-      void qc.invalidateQueries({ queryKey: QK.screenerTasksRoot })
+      void qc.invalidateQueries({ queryKey: QK.screenerTasks(asset, asOf) })
     } finally {
       submitting.current.delete(key)
     }
@@ -58,11 +61,11 @@ export function useScreenerRunStatus(asset: 'stock' | 'etf', asOf: string) {
     if (!task || task.done || task.phase === 'cancelling') return
     try {
       const status = await api.screenerCancelRun(task.run_id)
-      await updateTask({ ...task, ...status }, asset)
+      await updateTask({ ...task, ...status }, asset, asOf)
     } catch (error) {
       setLocal(previous => ({ ...previous, [`${scope}|${sid}`]: { error: String((error as Error).message ?? error) } }))
     }
-  }, [tasks, asset, scope, updateTask])
+  }, [tasks, asset, asOf, scope, updateTask])
 
   const pendingIds = [...new Set([
     ...Object.entries(tasks).filter(([, task]) => !task.done).map(([sid]) => sid),

@@ -21,6 +21,8 @@ export const ZOOM_STEP = 0.05
 
 export const ZOOM_DEFAULT = 1
 
+let activeScale = ZOOM_DEFAULT
+
 function clamp(v: number): number {
   if (!Number.isFinite(v)) return ZOOM_DEFAULT
   return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(v * 100) / 100))
@@ -29,6 +31,7 @@ function clamp(v: number): number {
 /** 把缩放应用到 #root 并通知图表重排, 返回 clamp 后的实际值。 */
 export function applyPageScale(v: number): number {
   const z = clamp(v)
+  activeScale = z
   const root = document.getElementById('root')
   const before = `${document.documentElement.style.zoom}|${root?.style.cssText}`
   // 账号恢复与设置共用此处，清掉旧版本的 html zoom，避免两层缩放叠加。
@@ -53,18 +56,10 @@ export function applyPageScale(v: number): number {
   return z
 }
 
-/** 当前生效的缩放 (读 #root transform 矩阵, 未缩放时 1)。
+/** 当前生效的缩放（模块级缓存，避免 mousemove/渲染期触发 getComputedStyle 同步回流）。
  *  浮层定位/拖拽做视觉→布局坐标换算时用。 */
 export function getPageScale(): number {
-  const root = document.getElementById('root')
-  const m = root ? getComputedStyle(root).transform : ''
-  if (m && m !== 'none') {
-    try {
-      const s = new DOMMatrixReadOnly(m).a
-      if (Number.isFinite(s) && s > 0) return s
-    } catch { /* matrix 解析失败按未缩放处理 */ }
-  }
-  return 1
+  return activeScale
 }
 
 /** lightweight-charts measures pointer offsets from getBoundingClientRect() in viewport pixels. */

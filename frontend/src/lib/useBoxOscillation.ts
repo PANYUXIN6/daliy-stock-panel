@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api, type BoxOscillation, type KlinePeriod } from '@/lib/api'
+import { cnToday, isCnTradingHours, shiftCnDate } from '@/lib/format'
 import { QK } from '@/lib/queryKeys'
 
 export const KLINE_PERIOD_LABELS: Record<KlinePeriod, string> = { daily: '日K', weekly: '周K', monthly: '月K' }
@@ -10,26 +11,16 @@ export type BoxLevelFilter = 'all' | BoxOscillation['level']
 export type BoxStatusFilter = 'all' | BoxOscillation['status']
 export type KlineDateRange = { start: string; end: string }
 
-function shiftDate(date: string, months: number): string {
-  const value = new Date(`${date}T12:00:00Z`)
-  const day = value.getUTCDate()
-  value.setUTCDate(1)
-  value.setUTCMonth(value.getUTCMonth() + months)
-  const lastDay = new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth() + 1, 0)).getUTCDate()
-  value.setUTCDate(Math.min(day, lastDay))
-  return value.toISOString().slice(0, 10)
-}
-
 export function getKlineDefaultRange(): KlineDateRange {
-  const end = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date())
-  return { start: shiftDate(end, -6), end }
+  const end = cnToday()
+  return { start: shiftCnDate(end, { months: -6 }), end }
 }
 
 /** 周月线保留足够的展示根数；历史回看始终保留调用方的观察截止日。 */
 export function klineRangeForPeriod(range: KlineDateRange, period: KlinePeriod): KlineDateRange {
   if (period === 'daily') return range
   if (!range.end || Number.isNaN(new Date(`${range.end}T12:00:00Z`).getTime())) return range
-  const start = shiftDate(range.end, period === 'weekly' ? -60 : -180)
+  const start = shiftCnDate(range.end, { months: period === 'weekly' ? -60 : -180 })
   return { start: range.start < start ? range.start : start, end: range.end }
 }
 
@@ -58,12 +49,17 @@ export function useBoxOscillation(symbol: string, range: KlineDateRange, startOv
   const requestRange = { ...expandedRange, start: startOverrides?.[period] ?? expandedRange.start }
   const rangeError = !requestRange.start || !requestRange.end ? '请选择完整的起止日期'
     : requestRange.start > requestRange.end ? '起始日期不能晚于截止日期' : null
+  const { data: quoteStatus } = useQuery<{ is_trading_hours?: boolean } | null>({ queryKey: QK.quoteStatus, queryFn: () => null, enabled: false })
+  const isTrading = quoteStatus?.is_trading_hours ?? isCnTradingHours()
   const query = useQuery({
     queryKey: QK.klineBoxes(symbol, period, requestRange.start, requestRange.end),
     queryFn: ({ signal }) => api.klineBoxes(symbol, period, requestRange, signal),
     enabled: !!symbol && !rangeError && (enabled || period !== 'daily'),
     staleTime: 30_000,
-    refetchInterval: requestRange.end >= getKlineDefaultRange().end ? 30_000 : false,
+    refetchInterval: () => {
+      const trading = quoteStatus?.is_trading_hours ?? isCnTradingHours()
+      return isTrading && trading && requestRange.end >= cnToday() ? 30_000 : false
+    },
   })
   const report = !rangeError && !query.isError && query.data?.symbol === symbol && query.data.period === period ? query.data : undefined
   const asOfClose = report?.as_of_close ?? report?.rows.find(row => row.date === report.as_of)?.close

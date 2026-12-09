@@ -371,3 +371,24 @@ it('轻量渲染优先保留本地专属图层，关闭多空线后可切换且�
   expect(host.querySelector('[data-lightweight]')?.textContent).toBe('etf')
   expect(host.querySelector('[data-chart]')).toBeNull()
 })
+
+it('非交易时段关闭箱体与缺口 30s 轮询，交易时段才开启', async () => {
+  vi.useFakeTimers()
+  try {
+    vi.setSystemTime(new Date('2026-10-22T20:00:00+08:00'))
+    const todayRange = { start: '2026-04-22', end: '2026-10-22' }
+    client.setQueryData(QK.quoteStatus, { is_trading_hours: false, running: false, paused: false, mode: 'none' })
+    mocks.daily.mockResolvedValue(response('600000.SH', 10.25))
+    await act(async () => root.render(<QueryClientProvider client={client}>
+      <StockDailyKChart symbol="600000.SH" dateRange={todayRange} />
+    </QueryClientProvider>))
+    await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    const boxesAfterInit = mocks.boxes.mock.calls.length
+    const gapsAfterInit = mocks.gaps.mock.calls.length
+    await act(async () => { await vi.advanceTimersByTimeAsync(90_000) })
+    expect(mocks.boxes.mock.calls.length).toBe(boxesAfterInit)
+    expect(mocks.gaps.mock.calls.length).toBe(gapsAfterInit)
+  } finally {
+    vi.useRealTimers()
+  }
+})

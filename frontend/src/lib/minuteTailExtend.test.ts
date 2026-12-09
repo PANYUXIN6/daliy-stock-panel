@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { extendMinuteTail, type TailExtendLiveRow } from './minuteTailExtend'
 import type { MinuteKlineRow } from '@/lib/api'
 
-const NOW = new Date(2026, 9, 8, 10, 30) // 2026-10-08 10:30 (连续竞价时段)
+const NOW = new Date('2026-10-08T10:30:00+08:00') // 北京时间 2026-10-08 10:30 (连续竞价时段)
 const TODAY = '2026-10-08'
 
 function bars(...datetimes: string[]): MinuteKlineRow[] {
@@ -76,11 +76,20 @@ describe('extendMinuteTail 新鲜度守卫', () => {
     expect(last.low).toBe(10.5)   // min(9.5+1, 1900)
   })
 
-  it('非连续竞价时段 (午休/收盘后) 不续画', () => {
-    const lunch = new Date(2026, 9, 8, 12, 0)
+  it('非连续竞价时段 (午休/收盘后) 不续画，15:00 当分钟纳入连续竞价', () => {
+    const lunch = new Date('2026-10-08T12:00:00+08:00')
     expect(extendMinuteTail(BASE, LIVE, DATES_FRESH_STOCK_STALE_ETF, lunch)).toBe(BASE)
-    const afterClose = new Date(2026, 9, 8, 15, 30)
+    const afterClose = new Date('2026-10-08T15:01:00+08:00')
     expect(extendMinuteTail(BASE, LIVE, DATES_FRESH_STOCK_STALE_ETF, afterClose)).toBe(BASE)
+    const closeBar = new Date('2026-10-08T15:00:00+08:00')
+    const out = extendMinuteTail(BASE, LIVE, DATES_FRESH_STOCK_STALE_ETF, closeBar)
+    expect(out['600519.SH'].at(-1)?.datetime).toBe(`${TODAY}T15:00:00`)
+  })
+
+  it('按北京时间而非宿主本地时区拼 barTs (UTC 02:30 = 北京 10:30)', () => {
+    const utcMorning = new Date('2026-10-08T02:30:00Z')
+    const out = extendMinuteTail(BASE, LIVE, DATES_FRESH_STOCK_STALE_ETF, utcMorning)
+    expect(out['600519.SH'].at(-1)?.datetime).toBe(`${TODAY}T10:30:00`)
   })
 
   it('liveRows 为空时不续画', () => {

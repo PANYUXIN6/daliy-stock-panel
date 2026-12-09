@@ -9,7 +9,7 @@ import { StockDailyKChart, getDefaultRange, toOHLC } from '@/components/StockDai
 import { StockIntradayChart } from '@/components/StockIntradayChart'
 import { financialMetricsQueryOptions, useFinancialMetrics } from '@/lib/useFinancials'
 import { QK } from '@/lib/queryKeys'
-import { useCapabilities, usePreferences } from '@/lib/useSharedQueries'
+import { usePreferences } from '@/lib/useSharedQueries'
 import { scheduleNeighborPrefetch } from '@/lib/neighborPrefetch'
 import type { ChartMarker, ChartPriceLine, ChartRange } from '@/components/EChartsCandlestick'
 import {
@@ -56,6 +56,8 @@ interface Props {
   visibleBars?: number | 'all'
   /** 加入自选日 (北京时间 YYYY-MM-DD); 有值时日K主图绘制「自选」竖虚线 */
   addedDate?: string | null
+  /** 将日K响应里的资产类型透出给父弹窗（避免父弹窗单独发一次裸日K查询） */
+  onAssetTypeChange?: (assetType?: 'stock' | 'etf' | 'index') => void
 }
 
 export { getDefaultRange }
@@ -86,6 +88,7 @@ export function StockPanel({
   dailyKlineFlex = 'flex-1',
   visibleBars,
   addedDate,
+  onAssetTypeChange,
 }: Props) {
   const [linkedPrice, setLinkedPrice] = useState<number | null>(null)
   const [selectedDate, setSelectedDate] = useState<string | null>(null)
@@ -106,16 +109,13 @@ export function StockPanel({
   const fields = fieldSave.isPending ? fieldSave.variables : persistedFields
   const extColumns = useMemo(() => buildInfoExtColumnsParam(fields), [fields])
 
-  // 财务指标：仅当信息条配置含可见的财务字段且用户具备财务数据能力 (financial) 时才请求
-  // 无能力时跳过请求, 避免后端抛 CapabilityDenied (403) 导致 free/starter 档弹错误提示
-  const { data: caps } = useCapabilities()
-  const hasFinancialCap = !!caps?.capabilities?.['financial']
+  // 财务指标接口为纯本地只读查询，无需受在线供应商能力门控
   const hasFinanceField = useMemo(
     () => fields.some(f => f.visible && f.source.type === 'builtin'
       && ['eps', 'bps', 'roe', 'pe_ttm', 'pb', 'gross_margin', 'net_margin', 'debt_ratio', 'revenue_yoy', 'net_income_yoy'].includes(f.source.key)),
     [fields],
   )
-  const financials = useFinancialMetrics(hasFinanceField && hasFinancialCap ? symbol : undefined)
+  const financials = useFinancialMetrics(hasFinanceField ? symbol : undefined)
 
   const defaultDateRange = getDefaultRange()
   const rangeStart = externalDateRange?.start ?? defaultDateRange.start
@@ -131,6 +131,10 @@ export function StockPanel({
   const rows = useMemo(() => toOHLC(rawRows), [rawRows])
   const stockInfo = kline.data?.stock_info
   const name = kline.data?.name
+  const resolvedAssetType = kline.data?.symbol === symbol ? kline.data.asset_type : undefined
+  useEffect(() => {
+    onAssetTypeChange?.(resolvedAssetType)
+  }, [onAssetTypeChange, resolvedAssetType])
 
   const handleDateClick = useCallback((date: string) => {
     setSelectedDate(date)
@@ -158,14 +162,14 @@ export function StockPanel({
       tasks.push(async () => {
         if (lastDate) await qc.prefetchQuery({ ...klineMinuteQueryOptions(s, lastDate, true), staleTime: 30_000 })
       })
-      if (hasFinanceField && hasFinancialCap) {
+      if (hasFinanceField) {
         tasks.push(() => qc.prefetchQuery(financialMetricsQueryOptions(s)))
       }
       tasks.push(() => qc.prefetchQuery({ ...klineMinuteRangeQueryOptions(s, intradayDays), staleTime: 30_000 }))
       tasks.push(() => qc.prefetchQuery({ ...klineMinuteQueryOptions(s, undefined, true), staleTime: 30_000 }))
     }
     return scheduleNeighborPrefetch(qc, symbol, tasks)
-  }, [prefetchKey, symbol, dateRange, extColumns, hasFinanceField, hasFinancialCap, intradayDays, qc, kline.isSuccess, kline.isPlaceholderData])
+  }, [prefetchKey, symbol, dateRange, extColumns, hasFinanceField, intradayDays, qc, kline.isSuccess, kline.isPlaceholderData])
 
   // symbol 变化时重置分时相关状态，避免切股后残留旧日期。
   // 日K信息直接读 query data (切股到已预取邻股首帧即有), 无需清空或门控。
@@ -253,7 +257,7 @@ export function StockPanel({
           addedDate={addedDate}
         />
 
-        {showIntraday && selectedDate && !intradayDismissed && (
+        {showIntraday && selectedDate && !intradayDismissed && prevSymbol.current === symbol && (
           <div className="relative flex-1 min-w-0 border-l border-border pl-3">
             <button
               onClick={() => setIntradayDismissed(true)}

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useState, type RefObject } from 'react'
+import { getPageScale } from '@/lib/pageScale'
 
 export const VIRTUAL_LIST_THRESHOLD = 100
 
@@ -32,11 +33,11 @@ export function useParentScroll(
 
     const containerRect = containerRef.current.getBoundingClientRect()
     const scrollRect = scrollElement.getBoundingClientRect()
-    const next = containerRect.top - scrollRect.top + scrollElement.scrollTop
+    const next = (containerRect.top - scrollRect.top) / getPageScale() + scrollElement.scrollTop
     setScrollMargin(current => Math.abs(current - next) < 0.5 ? current : next)
   }, [containerRef, enabled, getScrollElement])
 
-  useLayoutEffect(updateScrollMargin)
+  useLayoutEffect(updateScrollMargin, [updateScrollMargin])
 
   useEffect(() => {
     if (!enabled) return

@@ -41,7 +41,7 @@ import {
 import type { BrandIconProps } from './BrandIcons'
 import { BUILTIN_NAV, WORKFLOW_GROUPS, orderedNavigation, type WorkflowGroup } from '@/lib/navigation'
 import { Logo } from './Logo'
-import { api, type IndexQuote } from '@/lib/api'
+import { api, type WatchlistGroup } from '@/lib/api'
 import { cn } from '@/lib/cn'
 import { useIsDesktop } from '@/lib/useMediaQuery'
 import { resolveWatchlistGroupColor } from '@/lib/watchlist-group-colors'
@@ -113,9 +113,15 @@ function MonitorBadge({ active }: { active: boolean }) {
   )
 }
 
-function SidebarIndexQuotes({ rows, items }: { rows: IndexQuote[] | undefined; items: readonly CoreIndex[] }) {
+function SidebarIndexQuotes({ items }: { items: readonly CoreIndex[] }) {
+  const { data: sidebarIndexQuotes } = useQuery({
+    queryKey: QK.sidebarCoreIndexQuotes,
+    queryFn: () => api.indexQuotes(items.map(p => p.symbol)),
+    enabled: items.length > 0,
+    placeholderData: (prev) => prev,
+  })
   if (items.length === 0) return null
-  const quoteBySymbol = new Map((rows ?? []).map(q => [q.symbol, q]))
+  const quoteBySymbol = new Map((sidebarIndexQuotes?.rows ?? []).map(q => [q.symbol, q]))
   return (
     <div className="mt-2 grid grid-cols-2 gap-1.5 border-t border-border/60 pt-2">
       {items.map(item => {
@@ -139,6 +145,51 @@ function SidebarIndexQuotes({ rows, items }: { rows: IndexQuote[] | undefined; i
           </NavLink>
         )
       })}
+    </div>
+  )
+}
+
+/** 独立订阅数据同步任务状态，避免 2s 轮询触发整个 Layout 与 <Outlet /> 重渲染。 */
+function DataSyncNavIndicator({ enabled }: { enabled: boolean }) {
+  const { data: pipelineJobs } = useQuery({
+    queryKey: QK.pipelineJobs,
+    queryFn: () => api.pipelineJobs(15),
+    enabled,
+    refetchInterval: (query) => (query.state.data?.active_id ? 2000 : 15000),
+  })
+  return <DataSyncIndicator activeId={pipelineJobs?.active_id ?? null} jobs={pipelineJobs?.jobs ?? []} />
+}
+
+/** 独立轮询监控触发总数并写入 monitorBadge store，不触发 Layout 重渲染。 */
+function AlertTotalPoller({ enabled }: { enabled: boolean }) {
+  const { data: quoteStatus } = useQuoteStatus({ enabled })
+  const isTrading = quoteStatus?.is_trading_hours ?? false
+  const alertsTotalQuery = useQuery({
+    queryKey: QK.alertsTotal,
+    queryFn: () => api.alertsList({ days: 7, limit: 1 }),
+    enabled,
+    refetchInterval: () => (isTrading ? 15000 : 120000),
+    select: (data) => data.total,
+  })
+  const alertsTotal = alertsTotalQuery.data
+  useEffect(() => {
+    if (alertsTotal != null) setAlertTotal(alertsTotal)
+  }, [alertsTotal])
+  return null
+}
+
+/** 独立订阅 SSE 连接状态，断连/恢复仅重渲染提示条。 */
+function StreamReconnectBanner() {
+  const streamStatus = useQuoteStreamStatus()
+  if (streamStatus !== 'reconnecting') return null
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed bottom-4 left-1/2 z-[9998] flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-warning/30 bg-warning/10 px-2.5 py-1 text-[11px] font-medium text-warning shadow-lg backdrop-blur-md"
+    >
+      <WifiOff className="h-3 w-3 shrink-0 animate-pulse" />
+      与服务连接已断开 · 正在重连
     </div>
   )
 }
@@ -168,25 +219,219 @@ function AIConfigBadge({ configured, model }: { configured?: boolean; model?: st
   )
 }
 
+/** 自选分组二级子菜单 — 独立订阅 watchlist/enriched 实时行情，避免每个 tick 重渲染整个 Layout。 */
+function WatchlistNavSubmenu({
+  groups,
+  pctVisible,
+  pathname,
+  search,
+}: {
+  groups: WatchlistGroup[]
+  pctVisible: boolean
+  pathname: string
+  search: string
+}) {
+  const { data: navWatchlist } = useQuery({
+    queryKey: QK.watchlist,
+    queryFn: api.watchlistList,
+    enabled: pctVisible,
+    staleTime: 60_000,
+  })
+  const { data: navEnriched } = useQuery({
+    queryKey: QK.watchlistEnriched(undefined),
+    queryFn: () => api.watchlistEnriched(),
+    enabled: pctVisible,
+    staleTime: 60_000,
+  })
+  const navGroupPcts = useMemo(
+    () => computeGroupPcts(
+      navWatchlist?.symbols ?? [],
+      new Map((navEnriched?.rows ?? []).map((r: any) => [r.symbol as string, r])),
+    ),
+    [navWatchlist, navEnriched],
+  )
+
+  return (
+    <div className="mt-0.5 space-y-0.5">
+      <NavLink
+        to="/watchlist"
+        className={({ isActive }) => cn(
+          'flex items-center gap-2 rounded-btn py-1.5 pl-9 pr-3 text-[12px] transition-colors duration-150 ease-smooth',
+          isActive && !search
+            ? 'text-accent font-medium'
+            : 'text-foreground/60 hover:text-foreground hover:bg-elevated/50',
+        )}
+      >
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted" />
+        <span>全部</span>
+        {(() => {
+          const info = navGroupPcts['all']
+          return info && info.pct != null ? (
+            <span className={`ml-auto font-mono text-[10px] tabular-nums ${groupPctColor(info.pct)}`} title={groupPctTitle(info)}>
+              {fmtPct(info.pct)}
+            </span>
+          ) : null
+        })()}
+      </NavLink>
+      {groups.map(group => {
+        const color = resolveWatchlistGroupColor(group.color)
+        const groupPath = `/watchlist?group=${group.id}`
+        const isGroupActive = pathname === '/watchlist' && search === `?group=${group.id}`
+        const pctInfo = navGroupPcts[group.id]
+        return (
+          <NavLink
+            key={group.id}
+            to={groupPath}
+            className={cn(
+              'flex items-center gap-2 rounded-btn py-1.5 pl-9 pr-3 text-[12px] transition-colors duration-150 ease-smooth',
+              isGroupActive
+                ? 'text-accent font-medium'
+                : 'text-foreground/60 hover:text-foreground hover:bg-elevated/50',
+            )}
+          >
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${color.dot}`} />
+            <span className="truncate">{group.name}</span>
+            {pctInfo && pctInfo.pct != null && (
+              <span className={`ml-auto font-mono text-[10px] tabular-nums ${groupPctColor(pctInfo.pct)}`} title={groupPctTitle(pctInfo)}>
+                {fmtPct(pctInfo.pct)}
+              </span>
+            )}
+          </NavLink>
+        )
+      })}
+    </div>
+  )
+}
+
+/** 侧栏底部实时行情状态 + 核心指数 — 独立持有 quoteStatus 轮询与高频订阅。 */
+function SidebarRealtimeFooter({
+  railMode,
+  isAdmin,
+  realtimeEnabled,
+  realtimeProvider,
+}: {
+  railMode: boolean
+  isAdmin: boolean
+  realtimeEnabled: boolean
+  realtimeProvider?: string | null
+}) {
+  // poll=true: 全局唯一开启条件轮询 (非交易时段 60s 兜底, 交易时段靠 SSE)
+  const { data: quoteStatus } = useQuoteStatus({ poll: true })
+  const { data: dataSources } = useQuery({
+    queryKey: QK.dataSources,
+    queryFn: api.dataSources,
+    enabled: isAdmin,
+    staleTime: 60_000,
+  })
+  const [dismissFreeHint, setDismissFreeHint] = useState(false)
+
+  const isRunning = quoteStatus?.running ?? false
+  const isTrading = quoteStatus?.is_trading_hours ?? false
+  const isPaused = quoteStatus?.paused ?? false
+  const quoteMode = quoteStatus?.mode ?? 'none'
+  const realtimeUnavailable = quoteMode === 'none'
+  const isWatchlistMode = quoteMode === 'watchlist'
+  const realtimeModeLabel = isWatchlistMode ? '自选股' : '全市场'
+  const realtimeProviderName = realtimeProvider && realtimeProvider !== 'tickflow'
+    ? (findDataSource(dataSources, realtimeProvider)?.display_name || realtimeProvider)
+    : null
+  const realtimeActive = realtimeEnabled && isRunning && isTrading
+  const realtimeStatusLabel = isPaused
+    ? '同步期间暂停'
+    : realtimeActive
+      ? '运行中'
+      : realtimeEnabled
+        ? (isTrading ? '正在连接' : '等待交易时段')
+        : '已关闭'
+  const realtimeStatusClass = realtimeActive
+    ? 'text-accent'
+    : realtimeEnabled || isPaused
+      ? 'text-warning/80'
+      : 'text-muted'
+  const realtimeIndicatorClass = realtimeActive
+    ? 'bg-accent animate-pulse'
+    : realtimeEnabled || isPaused
+      ? 'bg-warning/70'
+      : 'bg-muted'
+
+  if (railMode) {
+    return (
+      <div className="border-t border-border px-2 py-2.5 shrink-0 flex justify-center">
+        <span role="status" aria-label={`实时行情：${realtimeStatusLabel}`} title={`实时行情：${realtimeStatusLabel}`} className="flex items-center justify-center p-1.5">
+          <span className={`inline-block h-2 w-2 rounded-full ${realtimeIndicatorClass}`} />
+        </span>
+      </div>
+    )
+  }
+
+  return (
+    <div className="border-t border-border px-3 py-2.5 shrink-0">
+      {realtimeUnavailable && !realtimeProviderName ? (
+        <div>
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-secondary truncate">实时行情</span>
+            <span className="text-[10px] text-muted/80 bg-elevated px-1.5 py-0.5 rounded">
+              不可用
+            </span>
+          </div>
+          <div className="mt-1.5 text-[10px] leading-snug text-muted">
+            后台实时行情当前不可用
+          </div>
+        </div>
+      ) : (
+        <div className="flex items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className={`inline-block h-2 w-2 shrink-0 rounded-full ${realtimeIndicatorClass}`} />
+            <div className="min-w-0">
+              <div className="text-xs font-medium leading-none text-foreground">实时行情</div>
+              <div className="mt-1 flex min-w-0 items-center gap-1 text-[10px] leading-none">
+                <span className="truncate text-muted">{realtimeProviderName || realtimeModeLabel}</span>
+                <span className="shrink-0 text-border" aria-hidden="true">·</span>
+                <span className={`shrink-0 ${realtimeStatusClass}`}>{realtimeStatusLabel}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {realtimeEnabled
+        && (!realtimeUnavailable || realtimeProviderName)
+        && (isPaused || (isWatchlistMode && !dismissFreeHint && !realtimeProviderName))
+        && (
+          <div className="mt-1.5 text-[10px] leading-snug space-y-0.5">
+            {isWatchlistMode && !dismissFreeHint && !realtimeProviderName && (
+              <div className="flex items-start gap-1 text-amber-400/80">
+                <span className="flex-1">自选实时模式监控前 5 只，全市场实时依赖数据源支持</span>
+                <button
+                  onClick={() => setDismissFreeHint(true)}
+                  className="text-amber-400/50 hover:text-amber-400 shrink-0 transition-colors"
+                  title="关闭提示"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </div>
+            )}
+            {isPaused && (
+              <div className="text-warning/80">数据同步运行中，实时行情已临时暂停</div>
+            )}
+          </div>
+        )}
+      <SidebarIndexQuotes items={CORE_INDEXES} />
+    </div>
+  )
+}
+
 // 侧边栏桌面三态: expanded(14rem) / rail(3.5rem 图标条) / hidden(0 + 左缘悬浮按钮)。
 // 移动端 (<768px) 不参与三态 — aside 以抽屉呈现 (见 Layout 内 drawerOpen)。
 type NavState = 'expanded' | 'rail' | 'hidden'
 
 export function Layout() {
   const user = useCurrentUser()
+  const isAdmin = user?.role === 'admin'
   // ===== 共享 hooks (替代内联 useQuery) =====
   const { data: settingsState } = useSettings()
   const { data: versionData } = useVersion()
   const { data: prefs } = usePreferences()
-  // 数据源列表 (用于实时行情状态显示当前数据源名称)
-  const { data: dataSources } = useQuery({
-    queryKey: QK.dataSources,
-    queryFn: api.dataSources,
-    enabled: user?.role === 'admin',
-    staleTime: 60_000,
-  })
-  // poll=true: 全局唯一开启条件轮询 (非交易时段 60s 兜底, 交易时段靠 SSE)
-  const { data: quoteStatus } = useQuoteStatus({ poll: true })
   const { data: analysisMenus } = useQuery({
     queryKey: QK.analysisMenus,
     queryFn: api.analysisMenus,
@@ -246,108 +491,19 @@ export function Layout() {
     return () => window.removeEventListener('keydown', onKey)
   }, [drawerOpen])
 
-  // 分组等权平均涨跌幅 — 复用 watchlist/enriched 查询缓存(与自选页同 key,
-  // 盘中随 SSE 刷新)。可见性门控: 子菜单实际可见(桌面展开 + 二级菜单展开, 或
-  // 移动端抽屉打开) 时才拉取, 收起/隐藏/抽屉关闭下不为隐藏 UI 发请求。
+  // 分组等权平均涨跌幅可见性门控: 子菜单实际可见时才由 WatchlistNavSubmenu 拉取
   const sidebarFullyVisible = (isDesktop ? navState === 'expanded' || overlayPreview : drawerOpen) && !collapsedGroups.includes('看盘与结构')
   const navGroupPctVisible = groupsInNav && sidebarFullyVisible && watchlistNavExpanded
-  const { data: navWatchlist } = useQuery({
-    queryKey: QK.watchlist,
-    queryFn: api.watchlistList,
-    enabled: navGroupPctVisible,
-    staleTime: 60_000,
-  })
-  const { data: navEnriched } = useQuery({
-    queryKey: QK.watchlistEnriched(undefined),
-    queryFn: () => api.watchlistEnriched(),
-    enabled: navGroupPctVisible,
-    staleTime: 60_000,
-  })
-  const navGroupPcts = useMemo(
-    () => computeGroupPcts(
-      navWatchlist?.symbols ?? [],
-      new Map((navEnriched?.rows ?? []).map((r: any) => [r.symbol as string, r])),
-    ),
-    [navWatchlist, navEnriched],
-  )
 
-  // 数据同步状态轮询: 有活跃 job 时「数据」菜单项显示转圈。
-  // 标签页隐藏时 TanStack 默认暂停轮询 — 转圈提示只在页面可见时有意义, 不再强制后台轮询
-  const { data: pipelineJobs } = useQuery({
-    queryKey: QK.pipelineJobs,
-    queryFn: () => api.pipelineJobs(15),
-    enabled: user?.role === 'admin',
-    refetchInterval: (query) => (query.state.data?.active_id ? 2000 : 15000),
-  })
   const version = versionData?.version
   const realtimeEnabled = prefs?.realtime_quotes_enabled ?? false
-  // 自选实时模式限制提示: 可手动关闭, 不持久化 (刷新后恢复显示)
-  const [dismissFreeHint, setDismissFreeHint] = useState(false)
   // 三态循环切换 (仅桌面): 展开 → 图标条 → 隐藏 → 展开
   const toggleNavCollapsed = () => {
     setNavStatePersist(navState === 'expanded' ? 'rail' : navState === 'rail' ? 'hidden' : 'expanded')
   }
-  // 指数条: 固定核心四只 (产品契约, 不再可配置), 常驻显示
-  const sidebarIndexes = CORE_INDEXES
-  const { data: sidebarIndexQuotes } = useQuery({
-    queryKey: [...QK.indexQuotes, 'sidebar', 'core'] as const,
-    queryFn: () => api.indexQuotes(sidebarIndexes.map(p => p.symbol)),
-    enabled: sidebarIndexes.length > 0,
-    placeholderData: (prev) => prev,
-  })
 
   // SSE: 行情更新时自动刷新相关 queries + 告警通知
   useQuoteStream(realtimeEnabled, prefs?.sse_refresh_pages)
-  // 实时 SSE 连接状态 — 断开时底部显示提示, 提示可能漏策略告警
-  const streamStatus = useQuoteStreamStatus()
-
-  const isRunning = quoteStatus?.running ?? false
-  const isTrading = quoteStatus?.is_trading_hours ?? false
-  // 管道/数据修正运行期间实时行情被临时暂停。
-  const isPaused = quoteStatus?.paused ?? false
-  // 实时模式以 quote_status 为准 (数据源无关): none=不可用 / watchlist=自选实时 / full_market=全市场
-  const quoteMode = quoteStatus?.mode ?? 'none'
-  const realtimeUnavailable = quoteMode === 'none'
-  const isWatchlistMode = quoteMode === 'watchlist'
-  const realtimeModeLabel = isWatchlistMode ? '自选股' : '全市场'
-  // 当前实时行情数据源名称 (插件/自定义源显示源名, tickflow 不显示)
-  const realtimeProvider = prefs?.realtime_data_provider
-  const realtimeProviderName = realtimeProvider && realtimeProvider !== 'tickflow'
-    ? (findDataSource(dataSources, realtimeProvider)?.display_name || realtimeProvider)
-    : null
-  const realtimeActive = realtimeEnabled && isRunning && isTrading
-  const realtimeStatusLabel = isPaused
-      ? '同步期间暂停'
-      : realtimeActive
-        ? '运行中'
-        : realtimeEnabled
-          ? (isTrading ? '正在连接' : '等待交易时段')
-          : '已关闭'
-  const realtimeStatusClass = realtimeActive
-    ? 'text-accent'
-    : realtimeEnabled || isPaused
-      ? 'text-warning/80'
-      : 'text-muted'
-  const realtimeIndicatorClass = realtimeActive
-    ? 'bg-accent animate-pulse'
-    : realtimeEnabled || isPaused
-      ? 'bg-warning/70'
-      : 'bg-muted'
-
-  // 轮询触发记录总数 → 更新监控中心徽标 (每 15 秒; 后台标签页由 SSE 事件驱动, 不轮询)。
-  // 非交易时段无新告警, 降为 2 分钟兜底
-  const alertsTotalQuery = useQuery({
-    queryKey: ['alerts-total'],
-    queryFn: () => api.alertsList({ days: 7, limit: 1 }),
-    enabled: user?.role === 'admin',
-    refetchInterval: () => (isTrading ? 15000 : 120000),
-    select: (data) => data.total,
-  })
-  // 只在拿到真实总数时同步徽标 (避免 data=undefined 时传 0 重置 lastSeen)
-  const alertsTotal = alertsTotalQuery.data
-  useEffect(() => {
-    if (alertsTotal != null) setAlertTotal(alertsTotal)
-  }, [alertsTotal])
 
   // 合并内置页面 + 可见的扩展分析菜单
   type NavIcon = (props: BrandIconProps) => ReactNode
@@ -427,9 +583,7 @@ export function Layout() {
                     {badge}
                   </span>
                 )}
-                {to === '/data' && !railMode && (
-                  <DataSyncIndicator activeId={pipelineJobs?.active_id ?? null} jobs={pipelineJobs?.jobs ?? []} />
-                )}
+                {to === '/data' && !railMode && <DataSyncNavIndicator enabled={isAdmin} />}
                 {/* 监控中心徽标: 仅非监控页且有未读时显示 */}
                 {to === '/monitor' && !railMode && <MonitorBadge active={isActive} />}
               </>
@@ -439,54 +593,12 @@ export function Layout() {
 
         {/* 自选分组二级子菜单 — 展开时显示 */}
         {isWatchlistExpandable && watchlistNavExpanded && (
-          <div className="mt-0.5 space-y-0.5">
-            <NavLink
-              to="/watchlist"
-              className={({ isActive }) => cn(
-                'flex items-center gap-2 rounded-btn py-1.5 pl-9 pr-3 text-[12px] transition-colors duration-150 ease-smooth',
-                isActive && !location.search
-                  ? 'text-accent font-medium'
-                  : 'text-foreground/60 hover:text-foreground hover:bg-elevated/50',
-              )}
-            >
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted" />
-              <span>全部</span>
-              {(() => {
-                const info = navGroupPcts['all']
-                return info && info.pct != null ? (
-                  <span className={`ml-auto font-mono text-[10px] tabular-nums ${groupPctColor(info.pct)}`} title={groupPctTitle(info)}>
-                    {fmtPct(info.pct)}
-                  </span>
-                ) : null
-              })()}
-            </NavLink>
-            {watchlistGroups.map(group => {
-              const color = resolveWatchlistGroupColor(group.color)
-              const groupPath = `/watchlist?group=${group.id}`
-              const isGroupActive = location.pathname === '/watchlist' && location.search === `?group=${group.id}`
-              const pctInfo = navGroupPcts[group.id]
-              return (
-                <NavLink
-                  key={group.id}
-                  to={groupPath}
-                  className={cn(
-                    'flex items-center gap-2 rounded-btn py-1.5 pl-9 pr-3 text-[12px] transition-colors duration-150 ease-smooth',
-                    isGroupActive
-                      ? 'text-accent font-medium'
-                      : 'text-foreground/60 hover:text-foreground hover:bg-elevated/50',
-                  )}
-                >
-                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${color.dot}`} />
-                  <span className="truncate">{group.name}</span>
-                  {pctInfo && pctInfo.pct != null && (
-                    <span className={`ml-auto font-mono text-[10px] tabular-nums ${groupPctColor(pctInfo.pct)}`} title={groupPctTitle(pctInfo)}>
-                      {fmtPct(pctInfo.pct)}
-                    </span>
-                  )}
-                </NavLink>
-              )
-            })}
-          </div>
+          <WatchlistNavSubmenu
+            groups={watchlistGroups}
+            pctVisible={navGroupPctVisible}
+            pathname={location.pathname}
+            search={location.search}
+          />
         )}
       </div>
     )
@@ -625,74 +737,33 @@ export function Layout() {
           />
         </nav>
 
-        {/* 后台采集状态 — 收起时只显示状态指示点 */}
-        {railMode ? (
-          <div className="border-t border-border px-2 py-2.5 shrink-0 flex justify-center">
-            <span role="status" aria-label={`实时行情：${realtimeStatusLabel}`} title={`实时行情：${realtimeStatusLabel}`} className="flex items-center justify-center p-1.5">
-              <span className={`inline-block h-2 w-2 rounded-full ${realtimeIndicatorClass}`} />
-            </span>
-          </div>
-        ) : (
-        <div className="border-t border-border px-3 py-2.5 shrink-0">
-          {realtimeUnavailable && !realtimeProviderName ? (
-            <div>
-              <div className="flex items-center justify-between">
-                <span className="text-xs text-secondary truncate">实时行情</span>
-                <span className="text-[10px] text-muted/80 bg-elevated px-1.5 py-0.5 rounded">
-                  不可用
-                </span>
-              </div>
-              <div className="mt-1.5 text-[10px] leading-snug text-muted">
-                后台实时行情当前不可用
-              </div>
-            </div>
-          ) : (
-            /* 后台实时行情状态 */
-            <div className="flex items-center gap-2">
-              <div className="flex min-w-0 flex-1 items-center gap-2">
-                <span className={`inline-block h-2 w-2 shrink-0 rounded-full ${realtimeIndicatorClass}`} />
-                <div className="min-w-0">
-                  <div className="text-xs font-medium leading-none text-foreground">实时行情</div>
-                  <div className="mt-1 flex min-w-0 items-center gap-1 text-[10px] leading-none">
-                    <span className="truncate text-muted">{realtimeProviderName || realtimeModeLabel}</span>
-                    <span className="shrink-0 text-border" aria-hidden="true">·</span>
-                    <span className={`shrink-0 ${realtimeStatusClass}`}>{realtimeStatusLabel}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* 状态提示 */}
-          {realtimeEnabled
-            && (!realtimeUnavailable || realtimeProviderName)
-            && (isPaused || (isWatchlistMode && !dismissFreeHint && !realtimeProviderName))
-            && (
-              <div className="mt-1.5 text-[10px] leading-snug space-y-0.5">
-                {isWatchlistMode && !dismissFreeHint && !realtimeProviderName && (
-                  <div className="flex items-start gap-1 text-amber-400/80">
-                    <span className="flex-1">自选实时模式监控前 5 只，全市场实时依赖数据源支持</span>
-                    <button
-                      onClick={() => setDismissFreeHint(true)}
-                      className="text-amber-400/50 hover:text-amber-400 shrink-0 transition-colors"
-                      title="关闭提示"
-                    >
-                      <X className="h-2.5 w-2.5" />
-                    </button>
-                  </div>
-                )}
-                {isPaused && (
-                  <div className="text-warning/80">数据同步运行中，实时行情已临时暂停</div>
-                )}
-              </div>
-            )}
-          <SidebarIndexQuotes rows={sidebarIndexQuotes?.rows} items={sidebarIndexes} />
-        </div>
-        )}
+        {/* 后台采集状态 — 独立子组件持有高频查询，避免触发 Layout 与 Outlet 重渲染 */}
+        <SidebarRealtimeFooter
+          railMode={railMode}
+          isAdmin={isAdmin}
+          realtimeEnabled={realtimeEnabled}
+          realtimeProvider={prefs?.realtime_data_provider}
+        />
 
         <div className="border-t border-border px-3 py-2 text-xs text-muted">
           {!railMode && <div className="mb-1 truncate" title={user?.username}>{user?.username} · {user?.role}{user?.role === 'pro' && <div>{user.pro_expires_on === null ? '永久 Pro' : `有效至 ${user.pro_expires_on}`}</div>}</div>}
-          <button className="text-secondary hover:text-foreground" title="退出登录" onClick={async () => { await api.authLogout(); announceSessionChange(); lockSession(); window.location.reload() }}>退出</button>
+          <button
+            className="text-secondary hover:text-foreground"
+            title="退出登录"
+            onClick={async () => {
+              try {
+                await api.authLogout()
+              } catch {
+                // 后端离线或会话已过期时仍执行本地退出与会话锁定，避免阻塞登出
+              } finally {
+                announceSessionChange()
+                lockSession()
+                window.location.reload()
+              }
+            }}
+          >
+            退出
+          </button>
         </div>
         <div className={cn('border-t border-border py-3 shrink-0', railMode ? 'px-2 flex flex-col items-center gap-1' : 'px-2')}>
           <div className={railMode ? 'flex flex-col items-center gap-1' : 'flex items-center gap-1'}>
@@ -738,16 +809,8 @@ export function Layout() {
         transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
         className="h-full overflow-auto scrollbar-gutter-stable"
       >
-        {streamStatus === 'reconnecting' && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="fixed bottom-4 left-1/2 z-[9998] flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-warning/30 bg-warning/10 px-2.5 py-1 text-[11px] font-medium text-warning shadow-lg backdrop-blur-md"
-          >
-            <WifiOff className="h-3 w-3 shrink-0 animate-pulse" />
-            与服务连接已断开 · 正在重连
-          </div>
-        )}
+        <AlertTotalPoller enabled={isAdmin} />
+        <StreamReconnectBanner />
         <Suspense
           fallback={
             <div className="flex items-center justify-center py-24">

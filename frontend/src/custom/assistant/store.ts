@@ -140,21 +140,26 @@ function ensureSession(): AssistantSession {
   return session
 }
 
-function patchActiveSession(
+function patchSession(
+  sessionId: string,
   patch: (session: AssistantSession) => AssistantSession,
   { persist = true }: { persist?: boolean } = {},
 ) {
+  if (!state.sessions.some(s => s.id === sessionId)) return
   setState({
-    sessions: state.sessions.map(s => (s.id === state.activeId ? patch(s) : s)),
+    sessions: state.sessions.map(s => (s.id === sessionId ? patch(s) : s)),
   }, persist)
 }
 
-function appendMessage(message: ChatMessage) {
-  patchActiveSession(session => ({ ...session, messages: [...session.messages, message] }))
+function patchActiveSession(
+  patch: (session: AssistantSession) => AssistantSession,
+  options: { persist?: boolean } = {},
+) {
+  patchSession(state.activeId, patch, options)
 }
 
-function activeMessages(): ChatMessage[] {
-  return activeSession()?.messages ?? []
+function appendMessageTo(sessionId: string, message: ChatMessage) {
+  patchSession(sessionId, session => ({ ...session, messages: [...session.messages, message] }))
 }
 
 /** 发给后端的历史: 仅 user/assistant 且有内容(足迹/错误/提示不入上下文)。 */
@@ -175,43 +180,48 @@ function buildHistory(messages: ChatMessage[]): ChatHistoryMessage[] {
     })
 }
 
-/** 一轮生成的完整编排: 建占位 → 流事件落库 → 终态收敛。 */
-async function runGeneration(context: AssistantContext) {
-  const history = buildHistory(activeMessages())
+/** 一轮生成的完整编排: 建占位 → 流事件落库 → 终态收敛（按发起时的 sessionId 定向更新）。 */
+async function runGeneration(sessionId: string, context: AssistantContext) {
+  const targetSession = state.sessions.find(s => s.id === sessionId)
+  const history = buildHistory(targetSession?.messages ?? [])
   const assistantId = uid()
   const footprintId = uid()
-  appendMessage({ id: footprintId, role: 'footprint', calls: [], ts: Date.now() })
-  appendMessage({ id: assistantId, role: 'assistant', content: '', ts: Date.now(), streaming: true })
+  appendMessageTo(sessionId, { id: footprintId, role: 'footprint', calls: [], ts: Date.now() })
+  appendMessageTo(sessionId, { id: assistantId, role: 'assistant', content: '', ts: Date.now(), streaming: true })
+
+  const controller = new AbortController()
+  abortController = controller
   setState({ sending: true })
 
-  abortController = new AbortController()
   try {
     for await (const event of assistantChatStream(
       { messages: history, context },
-      abortController.signal,
+      controller.signal,
     )) {
-      applyEvent(event, footprintId, assistantId)
+      applyEvent(sessionId, event, footprintId, assistantId)
     }
   } catch (error) {
-    const aborted = abortController.signal.aborted
+    const aborted = controller.signal.aborted
     const message: ChatMessage = aborted
       ? { id: uid(), role: 'notice', content: '已中断, 可点击重试继续。', ts: Date.now() }
       : { id: uid(), role: 'error', kind: 'network', message: error instanceof Error ? error.message : String(error), ts: Date.now() }
-    appendMessage(message)
+    appendMessageTo(sessionId, message)
   } finally {
-    abortController = null
-    patchActiveSession(session => ({
+    patchSession(sessionId, session => ({
       ...session,
       messages: session.messages.map(m => (m.id === assistantId ? { ...m, streaming: false } : m)),
     }))
-    setState({ sending: false })
+    if (abortController === controller) {
+      abortController = null
+      setState({ sending: false })
+    }
   }
 }
 
-function applyEvent(event: AssistantEvent, footprintId: string, assistantId: string) {
+function applyEvent(sessionId: string, event: AssistantEvent, footprintId: string, assistantId: string) {
   switch (event.type) {
     case 'assistant_context':
-      patchActiveSession(session => ({
+      patchSession(sessionId, session => ({
         ...session,
         messages: session.messages.map(m => m.id === assistantId && m.role === 'assistant'
           ? { ...m, reasoningContent: event.reasoning_content ?? undefined,
@@ -220,7 +230,7 @@ function applyEvent(event: AssistantEvent, footprintId: string, assistantId: str
       }))
       break
     case 'tool_call':
-      patchActiveSession(session => ({
+      patchSession(sessionId, session => ({
         ...session,
         messages: session.messages.map(m => m.id === footprintId && m.role === 'footprint'
           ? {
@@ -236,7 +246,7 @@ function applyEvent(event: AssistantEvent, footprintId: string, assistantId: str
       }))
       break
     case 'tool_result':
-      patchActiveSession(session => ({
+      patchSession(sessionId, session => ({
         ...session,
         messages: session.messages.map(m => m.id === footprintId && m.role === 'footprint'
           ? {
@@ -258,7 +268,7 @@ function applyEvent(event: AssistantEvent, footprintId: string, assistantId: str
       }
       break
     case 'action_confirm':
-      patchActiveSession(session => ({
+      patchSession(sessionId, session => ({
         ...session,
         messages: session.messages.map(m => m.id === footprintId && m.role === 'footprint'
           ? {
@@ -276,7 +286,7 @@ function applyEvent(event: AssistantEvent, footprintId: string, assistantId: str
       break
     case 'rounds_confirm':
       // 轮次检查点: 以合成足迹记录承载「继续/停止」卡, 决策走同一端点。
-      patchActiveSession(session => ({
+      patchSession(sessionId, session => ({
         ...session,
         messages: session.messages.map(m => m.id === footprintId && m.role === 'footprint'
           ? {
@@ -296,8 +306,8 @@ function applyEvent(event: AssistantEvent, footprintId: string, assistantId: str
       }))
       break
     case 'delta':
-      // 逐字流式高频到达: 只更新内存态, 由生成结束时的 setState({sending:false}) 统一落盘。
-      patchActiveSession(session => ({
+      // 逐字流式高频到达: 只更新内存态, 由生成结束时的 finally 统一落盘。
+      patchSession(sessionId, session => ({
         ...session,
         messages: session.messages.map(m => (m.id === assistantId && m.role === 'assistant'
           ? { ...m, content: m.content + event.content }
@@ -305,14 +315,14 @@ function applyEvent(event: AssistantEvent, footprintId: string, assistantId: str
       }), { persist: false })
       break
     case 'error':
-      appendMessage({ id: uid(), role: 'error', kind: event.kind, message: event.message, hint: event.hint, ts: Date.now() })
+      appendMessageTo(sessionId, { id: uid(), role: 'error', kind: event.kind, message: event.message, hint: event.hint, ts: Date.now() })
       break
     case 'notice':
-      appendMessage({ id: uid(), role: 'notice', content: event.message, ts: Date.now() })
+      appendMessageTo(sessionId, { id: uid(), role: 'notice', content: event.message, ts: Date.now() })
       break
     case 'done':
       // 流结束: 仍处于 awaiting 的确认(后端超时未执行)收敛为已取消, 卡片不再悬挂。
-      patchActiveSession(session => ({
+      patchSession(sessionId, session => ({
         ...session,
         messages: session.messages.map(m => m.role === 'footprint'
           ? { ...m, calls: m.calls.map(c => (c.status === 'awaiting' ? { ...c, status: 'denied' as ToolCallStatus } : c)) }
@@ -331,23 +341,25 @@ export function sendMessage(textRaw: string, context?: AssistantContext) {
   if (!text || state.sending) return
   const session = ensureSession()
   if (!session.messages.length) {
-    patchActiveSession(s => ({ ...s, title: text.slice(0, 16) }))
+    patchSession(session.id, s => ({ ...s, title: text.slice(0, 16) }))
   }
   setState({ draft: undefined }, false)
   const submittedContext = context ?? { ...pageContext, ...Array.from(previews.values()).at(-1) }
-  appendMessage({ id: uid(), role: 'user', content: text, ts: Date.now(), context: submittedContext })
-  void runGeneration(submittedContext)
+  appendMessageTo(session.id, { id: uid(), role: 'user', content: text, ts: Date.now(), context: submittedContext })
+  void runGeneration(session.id, submittedContext)
 }
 
 /** 重试: 丢弃最后一个 user 消息之后的失败产物, 用同一上下文重新生成。 */
 export function retryLast() {
   if (state.sending) return
-  const messages = activeMessages()
+  const session = activeSession()
+  if (!session) return
+  const messages = session.messages
   const lastUserIdx = findLastIndex(messages, m => m.role === 'user')
   if (lastUserIdx < 0) return
-  patchActiveSession(session => ({ ...session, messages: session.messages.slice(0, lastUserIdx + 1) }))
+  patchSession(session.id, s => ({ ...s, messages: s.messages.slice(0, lastUserIdx + 1) }))
   const last = messages[lastUserIdx]
-  if (last.role === 'user') void runGeneration(last.context ?? pageContext)
+  if (last.role === 'user') void runGeneration(session.id, last.context ?? pageContext)
 }
 
 export function stopSending() {
@@ -369,22 +381,37 @@ export function toggleAssistant() {
 }
 
 export function newSession() {
-  if (state.sending) stopSending()
+  if (state.sending) {
+    stopSending()
+    abortController = null
+  }
   const session: AssistantSession = { id: uid(), title: '新对话', createdAt: Date.now(), messages: [] }
-  setState({ draft: undefined, sessions: [session, ...state.sessions].slice(0, MAX_SESSIONS), activeId: session.id })
+  setState({ draft: undefined, sending: false, sessions: [session, ...state.sessions].slice(0, MAX_SESSIONS), activeId: session.id })
 }
 
 export function selectSession(id: string) {
   if (id === state.activeId) return
-  if (state.sending) stopSending()
-  setState({ draft: undefined, activeId: id }, false)
+  if (state.sending) {
+    stopSending()
+    abortController = null
+  }
+  setState({ draft: undefined, sending: false, activeId: id }, false)
 }
 
 export function deleteSession(id: string) {
-  if (state.sending && id === state.activeId) stopSending()
+  const stopping = state.sending && id === state.activeId
+  if (stopping) {
+    stopSending()
+    abortController = null
+  }
   const sessions = state.sessions.filter(s => s.id !== id)
   const activeId = id === state.activeId ? sessions[0]?.id ?? '' : state.activeId
-  setState({ sessions, activeId, draft: activeId === state.activeId ? state.draft : undefined })
+  setState({
+    sessions,
+    activeId,
+    sending: stopping ? false : state.sending,
+    draft: activeId === state.activeId ? state.draft : undefined,
+  })
 }
 
 /** 确认卡按钮: POST 决策并立刻反馈; 后端随后以 tool_result 终态覆盖该记录。 */
@@ -434,6 +461,11 @@ function subscribe(listener: () => void) {
 
 export function useAssistantStore(): AssistantState {
   return useSyncExternalStore(subscribe, () => state, () => state)
+}
+
+export function useAssistantSelector<T>(selector: (s: AssistantState) => T): T {
+  const getSnapshot = () => selector(state)
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }
 
 loadSessions()

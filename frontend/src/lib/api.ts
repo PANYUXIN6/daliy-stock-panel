@@ -72,7 +72,7 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
       signal,
     })
   } catch (err) {
-    if (ctl && !fetchInit.signal?.aborted && err instanceof DOMException && err.name === 'AbortError') {
+    if (ctl?.signal.aborted && !fetchInit.signal?.aborted && err instanceof DOMException && err.name === 'AbortError') {
       const msg = `请求超时（${timeoutSeconds}s）· ${path.split('?')[0]}`
       if (!quiet) toast(msg, 'error')
       throw new ApiError(msg, 0)
@@ -3164,6 +3164,7 @@ export const api = {
     request<{ dashboard_layout: Preferences['dashboard_layout'] }>('/api/settings/preferences/dashboard-layout', {
       method: 'PUT',
       body: JSON.stringify({ layout }),
+      quiet: true,
     }),
   updateInstrumentsSchedule: (hour: number, minute: number) =>
     request<{ hour: number; minute: number }>('/api/settings/preferences/instruments-schedule', {
@@ -3980,7 +3981,7 @@ export const api = {
         let detail = ''
         try { const j = JSON.parse(await res.text()); detail = j.detail ?? j.message ?? '' } catch { /* ignore */ }
         const msg = detail || `${res.status} ${res.statusText}`
-        toast(msg, 'error')
+        if (res.status !== 401) toast(msg, 'error')
         throw new Error(msg)
       }
       if (!res.body) throw new Error('响应无 body')
@@ -4006,6 +4007,7 @@ export const api = {
             }
           }
         }
+        buf += decoder.decode()
         // 处理残余
         if (buf.trim()) {
           try { yield JSON.parse(buf.trim()) } catch { /* ignore */ }
@@ -4069,7 +4071,7 @@ export const api = {
         let detail = ''
         try { const j = JSON.parse(await res.text()); detail = j.detail ?? j.message ?? '' } catch { /* ignore */ }
         const msg = detail || `${res.status} ${res.statusText}`
-        toast(msg, 'error')
+        if (res.status !== 401) toast(msg, 'error')
         throw new Error(msg)
       }
       if (!res.body) throw new Error('响应无 body')
@@ -4090,6 +4092,7 @@ export const api = {
             try { yield JSON.parse(s) } catch { /* ignore */ }
           }
         }
+        buf += decoder.decode()
         if (buf.trim()) {
           try { yield JSON.parse(buf.trim()) } catch { /* ignore */ }
         }
@@ -4170,7 +4173,7 @@ export const api = {
         let detail = ''
         try { const j = JSON.parse(await res.text()); detail = j.detail ?? j.message ?? '' } catch { /* ignore */ }
         const msg = detail || `${res.status} ${res.statusText}`
-        toast(msg, 'error')
+        if (res.status !== 401) toast(msg, 'error')
         throw new Error(msg)
       }
       if (!res.body) throw new Error('响应无 body')
@@ -4191,6 +4194,7 @@ export const api = {
             try { yield JSON.parse(s) } catch { /* ignore */ }
           }
         }
+        buf += decoder.decode()
         if (buf.trim()) {
           try { yield JSON.parse(buf.trim()) } catch { /* ignore */ }
         }
@@ -4203,7 +4207,7 @@ export const api = {
   },
 
   /** AI 概念轮动分析 — 流式 NDJSON。 */
-  async *rotationAnalyzeStream(days: number, focus?: string, kind?: 'concept' | 'industry', level?: number): AsyncGenerator<{
+  async *rotationAnalyzeStream(days: number, focus?: string, kind?: 'concept' | 'industry', level?: number, signal?: AbortSignal): AsyncGenerator<{
     type: 'meta' | 'delta' | 'error' | 'done' | 'ping'
     days?: number
     summary?: string
@@ -4213,6 +4217,7 @@ export const api = {
     yield* runAiGeneration(kind === 'industry' ? 'industry_rotation' : 'concept_rotation', async function* (creditHeaders) {
       const res = await sessionFetch('/api/rps/rotation-analyze', {
         method: 'POST',
+        signal,
         headers: { 'Content-Type': 'application/json', ...creditHeaders },
         body: JSON.stringify({ days, focus: focus ?? '', kind: kind ?? 'concept', level: level ?? null }),
       })
@@ -4220,7 +4225,7 @@ export const api = {
         let detail = ''
         try { const j = JSON.parse(await res.text()); detail = j.detail ?? j.message ?? '' } catch { /* ignore */ }
         const msg = detail || `${res.status} ${res.statusText}`
-        toast(msg, 'error')
+        if (res.status !== 401) toast(msg, 'error')
         throw new Error(msg)
       }
       if (!res.body) throw new Error('响应无 body')
@@ -4241,6 +4246,7 @@ export const api = {
             try { yield JSON.parse(s) } catch { /* ignore */ }
           }
         }
+        buf += decoder.decode()
         if (buf.trim()) {
           try { yield JSON.parse(buf.trim()) } catch { /* ignore */ }
         }
@@ -4248,7 +4254,7 @@ export const api = {
         try { await reader.cancel() } catch { /* 连接已关闭 */ }
         reader.releaseLock()
       }
-    })
+    }, signal)
   },
 
   // ===== Strategy Engine =====

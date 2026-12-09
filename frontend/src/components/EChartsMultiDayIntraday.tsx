@@ -1,4 +1,4 @@
-import { pricePrecision } from '@/lib/format'
+import { fmtBigNum, pricePrecision } from '@/lib/format'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import * as echarts from 'echarts'
 import type { ECharts, EChartsOption } from 'echarts'
@@ -29,13 +29,6 @@ interface InfoPoint {
   row: MinuteKlineRow
   average: number | null
   prevClose: number | null
-}
-
-function formatAmount(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) return '—'
-  if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}亿`
-  if (value >= 10_000) return `${(value / 10_000).toFixed(0)}万`
-  return value.toFixed(0)
 }
 
 function priceColor(close: number, prevClose: number | null): string {
@@ -428,13 +421,13 @@ export function EChartsMultiDayIntraday({
               )}
               <span className="text-muted">均价</span><span style={{ color: COLORS.average }}>{info.average != null ? info.average.toFixed(digits) : '—'}</span>
               <span className="text-muted">量</span><span className="text-secondary">{info.row.volume.toFixed(0)}</span>
-              <span className="text-muted">额</span><span className="text-secondary">{formatAmount(info.row.amount)}</span>
+              <span className="text-muted">额</span><span className="text-secondary">{fmtBigNum(info.row.amount)}</span>
             </>
           ) : <span className="text-muted">—</span>}
         </div>
         <div className="shrink-0 text-[10px] text-muted">{sessions.length} 个交易日 · {rowCount} 分钟</div>
       </div>
-      <div ref={containerRef} className="w-full" style={{ height: height - 40, cursor: 'crosshair' }} />
+      <div ref={containerRef} className="w-full [&_canvas]:!cursor-crosshair" style={{ height: height - 40, cursor: 'crosshair' }} />
     </div>
   )
 }

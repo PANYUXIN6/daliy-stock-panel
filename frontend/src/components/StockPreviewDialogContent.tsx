@@ -1,6 +1,6 @@
 import { AbnormalBadge, windowLabels, windowText } from '@/components/AbnormalMove'
 import { useCurrentUser } from '@/lib/auth'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
 import { X, RefreshCw, Clock, LineChart, Star, RadioTower, Maximize2, Minimize2, Activity } from 'lucide-react'
@@ -9,7 +9,7 @@ import { QK } from '@/lib/queryKeys'
 import { cn } from '@/lib/cn'
 import { cnSignal } from '@/lib/signals'
 import { useCustomSignalNames } from '@/lib/useCustomSignalNames'
-import { cnDateFromUtc, fmtAssetPrice } from '@/lib/format'
+import { cnDateFromUtc, cnToday, fmtAssetPrice, shiftCnDate } from '@/lib/format'
 import { StockPanel, getDefaultRange } from '@/components/StockPanel'
 import { NavPager, NavWrapToast } from '@/components/NavPager'
 import { StockAnnouncementsSection } from '@/components/StockAnnouncementsSection'
@@ -26,7 +26,6 @@ import { storage } from '@/lib/storage'
 import { navItemKey, type NavItem } from '@/lib/listNav'
 import { useListNav } from '@/lib/useListNav'
 import type { ChartRenderer } from '@/lib/chart-types'
-import { klineDailyQueryOptions } from '@/lib/kline'
 import { DEFAULT_INTRADAY_DAYS } from '@/lib/kline'
 import { ExtensionSlot } from '@/extensions/ExtensionSlot'
 
@@ -100,8 +99,12 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
   const qc = useQueryClient()
   const backdrop = useDialogBackdrop(onClose)
 
-  const assetInfo = useQuery({ ...klineDailyQueryOptions(symbol ?? '', dateRange), enabled: !!symbol })
-  const assetType = assetInfo.data?.asset_type
+  const [resolvedAsset, setResolvedAsset] = useState<{ symbol: string; assetType?: 'stock' | 'etf' | 'index' } | null>(null)
+  const handleAssetTypeChange = useCallback((next?: 'stock' | 'etf' | 'index') => {
+    if (!symbol) return
+    setResolvedAsset(prev => (prev?.symbol === symbol && prev.assetType === next ? prev : { symbol, assetType: next }))
+  }, [symbol])
+  const assetType = symbol && resolvedAsset?.symbol === symbol ? resolvedAsset.assetType : undefined
   const watchlist = useQuery({
     queryKey: QK.watchlist,
     queryFn: api.watchlistList,
@@ -173,15 +176,15 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
   // 邻近预取目标: 当前股左右相邻两只 (首↔尾循环), 交由 StockPanel 提前拉取日K/财务/分时缓存
   const prefetchSymbols = useMemo(() => [...new Set(nav.neighbors.map(n => n.symbol))], [nav.neighbors])
 
-  // ESC 关闭 (方向键切股由 useListNav 接管)
+  // ESC 关闭 (方向键切股由 useListNav 接管；点位弹窗或规则编辑器打开时不关闭主弹窗)
   useEffect(() => {
     if (!symbol) return
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !priceAlertDraft) onCloseRef.current()
+      if (e.key === 'Escape' && !priceAlertDraft && !showMonitorEditor) onCloseRef.current()
     }
     document.addEventListener('keydown', handler)
     return () => document.removeEventListener('keydown', handler)
-  }, [symbol, priceAlertDraft])
+  }, [symbol, priceAlertDraft, showMonitorEditor])
 
   // 弹窗内切股时保留当前视图 (分时 tab 下切股不应跳回日K);
   // 仅当弹窗首次打开 (symbol 从 null 变非空) 时重置为日K。
@@ -319,31 +322,29 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                 {view === 'daily' ? (
                   <div className="inline-flex max-w-full flex-wrap items-center gap-2">
                     <div className="inline-flex items-center rounded border border-border/60 bg-base/60 p-0.5">
-                    {PRESETS.map(p => {
-                      const now = new Date()
-                      const s = new Date(now)
-                      s.setMonth(s.getMonth() - p.months)
-                      const expected = s.toISOString().slice(0, 10)
-                      const isActive = dateRange.start === expected
-                      return (
-                        <button
-                          key={p.label}
-                          onClick={() => {
-                            const end = new Date().toISOString().slice(0, 10)
-                            const ns = new Date()
-                            ns.setMonth(ns.getMonth() - p.months)
-                            setDateRange({ start: ns.toISOString().slice(0, 10), end })
-                          }}
-                          className={`h-6 rounded px-2.5 text-[11px] transition-colors cursor-pointer
-                            ${isActive
-                              ? 'bg-accent/20 text-accent font-medium'
-                              : 'text-muted hover:text-secondary hover:bg-elevated/60'
-                            }`}
-                        >
-                          {p.label}
-                        </button>
-                      )
-                    })}
+                    {(() => {
+                      const todayCn = cnToday()
+                      return PRESETS.map(p => {
+                        const expected = shiftCnDate(todayCn, { months: -p.months })
+                        const isActive = dateRange.start === expected && dateRange.end === todayCn
+                        return (
+                          <button
+                            key={p.label}
+                            onClick={() => {
+                              const end = cnToday()
+                              setDateRange({ start: shiftCnDate(end, { months: -p.months }), end })
+                            }}
+                            className={`h-6 rounded px-2.5 text-[11px] transition-colors cursor-pointer
+                              ${isActive
+                                ? 'bg-accent/20 text-accent font-medium'
+                                : 'text-muted hover:text-secondary hover:bg-elevated/60'
+                              }`}
+                          >
+                            {p.label}
+                          </button>
+                        )
+                      })
+                    })()}
                     </div>
                     <DatePicker
                       value={dateRange.start}
@@ -518,6 +519,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                   intradayDays={effectiveIntradayDays}
                   dailyKlineFlex="flex-[1.4]"
                   addedDate={addedDate}
+                  onAssetTypeChange={handleAssetTypeChange}
                 />
               ) : (
                 <div className="flex flex-col gap-3">
@@ -529,6 +531,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                   prefetchSymbols={prefetchSymbols}
                   intradayDays={effectiveIntradayDays}
                   addedDate={addedDate}
+                  onAssetTypeChange={handleAssetTypeChange}
                 />
                 <StockMultiDayIntradayChart
                   renderer={renderer}

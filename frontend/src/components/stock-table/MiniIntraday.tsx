@@ -9,10 +9,10 @@
 有有效成交量时在底部显示独立量带；小图按宽度合并相邻分钟，保留成交量总和。
 空数据返回等尺寸占位 SVG，保证加载前后尺寸一致（同 MiniCandlestick 模式）。
 */
-import { useId } from 'react'
+import { memo, useId } from 'react'
 import type { MinuteKlineRow } from '@/lib/api'
 
-export function MiniIntraday({ rows, prevClose, changePct, width = 100, height = 56 }: {
+export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, changePct, width = 100, height = 56 }: {
   rows: MinuteKlineRow[]
   /** 昨收价 (前收), 用于基准线。无则用 close/changePct 反算 */
   prevClose?: number | null
@@ -173,4 +173,4 @@ export function MiniIntraday({ rows, prevClose, changePct, width = 100, height =
       />
     </svg>
   )
-}
+})

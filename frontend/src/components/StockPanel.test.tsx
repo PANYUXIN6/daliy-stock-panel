@@ -5,17 +5,21 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { StockPanel } from './StockPanel'
 
-const mocks = vi.hoisted(() => ({ daily: vi.fn(), boxes: vi.fn() }))
+const mocks = vi.hoisted(() => ({ daily: vi.fn(), boxes: vi.fn(), financialMetrics: vi.fn(), intradayMounts: [] as Array<{ symbol: string; date: string }>, prefs: {} as Record<string, any> }))
 vi.mock('@/lib/api', () => ({ api: {
   klineDaily: mocks.daily, klineBoxes: mocks.boxes,
   klineGaps: async (symbol: string) => ({ symbol, status: 'ready', gaps: [] }),
 } }))
-vi.mock('@/lib/useSharedQueries', () => ({ useCapabilities: () => ({ data: {} }), usePreferences: () => ({ data: {} }) }))
-vi.mock('@/lib/useFinancials', () => ({ useFinancialMetrics: () => ({ data: undefined }), financialMetricsQueryOptions: vi.fn() }))
-vi.mock('@/components/StockInfoBar', () => ({ StockInfoBar: () => null }))
-vi.mock('@/components/StockIntradayChart', () => ({ StockIntradayChart: ({ date, prevClose, dailySummary }: any) =>
-  <div data-intraday data-date={date} data-base={prevClose} data-close={dailySummary?.close} />,
+vi.mock('@/lib/useSharedQueries', () => ({ useCapabilities: () => ({ data: {} }), usePreferences: () => ({ data: mocks.prefs }) }))
+vi.mock('@/lib/useFinancials', () => ({
+  useFinancialMetrics: (symbol?: string) => { mocks.financialMetrics(symbol); return { data: undefined } },
+  financialMetricsQueryOptions: vi.fn(),
 }))
+vi.mock('@/components/StockInfoBar', () => ({ StockInfoBar: () => null }))
+vi.mock('@/components/StockIntradayChart', () => ({ StockIntradayChart: ({ symbol, date, prevClose, dailySummary }: any) => {
+  mocks.intradayMounts.push({ symbol, date })
+  return <div data-intraday data-symbol={symbol} data-date={date} data-base={prevClose} data-close={dailySummary?.close} />
+} }))
 vi.mock('@/components/EChartsCandlestick', async importOriginal => ({
   ...await importOriginal<typeof import('./EChartsCandlestick')>(),
   EChartsCandlestick: ({ data, onDateClick }: any) => <div>{data.map((row: any) =>
@@ -32,6 +36,9 @@ beforeEach(() => {
   mocks.daily.mockReset().mockImplementation(async (symbol: string) => ({ symbol, rows: [row('2026-10-22', 20), row('2026-10-23', 22), row('2026-10-26', 23)] }))
   mocks.boxes.mockReset().mockImplementation(async (symbol: string, period: string) => ({ symbol, period, status: 'ready', boxes: [], diagnostics: [],
     rows: [row('2023-01-06', 10)] }))
+  mocks.financialMetrics.mockReset()
+  mocks.intradayMounts.length = 0
+  mocks.prefs = {}
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 })
@@ -62,4 +69,26 @@ it('周K点击旧日期时按需取该日实际前收，加载期间不套用当
   await settle()
   expect(host.querySelector('[data-intraday]')?.getAttribute('data-base')).toBe('8')
   expect(host.querySelector('[data-intraday]')?.getAttribute('data-close')).toBe('10')
+})
+
+it('财务指标不依赖 useCapabilities 在线门控，且切股首帧不带旧日期挂载分时图', async () => {
+  mocks.prefs = {
+    stock_info_bar_fields: [{ id: 'builtin:roe', label: 'ROE', visible: true, source: { type: 'builtin', key: 'roe' } }],
+  }
+  await act(async () => root.render(<QueryClientProvider client={client}><StockPanel symbol="600000.SH" dateRange={range} /></QueryClientProvider>))
+  await settle()
+  // 配置可见财务字段时，即使 capabilities 为空也必须请求本地财务指标
+  expect(mocks.financialMetrics).toHaveBeenCalledWith('600000.SH')
+
+  // 手动选中历史日期 2026-10-22
+  await click('2026-10-22')
+  expect(host.querySelector('[data-intraday]')?.getAttribute('data-date')).toBe('2026-10-22')
+
+  // 切换到新股票（最新日为 2026-10-26），切股首帧不得出现 { symbol: '000001.SZ', date: '2026-10-22' }
+  mocks.intradayMounts.length = 0
+  mocks.daily.mockImplementation(async (symbol: string) => ({ symbol, rows: [row('2026-10-26', 30)] }))
+  await act(async () => root.render(<QueryClientProvider client={client}><StockPanel symbol="000001.SZ" dateRange={range} /></QueryClientProvider>))
+  await settle()
+  expect(mocks.intradayMounts.some(m => m.symbol === '000001.SZ' && m.date === '2026-10-22')).toBe(false)
+  expect(host.querySelector('[data-intraday]')?.getAttribute('data-date')).toBe('2026-10-26')
 })

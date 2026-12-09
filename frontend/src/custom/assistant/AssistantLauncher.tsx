@@ -11,7 +11,7 @@ import type { EveningReportStatus } from '@/lib/api'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { FrontendSlotContextMap } from '@/extensions/types'
 import { QK } from '@/lib/queryKeys'
-import { closeAssistant, setPageContext, subscribeToolSuccess, toggleAssistant, useAssistantStore } from './store'
+import { closeAssistant, setPageContext, subscribeToolSuccess, toggleAssistant, useAssistantSelector } from './store'
 import { AssistantFloatingButton } from './ui/AssistantFloatingButton'
 import { AiConfigEntry } from './ui/AiConfigEntry'
 import { AssistantDrawer } from './ui/AssistantDrawer'
@@ -52,7 +52,7 @@ const PAGE_LABELS: Record<string, string> = {
 
 export function AssistantLauncher(props: AnySlotContext) {
   const { pathname, search } = props as NavigationContext
-  const { open } = useAssistantStore()
+  const open = useAssistantSelector(s => s.open)
   const queryClient = useQueryClient()
 
   const { data: latest } = useQuery<EveningReportStatus>({ queryKey: QK.eveningReportStatus(), enabled: false })

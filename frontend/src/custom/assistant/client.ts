@@ -93,7 +93,11 @@ export async function decideAssistantAction(callId: string, approve: boolean): P
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ approve }),
   })
-  if (!res.ok) throw new Error(`确认请求失败: ${res.status}`)
+  try {
+    if (!res.ok) throw new Error(`确认请求失败: ${res.status}`)
+  } finally {
+    void res.body?.cancel()
+  }
 }
 
 /** 对话主入口: POST NDJSON, 逐行 yield 事件; signal 支持中断。 */
@@ -133,6 +137,7 @@ export async function* assistantChatStream(
           if (event) yield event
         }
       }
+      buf += decoder.decode()
       const tail = parseEventLine(buf)
       if (tail) yield tail
     } finally {

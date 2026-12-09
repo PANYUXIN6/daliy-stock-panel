@@ -65,6 +65,7 @@ const CORE_ROUTE_PATHS = new Set([
   '/monitor',
   '/signals',
   '/lots',
+  '/paper',
   '/limit-ladder',
   '/indices',
   '/etf-flow',

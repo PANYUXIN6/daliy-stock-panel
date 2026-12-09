@@ -79,7 +79,9 @@ let _dialogSnap: DialogSnap = { taskId: activeDialogTaskId, minimized: dialogMin
 function rebuildSnap() {
   _activeSnap = activeTasks
   _historySnap = history
-  _dialogSnap = { taskId: activeDialogTaskId, minimized: dialogMinimized }
+  if (_dialogSnap.taskId !== activeDialogTaskId || _dialogSnap.minimized !== dialogMinimized) {
+    _dialogSnap = { taskId: activeDialogTaskId, minimized: dialogMinimized }
+  }
 }
 
 function getActiveSnapshot() { return _activeSnap }

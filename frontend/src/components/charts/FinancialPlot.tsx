@@ -34,13 +34,40 @@ interface Props {
   pricePrecision?: number
 }
 
+function shallowEqualPoint(a: PlotData | undefined, b: PlotData | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  const recA = a as unknown as Record<string, unknown>
+  const recB = b as unknown as Record<string, unknown>
+  const keysA = Object.keys(recA)
+  const keysB = Object.keys(recB)
+  if (keysA.length !== keysB.length) return false
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(recB, key)) return false
+    const va = recA[key]
+    const vb = recB[key]
+    if (va === vb) continue
+    if (typeof va === 'object' && va !== null && typeof vb === 'object' && vb !== null) {
+      const oa = va as Record<string, unknown>
+      const ob = vb as Record<string, unknown>
+      if (oa.year === ob.year && oa.month === ob.month && oa.day === ob.day) continue
+    }
+    return false
+  }
+  return true
+}
+
 export function updatePlotData(series: ISeriesApi<SeriesType>, previous: PlotData[], next: PlotData[]) {
   // 相同前缀且仅尾部变化才走 update；历史修补必须完整替换，不能漏掉较早的更正。
-  const tailOnly = previous.length > 0 && next.length >= previous.length && next.length <= previous.length + 1
-    && previous.slice(0, -1).every((row, i) => JSON.stringify(row) === JSON.stringify(next[i]))
-  if (!tailOnly) { series.setData(next); return }
-  if (JSON.stringify(previous.at(-1)) !== JSON.stringify(next[previous.length - 1])) series.update(next[previous.length - 1])
-  if (next.length > previous.length) series.update(next.at(-1)!)
+  let prefixSame = previous.length > 0 && next.length >= previous.length && next.length <= previous.length + 1
+  if (prefixSame) {
+    for (let i = 0; i < previous.length - 1; i++) {
+      if (!shallowEqualPoint(previous[i], next[i])) { prefixSame = false; break }
+    }
+  }
+  if (!prefixSame) { series.setData(next); return }
+  if (!shallowEqualPoint(previous[previous.length - 1], next[previous.length - 1])) series.update(next[previous.length - 1])
+  if (next.length > previous.length) series.update(next[next.length - 1])
 }
 
 export function FinancialPlot(props: Props) {

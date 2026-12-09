@@ -7,6 +7,7 @@ from app.indicators.pipeline import filter_halt_days
 
 DAILY_COLS = ["symbol", "date", "open", "high", "low", "close", "volume", "amount", "quote_ts"]
 ADJ_FACTOR_COLS = ["symbol", "trade_date", "ex_factor"]
+ADJ_DETAIL_COLS = ("dividend", "bonus", "allot", "allot_price", "prev_close")
 INSTRUMENT_COLS = ["symbol", "name", "code", "exchange", "asset_type", "source"]
 
 
@@ -22,11 +23,11 @@ def to_polars(data) -> pl.DataFrame:
                 row = dict(item or {})
                 row.setdefault("symbol", sym)
                 rows.append(row)
-        return pl.DataFrame(rows) if rows else pl.DataFrame()
+        return pl.DataFrame(rows, infer_schema_length=None) if rows else pl.DataFrame()
     if hasattr(data, "reset_index"):
         return pl.from_pandas(data.reset_index())
     try:
-        return pl.DataFrame(data)
+        return pl.DataFrame(data, infer_schema_length=None)
     except Exception:  # noqa: BLE001
         return pl.DataFrame()
 
@@ -68,7 +69,14 @@ def normalize_adj_factors(data, source: str = "tickflow") -> pl.DataFrame:
         "date": "trade_date",
         "adj_factor": "ex_factor",
     }
-    df = df.rename({k: v for k, v in rename_map.items() if k in df.columns})
+    effective_rename = {}
+    taken = set(df.columns)
+    for src, dst in rename_map.items():
+        if src in df.columns and dst not in taken:
+            effective_rename[src] = dst
+            taken.add(dst)
+    if effective_rename:
+        df = df.rename(effective_rename)
     if "trade_date" in df.columns:
         if df.schema["trade_date"] in {pl.Int64, pl.Int32, pl.UInt64, pl.UInt32, pl.Float64, pl.Float32}:
             # 毫秒时间戳 → 北京墙钟日期 (直接 from_epoch().dt.date() 是 UTC 日期,
@@ -85,8 +93,13 @@ def normalize_adj_factors(data, source: str = "tickflow") -> pl.DataFrame:
             df = df.with_columns(pl.col("trade_date").cast(pl.Date, strict=False))
     if "ex_factor" in df.columns:
         df = df.with_columns(pl.col("ex_factor").cast(pl.Float64, strict=False))
-    keep = [c for c in ADJ_FACTOR_COLS if c in df.columns]
-    return df.select(keep).drop_nulls() if len(keep) == len(ADJ_FACTOR_COLS) else pl.DataFrame()
+    for col in ADJ_DETAIL_COLS:
+        if col in df.columns:
+            df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
+    if not all(c in df.columns for c in ADJ_FACTOR_COLS):
+        return pl.DataFrame()
+    keep = [*ADJ_FACTOR_COLS, *(c for c in ADJ_DETAIL_COLS if c in df.columns)]
+    return df.select(keep).drop_nulls(subset=ADJ_FACTOR_COLS)
 
 
 def normalize_instruments(rows: list[dict], asset_type: str, source: str = "tickflow") -> pl.DataFrame:

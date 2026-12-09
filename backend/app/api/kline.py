@@ -289,8 +289,11 @@ def get_daily(
     repo = request.app.state.repo
     # 未传 end_date 时用北京今天: 实时注入只在内存缓存命中时补当日 K,
     # 缓存冷时 parquet 当日行能否进结果取决于这个窗口右端。
-    end = date.fromisoformat(end_date) if end_date else cn_today()
-    start = date.fromisoformat(start_date) if start_date else end - timedelta(days=days)
+    try:
+        end = date.fromisoformat(end_date) if end_date else cn_today()
+        start = date.fromisoformat(start_date) if start_date else end - timedelta(days=days)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="日期格式错误 (应为 YYYY-MM-DD)") from exc
 
     asset_type = repo.resolve_asset_type(symbol)
     stock_info = _get_stock_info(repo, symbol) if asset_type == "stock" else _get_asset_info(repo, symbol, asset_type)
@@ -570,7 +573,10 @@ def get_minute_batch(request: Request, body: dict):
     if not symbols:
         return {"data": {}}
     repo = request.app.state.repo
-    day = date.fromisoformat(body["date"]) if body.get("date") else cn_today()
+    try:
+        day = date.fromisoformat(body["date"]) if body.get("date") else cn_today()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="date 格式错误 (应为 YYYY-MM-DD)") from exc
 
     since = None
     if body.get("since"):
@@ -844,7 +850,7 @@ async def trigger_minute_sync(repo, capset, *, override_days=None, extend_flag=N
     from app.tickflow.pools import get_pool
 
     if not _minute_allowed(capset):
-        raise HTTPException(status_code=403, detail="需要 Pro+ 权限")
+        raise HTTPException(status_code=403, detail="当前数据源未提供分钟线能力，请在设置中配置支持分钟线的数据源")
     days = override_days if override_days else get_minute_sync_days()
     extend_backward = bool(extend_flag) or days >= 365
     # 默认范围在任务提交时固定, 排队期间修改设置不改变本次实际拉取范围。
@@ -1025,8 +1031,9 @@ async def clear_minute(request: Request):
         # 消费并关闭查询句柄，避免 Windows 文件锁阻止随后删除。
         result = repo.execute_one("SELECT COUNT(*) AS cnt FROM kline_minute")
         removed = result[0] if result else 0
+        from app.services.ordinary_minute import MINUTE_COLLECTION_LOCK
         try:
-            with repo._write_lock:
+            with MINUTE_COLLECTION_LOCK, repo._write_lock:
                 shutil.rmtree(minute_dir)
         except OSError as exc:
             logger.error("清空分钟K失败: %s", exc)
@@ -1067,7 +1074,7 @@ async def extend_history(request: Request):
 
         from app.tickflow.capabilities import Cap
         if not capset.has(Cap.KLINE_DAILY_BATCH):
-            raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
+            raise HTTPException(status_code=403, detail="当前数据源未提供批量日线能力，请在设置中配置支持日线的数据源")
 
         from app.api.data import invalidate_storage_cache
         from app.services.extend_history import run_extend_history
@@ -1157,7 +1164,7 @@ async def repair_daily(request: Request):
 
         from app.tickflow.capabilities import Cap
         if not capset.has(Cap.KLINE_DAILY_BATCH):
-            raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
+            raise HTTPException(status_code=403, detail="当前数据源未提供批量日线能力，请在设置中配置支持日线的数据源")
 
         from app.api.pipeline import _submit_job, finalize_market_data
         from app.services.repair_daily import run_repair_daily

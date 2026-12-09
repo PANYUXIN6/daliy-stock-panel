@@ -104,8 +104,10 @@ def _receipt(data_dir, table, symbol, source) -> dict:
     return saved if saved.get("source") == source else {}
 
 
-def history_start(data_dir: Path, table: str, symbol: str, frame: pl.DataFrame | None = None) -> str | None:
-    """浏览只读：返回当前源已检查的最早边界，兼容已有更长的本地历史。"""
+def history_meta(
+    data_dir: Path, table: str, symbol: str, frame: pl.DataFrame | None = None,
+) -> tuple[str | None, list[str]]:
+    """单次持锁读取回执，同时返回 (history_start, missing_periods)。"""
     symbol = validate_symbol(symbol)
     source = preferences.get_financial_provider()
     with financial_sync.financial_write_lock:
@@ -119,11 +121,19 @@ def history_start(data_dir: Path, table: str, symbol: str, frame: pl.DataFrame |
             oldest = rows["period_end"].cast(pl.String).drop_nulls().min()
             if oldest:
                 starts.append(oldest[:10])
+        pending_map = saved.get("pending_periods", {})
         if not starts:
-            return None
-        # 更早年度部分取数时保留补采入口，不能因已保存的旧记录跳过缺失季度。
-        pending_before = [before for before in saved.get("pending_periods", {}).values() if before]
-        return max(min(starts), max(pending_before)) if pending_before else min(starts)
+            start_val = None
+        else:
+            # 更早年度部分取数时保留补采入口，不能因已保存的旧记录跳过缺失季度。
+            pending_before = [before for before in pending_map.values() if before]
+            start_val = max(min(starts), max(pending_before)) if pending_before else min(starts)
+        return start_val, sorted(pending_map, reverse=True)
+
+
+def history_start(data_dir: Path, table: str, symbol: str, frame: pl.DataFrame | None = None) -> str | None:
+    """浏览只读：返回当前源已检查的最早边界，兼容已有更长的本地历史。"""
+    return history_meta(data_dir, table, symbol, frame)[0]
 
 
 def missing_periods(data_dir: Path, table: str, symbol: str) -> list[str]:
@@ -218,6 +228,7 @@ def _fetch_and_merge(data_dir, capset, source, symbol, table, before_write, canc
         if fetched.is_empty() and not allow_empty and not missing:
             raise ValueError("数据源未返回该范围的可用财务数据")
     # 网络请求不占写锁；提交时重新读取，防不同股票同时获取丢失彼此的数据。
+    # 最终授权与取消检查必须在 _record_table 写 versions 前完成，避免 versions 与浏览表撕裂。
     with financial_sync.financial_write_lock:
         existing = read_table(path)
         if preferences.get_financial_provider() != source:
@@ -228,9 +239,6 @@ def _fetch_and_merge(data_dir, capset, source, symbol, table, before_write, canc
         if not fetched.is_empty():
             captured = financial_sync._record_table(table, fetched, data_dir)
             merged = financial_sync._merge_report_history(existing, captured)
-            if before_write:
-                before_write()
-            _check_cancel(cancel_event)
             financial_sync._write_table(table, merged, data_dir, publish=False)
         saved = _receipt(data_dir, table, symbol, source)
         saved["source"] = source
@@ -308,6 +316,55 @@ def prepare_factor_frame(data_dir: Path | None, frame: pl.DataFrame, names: Iter
     return attach_fundamental_factors(frame, load_fundamental_snapshot(data_dir), financial_names)
 
 
+def _commit_prepared_batch(
+    data_dir: Path,
+    table: str,
+    source: str,
+    batch_items: list[tuple[str, pl.DataFrame]],
+    *,
+    today: str,
+    before_write: Callable[[], None] | None = None,
+    cancel_event=None,
+) -> None:
+    """按表批量提交准备好的财务数据，消除逐股 O(N²) 全表读写。"""
+    if not batch_items:
+        return
+    path = data_dir / "financials" / table / "part.parquet"
+    frames = [df for _sym, df in batch_items if not df.is_empty()]
+    with financial_sync.financial_write_lock:
+        existing = read_table(path)
+        if preferences.get_financial_provider() != source:
+            raise ValueError("财务数据源已改变，请重新获取")
+        if before_write:
+            before_write()
+        _check_cancel(cancel_event)
+        if frames:
+            combined = pl.concat(frames, how="diagonal_relaxed")
+            captured = financial_sync._record_table(table, combined, data_dir)
+            merged = financial_sync._merge_report_history(existing, captured)
+            financial_sync._write_table(table, merged, data_dir, publish=False)
+        receipt_dir = data_dir / "financials" / "demand" / table
+        receipt_dir.mkdir(parents=True, exist_ok=True)
+        for symbol, fetched in batch_items:
+            saved = _receipt(data_dir, table, symbol, source)
+            saved["source"] = source
+            pending = saved.get("pending_periods", {})
+            returned = (
+                set(fetched["period_end"].cast(pl.String).str.slice(0, 10).to_list())
+                if not fetched.is_empty() and "period_end" in fetched.columns
+                else set()
+            )
+            saved["pending_periods"] = {
+                period: before for period, before in pending.items() if period not in returned
+            }
+            saved["checked_on"] = today
+            atomic_write_text(receipt_dir / f"{symbol}.json", json.dumps(saved))
+    from app.api.data import invalidate_data_cache
+    from app.services.shared_runtime import publish_data_update
+    invalidate_data_cache("financials", storage=True)
+    publish_data_update(data_dir, ["financials"])
+
+
 def prepare_tables(data_dir: Path, frame: pl.DataFrame, tables: Iterable[str], *,
                    cancel_event=None, before_write=None) -> None:
     tables = sorted(set(tables))
@@ -327,35 +384,72 @@ def prepare_tables(data_dir: Path, frame: pl.DataFrame, tables: Iterable[str], *
     supported = supported_tables(capset)
     failures = []
     symbols = sorted(frame["symbol"].unique().to_list())
+    resolved_dir = data_dir.resolve()
     for table in tables:
         # Whole-table readiness is evaluated once per batch, not once per stock.
-        # Network misses still go through the shared flights and re-merge under the write lock.
         ready = set()
+        today = cn_today().isoformat()
+        source = preferences.get_financial_provider()
         if table in supported:
-            source = preferences.get_financial_provider()
             with financial_sync.financial_write_lock:
                 existing = read_table(data_dir / "financials" / table / "part.parquet")
                 financial_sync.read_versions(data_dir, table)
             present = set(existing.filter(pl.col("source") == source)["symbol"].unique().to_list()) \
                 if {"symbol", "source"} <= set(existing.columns) else set()
-            today = cn_today().isoformat()
             for symbol in present.intersection(symbols):
                 saved = _receipt(data_dir, table, symbol, source)
                 if saved.get("checked_on") == today and not saved.get("pending_periods"):
                     ready.add(symbol)
-        for symbol in symbols:
+        pending = [symbol for symbol in symbols if symbol not in ready]
+        if not pending:
+            continue
+        if table not in supported or len(pending) == 1:
+            for symbol in pending:
+                _check_cancel(cancel_event)
+                try:
+                    if table not in supported:
+                        saved = financial_sync.read_versions(data_dir, table, symbol=symbol)
+                        if not _source_rows(saved, preferences.get_financial_provider(), symbol).is_empty():
+                            continue
+                    fetch_stock(data_dir, capset, symbol, table,
+                                before_write=before_write, cancel_event=cancel_event)
+                except ValueError as exc:
+                    failures.append(f"{symbol}: {exc}")
+            continue
+        # 多股批量准备：逐股拉取校验后按表一次性持锁合并提交，避免 N 次全表覆写。
+        batch_items: list[tuple[str, pl.DataFrame]] = []
+        for raw_symbol in pending:
             _check_cancel(cancel_event)
-            if symbol in ready:
-                continue
             try:
-                if table not in supported:
-                    saved = financial_sync.read_versions(data_dir, table, symbol=symbol)
-                    if not _source_rows(saved, preferences.get_financial_provider(), symbol).is_empty():
-                        continue
-                fetch_stock(data_dir, capset, symbol, table,
-                            before_write=before_write, cancel_event=cancel_event)
+                symbol = validate_symbol(raw_symbol)
+                flight_key = (resolved_dir, source, table, symbol, None, None, False)
+                with _guard:
+                    in_flight = flight_key in _flights
+                if in_flight:
+                    fetch_stock(data_dir, capset, symbol, table,
+                                before_write=before_write, cancel_event=cancel_event)
+                    continue
+                fetched = financial_sync._fetch_table(
+                    table, [symbol], capset, latest_only=False, cancel_event=cancel_event,
+                )
+                _check_cancel(cancel_event)
+                if preferences.get_financial_provider() != source:
+                    raise ValueError("财务数据源已改变，请重新获取")
+                if fetched.is_empty():
+                    raise ValueError("数据源未返回该股票的可用财务数据")
+                if not {"symbol", "period_end", "source"} <= set(fetched.columns):
+                    raise ValueError("财务数据缺少股票代码、报告期或来源，未保存")
+                if (set(fetched["symbol"].to_list()) != {symbol}
+                        or set(fetched["source"].to_list()) != {source}):
+                    raise ValueError("财务数据超出请求的股票或数据源范围，未保存")
+                batch_items.append((symbol, fetched))
             except ValueError as exc:
-                failures.append(f"{symbol}: {exc}")
+                failures.append(f"{raw_symbol}: {exc}")
+        if batch_items:
+            _commit_prepared_batch(
+                data_dir, table, source, batch_items,
+                today=today, before_write=before_write, cancel_event=cancel_event,
+            )
     if failures:
         raise ValueError(f"财务数据准备未完成（{len(failures)}项）：" + "；".join(failures[:3]))
 

@@ -269,6 +269,8 @@ def _iter_tickflow_daily_frames(symbols, *, count=None, batch_size=None, rpm=Non
             logger.warning("batch fetch failed for %d symbols (chunk %d/%d): %s",
                            len(chunk), i + 1, len(chunks), e)
             failed_syms.extend(chunk)
+            if on_chunk_done:
+                on_chunk_done(i + 1, len(chunks))
             continue
 
         # False 直转: timestamp(UTC 毫秒) → 北京墙钟 datetime 列,
@@ -402,12 +404,28 @@ def sync_and_persist_daily_batch(
     if not symbols:
         return _finalize(0)
 
+    def _refresh_kline_daily_view() -> None:
+        try:
+            d = repo.store.data_dir.as_posix()
+            sql = (
+                f"CREATE OR REPLACE VIEW kline_daily AS "
+                f"SELECT * FROM read_parquet('{d}/kline_daily/**/*.parquet', union_by_name=true)"
+            )
+            lock = getattr(repo, "_lock", None)
+            if lock is not None:
+                with lock:
+                    repo.db.execute(sql)
+            else:
+                repo.db.execute(sql)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("refresh view failed: %s", e)
+
     provider_name = preferences.get_daily_data_provider()
     if provider_name != "tickflow":
         from app.data_providers import custom as custom_sources
         if custom_sources.provider_has_dataset(provider_name, "daily"):
             provider = custom_sources.get_provider(provider_name)
-            end_time = end_date or datetime.now()
+            end_time = end_date or cn_now()
             days = count or 365
             start_time = start_date or (end_time - timedelta(days=days))
             iter_daily = getattr(provider, "iter_daily", None)
@@ -421,7 +439,7 @@ def sync_and_persist_daily_batch(
                             seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
                         yield df
 
-                return _finalize(_persist_daily_chunks(
+                written = _persist_daily_chunks(
                     _tracking_chunks(iter_daily(
                         symbols,
                         start_time=start_time,
@@ -429,7 +447,10 @@ def sync_and_persist_daily_batch(
                         on_chunk_done=on_chunk_done,
                     )),
                     repo,
-                ))
+                )
+                if written > 0:
+                    _refresh_kline_daily_view()
+                return _finalize(written)
             df = provider.get_daily(
                 symbols,
                 start_time=start_time,
@@ -443,14 +464,7 @@ def sync_and_persist_daily_batch(
             if "symbol" in df.columns:
                 seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
             repo.append_daily(df)
-            try:
-                d = repo.store.data_dir.as_posix()
-                repo.db.execute(
-                    f"""CREATE OR REPLACE VIEW kline_daily AS
-                        SELECT * FROM read_parquet('{d}/kline_daily/**/*.parquet', union_by_name=true)"""
-                )
-            except Exception as e:  # noqa: BLE001
-                logger.warning("refresh view failed: %s", e)
+            _refresh_kline_daily_view()
             return _finalize(df.height)
         if coverage is not None:
             raise RuntimeError(f"数据源 {provider_name} 未提供正式日线，无法执行盘后同步")
@@ -461,7 +475,7 @@ def sync_and_persist_daily_batch(
 
     limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH, default_batch=100)
 
-    end_time = end_date or datetime.now()
+    end_time = end_date or cn_now()
     start_time = start_date or (end_time - timedelta(days=365))
 
     coverage_kwargs = {"coverage": coverage} if coverage is not None else {}
@@ -482,15 +496,7 @@ def sync_and_persist_daily_batch(
         return _finalize(0)
 
     repo.append_daily(df)
-
-    try:
-        d = repo.store.data_dir.as_posix()
-        repo.db.execute(
-            f"""CREATE OR REPLACE VIEW kline_daily AS
-                SELECT * FROM read_parquet('{d}/kline_daily/**/*.parquet', union_by_name=true)"""
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.warning("refresh view failed: %s", e)
+    _refresh_kline_daily_view()
 
     return _finalize(df.height)
 
@@ -1030,8 +1036,8 @@ def _timestamp_to_beijing_datetime(col: pl.Expr) -> pl.Expr:
 
 
 def _datetime_to_ms(dt: datetime) -> int:
-    """datetime → 毫秒时间戳 (供 SDK start_time / end_time 使用)。"""
-    return int(dt.timestamp() * 1000)
+    """datetime → 毫秒时间戳 (naive 按北京墙钟解释，防止 UTC 容器偏斜 8 小时)。"""
+    return int(_as_beijing(dt).timestamp() * 1000)
 
 
 def _write_minute_partition(
@@ -1064,7 +1070,9 @@ def _write_minute_partition(
             )
             day_df = pl.concat([other, merged])
         else:
-            day_df = day_df.drop("_trade_date")
+            day_df = day_df.drop("_trade_date").unique(
+                subset=["symbol", "datetime"], keep="last",
+            )
         day_df = day_df.sort("symbol", "datetime")
         _atomic_write_parquet(day_df, out)
         written += day_df.height
@@ -1229,6 +1237,8 @@ def sync_minute_batch(
                 continue
             except Exception as e:  # noqa: BLE001
                 logger.warning("minute batch fetch failed for %d symbols: %s", len(chunk), e)
+                if on_chunk_done:
+                    on_chunk_done(step, total_steps, seg_label)
                 continue
 
             seg = _normalize_minute(_compact_klines_to_df(raw))

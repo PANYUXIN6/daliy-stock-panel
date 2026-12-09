@@ -180,7 +180,7 @@ class DepthService:
         返回 {"ok": bool, "count": int, "msg": str}
         """
         if not self._has_capability():
-            return {"ok": False, "count": 0, "msg": "无五档盘口能力(需 Pro+)"}
+            return {"ok": False, "count": 0, "msg": "当前数据源未提供五档盘口能力，请在设置中配置支持五档盘口的数据源"}
         try:
             self._fetch_and_seal(persist=True)  # 落盘, 刷新页面不丢
             with self._lock:
@@ -361,14 +361,22 @@ class DepthService:
         if not cache:
             return
 
+        def _to_int_vol(v) -> int | None:
+            if v is None:
+                return None
+            try:
+                return round(float(v))
+            except (TypeError, ValueError):
+                return None
+
         rows = []
         for sym, e in cache.items():
             rows.append({
                 "symbol": sym,
                 "sealed_up": e.get("sealed_up"),
                 "sealed_down": e.get("sealed_down"),
-                "ask1_vol": e.get("ask1_vol"),
-                "bid1_vol": e.get("bid1_vol"),
+                "ask1_vol": _to_int_vol(e.get("ask1_vol")),
+                "bid1_vol": _to_int_vol(e.get("bid1_vol")),
                 "status": e.get("status"),
                 "fetched_at": e.get("fetched_ts"),
             })

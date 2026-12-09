@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -75,8 +76,22 @@ def _base_dir(request: Request) -> Path:
     return _data_dir(request) / "analysis_menus"
 
 
+_MENU_ID_RE = re.compile(r"^[a-zA-Z0-9_]{1,64}$")
+
+
+def _validate_menu_id(menu_id: str) -> str:
+    if not _MENU_ID_RE.match(menu_id or ""):
+        raise HTTPException(400, "菜单标识只能包含字母、数字和下划线")
+    return menu_id
+
+
 def _path(request: Request, menu_id: str) -> Path:
-    return _base_dir(request) / f"{menu_id}.json"
+    _validate_menu_id(menu_id)
+    base = _base_dir(request).resolve()
+    target = (base / f"{menu_id}.json").resolve()
+    if not target.is_relative_to(base):
+        raise HTTPException(400, "非法的菜单路径")
+    return target
 
 
 def _load_saved(request: Request) -> list[AnalysisMenu]:
@@ -153,8 +168,7 @@ def reorder_menus(request: Request, body: ReorderMenusReq):
 
 @router.post("/{menu_id}")
 def upsert_menu(request: Request, menu_id: str, body: UpsertAnalysisMenu):
-    if not menu_id.replace("_", "").isalnum():
-        raise HTTPException(400, "菜单标识只能包含字母、数字和下划线")
+    _validate_menu_id(menu_id)
     existing = next((m for m in _load_saved(request) if m.id == menu_id), None)
     menu = AnalysisMenu(
         id=menu_id,

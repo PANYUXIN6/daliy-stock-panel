@@ -8,7 +8,6 @@ import math
 import re
 import shutil
 import tempfile
-import time
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Annotated, Literal
@@ -18,8 +17,9 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Upload
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from app.db_safe import is_valid_ext_ident
 from app.market_time import CN_TZ, cn_today
-from app.services import ext_config_transfer
+from app.services import ext_config_transfer, minute_adjust
 from app.services.ext_data import (
     ExtConfig,
     ExtConfigStore,
@@ -38,6 +38,7 @@ from app.services.ext_data import (
 from app.services.ext_data_schema import CreateExtReq, FieldDef, PullConfigReq
 from app.services.ext_data_schema import PullAuthReq as PullAuthReq
 from app.services.ext_pull import _request_json, fetch_and_ingest, pull_scheduler
+from app.services.snapshot_cache import SnapshotCache
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/ext-data", tags=["ext-data"])
@@ -713,10 +714,14 @@ def dimension_members(
 # 板块分时 (dimension intraday)
 # ---------------------------------------------------------------------------
 
-# 点击触发 + 60s 进程内缓存: 分钟分区是滚动底座 (minute_refresh / 盘后分钟同步),
+# 点击触发 + 60s 进程内有界缓存: 分钟分区是滚动底座 (minute_refresh / 盘后分钟同步),
 # 不做后台预计算 — 板块基数大而单次聚合仅几十毫秒。
-_DIMENSION_INTRADAY_CACHE: dict[tuple[str, str, str, str | None], tuple[float, dict]] = {}
 _DIMENSION_INTRADAY_CACHE_TTL_S = 60.0
+_DIMENSION_INTRADAY_CACHE_MAXSIZE = 64
+_DIMENSION_INTRADAY_CACHE = SnapshotCache(
+    ttl=_DIMENSION_INTRADAY_CACHE_TTL_S,
+    maxsize=_DIMENSION_INTRADAY_CACHE_MAXSIZE,
+)
 # 成分股网格化 ffill 上限: 超大板块退化为逐时间戳可得均值 (内存保护)。
 _DIMENSION_INTRADAY_FFILL_CAP = 2000
 
@@ -750,22 +755,49 @@ def _dimension_member_bares(matched: pl.DataFrame, config: ExtConfig) -> list[st
 
 
 def _prev_daily_close(data_dir: Path, target_date: str) -> pl.DataFrame | None:
-    """目标日前最近一个日K分区的收盘价 → (_bare, prev_close); 无则 None。"""
-    daily = data_dir / "kline_daily"
-    if not daily.exists():
-        return None
-    dates = sorted(
-        d.name[5:]
-        for d in daily.iterdir()
-        if d.is_dir() and d.name.startswith("date=") and (d / "part.parquet").exists()
-    )
-    prevs = [d for d in dates if d < target_date]
-    if not prevs:
-        return None
-    path = daily / f"date={prevs[-1]}" / "part.parquet"
-    if not path.exists():
+    """目标日前最近一个日K分区的前复权收盘价 → (_bare, prev_close); 无则 None。
+
+    优先读取 kline_daily 并经 minute_adjust 按最新 adj_factor 投影到前复权口径，
+    确保与当日/历史分钟K（同样经 minute_adjust 投影）严格同口径，避免除权日虚假暴跌；
+    若无 kline_daily 则回退已前复权的 kline_daily_enriched。
+    """
+    prev_day: str | None = None
+    path: Path | None = None
+    needs_adjust = False
+
+    for subdir, adjust in (("kline_daily", True), ("kline_daily_enriched", False)):
+        daily = data_dir / subdir
+        if not daily.exists():
+            continue
+        dates = sorted(
+            d.name[5:]
+            for d in daily.iterdir()
+            if d.is_dir() and d.name.startswith("date=") and (d / "part.parquet").exists()
+        )
+        prevs = [d for d in dates if d < target_date]
+        if prevs:
+            prev_day = prevs[-1]
+            path = daily / f"date={prev_day}" / "part.parquet"
+            needs_adjust = adjust
+            break
+
+    if path is None or not path.exists() or prev_day is None:
         return None
     df = pl.read_parquet(path, columns=["symbol", "close"])
+    if needs_adjust and not df.is_empty():
+        try:
+            prev_dt = datetime.combine(date.fromisoformat(prev_day), datetime.min.time())
+        except ValueError:
+            prev_dt = None
+        if prev_dt is not None:
+            df = (
+                minute_adjust.apply_minute_adjustment(
+                    df.with_columns(pl.lit(prev_dt, dtype=pl.Datetime("us")).alias("datetime")),
+                    data_dir,
+                    "stock",
+                )
+                .drop("datetime")
+            )
     return (
         df.with_columns(_bare_symbol_expr().alias("_bare"))
         .select([pl.col("_bare"), pl.col("close").cast(pl.Float64).alias("prev_close")])
@@ -826,6 +858,8 @@ def _dimension_intraday_compute(
     )
     if bars.is_empty():
         return {"status": "no_data", "reason": "minute_empty", "date": target, "points": []}
+    if minute_adjust.minute_basis_is_raw(data_dir):
+        bars = minute_adjust.apply_minute_adjustment(bars, data_dir, "stock")
     bars = bars.with_columns(_bare_symbol_expr().alias("_bare"))
 
     prev = _prev_daily_close(data_dir, target)
@@ -901,15 +935,12 @@ def dimension_intraday(
     if not config:
         raise HTTPException(404, f"配置 '{config_id}' 不存在")
 
-    cache_key = (config_id, field, value.strip(), snapshot_date)
-    now = time.monotonic()
-    hit = _DIMENSION_INTRADAY_CACHE.get(cache_key)
-    if hit is not None and now - hit[0] < _DIMENSION_INTRADAY_CACHE_TTL_S:
-        return hit[1]
-
-    payload = _dimension_intraday_compute(config, _data_dir(request), field, value, snapshot_date)
-    _DIMENSION_INTRADAY_CACHE[cache_key] = (now, payload)
-    return payload
+    data_dir = _data_dir(request)
+    cache_key = (str(data_dir), config_id, field, value.strip(), snapshot_date)
+    return _DIMENSION_INTRADAY_CACHE.get_or_compute(
+        cache_key,
+        lambda: _dimension_intraday_compute(config, data_dir, field, value, snapshot_date),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1469,6 +1500,14 @@ def _refresh_views(request: Request) -> None:
     db = repo.store.db
     d = repo.store.data_dir.as_posix()
 
+    def _exec_view(sql: str) -> None:
+        lock = getattr(repo, "_lock", None)
+        if lock is not None:
+            with lock:
+                db.execute(sql)
+        else:
+            db.execute(sql)
+
     # 注册旧路径视图（兼容）
     for name, subdir in [("instruments_ext", "instruments_ext"), ("kline_ext", "kline_ext")]:
         old_glob = f"{d}/{subdir}/**/*.parquet"
@@ -1479,7 +1518,7 @@ def _refresh_views(request: Request) -> None:
                 f"SELECT * FROM read_parquet('{old_glob}', union_by_name=true)"
             )
             try:
-                db.execute(sql)
+                _exec_view(sql)
             except Exception:
                 logger.exception("extension view refresh failed")
 
@@ -1494,7 +1533,10 @@ def _refresh_views(request: Request) -> None:
                 continue
             try:
                 raw = json.loads(cp.read_text(encoding="utf-8"))
-                cfg_id = raw["id"]
+                cfg_id = raw.get("id")
+                if not isinstance(cfg_id, str) or not is_valid_ext_ident(cfg_id):
+                    logger.warning("跳过非法扩展表标识，拒绝注册视图: %r", cfg_id)
+                    continue
                 # 检查是否有数据文件（snapshot: part.parquet, timeseries: timeseries/ 目录）
                 has_data = (cfg_dir / "part.parquet").exists() or (cfg_dir / "timeseries").exists()
                 if has_data:
@@ -1509,7 +1551,7 @@ def _refresh_views(request: Request) -> None:
                         f"CREATE OR REPLACE VIEW {view_name} AS "
                         f"SELECT * FROM read_parquet('{glob_pattern}', union_by_name=true)"
                     )
-                    db.execute(sql)
+                    _exec_view(sql)
             except Exception:
                 logger.exception("extension view refresh failed")
 

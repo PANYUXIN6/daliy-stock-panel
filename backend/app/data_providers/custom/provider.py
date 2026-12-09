@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
@@ -435,21 +436,26 @@ class GenericHTTPProvider:
 
     @classmethod
     def _parse_datetime_series(cls, s: pl.Series) -> pl.Series:
-        """逐格式尝试解析字符串 datetime; 均失败返回全 null (宽松语义)。"""
+        """逐格式尝试解析字符串 datetime; 带时区字符串转北京时间墙钟; 均失败返回全 null。"""
+        has_values = s.null_count() < s.len()
         for fmt in cls._DATETIME_STR_FORMATS:
             try:
-                return (
+                parsed = (
                     s.str.to_datetime(strict=False, format=fmt)
                     if fmt else s.str.to_datetime(strict=False)
                 )
             except Exception:  # noqa: BLE001 — 该格式不适用, 换下一个
                 continue
+            if not has_values or parsed.null_count() < s.len():
+                if isinstance(parsed.dtype, pl.Datetime) and parsed.dtype.time_zone is not None:
+                    parsed = parsed.dt.convert_time_zone("Asia/Shanghai").dt.replace_time_zone(None)
+                return parsed.cast(pl.Datetime("us"), strict=False)
         return pl.Series("datetime", [None] * s.len(), dtype=pl.Datetime("us"))
 
     def test_dataset(self, dataset: str, symbols: list[str] | None = None) -> dict:
         cfg = self._dataset(dataset)
         test_symbols = symbols or (["510300.SH"] if dataset == "fund_nav" else ["000001.SZ"])
-        end_time = datetime.now()
+        end_time = cn_now()
         start_time = end_time - timedelta(days=7)
         if dataset == "realtime":
             rows = self._request_rows(cfg)
@@ -569,6 +575,35 @@ def _normalize_depth_levels(value: Any) -> list[list[float]]:
     return levels
 
 
+_ENV_FILE_CACHE_LOCK = threading.Lock()
+_ENV_FILE_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
+
+
+def _read_env_file_cached(env_path: Path) -> dict[str, str]:
+    try:
+        mtime = env_path.stat().st_mtime
+    except OSError:
+        return {}
+    key = str(env_path)
+    with _ENV_FILE_CACHE_LOCK:
+        cached = _ENV_FILE_CACHE.get(key)
+        if cached is not None and cached[0] == mtime:
+            return cached[1]
+    parsed: dict[str, str] = {}
+    try:
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            text = line.strip()
+            if not text or text.startswith("#") or "=" not in text:
+                continue
+            k, value = text.split("=", 1)
+            parsed[k.strip()] = value.strip().strip('"').strip("'")
+    except OSError:
+        return {}
+    with _ENV_FILE_CACHE_LOCK:
+        _ENV_FILE_CACHE[key] = (mtime, parsed)
+    return parsed
+
+
 def _token_from_env(name: str | None) -> str | None:
     if not name:
         return None
@@ -579,14 +614,4 @@ def _token_from_env(name: str | None) -> str | None:
     env_path = next((path for path in candidates if path.exists()), None)
     if env_path is None:
         return None
-    try:
-        for line in env_path.read_text(encoding="utf-8").splitlines():
-            text = line.strip()
-            if not text or text.startswith("#") or "=" not in text:
-                continue
-            key, value = text.split("=", 1)
-            if key.strip() == name:
-                return value.strip().strip('"').strip("'")
-    except Exception:  # noqa: BLE001
-        return None
-    return None
+    return _read_env_file_cached(env_path).get(name)

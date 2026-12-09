@@ -574,36 +574,53 @@ def normalize_symbol(series: pl.Series, lookup: dict[str, str] | None = None) ->
     """将 symbol 列标准化为 代码.交易所 格式。
 
     优先使用 instruments 维表查找 code → symbol，确保 100% 准确。
-    查不到时按规则兜底：6开头 → .SH，其余 → .SZ。
+    查不到时按交易所号段兜底：
+    - 6/5/900 开头（沪市 A/科创/ETF/沪B）→ .SH
+    - 4/8/92 开头（北交所）→ .BJ
+    - 其余 6 位纯数字（深市 A/创业板/ETF/深B）→ .SZ
     """
+    if series.is_empty():
+        return series.cast(pl.Utf8)
     _lookup = lookup or {}
-
-    def _fix_one(val: str) -> str:
-        if not val:
-            return val
-        val = val.strip()
-        # 已经是标准格式（含 .），直接返回
-        if "." in val:
-            return val
-        # 纯6位数字代码 → 优先查维表
-        if len(val) == 6 and val.isdigit():
-            mapped = _lookup.get(val)
-            if mapped:
-                return mapped
-            # 兜底规则
-            if val.startswith(("6",)):
-                return f"{val}.SH"
-            else:
-                return f"{val}.SZ"
-        return val
-
-    return series.map_elements(_fix_one, return_dtype=pl.Utf8)
+    col_name = series.name or "symbol"
+    df = pl.DataFrame({col_name: series.cast(pl.Utf8)})
+    stripped = pl.col(col_name).str.strip_chars()
+    is_bare6 = stripped.str.contains(r"^\d{6}$").fill_null(False)
+    fallback = (
+        pl.when(stripped.str.contains(r"^(?:6|5|900)"))
+        .then(stripped + pl.lit(".SH"))
+        .when(stripped.str.contains(r"^(?:4|8|92)"))
+        .then(stripped + pl.lit(".BJ"))
+        .otherwise(stripped + pl.lit(".SZ"))
+    )
+    if _lookup:
+        mapped = stripped.replace_strict(_lookup, default=None, return_dtype=pl.Utf8)
+        resolved = pl.coalesce([mapped, fallback])
+    else:
+        resolved = fallback
+    expr = pl.when(is_bare6).then(resolved).otherwise(stripped).alias(col_name)
+    return df.select(expr).to_series()
 
 
-def apply_config_mapping(df: pl.DataFrame, config: ExtConfig, data_dir: Path) -> pl.DataFrame:
+def apply_config_mapping(
+    df: pl.DataFrame,
+    config: ExtConfig,
+    data_dir: Path,
+    *,
+    lookup: dict[str, str] | None = None,
+) -> pl.DataFrame:
     """根据 config 的 symbol_map / code_map 自动生成 symbol 和 code 列。"""
     sm = config.symbol_map or {}
     cm = config.code_map or {}
+    _lookup_cache: dict[str, str] | None = lookup
+
+    def _get_lookup() -> dict[str, str]:
+        nonlocal _lookup_cache
+        if _lookup_cache is None:
+            _lookup_cache = build_code_lookup(data_dir)
+        return _lookup_cache
+
+    symbol_normalized = False
 
     if sm.get("type") == "mapped" and sm["col"] in df.columns:
         df = df.with_columns(df[sm["col"]].cast(pl.Utf8).alias("symbol"))
@@ -615,8 +632,8 @@ def apply_config_mapping(df: pl.DataFrame, config: ExtConfig, data_dir: Path) ->
         "symbol" not in df.columns and sm.get("type") == "computed"
         and sm.get("from") == "code" and "code" in df.columns
     ):
-        lookup = build_code_lookup(data_dir)
-        df = df.with_columns(normalize_symbol(df["code"].cast(pl.Utf8), lookup).alias("symbol"))
+        df = df.with_columns(normalize_symbol(df["code"].cast(pl.Utf8), _get_lookup()).alias("symbol"))
+        symbol_normalized = True
 
     if (
         "code" not in df.columns and cm.get("type") == "computed"
@@ -631,12 +648,11 @@ def apply_config_mapping(df: pl.DataFrame, config: ExtConfig, data_dir: Path) ->
             df["symbol"].cast(pl.Utf8).str.split(".").list.first().alias("code")
         )
     elif "code" in df.columns and "symbol" not in df.columns:
-        lookup = build_code_lookup(data_dir)
-        df = df.with_columns(normalize_symbol(df["code"].cast(pl.Utf8), lookup).alias("symbol"))
+        df = df.with_columns(normalize_symbol(df["code"].cast(pl.Utf8), _get_lookup()).alias("symbol"))
+        symbol_normalized = True
 
-    if "symbol" in df.columns:
-        lookup = build_code_lookup(data_dir)
-        df = df.with_columns(normalize_symbol(df["symbol"].cast(pl.Utf8), lookup))
+    if "symbol" in df.columns and not symbol_normalized:
+        df = df.with_columns(normalize_symbol(df["symbol"].cast(pl.Utf8), _get_lookup()))
 
     return df
 
@@ -738,6 +754,8 @@ def write_ext_parquet(
     *,
     keep_strategy_cache: bool = False,
     replace_snapshot: bool = False,
+    lookup: dict[str, str] | None = None,
+    _symbol_normalized: bool = False,
 ) -> int:
     """将 DataFrame 写入扩展数据 Parquet。
 
@@ -756,47 +774,45 @@ def write_ext_parquet(
     cfg_dir = _config_dir(config.id, data_dir)
 
     # 标准化 symbol 列: 用维表查找 → 准确匹配交易所
-    if "symbol" in df.columns:
-        lookup = build_code_lookup(data_dir)
-        df = df.with_columns(normalize_symbol(df["symbol"], lookup))
+    if "symbol" in df.columns and not _symbol_normalized:
+        resolved_lookup = lookup if lookup is not None else build_code_lookup(data_dir)
+        df = df.with_columns(normalize_symbol(df["symbol"], resolved_lookup))
+
+    # 先按声明 schema 转换新批次，再与旧文件 diagonal_relaxed 合并，避免 Int64/Null/List
+    # 等新批次推断差异导致 concat 抛 PolarsError 并覆写丢失历史。
+    df = cast_df_to_schema(df, config.fields)
 
     if config.mode == "snapshot":
-        # 快照: 与 config.json 同级，直接覆盖
         cfg_dir.mkdir(parents=True, exist_ok=True)
         out_path = cfg_dir / "part.parquet"
 
-        # 如果已有文件，合并去重后覆盖
         if out_path.exists() and not replace_snapshot:
-            try:
-                existing = pl.read_parquet(out_path)
+            existing = cast_df_to_schema(pl.read_parquet(out_path), config.fields)
+            if df.is_empty():
+                df = existing
+            else:
                 key = "symbol" if "symbol" in df.columns else df.columns[0]
-                df = pl.concat([existing, df]).unique(subset=[key], keep="last")
-            except (OSError, pl.exceptions.PolarsError, IndexError) as e:
-                # schema 不一致 (列不同) 时 concat 失败 → 直接用新 df 覆盖。
-                # 记日志而非静默吞掉, 便于排查"数据结构错乱"类问题。
-                logger.warning("扩展表 %s 合并去重失败, 将覆盖写入: %s", config.id, e, exc_info=True)
+                df = pl.concat([existing, df], how="diagonal_relaxed").unique(subset=[key], keep="last")
+                df = cast_df_to_schema(df, config.fields)
     else:
-        # 时序: timeseries/ 下按日期分区
         out_dir = cfg_dir / "timeseries" / f"date={snap}"
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / "part.parquet"
 
-        # 如果已有文件，合并去重
         if out_path.exists():
-            try:
-                existing = pl.read_parquet(out_path)
+            existing = cast_df_to_schema(pl.read_parquet(out_path), config.fields)
+            if df.is_empty():
+                df = existing
+            else:
                 key: str | list[str] = "symbol" if "symbol" in df.columns else df.columns[0]
                 # 日内序列表 (配置 time_field): 同 symbol 同时刻去重, 不同盘并存
                 tf = config.pull.time_field if config.pull else None
                 if tf and tf in df.columns:
                     key = [key, tf]
-                df = pl.concat([existing, df]).unique(
-                    subset=[key] if isinstance(key, str) else key, keep="last"
-                )
-            except (OSError, pl.exceptions.PolarsError, IndexError) as e:
-                logger.warning("扩展表 %s 合并去重失败, 将覆盖写入: %s", config.id, e, exc_info=True)
+                subset = [key] if isinstance(key, str) else key
+                df = pl.concat([existing, df], how="diagonal_relaxed").unique(subset=subset, keep="last")
+                df = cast_df_to_schema(df, config.fields)
 
-    df = cast_df_to_schema(df, config.fields)
     if config.mode != "snapshot":
         # 日内序列表: 分区内按 [symbol, 时间列] 升序落盘。读侧 (screener._load_ext_value_maps、
         # ext_factors 因子帧、板块资金流) 按 symbol unique(keep="last") 收敛到一行, 只认行序;
@@ -804,7 +820,7 @@ def write_ext_parquet(
         tf = config.pull.time_field if config.pull else None
         if tf and tf in df.columns:
             df = df.sort(["symbol", tf] if "symbol" in df.columns else [tf], maintain_order=True)
-    # 原子写: 中断时半截文件会让下一次写入走「合并去重失败, 将覆盖写入」, 静默丢掉已有行
+    # 原子写: 防止中断留下半截文件
     atomic_write_parquet(df, out_path)
     logger.info("扩展表写入: %s → %s (%d 行)", config.id, out_path, len(df))
     # 扩展列已接入 enriched 帧/因子注册表: 写入后必须失效相关缓存
@@ -890,12 +906,15 @@ def rows_to_parquet(
     Returns:
         写入行数。
     """
-    df = pl.DataFrame(rows)
-    df = apply_config_mapping(df, config, data_dir)
+    df = pl.DataFrame(rows, infer_schema_length=None)
+    lookup = build_code_lookup(data_dir)
+    df = apply_config_mapping(df, config, data_dir, lookup=lookup)
     if "symbol" in df.columns:
         df = df.with_columns(pl.col("symbol").cast(pl.Utf8))
     return write_ext_parquet(
         df, config, data_dir, snapshot_date=snapshot_date,
         keep_strategy_cache=keep_strategy_cache,
         replace_snapshot=replace_snapshot,
+        lookup=lookup,
+        _symbol_normalized="symbol" in df.columns,
     )

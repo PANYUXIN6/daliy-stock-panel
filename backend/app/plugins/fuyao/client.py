@@ -37,6 +37,12 @@ _PAGE_INTERVAL_S = 0.15  # 页间隔, 降低触发限频 (code=4001) 的概率
 # 全市场长批次曾在 0.12 秒间隔下触发动态限流，降低持续请求频率。
 _REQUEST_INTERVAL_S = 0.5
 _REQUEST_SLOTS = threading.BoundedSemaphore(2)
+# 实时快照与长批次隔离槽位，避免财务/历史同步占满信号量卡死实时行情轮询。
+_REALTIME_SLOTS = threading.BoundedSemaphore(2)
+_REALTIME_PATHS = frozenset({
+    "/api/a-share/prices/snapshot",
+    "/api/a-share-index/prices/snapshot",
+})
 _request_lock = threading.Lock()
 _next_request_at = 0.0
 # 五年净值批次在0.5秒间隔下触发HTTP 429；净值单独降频，不影响实时行情。
@@ -51,26 +57,30 @@ _next_financial_request_at = 0.0
 def _wait_request_slot(cancel_event: threading.Event | None = None) -> None:
     global _next_request_at
     with _request_lock:
-        delay = _next_request_at - time.monotonic()
-        if delay > 0:
-            if cancel_event is None:
-                time.sleep(delay)
-            elif cancel_event.wait(delay):
-                raise CancelledError("扶摇取数已取消")
-        _next_request_at = time.monotonic() + _REQUEST_INTERVAL_S
+        now = time.monotonic()
+        target = max(now, _next_request_at)
+        _next_request_at = target + _REQUEST_INTERVAL_S
+    delay = target - now
+    if delay > 0:
+        if cancel_event is None:
+            time.sleep(delay)
+        elif cancel_event.wait(delay):
+            raise CancelledError("扶摇取数已取消")
 
 
 def _wait_financial_request_slot(cancel_event: threading.Event | None = None) -> None:
     """财务长批次独立降频；其他行情请求仍沿用原共享间距。"""
     global _next_financial_request_at
     with _financial_request_lock:
-        delay = _next_financial_request_at - time.monotonic()
-        if delay > 0:
-            if cancel_event is None:
-                time.sleep(delay)
-            elif cancel_event.wait(delay):
-                raise CancelledError("扶摇财务取数已取消")
-        _next_financial_request_at = time.monotonic() + _FINANCIAL_REQUEST_INTERVAL_S
+        now = time.monotonic()
+        target = max(now, _next_financial_request_at)
+        _next_financial_request_at = target + _FINANCIAL_REQUEST_INTERVAL_S
+    delay = target - now
+    if delay > 0:
+        if cancel_event is None:
+            time.sleep(delay)
+        elif cancel_event.wait(delay):
+            raise CancelledError("扶摇财务取数已取消")
 
 
 class FuyaoError(Exception):
@@ -99,7 +109,6 @@ class FuyaoClient:
     def __init__(self, api_key: str, base_url: str = BASE_URL, timeout: float = 20.0) -> None:
         if not api_key:
             raise FuyaoError("未配置 FUYAO_API_KEY")
-        self.last_server_ts = 0  # 最近一页响应里的服务端时间戳(ms), 供行情归属
         self._http = httpx.Client(
             base_url=base_url,
             headers={"X-api-key": api_key},
@@ -123,43 +132,51 @@ class FuyaoClient:
     def fund_nav(self, symbol: str) -> dict:
         global _next_fund_nav_request_at
         with _fund_nav_request_lock:
-            delay = _next_fund_nav_request_at - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
-            _next_fund_nav_request_at = time.monotonic() + _FUND_NAV_REQUEST_INTERVAL_S
+            now = time.monotonic()
+            target = max(now, _next_fund_nav_request_at)
+            _next_fund_nav_request_at = target + _FUND_NAV_REQUEST_INTERVAL_S
+        delay = target - now
+        if delay > 0:
+            time.sleep(delay)
         return self._get("/api/fund/performance/nav", {
             "thscode": symbol, "range": "fyear", "nav_type": "unit",
         })
 
     # ---- 内部 ----
     def _get(self, path: str, params: dict, *, cancel_event: threading.Event | None = None) -> dict:
-        """GET + 信封解包。code != 0 时抛 FuyaoError(含 code 与 message)。"""
-        with _REQUEST_SLOTS:
-            # 全市场逐股采集会遇到偶发断流；只重试幂等 GET 的传输错误，
-            # 每次仍经过共享限速。HTTP/业务限流及数据错误直接传播。
-            attempt = 0
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise CancelledError("扶摇取数已取消")
-                _wait_request_slot(cancel_event)
-                if path.startswith("/api/a-share/financials/"):
-                    _wait_financial_request_slot(cancel_event)
-                if cancel_event is not None and cancel_event.is_set():
-                    raise CancelledError("扶摇取数已取消")
-                try:
+        """GET + 信封解包。code != 0 时抛 FuyaoError(含 code 与 message)。
+
+        限速等待与重试退避均在信号量之外完成，仅实际网络请求占槽；实时快照与长批次
+        使用独立槽位，防止财务/历史同步阻塞实时行情。
+        """
+        slots = _REALTIME_SLOTS if path in _REALTIME_PATHS else _REQUEST_SLOTS
+        is_financial = path.startswith("/api/a-share/financials/")
+        # 全市场逐股采集会遇到偶发断流；只重试幂等 GET 的传输错误，
+        # 每次仍经过共享限速。HTTP/业务限流及数据错误直接传播。
+        attempt = 0
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError("扶摇取数已取消")
+            if is_financial:
+                _wait_financial_request_slot(cancel_event)
+            _wait_request_slot(cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError("扶摇取数已取消")
+            try:
+                with slots:
                     return self._request(path, params)
-                except FuyaoError as exc:
-                    if (attempt >= 2 or not isinstance(exc.__cause__, (
-                            httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError))):
-                        raise
-                    attempt += 1
-                    logger.warning("扶摇传输中断，重试 %d/2: %s", attempt, path)
-                    delay = 0.5 * attempt
-                    if cancel_event is not None:
-                        if cancel_event.wait(delay):
-                            raise CancelledError("扶摇取数已取消") from exc
-                    else:
-                        time.sleep(delay)
+            except FuyaoError as exc:
+                if (attempt >= 2 or not isinstance(exc.__cause__, (
+                        httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError))):
+                    raise
+                attempt += 1
+                logger.warning("扶摇传输中断，重试 %d/2: %s", attempt, path)
+                delay = 0.5 * attempt
+                if cancel_event is not None:
+                    if cancel_event.wait(delay):
+                        raise CancelledError("扶摇取数已取消") from exc
+                else:
+                    time.sleep(delay)
 
     def _request(self, path: str, params: dict) -> dict:
         try:
@@ -189,17 +206,17 @@ class FuyaoClient:
     # ---- 快照 ----
     def snapshot_page(
         self, limit: int = _SNAPSHOT_PAGE_SIZE, offset: int = 0
-    ) -> tuple[list[dict], int]:
-        """拉取一页 A 股全市场快照。返回 (rows, total), total 为全市场总数。
+    ) -> tuple[list[dict], int, int]:
+        """拉取一页 A 股全市场快照。返回 (rows, total, server_ts)。
 
         实测响应(2026-08): data={timestamp, total, item}; 官方文档示例为
         data={count, data}。两者都兼容, 以实测为准。
         """
         data = self._get("/api/a-share/prices/snapshot", {"limit": limit, "offset": offset})
         try:
-            self.last_server_ts = int(data.get("timestamp") or 0)
+            server_ts = int(data.get("timestamp") or 0)
         except (TypeError, ValueError):
-            self.last_server_ts = 0
+            server_ts = 0
         rows = data.get("item")
         if not isinstance(rows, list):
             rows = data.get("data") if isinstance(data.get("data"), list) else []
@@ -210,7 +227,7 @@ class FuyaoClient:
             total = int(raw_total or 0)
         except (TypeError, ValueError):
             total = 0
-        return rows, total
+        return rows, total, server_ts
 
     def snapshot_all(self) -> tuple[list[dict], int]:
         """分页拉取全市场快照。返回 (rows, 服务端时间戳ms)。
@@ -224,12 +241,12 @@ class FuyaoClient:
         for page in range(_SNAPSHOT_MAX_PAGES):
             if page > 0:
                 time.sleep(_PAGE_INTERVAL_S)
-            rows, total = self.snapshot_page(offset=offset)
+            rows, total, page_ts = self.snapshot_page(offset=offset)
             if not rows:
                 break
             out.extend(rows)
             if not server_ts:
-                server_ts = self.last_server_ts
+                server_ts = page_ts
             if total and len(out) >= total:
                 break
             offset += len(rows)
@@ -440,13 +457,16 @@ class FuyaoClient:
         """
         return self._get(f"/api/dump/market-dumps/{dump_kind}/download-url", {})
 
-    def download_dump(self, dump_kind: str, dest: Path) -> Path:
+    def download_dump(
+        self, dump_kind: str, dest: Path, *, presigned_url: str | None = None,
+    ) -> Path:
         """下载 dump 到 dest(先写 .part 临时文件, 成功后原子改名)。失败抛 FuyaoError。
 
+        调用方已取得预签名 URL 时可直接传入 presigned_url，避免重复请求限速接口及跨 release 竞态。
         预签名 URL 指向对象存储, 请求不得携带 X-api-key 头 → 用独立裸请求,
         不经过持有认证头的 self._http。
         """
-        url = str(self.dump_download_url(dump_kind).get("presigned_url") or "")
+        url = presigned_url or str(self.dump_download_url(dump_kind).get("presigned_url") or "")
         if not url:
             raise FuyaoError(f"dump {dump_kind} 未返回预签名 URL")
         dest.parent.mkdir(parents=True, exist_ok=True)

@@ -32,12 +32,13 @@ import logging
 import math
 import re
 import time
+from bisect import bisect_left
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from threading import Event
+from threading import Event, RLock
 from typing import ClassVar
 
 import polars as pl
@@ -46,7 +47,7 @@ import pyarrow.parquet as pq
 from app.data_providers.base import ProviderFinancialDataUnavailableError
 from app.data_providers.normalizer import DAILY_COLS, normalize_daily
 from app.indicators.pipeline import filter_halt_days
-from app.market_time import cn_today
+from app.market_time import cn_now, cn_today
 from app.plugins.fuyao import client as fuyao_client
 from app.plugins.fuyao.client import (
     HISTORICAL_BATCH_LIMIT,
@@ -350,19 +351,22 @@ class FuyaoProvider:
 
     def __init__(self) -> None:
         self.config = _FuyaoConfig()
+        self._state_lock = RLock()
         self._client: FuyaoClient | None = None
         self._dump_memo: dict[str, pl.DataFrame] = {}
         self._dump_path_memo: dict[str, Path] = {}
         self._dump_checked_at: dict[str, float] = {}
 
     def close(self) -> None:  # loader.load_all 重建注册表时会对每个 provider 调 close
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                self._client.close()
+        with self._state_lock:
+            client = self._client
             self._client = None
-        self._dump_memo.clear()
-        self._dump_path_memo.clear()
-        self._dump_checked_at.clear()
+            self._dump_memo.clear()
+            self._dump_path_memo.clear()
+            self._dump_checked_at.clear()
+        if client is not None:
+            with contextlib.suppress(Exception):
+                client.close()
 
     def get_fund_nav(self, symbols: list[str], start: date, end: date) -> pl.DataFrame:
         from app.data_providers.fund_nav import normalize_fund_nav
@@ -379,9 +383,10 @@ class FuyaoProvider:
         return normalize_fund_nav(rows, start, end)
 
     def _get_client(self) -> FuyaoClient:
-        if self._client is None:
-            self._client = fuyao_client.FuyaoClient(api_key=get_api_key())
-        return self._client
+        with self._state_lock:
+            if self._client is None:
+                self._client = fuyao_client.FuyaoClient(api_key=get_api_key())
+            return self._client
 
     def get_classifications(
         self, symbols: list[str], kind: str, *, on_progress: Callable[[int, int], None] | None = None,
@@ -437,42 +442,56 @@ class FuyaoProvider:
     def _expire_dump(self, dump_kind: str) -> None:
         # collector 长驻；跨日和盘后重试必须重新查询 release，不能永久复用昨日 dump。
         now = time.monotonic()
-        checked_at = self._dump_checked_at.setdefault(dump_kind, now)
-        if now - checked_at >= 300:
-            self._dump_path_memo.pop(dump_kind, None)
-            self._dump_memo.pop(dump_kind, None)
+        with self._state_lock:
+            checked_at = self._dump_checked_at.setdefault(dump_kind, now)
+            if now - checked_at >= 300:
+                self._dump_path_memo.pop(dump_kind, None)
+                self._dump_memo.pop(dump_kind, None)
 
-    def _ensure_dump_path(self, dump_kind: str, cache_prefix: str) -> Path:
+    def _ensure_dump_path(self, dump_kind: str, cache_prefix: str, *, force_refresh: bool = False) -> Path:
         """确保最新 release 的 dump 已落盘, 返回缓存路径(大文件不整读进内存)。
 
         release 号取自预签名 URL 的 releases/<date>/ 路径; 新 release 落盘后清理旧版缓存。
         """
-        self._expire_dump(dump_kind)
-        memo = self._dump_path_memo.get(dump_kind)
-        if memo is not None and memo.exists():
-            return memo
+        if force_refresh:
+            with self._state_lock:
+                self._dump_path_memo.pop(dump_kind, None)
+                self._dump_memo.pop(dump_kind, None)
+        else:
+            self._expire_dump(dump_kind)
+            with self._state_lock:
+                memo = self._dump_path_memo.get(dump_kind)
+            if memo is not None and memo.exists():
+                return memo
         client = self._get_client()
         info = client.dump_download_url(dump_kind)
-        release = _release_of(str(info.get("presigned_url") or ""))
+        presigned_url = str(info.get("presigned_url") or "")
+        release = _release_of(presigned_url)
         dest = _cache_dir() / f"{cache_prefix}__{release}.parquet"
         if not dest.exists():
-            client.download_dump(dump_kind, dest)
+            if isinstance(client, FuyaoClient):
+                client.download_dump(dump_kind, dest, presigned_url=presigned_url)
+            else:
+                client.download_dump(dump_kind, dest)
             for old in dest.parent.glob(f"{cache_prefix}__*.parquet"):
                 if old.name != dest.name:
                     old.unlink(missing_ok=True)
             logger.info("扶摇 dump %s(release %s)已下载: %s", dump_kind, release, dest.name)
-        self._dump_path_memo[dump_kind] = dest
-        self._dump_checked_at[dump_kind] = time.monotonic()
+        with self._state_lock:
+            self._dump_path_memo[dump_kind] = dest
+            self._dump_checked_at[dump_kind] = time.monotonic()
         return dest
 
     def _ensure_dump(self, dump_kind: str, cache_prefix: str) -> pl.DataFrame:
         """小体量 dump(快照 10d / 因子)整读 + 进程内 memo, 避免重复打接口/读盘。"""
         self._expire_dump(dump_kind)
-        memo = self._dump_memo.get(dump_kind)
+        with self._state_lock:
+            memo = self._dump_memo.get(dump_kind)
         if memo is not None:
             return memo
         df = pl.read_parquet(self._ensure_dump_path(dump_kind, cache_prefix))
-        self._dump_memo[dump_kind] = df
+        with self._state_lock:
+            self._dump_memo[dump_kind] = df
         return df
 
     def _ensure_daily_big_dump(self, start_d: date | None) -> Path | None:
@@ -618,7 +637,7 @@ class FuyaoProvider:
         if not symbols or asset_type != "stock":
             return
         symbols = list(dict.fromkeys(symbols))
-        end_dt = end_time or datetime.now()
+        end_dt = end_time or cn_now()
         start_dt = start_time or (end_dt - timedelta(days=365))
         start_d, end_d = start_dt.date(), end_dt.date()
         symset = set(symbols)
@@ -641,12 +660,9 @@ class FuyaoProvider:
         sources: list[tuple[str, date, date]] = []
         if dump_info:
             _, dump_min, dump_max = dump_info
-            if start_d < dump_min:
-                sources.append(("api", start_d, min(end_d, dump_min - timedelta(days=1))))
-            overlap_start, overlap_end = max(start_d, dump_min), min(end_d, dump_max)
-            if overlap_start <= overlap_end:
-                sources.append(("dump", overlap_start, overlap_end))
             tail_start = max(start_d, dump_max + timedelta(days=1))
+            ten_min: date | None = None
+            ten_max: date | None = None
             if tail_start <= end_d and not _tail_ok(end_d, dump_max):
                 try:
                     ten = self._ensure_dump(_DAILY10_DUMP_KIND, "daily_k_10d")
@@ -656,6 +672,24 @@ class FuyaoProvider:
                     ten_min, ten_max = ten_dates.min(), ten_dates.max()
                 except (FuyaoError, KeyError):
                     ten_min = ten_max = None
+                # 本地 10 年 dump 超过 10 个交易日未刷新导致与 10d dump 脱节时，自动拉取新版 release
+                if ten_min is not None and ten_min > dump_max + timedelta(days=1):
+                    try:
+                        refreshed = self._ensure_dump_path(_DAILY_DUMP_KIND, "daily_k", force_refresh=True)
+                        rmin, rmax = _dump_date_range(refreshed)
+                        if rmin is not None and rmax is not None:
+                            dump_info = (refreshed, rmin, rmax)
+                            _, dump_min, dump_max = dump_info
+                            tail_start = max(start_d, dump_max + timedelta(days=1))
+                    except (FuyaoError, OSError, pl.exceptions.PolarsError) as e:
+                        logger.warning("扶摇 10 年 dump 刷新失败: %s", e)
+
+            if start_d < dump_min:
+                sources.append(("api", start_d, min(end_d, dump_min - timedelta(days=1))))
+            overlap_start, overlap_end = max(start_d, dump_min), min(end_d, dump_max)
+            if overlap_start <= overlap_end:
+                sources.append(("dump", overlap_start, overlap_end))
+            if tail_start <= end_d and not _tail_ok(end_d, dump_max):
                 if (
                     ten_min is not None
                     and ten_min <= dump_max + timedelta(days=1)
@@ -745,6 +779,8 @@ class FuyaoProvider:
         """按固定 record batch 读取多年 dump,不做单次全量 collect。"""
         parquet = pq.ParquetFile(path)
         columns = [name for name in _DAILY_DUMP_COLUMNS if name in parquet.schema.names]
+        sorted_syms = sorted(symset)
+        start_ms, end_ms = _ms_of_date(start_d), _ms_of_date(end_d)
         for batch in parquet.iter_batches(
             batch_size=_DAILY_DUMP_BATCH_ROWS,
             columns=columns,
@@ -753,11 +789,10 @@ class FuyaoProvider:
             if raw.is_empty() or "date_ms" not in raw.columns or "thscode" not in raw.columns:
                 yield pl.DataFrame()
                 continue
-            start_ms, end_ms = _ms_of_date(start_d), _ms_of_date(end_d)
             raw = raw.filter(
                 (pl.col("date_ms") >= start_ms)
                 & (pl.col("date_ms") <= end_ms)
-                & pl.col("thscode").is_in(sorted(symset))
+                & pl.col("thscode").is_in(sorted_syms)
             )
             if raw.is_empty():
                 yield pl.DataFrame()
@@ -765,20 +800,31 @@ class FuyaoProvider:
             raw = raw.with_columns(
                 pl.from_epoch(pl.col("date_ms") + _SH_MS, time_unit="ms").dt.date().alias("date")
             )
-            yield self._map_daily_dump(raw, symset, start_d, end_d)
+            yield self._map_daily_dump(raw, symset, start_d, end_d, _prefiltered=True)
 
     def _map_daily_dump(
-        self, df: pl.DataFrame, symset: set[str], start_d: date, end_d: date
+        self,
+        df: pl.DataFrame,
+        symset: set[str],
+        start_d: date,
+        end_d: date,
+        *,
+        _prefiltered: bool = False,
     ) -> pl.DataFrame:
         """dump 原始行 → 内部日K契约(股→手、字段重命名、停牌过滤)。"""
         if "adjusted" in df.columns:
             df = df.filter(pl.col("adjusted") == "none")  # 防御: dump 变为复权口径时拒绝落库
-        out = (
-            df.filter(
+        filtered = (
+            df
+            if _prefiltered
+            else df.filter(
                 (pl.col("date") >= start_d)
                 & (pl.col("date") <= end_d)
                 & pl.col("thscode").is_in(sorted(symset))
             )
+        )
+        out = (
+            filtered
             .with_columns(
                 (pl.col("volume") / 100.0).floor().alias("volume"),  # 股 → 手
                 pl.col("thscode").alias("symbol"),
@@ -830,7 +876,7 @@ class FuyaoProvider:
         return rows
 
     def _historical_bars(self, symbol: str, start_d: date, end_d: date) -> list[dict]:
-        """按 ≤10 年窗口分片拉取单标的原始日K。中途失败软返回已得行, 不抛出。"""
+        """按 ≤10 年窗口分片拉取单标的原始日K。非限流错误软返回已得行, 限流向上传播。"""
         out: list[dict] = []
         s = _ms_of_date(start_d)
         e = _ms_of_date(end_d)
@@ -838,11 +884,11 @@ class FuyaoProvider:
             chunk_end = min(e, s + _HIST_MAX_SPAN_MS - 1)
             try:
                 out.extend(self._get_client().historical_kline(symbol, s, chunk_end, adjust="none"))
+            except FuyaoRateLimitError:
+                raise
             except FuyaoError as err:
                 logger.warning("扶摇日K拉取失败 %s [%s ~ %s]: %s", symbol, start_d, end_d, err)
                 break
-            if s + _HIST_MAX_SPAN_MS <= e:
-                time.sleep(_HIST_INTERVAL_S)
             s = chunk_end + 1
         return out
 
@@ -888,26 +934,26 @@ class FuyaoProvider:
             return pl.DataFrame(schema=schema)
 
         out_rows: list[dict] = []
-        syms = sorted(events["symbol"].unique().to_list())
+        partitions = events.sort(["symbol", "ex_date"]).partition_by("symbol", maintain_order=True)
+        syms = [part["symbol"][0] for part in partitions]
         # 前收盘价优先从本地日K dump 一次取齐(全市场配价从逐标的 ~13 分钟降为秒级),
-        # 大 dump 不可用或个别标的缺价时回退单标的接口(节流保留)。
+        # 大 dump 不可用或个别标的缺价时回退单标的接口(节流由 client._get 统一控制)。
         bounds = events.group_by("symbol").agg(
             pl.col("ex_date").min().alias("first_ex"),
             pl.col("ex_date").max().alias("last_ex"),
         )
         closes_by_sym = self._closes_from_dumps(bounds)
         fallbacks = 0
-        for i, sym in enumerate(syms):
-            evs = events.filter(pl.col("symbol") == sym).sort("ex_date")
+        for i, evs in enumerate(partitions):
+            sym = evs["symbol"][0]
             first_ex: date = evs["ex_date"][0]
             last_ex: date = evs["ex_date"][-1]
             closes = (closes_by_sym or {}).get(sym)
-            if not closes or min(closes) > first_ex:
-                # dump 无该标的 / 覆盖不到首个事件前 → 单标的接口兜底
+            if not closes or min(closes) >= first_ex:
+                # dump 无该标的 / 缺少首个事件前一日收盘价 → 单标的接口兜底
                 closes = self._fetch_closes(
                     sym, first_ex - timedelta(days=_PREV_CLOSE_BACKDAYS), last_ex
                 )
-                time.sleep(_HIST_INTERVAL_S)
                 fallbacks += 1
             if not closes:
                 logger.warning("扶摇除权因子: %s 原始日K为空, 跳过其 %d 个事件", sym, evs.height)
@@ -915,10 +961,10 @@ class FuyaoProvider:
             days = sorted(closes)
             for ev in evs.iter_rows(named=True):
                 exd: date = ev["ex_date"]
-                prev_days = [d for d in days if d < exd]
-                if not prev_days:
+                idx = bisect_left(days, exd)
+                if idx == 0:
                     continue  # 日K窗口未覆盖的远古事件(如 10 年分片边界之外)
-                p = closes[prev_days[-1]]
+                p = closes[days[idx - 1]]
                 ref = _ref_price(p, ev["dividend"], ev["bonus"], ev["allot"], ev["allot_price"])
                 if ref is None or ref <= 0:
                     logger.warning(
@@ -933,9 +979,8 @@ class FuyaoProvider:
                     )
                     continue
                 factor = p / ref
-                ex_days = [d for d in days if d >= exd]
-                if ex_days:  # 涨跌停自检: 错误因子会令复权后除权日涨跌幅超出板限
-                    ret = closes[ex_days[0]] / (p / factor) - 1.0
+                if idx < len(days):  # 涨跌停自检: 错误因子会令复权后除权日涨跌幅超出板限
+                    ret = closes[days[idx]] / (p / factor) - 1.0
                     if abs(ret) > _price_limit(sym) + 0.02:
                         logger.warning(
                             "扶摇除权因子自检剔除 %s %s: 复权后除权日涨跌幅 %.1f%% 超出涨跌停",
@@ -981,7 +1026,7 @@ class FuyaoProvider:
         - 同日拆行(如分红/送转各一行)按成分合并后推导, 顺序不可反;
         - 配股但配股价缺失 → 无法推导, 过滤。
         """
-        today = datetime.now().date()
+        today = cn_today()
         df = self._ensure_dump(_ADJ_DUMP_KIND, "adj_factors").rename({"thscode": "symbol"})
         df = (
             df.with_columns(
@@ -1507,13 +1552,15 @@ class FuyaoProvider:
         if dataset in ("daily", "adj_factor", "fund_nav"):
             syms = [s for s in (symbols or [])][:3] or (["510300.SH"] if dataset == "fund_nav" else ["000001.SZ"])
             try:
+                now = cn_now()
+                today = cn_today()
                 if dataset == "daily":
-                    df = self.get_daily(syms, datetime.now() - timedelta(days=30), datetime.now())
+                    df = self.get_daily(syms, now - timedelta(days=30), now)
                 elif dataset == "fund_nav":
-                    df = self.get_fund_nav(syms, date.today() - timedelta(days=30), date.today())
+                    df = self.get_fund_nav(syms, today - timedelta(days=30), today)
                 else:
                     df = self.get_adj_factors(
-                        syms, datetime.now() - timedelta(days=365), datetime.now()
+                        syms, now - timedelta(days=365), now
                     )
             except FuyaoError as e:
                 return {"provider": self.name, "dataset": dataset, "rows": 0, "error": str(e)}
@@ -1551,7 +1598,7 @@ class FuyaoProvider:
                 "error": f"扶摇插件未接入 {dataset} 数据集(自动回退 TickFlow)",
             }
         try:
-            rows, count = self._get_client().snapshot_page(limit=5)
+            rows, count, _server_ts = self._get_client().snapshot_page(limit=5)
         except FuyaoError as e:
             return {"provider": self.name, "dataset": "realtime", "rows": 0, "error": str(e)}
         fetched_ms = int(time.time() * 1000)

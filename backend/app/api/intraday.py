@@ -10,14 +10,70 @@ SSE 推送四种事件 (使用标准 SSE event 字段):
 from __future__ import annotations
 
 import asyncio
+import collections
+import contextlib
 import json
-import queue
+import threading
 import time
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from sse_starlette.sse import EventSourceResponse
 
 router = APIRouter(prefix="/api/intraday", tags=["quotes"])
+
+# SSE 会话复核间隔 (秒): 避免 250ms 同步查 SQLite 阻塞事件循环与放大存储 I/O。
+_SSE_SESSION_CHECK_INTERVAL_S = 5.0
+
+
+class _RuntimeBusBridge:
+    """单后台线程桥接进程内 runtime_bus → 各 SSE 连接的 asyncio.Event，零每连接线程占用。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._clients: set[tuple[asyncio.AbstractEventLoop, asyncio.Event, collections.deque]] = set()
+        self._started = False
+
+    def _ensure_started(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        threading.Thread(target=self._run, daemon=True, name="intraday-sse-bridge").start()
+
+    def _run(self) -> None:
+        from app.services.shared_runtime import runtime_bus
+        updates = runtime_bus.subscribe()
+        while True:
+            event = updates.get()
+            with self._lock:
+                targets = list(self._clients)
+            for loop, wake, buf in targets:
+                buf.append(event)
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(wake.set)
+
+    def register(
+        self, loop: asyncio.AbstractEventLoop, wake: asyncio.Event,
+    ) -> tuple[asyncio.AbstractEventLoop, asyncio.Event, collections.deque]:
+        client = (loop, wake, collections.deque(maxlen=200))
+        with self._lock:
+            self._clients.add(client)
+            self._ensure_started()
+        return client
+
+    def unregister(self, client: tuple[asyncio.AbstractEventLoop, asyncio.Event, collections.deque]) -> None:
+        with self._lock:
+            self._clients.discard(client)
+
+
+_runtime_bridge = _RuntimeBusBridge()
+
+
+def _session_valid(session_token: str | None, data_dir=None) -> bool:
+    if not session_token:
+        return False
+    from app.services.auth import get_store
+    store = get_store(data_dir) if data_dir is not None else get_store()
+    return store.session(session_token) is not None
 
 
 def _get_quote_service(request: Request):
@@ -128,32 +184,34 @@ async def quote_stream(request: Request):
     此前四通道共用服务级 Event + pop 取走语义, 告警只会被先醒的连接消费。
     """
     qs = _get_quote_service(request)
-    from app.services.auth import get_store
     from app.services.user_context import current_user
     owner = current_user()
 
     async def event_generator():
         if qs is None:
-            # 无行情服务: 保持连接 (EventSourceResponse 自带 ping), 不推事件
-            while owner.session_token and get_store(owner.data_dir).session(owner.session_token):
-                await asyncio.sleep(1)
+            # 无行情服务: 低频线程池复核会话, 不阻塞事件循环
+            while await asyncio.to_thread(_session_valid, owner.session_token, owner.data_dir):
+                await asyncio.sleep(_SSE_SESSION_CHECK_INTERVAL_S)
             return
 
-        from app.services.shared_runtime import runtime_bus
-        updates = runtime_bus.subscribe()
+        loop = asyncio.get_running_loop()
+        wake = asyncio.Event()
         sub = qs.subscribe()
+        sub.set_wakeup(lambda: loop.call_soon_threadsafe(wake.set))
+        bus_client = _runtime_bridge.register(loop, wake)
+        updates_buf = bus_client[2]
+        last_session_check = time.monotonic()
         try:
             while True:
-                # 等待任一通道有新信号 (5s 超时保持循环, 便于断线时尽快退出)
-                await asyncio.sleep(0.25)
-                if not owner.session_token or get_store().session(owner.session_token) is None:
-                    return
+                now = time.monotonic()
+                if now - last_session_check >= _SSE_SESSION_CHECK_INTERVAL_S:
+                    if not await asyncio.to_thread(_session_valid, owner.session_token):
+                        return
+                    last_session_check = time.monotonic()
+
                 data = sub.pop()
-                while not updates.empty():
-                    try:
-                        update = updates.get_nowait()
-                    except queue.Empty:
-                        break
+                while updates_buf:
+                    update = updates_buf.popleft()
                     if (update['type'] == 'data_updated'
                             and update['data'].get('owner_id') in {None, owner.id}):
                         yield {"event": "data_updated", "data": json.dumps(update["data"])}
@@ -203,9 +261,19 @@ async def quote_stream(request: Request):
                             "ts": int(time.time() * 1000),
                         }),
                     }
+
+                # 事件驱动等待: 无事件时挂起至下一次会话复核超时，事件到达毫秒级唤醒
+                if not updates_buf and not sub._event.is_set():
+                    wake.clear()
+                    # 二次检查防止 clear 与并发 notify 之间的漏唤醒
+                    if not updates_buf and not sub._event.is_set():
+                        remaining = max(0.1, _SSE_SESSION_CHECK_INTERVAL_S - (time.monotonic() - last_session_check))
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(wake.wait(), timeout=remaining)
         finally:
+            sub.set_wakeup(None)
+            _runtime_bridge.unregister(bus_client)
             qs.unsubscribe(sub)
-            runtime_bus.unsubscribe(updates)
 
     return EventSourceResponse(event_generator())
 

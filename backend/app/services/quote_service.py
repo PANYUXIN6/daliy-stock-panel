@@ -24,10 +24,12 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -108,6 +110,26 @@ class QuoteSubscriber:
         self._depth_updated = False
         self._alerts: list[dict] = []
         self._reviews: list[str] = []
+        self._on_notify: Callable[[], None] | None = None
+
+    def set_wakeup(self, cb: Callable[[], None] | None) -> None:
+        """注册异步唤醒回调（如 asyncio loop.call_soon_threadsafe），零轮询唤醒 SSE。"""
+        with self._lock:
+            self._on_notify = cb
+            already_set = self._event.is_set()
+        if already_set and cb is not None:
+            with contextlib.suppress(RuntimeError):
+                cb()
+
+    def _signal_locked(self) -> Callable[[], None] | None:
+        self._event.set()
+        return self._on_notify
+
+    @staticmethod
+    def _invoke_wakeup(cb: Callable[[], None] | None) -> None:
+        if cb is not None:
+            with contextlib.suppress(RuntimeError):
+                cb()
 
     # ── 消费侧 (SSE generator 线程) ──────────────────────
     def wait(self, timeout: float = 5.0) -> bool:
@@ -138,14 +160,16 @@ class QuoteSubscriber:
             self._alerts.extend(alerts)
             if len(self._alerts) > self._max_alerts:  # 背压: 丢弃最旧
                 self._alerts = self._alerts[-self._max_alerts:]
-            self._event.set()
+            cb = self._signal_locked()
+        self._invoke_wakeup(cb)
 
     def push_review(self, event_json: str) -> None:
         with self._lock:
             self._reviews.append(event_json)
             if len(self._reviews) > self._max_reviews:
                 self._reviews = self._reviews[-self._max_reviews:]
-            self._event.set()
+            cb = self._signal_locked()
+        self._invoke_wakeup(cb)
 
     def clear_alerts(self) -> None:
         with self._lock:
@@ -161,17 +185,20 @@ class QuoteSubscriber:
     def notify_quote(self) -> None:
         with self._lock:
             self._quote_updated = True
-            self._event.set()
+            cb = self._signal_locked()
+        self._invoke_wakeup(cb)
 
     def notify_strategy_results(self) -> None:
         with self._lock:
             self._strategy_results_updated = True
-            self._event.set()
+            cb = self._signal_locked()
+        self._invoke_wakeup(cb)
 
     def notify_depth(self) -> None:
         with self._lock:
             self._depth_updated = True
-            self._event.set()
+            cb = self._signal_locked()
+        self._invoke_wakeup(cb)
 
 
 # 落盘节流间隔: last_fetch_ms 仅在进程重启后用于显示"最后获取时间"(运行中读内存值),
@@ -290,6 +317,9 @@ class QuoteService:
         # prev 不早于本时段开盘时计算
         self._volume_delta: dict[str, tuple[float, float]] = {}
         self._volume_delta_span_s: float = 0.0
+        # index/etf 盘中实时 enriched 历史滑窗缓存: asset_type -> (today, dir_sig, hist_df)
+        self._asset_hist_cache: dict[str, tuple[date, tuple, pl.DataFrame]] = {}
+        self._last_round_fetched: bool = False
 
     # ================================================================
     # 生命周期
@@ -297,26 +327,32 @@ class QuoteService:
 
     def start(self, interval: float = 0.0) -> None:
         """启动后台行情轮询线程。"""
-        if self._running:
-            return
-        if interval <= 0:
-            from app.services import preferences
-            interval = preferences.get_realtime_quote_interval()
-        self._interval = self._clamp_interval(interval)
-        self._running = True
-        self._enabled = True
-        self._thread = threading.Thread(target=self._poll_loop, daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._running:
+                return
+            if interval <= 0:
+                from app.services import preferences
+                interval = preferences.get_realtime_quote_interval()
+            self._interval = self._clamp_interval(interval)
+            self._running = True
+            self._enabled = True
+            thread = threading.Thread(target=self._poll_loop, daemon=True)
+            self._thread = thread
+            effective_interval = self._interval
+        thread.start()
         self._save_enabled(True)
-        logger.info("行情服务已启动, 轮询间隔 %.1fs", self._interval)
+        logger.info("行情服务已启动, 轮询间隔 %.1fs", effective_interval)
 
     def stop(self) -> None:
         """停止后台行情轮询线程。"""
-        self._running = False
-        self._enabled = False
-        if self._thread:
-            self._thread.join(timeout=10)
+        with self._lock:
+            self._running = False
+            self._enabled = False
+            thread = self._thread
             self._thread = None
+            self._asset_hist_cache.clear()
+        if thread:
+            thread.join(timeout=10)
         # 此处不持久化关闭: lifespan shutdown (容器停止/重启) 也调用 stop,
         # 持久化 False 会让每次重启后实时行情都变关闭、需手动再开。
         # 持久化语义归 disable() (用户主动关闭)。
@@ -331,15 +367,20 @@ class QuoteService:
         if not self.is_realtime_allowed():
             logger.warning("实时行情开启被拒:当前档位(none)无实时行情权限")
             return False
-        self._enabled = True
+        thread_to_start: threading.Thread | None = None
+        with self._lock:
+            self._enabled = True
+            if not self._running:
+                from app.services import preferences
+                self._interval = self._clamp_interval(preferences.get_realtime_quote_interval())
+                self._running = True
+                thread_to_start = threading.Thread(target=self._poll_loop, daemon=True)
+                self._thread = thread_to_start
+            effective_interval = self._interval
         self._save_enabled(True)
-        if not self._running:
-            from app.services import preferences
-            self._interval = self._clamp_interval(preferences.get_realtime_quote_interval())
-            self._running = True
-            self._thread = threading.Thread(target=self._poll_loop, daemon=True)
-            self._thread.start()
-        logger.info("行情服务已启用, 轮询间隔 %.1fs", self._interval)
+        if thread_to_start is not None:
+            thread_to_start.start()
+        logger.info("行情服务已启用, 轮询间隔 %.1fs", effective_interval)
         return True
 
     def disable(self) -> None:
@@ -728,10 +769,11 @@ class QuoteService:
             if self._paused:
                 return False
             before = self._fetched_at
+            self._last_round_fetched = False
             if final:
                 logger.info("最终行情同步开始")
             snapshot = self._fetch_full_market_quotes(final_boundary_ms=final_boundary_ms)
-            updated = self._fetched_at > before
+            updated = self._fetched_at > before or self._last_round_fetched
         # 监控评估移出取数锁执行: 评估输入是本轮快照 (daily_df/quote_extra),
         # 离锁执行结果不变; 时序不变式 (enriched 替换后才评估) 仍由调用顺序保证。
         if snapshot is not None:
@@ -878,7 +920,12 @@ class QuoteService:
             })
 
         return self._process_full_market_records(
-            records, t0=t0, now_ts=now_ts, final_boundary_ms=final_boundary_ms
+            records,
+            t0=t0,
+            now_ts=now_ts,
+            final_boundary_ms=final_boundary_ms,
+            all_index_symbols=all_index_symbols,
+            all_etf_symbols=all_etf_symbols,
         )
 
     def _process_full_market_records(
@@ -889,23 +936,18 @@ class QuoteService:
         now_ts: float,
         replace_index_cache: bool = True,
         final_boundary_ms: int | None = None,
+        all_index_symbols: set[str] | None = None,
+        all_etf_symbols: set[str] | None = None,
     ) -> tuple[pl.DataFrame, pl.DataFrame | None] | None:
         """把全市场 records 写盘并增量计算 enriched。
 
         final 定版逐标的检查时间戳；只合并已达边界的记录，未确认标的保留
         原分区和缓存。整批仍有当日未确认标的时，自动定版继续等待。
         """
-        all_index_symbols = set(self._repo.get_index_symbol_set()) if self._repo else set()
-        all_index_symbols.update(PIPELINE_INDEX_SYMBOLS)
-        all_etf_symbols = set()
-        if self._repo:
-            etf_inst = self._repo.get_etf_instruments()
-            if not etf_inst.is_empty() and "symbol" in etf_inst.columns:
-                all_etf_symbols = set(etf_inst["symbol"].cast(pl.Utf8).to_list())
-
         if not records:
             logger.warning("行情数据为空")
             return
+        self._last_round_fetched = True
 
         # 停牌股的旧日快照不属于本次定版；同日陈旧或缺时间戳的记录不能
         # 借另一只股票/指数的较新时间戳通过，也不能覆盖原分区的有效收盘。
@@ -930,13 +972,44 @@ class QuoteService:
             self._last_final_confirmed = bool(current_records) and len(records) == len(current_records)
             if not self._last_final_confirmed:
                 logger.info("final 快照仅 %d/%d 只达到定版边界，保留其他标的原值", len(records), len(current_records))
+            if not records:
+                logger.info("final 快照 0 条达到定版边界，保留原元信息、分区与缓存")
+                return
 
-        index_records = [r for r in records if r.get("symbol") in all_index_symbols]
-        etf_records = [r for r in records if r.get("symbol") in all_etf_symbols]
-        stock_records = [
-            r for r in records
-            if r.get("symbol") not in all_index_symbols and r.get("symbol") not in all_etf_symbols
-        ]
+        if all_index_symbols is None:
+            all_index_symbols = set(self._repo.get_index_symbol_set()) if self._repo else set()
+        else:
+            all_index_symbols = set(all_index_symbols)
+        all_index_symbols.update(PIPELINE_INDEX_SYMBOLS)
+        if all_etf_symbols is None:
+            all_etf_symbols = set()
+            if self._repo:
+                etf_inst = self._repo.get_etf_instruments()
+                if not etf_inst.is_empty() and "symbol" in etf_inst.columns:
+                    all_etf_symbols = set(etf_inst["symbol"].cast(pl.Utf8).to_list())
+
+        index_records: list[dict] = []
+        etf_records: list[dict] = []
+        stock_records: list[dict] = []
+        for r in records:
+            sym = r.get("symbol")
+            if sym in all_index_symbols:
+                index_records.append(r)
+            elif sym in all_etf_symbols:
+                etf_records.append(r)
+            else:
+                stock_records.append(r)
+
+        # 单批 records 一次性构帧后拆列复用，避免 6 次重复 Python->Polars 转换。
+        all_df = pl.DataFrame(records, infer_schema_length=None)
+        if "symbol" in all_df.columns:
+            is_idx = pl.col("symbol").is_in(list(all_index_symbols)) if all_index_symbols else pl.lit(False)
+            is_etf = pl.col("symbol").is_in(list(all_etf_symbols)) if all_etf_symbols else pl.lit(False)
+            index_df = all_df.filter(is_idx)
+            etf_df = all_df.filter(~is_idx & is_etf)
+            stock_df = all_df.filter(~is_idx & ~is_etf)
+        else:
+            index_df = etf_df = stock_df = pl.DataFrame()
 
         fetch_ms = (time.perf_counter() - t0) * 1000
         fetched_at = int(time.time() * 1000)
@@ -949,7 +1022,7 @@ class QuoteService:
             self._symbol_count = len(stock_records)
             self._etf_symbol_count = len(etf_records)
             if replace_index_cache:
-                index_quotes = self._build_index_quotes(index_records, fetched_at)
+                index_quotes = self._build_index_quotes(index_df, fetched_at)
                 if final_boundary_ms is not None and self._index_quotes_cache is not None and not self._index_quotes_cache.is_empty():
                     index_quotes = pl.concat(
                         [self._index_quotes_cache, index_quotes], how="diagonal_relaxed",
@@ -962,15 +1035,11 @@ class QuoteService:
         _persist_last_fetch(fetched_at)
         logger.info("行情刷新: %d 只股票, %d 只ETF, %d 只指数, 耗时 %.0fms", len(stock_records), len(etf_records), len(index_records), fetch_ms)
 
-        if not records:
-            self._broadcast_quote_updated()
-            return
-
         # 轮询放量状态更新 (volume_delta 规则的差值来源)
         self._update_volume_delta(stock_records, fetched_at)
 
         # ---- 写 kline_daily (不复权原始价格, 只有 OHLCV) ----
-        daily_df = self._build_daily(stock_records, fetched_at)
+        daily_df = self._build_daily(stock_df, fetched_at)
         if not daily_df.is_empty() and self._repo:
             try:
                 if final_boundary_ms is not None:
@@ -980,7 +1049,7 @@ class QuoteService:
             except Exception as e:  # noqa: BLE001
                 logger.warning("日K写盘失败: %s", e)
 
-        etf_daily_df = self._build_daily(etf_records, fetched_at)
+        etf_daily_df = self._build_daily(etf_df, fetched_at)
         if not etf_daily_df.is_empty() and self._repo:
             try:
                 if final_boundary_ms is not None:
@@ -991,8 +1060,8 @@ class QuoteService:
                 logger.warning("ETF 日K写盘失败: %s", e)
 
         # ---- 构建 API 直接值的补充表 (不写 daily, 只用于 enriched 计算) ----
-        quote_extra = self._build_quote_extra(stock_records)
-        etf_quote_extra = self._build_quote_extra(etf_records)
+        quote_extra = self._build_quote_extra(stock_df)
+        etf_quote_extra = self._build_quote_extra(etf_df)
 
         # ---- 增量计算 enriched + 写盘 + 更新缓存 ----
         if not daily_df.is_empty() and self._repo:
@@ -1004,13 +1073,13 @@ class QuoteService:
         # 盘中 kline_index_enriched 停在上一交易日, 读侧守卫直接跳过不注入。
         # 指数为按码显式拉取 (部分标的) → merge 不截断分区。
         if self._repo:
-            index_daily_df = self._build_daily(index_records, fetched_at)
+            index_daily_df = self._build_daily(index_df, fetched_at)
             if not index_daily_df.is_empty():
                 try:
                     self._repo.merge_live_daily_asset("index", index_daily_df)
                 except Exception as e:  # noqa: BLE001
                     logger.warning("指数日K写盘失败: %s", e)
-                self._flush_live_enriched(index_daily_df, self._build_quote_extra(index_records), asset_type="index", merge=True)
+                self._flush_live_enriched(index_daily_df, self._build_quote_extra(index_df), asset_type="index", merge=True)
 
         # ---- 通知 SSE ----
         self._broadcast_quote_updated()
@@ -1037,11 +1106,16 @@ class QuoteService:
         return out
 
     @staticmethod
-    def _build_daily(records: list[dict], fetched_ms: int | None = None) -> pl.DataFrame:
+    def _build_daily(records: list[dict] | pl.DataFrame, fetched_ms: int | None = None) -> pl.DataFrame:
         """将 API records 转为日K格式 DataFrame (OHLCV + quote_ts, 写 kline_daily 用)。"""
-        if not records:
-            return pl.DataFrame()
-        df = pl.DataFrame(records, infer_schema_length=None)
+        if isinstance(records, pl.DataFrame):
+            if records.is_empty():
+                return pl.DataFrame()
+            df = records
+        else:
+            if not records:
+                return pl.DataFrame()
+            df = pl.DataFrame(records, infer_schema_length=None)
         if fetched_ms is None:
             fetched_ms = int(time.time() * 1000)
         cols_map = {
@@ -1097,14 +1171,19 @@ class QuoteService:
         return result
 
     @staticmethod
-    def _build_quote_extra(records: list[dict]) -> pl.DataFrame:
+    def _build_quote_extra(records: list[dict] | pl.DataFrame) -> pl.DataFrame:
         """构建 API 直接提供的补充字段 (不写 daily, 只传给 enriched 计算)。
 
         包含: prev_close, change_pct, change_amount, amplitude, turnover_rate。
         """
-        if not records:
-            return pl.DataFrame()
-        df = pl.DataFrame(records)
+        if isinstance(records, pl.DataFrame):
+            if records.is_empty():
+                return pl.DataFrame()
+            df = records
+        else:
+            if not records:
+                return pl.DataFrame()
+            df = pl.DataFrame(records, infer_schema_length=None)
         keep = [c for c in [
             "symbol", "prev_close", "change_pct", "change_amount",
             "amplitude", "turnover_rate",
@@ -1123,16 +1202,21 @@ class QuoteService:
         return out
 
     @staticmethod
-    def _build_index_quotes(records: list[dict], fetched_ms: int | None = None) -> pl.DataFrame:
+    def _build_index_quotes(records: list[dict] | pl.DataFrame, fetched_ms: int | None = None) -> pl.DataFrame:
         """构建指数实时行情缓存，不落股票 parquet。
 
         注意: API 返回的 change_pct/amplitude 是小数 (0.0366 = 3.66%),
         统一转成百分比输出, 与 _fallback_index_quotes_from_daily 口径一致
         (前端指数侧不×100, 直接 toFixed(2)% 展示)。
         """
-        if not records:
-            return pl.DataFrame()
-        df = pl.DataFrame(records, infer_schema_length=None)
+        if isinstance(records, pl.DataFrame):
+            if records.is_empty():
+                return pl.DataFrame()
+            df = records
+        else:
+            if not records:
+                return pl.DataFrame()
+            df = pl.DataFrame(records, infer_schema_length=None)
         keep = [c for c in [
             "symbol", "name", "last_price", "prev_close", "open", "high", "low",
             "volume", "amount", "change_pct", "change_amount", "amplitude", "timestamp", "session",
@@ -1843,6 +1927,67 @@ class QuoteService:
     # enriched 增量计算
     # ================================================================
 
+    def _get_asset_live_history(
+        self,
+        asset_type: str,
+        table: str,
+        today: date,
+        cutoff: date,
+        ohlcv_cols: list[str],
+    ) -> pl.DataFrame:
+        """为 index/etf 盘中实时 enriched 维护轻量历史滑窗缓存，避免每 30s 锁内全扫 150 天 parquet。"""
+        from datetime import timedelta
+
+        from app.tickflow.repository import _live_agg_window_start
+
+        table_dir = self._repo.store.data_dir / table
+        if not table_dir.exists():
+            return pl.DataFrame()
+        since_day = cutoff - timedelta(days=60)
+        dated_files: list[tuple[date, str, float]] = []
+        for part_dir in table_dir.iterdir():
+            if not part_dir.is_dir() or not part_dir.name.startswith("date="):
+                continue
+            try:
+                part_day = date.fromisoformat(part_dir.name[5:])
+            except ValueError:
+                continue
+            if not (since_day <= part_day < today):
+                continue
+            part_file = part_dir / "part.parquet"
+            try:
+                mtime = part_file.stat().st_mtime
+            except OSError:
+                continue
+            dated_files.append((part_day, str(part_file), mtime))
+        if not dated_files:
+            return pl.DataFrame()
+        dated_files.sort(key=lambda item: item[0])
+        sig = (
+            str(table_dir),
+            len(dated_files),
+            dated_files[0][0],
+            dated_files[-1][0],
+            max(item[2] for item in dated_files),
+        )
+        with self._lock:
+            cached = self._asset_hist_cache.get(asset_type)
+            if cached is not None and cached[0] == today and cached[1] == sig:
+                return cached[2]
+        files = [item[1] for item in dated_files]
+        hist_df = guarded_collect(
+            scan_daily_parquet(files).sort(["symbol", "date"]),
+            priority="background",
+        )
+        if not hist_df.is_empty():
+            hist_cols = [c for c in ohlcv_cols if c in hist_df.columns]
+            hist_df = hist_df.select(hist_cols).filter(pl.col("date") != today)
+            window_start = _live_agg_window_start(hist_df["date"], today, cutoff)
+            hist_df = hist_df.filter(pl.col("date") >= window_start)
+        with self._lock:
+            self._asset_hist_cache[asset_type] = (today, sig, hist_df)
+        return hist_df
+
     def _flush_live_enriched(self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame = None, asset_type: str = "stock", merge: bool = False) -> None:
         """增量计算今天的 enriched: 用昨天的递推状态 + 今天 OHLCV → 只算今天 5500 行。
 
@@ -1915,25 +2060,32 @@ class QuoteService:
 
                 cutoff = today - timedelta(days=90)
                 table = {"etf": "kline_etf_daily", "index": "kline_index_daily"}.get(asset_type, "kline_daily")
-                daily_glob = str(self._repo.store.data_dir / table / "**" / "*.parquet")
                 ohlcv_cols = ["symbol", "date", "open", "high", "low", "close", "volume", "amount", "quote_ts"]
-                hist_df = guarded_collect(
-                    scan_daily_parquet(daily_glob)
-                    # 多读一段自然日, 再按交易日计数确定窗口起点 (长假前后 90 个自然日不足 60 个交易日)
-                    .filter(pl.col("date") >= cutoff - timedelta(days=60))
-                    .sort(["symbol", "date"]),
-                    priority="background",
-                )
-                if hist_df.is_empty():
+                if asset_type in ("index", "etf"):
+                    hist_df = self._get_asset_live_history(asset_type, table, today, cutoff, ohlcv_cols)
+                else:
+                    daily_glob = str(self._repo.store.data_dir / table / "**" / "*.parquet")
+                    hist_df = guarded_collect(
+                        scan_daily_parquet(daily_glob)
+                        # 多读一段自然日, 再按交易日计数确定窗口起点 (长假前后 90 个自然日不足 60 个交易日)
+                        .filter(pl.col("date") >= cutoff - timedelta(days=60))
+                        .sort(["symbol", "date"]),
+                        priority="background",
+                    )
+                    if not hist_df.is_empty():
+                        hist_cols = [c for c in ohlcv_cols if c in hist_df.columns]
+                        hist_df = hist_df.select(hist_cols).filter(pl.col("date") != today)
+                        window_start = _live_agg_window_start(hist_df["date"], today, cutoff)
+                        hist_df = hist_df.filter(pl.col("date") >= window_start)
+                if hist_df.is_empty() and daily_df.is_empty():
                     return
 
-                hist_cols = [c for c in ohlcv_cols if c in hist_df.columns]
-                hist_df = hist_df.select(hist_cols).filter(pl.col("date") != today)
-                # 与股票盘中递推窗口同口径: 至少覆盖 60 个交易日, 否则 MA60/60 日极值/60 日动量为空
-                window_start = _live_agg_window_start(hist_df["date"], today, cutoff)
-                hist_df = hist_df.filter(pl.col("date") >= window_start)
                 daily_ohlcv = daily_df.select([c for c in ohlcv_cols if c in daily_df.columns])
-                full_df = pl.concat([hist_df, daily_ohlcv], how="diagonal_relaxed")
+                full_df = (
+                    pl.concat([hist_df, daily_ohlcv], how="diagonal_relaxed")
+                    if not hist_df.is_empty()
+                    else daily_ohlcv
+                )
                 full_df = full_df.sort(["symbol", "date"])
 
                 instruments = self._repo.get_instruments() if asset_type == "stock" else None

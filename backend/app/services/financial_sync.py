@@ -18,6 +18,7 @@ from pathlib import Path
 import polars as pl
 
 from app.data_providers.base import ProviderFinancialDataUnavailableError, ProviderRateLimitError
+from app.services.financial_snapshot import read_table
 from app.services.financial_versions import read_versions, record_versions
 from app.services.fs_utils import atomic_write_parquet, atomic_write_text
 from app.tickflow.capabilities import Cap, CapabilitySet
@@ -208,7 +209,7 @@ def _fetch_table(
             raise errors[0]
         return pl.DataFrame()
 
-    df = pl.DataFrame(all_records)
+    df = pl.DataFrame(all_records, infer_schema_length=None)
     if df.is_empty() or "symbol" not in df.columns:
         return pl.DataFrame()
     return df.with_columns(pl.lit("tickflow").alias("source"))
@@ -245,8 +246,18 @@ def _sync_table(
     fetched = _fetch_table(table, symbols, capset, latest_only=latest_only,
                            **({"on_progress": on_progress} if on_progress else {}),
                            **({"cancel_event": cancel_event} if cancel_event is not None else {}))
-    captured = _record_table(table, fetched, data_dir)
-    return _write_table(table, captured, data_dir)
+    if fetched.is_empty():
+        return 0
+    path = data_dir / "financials" / table / "part.parquet"
+    with financial_write_lock:
+        existing = read_table(path)
+        captured = _record_table(table, fetched, data_dir)
+        to_write = (
+            _merge_report_history(existing, captured)
+            if not existing.is_empty() and {"symbol", "period_end"} <= set(captured.columns)
+            else captured
+        )
+        return _write_table(table, to_write, data_dir)
 
 
 def _record_table(table: str, frame: pl.DataFrame, data_dir: Path) -> pl.DataFrame:
@@ -464,9 +475,12 @@ def _sync_financial_batches(table, symbols, data_dir, capset, existing, policy,
                     or (not fetched.is_empty() and set(fetched["symbol"]) & set(missing_symbols))):
                 raise ValueError("财务缺数记录与本批次成功数据不一致") from exc
         if not fetched.is_empty():
-            captured = _record_table(table, fetched, data_dir)
-            existing = _merge_report_history(existing, captured)
-            _write_table(table, existing, data_dir)
+            table_path = data_dir / "financials" / table / "part.parquet"
+            with financial_write_lock:
+                existing = read_table(table_path)
+                captured = _record_table(table, fetched, data_dir)
+                existing = _merge_report_history(existing, captured)
+                _write_table(table, existing, data_dir)
             checkpoint["rows_captured"] += captured.height
         skipped.update(missing_symbols)
         completed.update(symbol for symbol in chunk if symbol not in missing_symbols)
@@ -488,7 +502,9 @@ def _sync_history_table_for_symbols(
     *, cancel_event: threading.Event | None = None,
 ) -> int:
     """财报每轮重新观察源可返回的历史窗口，以捕获旧期更新；股本沿用增量。"""
-    existing = get_financial_df(data_dir, table)
+    table_path = data_dir / "financials" / table / "part.parquet"
+    with financial_write_lock:
+        existing = read_table(table_path)
     policy = _financial_batch_policy() if table != "shares" else None
     if policy is not None:
         return _sync_financial_batches(table, symbols, data_dir, capset, existing, policy,
@@ -500,8 +516,10 @@ def _sync_history_table_for_symbols(
         fetched = _fetch_table(table, symbols, capset, latest_only=False, **fetch_kwargs)
         if fetched.is_empty():
             return 0
-        captured = _record_table(table, fetched, data_dir)
-        return _write_table(table, _merge_report_history(existing, captured), data_dir)
+        with financial_write_lock:
+            existing = read_table(table_path)
+            captured = _record_table(table, fetched, data_dir)
+            return _write_table(table, _merge_report_history(existing, captured), data_dir)
     if existing.is_empty() or not {"symbol", "period_end"} <= set(existing.columns):
         return _sync_table(table, symbols, data_dir, capset, latest_only=False, **fetch_kwargs)
 
@@ -517,9 +535,12 @@ def _sync_history_table_for_symbols(
     # 历史行只用于合并，不能充当本次成功取数的证据或改写旧文件时间。
     if missing_history.is_empty() and latest.is_empty():
         return 0
-    captured = _record_table(table, pl.concat([missing_history, latest], how="diagonal_relaxed"), data_dir)
-    merged = _merge_report_history(existing, captured)
-    return _write_table(table, merged, data_dir)
+    combined = pl.concat([missing_history, latest], how="diagonal_relaxed")
+    with financial_write_lock:
+        existing = read_table(table_path)
+        captured = _record_table(table, combined, data_dir)
+        merged = _merge_report_history(existing, captured)
+        return _write_table(table, merged, data_dir)
 
 
 def sync_metrics(data_dir: Path, capset: CapabilitySet) -> int:
@@ -706,9 +727,9 @@ class FinancialScheduler:
                 if not self._running:
                     break
 
-                # 沿用可选调度的周期，但只同步当前启用的利润表。
+                # 沿用可选调度的周期，但只同步当前启用的利润表（放入线程池避免阻塞事件循环）。
                 try:
-                    rows = sync_income(self._data_dir, self._capset)
+                    rows = await asyncio.to_thread(sync_income, self._data_dir, self._capset)
                     if rows > 0:
                         self._record_sync("income")
                     logger.info("FinancialScheduler: income synced, %d rows", rows)

@@ -45,10 +45,11 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 import polars as pl
+import pyarrow.parquet as pq
 
 from app.market_time import cn_now, cn_today, in_continuous_session
 from app.services import preferences
@@ -102,6 +103,8 @@ class MinuteRefreshService:
         # 每个进程、交易日和生效源先成功执行一次全天修复，再允许稳态增量。
         self._full_round_key: tuple[date, str] | None = None
         self._last_full_round_at: float | None = None
+        # (part_path, mtime_ns, size, max_dt) 缓存，避免每 6s 解压 133 万行 Parquet
+        self._coverage_max_cache: tuple[str, int, int, datetime | None] | None = None
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -245,11 +248,40 @@ class MinuteRefreshService:
     # 单轮
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _parquet_max_datetime(part) -> datetime | None:
+        """优先读 Parquet footer row-group 统计获取 max(datetime)，零解压全列；缺失统计时回退列读。"""
+        pf = pq.ParquetFile(part)
+        meta = pf.metadata
+        if meta is not None and meta.num_row_groups > 0:
+            col_idx = None
+            rg0 = meta.row_group(0)
+            for idx in range(rg0.num_columns):
+                if rg0.column(idx).path_in_schema == "datetime":
+                    col_idx = idx
+                    break
+            if col_idx is not None:
+                found_all = True
+                max_val = None
+                for rg_idx in range(meta.num_row_groups):
+                    col_meta = meta.row_group(rg_idx).column(col_idx)
+                    stats = col_meta.statistics if col_meta.is_stats_set else None
+                    if stats is None or not stats.has_min_max:
+                        found_all = False
+                        break
+                    val = stats.max
+                    if val is not None and (max_val is None or val > max_val):
+                        max_val = val
+                if found_all and isinstance(max_val, datetime):
+                    return max_val.replace(tzinfo=None)
+        mx = pl.read_parquet(part, columns=["datetime"])["datetime"].max()
+        return mx.replace(tzinfo=None) if isinstance(mx, datetime) else mx
+
     def _today_coverage_lag_minutes(self) -> float | None:
         """当日分区最新K距现在的分钟数; None = 当日无数据。
 
-        覆盖度探测只读当日分区文件 (毫秒级); 任何异常按无数据处理 →
-        本轮走全天修复, 不会因探测失败而丢增量。
+        优先按文件 stat 签名命中内存缓存，未命中时仅读 Parquet footer row-group 统计
+        (微秒级、不解压全市场 133 万行); 任何异常按无数据处理 → 走全天修复。
         """
         with contextlib.suppress(Exception):
             part = (
@@ -257,8 +289,16 @@ class MinuteRefreshService:
                 / f"date={cn_today().isoformat()}" / "part.parquet"
             )
             if not part.exists():
+                self._coverage_max_cache = None
                 return None
-            mx = pl.read_parquet(part, columns=["datetime"])["datetime"].max()
+            st = part.stat()
+            cache = self._coverage_max_cache
+            part_key = str(part)
+            if cache is not None and cache[0] == part_key and cache[1] == st.st_mtime_ns and cache[2] == st.st_size:
+                mx = cache[3]
+            else:
+                mx = self._parquet_max_datetime(part)
+                self._coverage_max_cache = (part_key, st.st_mtime_ns, st.st_size, mx)
             if mx is None:
                 return None
             # 分区 datetime 为北京墙钟 naive, cn_now 带时区 → 剥齐再比
@@ -295,7 +335,8 @@ class MinuteRefreshService:
         mode_label = "增量" if mode == "increment" else "全天修复"
         full_round_complete = True
         from app.services.ordinary_minute import MINUTE_COLLECTION_LOCK
-        with self._round_lock, MINUTE_COLLECTION_LOCK:
+        # 仅 _round_lock 串行本服务轮次，MINUTE_COLLECTION_LOCK 仅保护分区写盘，不包网络取数。
+        with self._round_lock:
             if mode == "full":
                 # 修复失败或分区持续滞后时，也不能按 6s 稳态节奏反复打全市场脉冲。
                 now = time.monotonic()
@@ -341,13 +382,14 @@ class MinuteRefreshService:
                 return
             self._empty_rounds = 0
             write_started = time.perf_counter()
-            with self._repo._write_lock:
+            with MINUTE_COLLECTION_LOCK, self._repo._write_lock:
                 written = kline_sync._write_minute_partition(
                     df, self._repo.store.data_dir / "kline_minute",
                 )
-            from app.jobs.daily_pipeline import _refresh_single_view
+                from app.jobs.daily_pipeline import _refresh_single_view
+                _refresh_single_view(self._repo, "kline_minute")
+            self._coverage_max_cache = None
             from app.services.shared_runtime import publish_data_update
-            _refresh_single_view(self._repo, "kline_minute")
             publish_data_update(self._repo.store.data_dir, ["minute"])
             write_ms = (time.perf_counter() - write_started) * 1000
             if mode == "full" and full_round_complete:
@@ -398,12 +440,13 @@ class MinuteRefreshService:
         return (time.time() - float(last)) <= max(2.0 * interval, 30.0)
 
     def status(self) -> dict[str, Any]:
-        import contextlib
-
+        enabled = False
         with contextlib.suppress(Exception):
             enabled = preferences.get_minute_refresh_enabled()
         running = self._thread is not None and self._thread.is_alive()
-        gate = self._gate_reason()
+        gate: str | None = "disabled"
+        with contextlib.suppress(Exception):
+            gate = self._gate_reason()
         return {
             "enabled": enabled,
             "running": running,

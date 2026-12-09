@@ -409,16 +409,6 @@ def create_app(role: str | None = None) -> FastAPI:
         from app.services.shared_runtime import router as runtime_router
         app.include_router(runtime_router)
 
-    # Browser writes use same-origin cookies; authentication enforces Origin/Referer.
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
-
-
     from app.services.collector_proxy import proxy_middleware
     app.middleware("http")(proxy_middleware)
 
@@ -426,6 +416,16 @@ def create_app(role: str | None = None) -> FastAPI:
     from app.services.business_access import business_middleware
     app.middleware("http")(business_middleware)
     install_auth_middleware(app)
+
+    # Browser writes use same-origin cookies; authentication enforces Origin/Referer.
+    # CORSMiddleware 必须最后注册以处于最外层, 保证预检请求与 401/403 响应均携带 CORS 头。
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
     # 路由
     app.include_router(core_router)
@@ -509,8 +509,7 @@ def create_app(role: str | None = None) -> FastAPI:
                         kept_ops[method] = op
                 if kept_ops:
                     kept_paths[path] = kept_ops
-            spec["paths"] = kept_paths
-            spec["x-tier"] = "a"
+            spec = {**spec, "paths": kept_paths, "x-tier": "a"}
         return JSONResponse(spec)
 
 

@@ -42,6 +42,7 @@ def _cache(days: list[date]) -> pl.DataFrame:
 def _repo(tmp_path: Path, cache: pl.DataFrame) -> KlineRepository:
     repo = KlineRepository(DataStore(tmp_path))
     repo._enriched_history_cache = cache
+    repo._enriched_history_generation = repo.get_matrix_data_generation("stock")
     return repo
 
 

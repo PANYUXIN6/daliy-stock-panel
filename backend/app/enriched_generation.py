@@ -362,6 +362,7 @@ class EnrichedPublication:
                     current = _read_marker(path)
                     if current is not None and current.get("publication_id") == self._publication_id:
                         _write_marker(path, _ready_payload(str(self._base_generation)))
+                    self._release()
         except (OSError, EnrichedGenerationUnavailableError):
             # Preserve the original failure; a clean marker can be recovered later.
             pass
@@ -408,7 +409,8 @@ class EnrichedPublication:
                 )
             generation = uuid.uuid4().hex
             _write_marker(path, _ready_payload(generation))
-        self._release()
+            # 必须在独占锁内释放租约, 否则另一写入方看到 ready 后立刻尝试取租约会误报 active
+            self._release()
         # 待发布内容已全部落盘, 复位脏标记: 多日期分区写入复用同一发布对象,
         # 无变化分区会再调 commit() (空提交) — 不复位会以过期脏标记命中
         # ownership 校验而误抛 "ownership was lost" (Issue #417)。

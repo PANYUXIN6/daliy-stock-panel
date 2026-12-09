@@ -10,6 +10,9 @@ import json
 import logging
 import re
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from app.services.fs_utils import atomic_write_text
@@ -26,6 +29,7 @@ PERSONAL_KEYS = frozenset({
 })
 _cache: dict[str, tuple[tuple[int, int], dict]] = {}
 _SAVE_LOCK = threading.RLock()
+_SNAPSHOT_VAR: ContextVar[dict | None] = ContextVar("preferences_snapshot", default=None)
 
 
 def _path() -> Path:
@@ -38,8 +42,12 @@ def _personal_path() -> Path:
     return private_path(None, "user_data", "preferences.json")
 
 
-def _invalidate_cache() -> None:
-    _cache.clear()
+def _invalidate_cache(path: Path | None = None) -> None:
+    with _SAVE_LOCK:
+        if path is None:
+            _cache.clear()
+        else:
+            _cache.pop(str(path), None)
 
 
 def forget_user_cache(data_dir: Path, uid: str) -> None:
@@ -48,18 +56,21 @@ def forget_user_cache(data_dir: Path, uid: str) -> None:
         _cache.pop(str(user_data_dir(data_dir, uid) / "user_data" / "preferences.json"), None)
 
 
-def _read(p: Path) -> dict:
+def _read(p: Path, *, deepcopy_result: bool = True) -> dict:
     try:
         st = p.stat()
         sig = (st.st_mtime_ns, st.st_size)
-        cached = _cache.get(str(p))
-        if cached is not None and cached[0] == sig:
-            return copy.deepcopy(cached[1])
+        key = str(p)
+        with _SAVE_LOCK:
+            cached = _cache.get(key)
+            if cached is not None and cached[0] == sig:
+                return copy.deepcopy(cached[1]) if deepcopy_result else cached[1]
         data = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return {}
-        _cache[str(p)] = (sig, data)
-        return copy.deepcopy(data)
+        with _SAVE_LOCK:
+            _cache[key] = (sig, data)
+        return copy.deepcopy(data) if deepcopy_result else data
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeError, json.JSONDecodeError):
@@ -67,12 +78,34 @@ def _read(p: Path) -> dict:
         return {}
 
 
-def load() -> dict:
+def _load_fresh(*, deepcopy_result: bool = True) -> dict:
     from app.services.user_context import current_user
-    shared = {k: v for k, v in _read(_path()).items() if k not in PERSONAL_KEYS}
+    shared = {k: v for k, v in _read(_path(), deepcopy_result=deepcopy_result).items() if k not in PERSONAL_KEYS}
     if current_user(required=False) is not None:
-        shared.update({k: v for k, v in _read(_personal_path()).items() if k in PERSONAL_KEYS})
+        shared.update({k: v for k, v in _read(_personal_path(), deepcopy_result=deepcopy_result).items() if k in PERSONAL_KEYS})
     return shared
+
+
+@contextmanager
+def snapshot() -> Iterator[dict]:
+    """在单次只读请求内复用一次 load() 结果，避免数十个 getter 重复 stat/deepcopy。"""
+    existing = _SNAPSHOT_VAR.get()
+    if existing is not None:
+        yield existing
+        return
+    data = _load_fresh(deepcopy_result=True)
+    token = _SNAPSHOT_VAR.set(data)
+    try:
+        yield data
+    finally:
+        _SNAPSHOT_VAR.reset(token)
+
+
+def load() -> dict:
+    snap = _SNAPSHOT_VAR.get()
+    if snap is not None:
+        return snap
+    return _load_fresh(deepcopy_result=True)
 
 
 def save(updates: dict) -> dict:
@@ -92,8 +125,21 @@ def save(updates: dict) -> dict:
             current.update(values)
             target.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(target, json.dumps(current, indent=2, ensure_ascii=False))
-        _invalidate_cache()
-    return load()
+            _cache.pop(str(target), None)
+    return _load_fresh(deepcopy_result=True)
+
+
+def _scrub_legacy_shared_key(key: str) -> None:
+    """将已迁入 secrets_store 的旧明文键从共享 preferences.json 清除。"""
+    with _SAVE_LOCK:
+        target = _path()
+        current = _read(target)
+        if key not in current:
+            return
+        current.pop(key, None)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(target, json.dumps(current, indent=2, ensure_ascii=False))
+        _cache.pop(str(target), None)
 
 
 # ===== 回测/优化 worker RSS 上限 (GiB) =====
@@ -848,8 +894,12 @@ def get_feishu_webhook_url() -> str:
 
 
 def get_feishu_webhook_secret() -> str:
-    """飞书自定义机器人签名密钥 — 机器人启用「签名校验」时必填, 留空表示不验签。"""
-    return load().get("feishu_webhook_secret", "")
+    """飞书自定义机器人签名密钥 — 优先读 secrets.json (0600), 兼容回退旧 preferences.json。"""
+    from app import secrets_store
+    secret = secrets_store.get_feishu_webhook_secret()
+    if secret:
+        return secret
+    return str(load().get("feishu_webhook_secret") or "")
 
 
 def set_feishu_webhook_url(url: str) -> str:
@@ -859,9 +909,11 @@ def set_feishu_webhook_url(url: str) -> str:
 
 
 def set_feishu_webhook_secret(secret: str) -> str:
-    """保存飞书签名密钥。传入空串表示不验签。"""
-    save({"feishu_webhook_secret": str(secret or "").strip()})
-    return get_feishu_webhook_secret()
+    """保存飞书签名密钥至 secrets.json (0600) 并清理旧 preferences.json 明文。"""
+    from app import secrets_store
+    saved = secrets_store.set_feishu_webhook_secret(str(secret or "").strip())
+    _scrub_legacy_shared_key("feishu_webhook_secret")
+    return saved
 
 
 def get_wecom_webhook_url() -> str:
@@ -963,14 +1015,20 @@ def set_wecom_bot_id(bot_id: str) -> str:
 
 
 def get_wecom_bot_secret() -> str:
-    """企业微信智能机器人 Secret — 长连接专用密钥。"""
-    return load().get("wecom_bot_secret", "")
+    """企业微信智能机器人 Secret — 优先读 secrets.json (0600), 兼容回退旧 preferences.json。"""
+    from app import secrets_store
+    secret = secrets_store.get_wecom_bot_secret()
+    if secret:
+        return secret
+    return str(load().get("wecom_bot_secret") or "")
 
 
 def set_wecom_bot_secret(secret: str) -> str:
-    """保存智能机器人 Secret。传入空串表示清空。"""
-    save({"wecom_bot_secret": (secret or "").strip()})
-    return get_wecom_bot_secret()
+    """保存智能机器人 Secret 至 secrets.json (0600) 并清理旧 preferences.json 明文。"""
+    from app import secrets_store
+    saved = secrets_store.set_wecom_bot_secret((secret or "").strip())
+    _scrub_legacy_shared_key("wecom_bot_secret")
+    return saved
 
 
 def get_wecom_bot_enabled() -> bool:
@@ -1147,10 +1205,11 @@ def get_financial_sync_times() -> dict[str, str]:
 
 
 def set_financial_sync_time(table: str, iso_ts: str) -> None:
-    """更新单张财务表的最后同步时间(合并写入,不清除其他表)。"""
-    times = get_financial_sync_times()
-    times[table] = iso_ts
-    save({"financial_sync_times": times})
+    """更新单张财务表的最后同步时间(加锁读-改-写, 防止并发丢更新)。"""
+    with _SAVE_LOCK:
+        times = dict(get_financial_sync_times())
+        times[table] = iso_ts
+        save({"financial_sync_times": times})
 
 
 # ---------------------------------------------------------------- 看板自定义布局

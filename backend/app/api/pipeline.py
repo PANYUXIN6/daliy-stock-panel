@@ -64,12 +64,22 @@ async def trigger_pipeline_job(repo, capset, quote_service=None, *, postmarket: 
     )
 
 
+def _refresh_cache_silent(repo) -> None:
+    """刷新仓库缓存但抑制回调通知，由调用方统一发布 quotes.zip 与 data_updated。"""
+    import inspect
+
+    if "notify" in inspect.signature(repo.refresh_cache).parameters:
+        repo.refresh_cache(notify=False)
+    else:
+        repo.refresh_cache()
+
+
 def finalize_market_data(repo, quote_service=None, *, include_minute: bool = False,
                          extra_datasets: tuple[str, ...] = ()) -> None:
     """更新与历史补数共用退出刷新；部分写入也发布，任务终态仍由异常决定。"""
     from app.services.shared_runtime import publish_data_update, publish_quotes
 
-    repo.refresh_cache()
+    _refresh_cache_silent(repo)
     if quote_service is not None:
         publish_quotes(quote_service)
     datasets = ["daily", "enriched", "regime", "mainline", "ext_data", *extra_datasets]
@@ -134,7 +144,7 @@ async def _submit_job(repo, quote_service, make_run, *, request_key=None, datase
                     return run()
                 finally:
                     if finalize is None:
-                        repo.refresh_cache()
+                        _refresh_cache_silent(repo)
                     else:
                         finalize()
 
@@ -217,7 +227,7 @@ def cancel_job(job_id: str) -> dict:
         raise HTTPException(status_code=404, detail="job not found")
     if j["status"] not in ("running", "pending"):
         raise HTTPException(status_code=400, detail=f"job status is {j['status']}, cannot cancel")
-    job_store.terminate(job_id, "用户手动取消")
+    job_store.terminate(job_id, "用户手动取消", cancelled=True)
     return {"cancelled": job_id}
 
 

@@ -11,16 +11,17 @@ import copy
 import json
 import logging
 import os
+import threading
 from pathlib import Path
 
 from app.services.fs_utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
-# (mtime_ns, size) 签名缓存 — 与 preferences.load 同模式。
-# 实时行情每轮的 webhook/邮件判定会多次读 secrets, 避免每次全文件读+JSON 解析。
+# (path, mtime_ns, size) 签名缓存 + 进程内读写锁, 防止并发 RMW 丢写。
+_LOCK = threading.RLock()
 _cache: dict | None = None
-_cache_sig: tuple[int, int] | None = None
+_cache_sig: tuple[str, int, int] | None = None
 
 
 def _path() -> Path:
@@ -33,51 +34,67 @@ def _path() -> Path:
 def load() -> dict:
     """读取 secrets.json (带 mtime 签名缓存)。返回深拷贝, 调用方可自由修改。"""
     global _cache, _cache_sig
-    p = _path()
-    try:
-        sig = (p.stat().st_mtime_ns, p.stat().st_size)
-    except OSError:
-        return {}
-    if _cache is not None and sig == _cache_sig:
+    with _LOCK:
+        p = _path()
+        try:
+            st = p.stat()
+            sig = (str(p), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return {}
+        if _cache is not None and sig == _cache_sig:
+            return copy.deepcopy(_cache)
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except Exception as e:  # noqa: BLE001
+            logger.warning("secrets.json malformed: %s", e)
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        _cache = data
+        _cache_sig = sig
         return copy.deepcopy(_cache)
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except Exception as e:  # noqa: BLE001
-        logger.warning("secrets.json malformed: %s", e)
-        return {}
-    _cache = data
-    _cache_sig = sig
-    return copy.deepcopy(_cache)
 
 
 def save(updates: dict) -> dict:
     """合并写入(不会清掉未提及的字段)。返回新内容。"""
-    current = load()
-    current.update({k: v for k, v in updates.items() if v is not None})
-    p = _path()
-    atomic_write_text(
-        p, json.dumps(current, indent=2, ensure_ascii=False), mode=0o600,
-    )
-    return current
+    global _cache, _cache_sig
+    with _LOCK:
+        current = load()
+        current.update({k: v for k, v in updates.items() if v is not None})
+        p = _path()
+        atomic_write_text(
+            p, json.dumps(current, indent=2, ensure_ascii=False), mode=0o600,
+        )
+        _cache = None
+        _cache_sig = None
+        return current
 
 
 def clear(*keys: str) -> dict:
     """清掉指定字段(留空清全部)。"""
-    p = _path()
-    if not p.exists():
-        return {}
-    if not keys:
-        p.unlink()
-        return {}
-    current = load()
-    for k in keys:
-        current.pop(k, None)
-    atomic_write_text(
-        p, json.dumps(current, indent=2, ensure_ascii=False), mode=0o600,
-    )
-    return current
+    global _cache, _cache_sig
+    with _LOCK:
+        p = _path()
+        if not p.exists():
+            _cache = None
+            _cache_sig = None
+            return {}
+        if not keys:
+            p.unlink(missing_ok=True)
+            _cache = None
+            _cache_sig = None
+            return {}
+        current = load()
+        for k in keys:
+            current.pop(k, None)
+        atomic_write_text(
+            p, json.dumps(current, indent=2, ensure_ascii=False), mode=0o600,
+        )
+        _cache = None
+        _cache_sig = None
+        return current
 
 
 def get_tickflow_key() -> str:
@@ -117,6 +134,36 @@ def get_ai_config_int(key: str, default: int) -> int:
             logger.warning("ai config %s is not an int: %r", key, val)
     from app.config import settings
     return int(getattr(settings, key, default) or default)
+
+
+def get_feishu_webhook_secret() -> str:
+    """Return the Feishu custom webhook signing secret stored in secrets.json."""
+    return str(load().get("feishu_webhook_secret") or "")
+
+
+def set_feishu_webhook_secret(secret: str) -> str:
+    """Persist or clear the Feishu custom webhook signing secret in secrets.json (0600)."""
+    value = str(secret or "").strip()
+    if value:
+        save({"feishu_webhook_secret": value})
+    else:
+        clear("feishu_webhook_secret")
+    return value
+
+
+def get_wecom_bot_secret() -> str:
+    """Return the WeCom smart bot secret stored in secrets.json."""
+    return str(load().get("wecom_bot_secret") or "")
+
+
+def set_wecom_bot_secret(secret: str) -> str:
+    """Persist or clear the WeCom smart bot secret in secrets.json (0600)."""
+    value = str(secret or "").strip()
+    if value:
+        save({"wecom_bot_secret": value})
+    else:
+        clear("wecom_bot_secret")
+    return value
 
 
 def get_custom_webhook_secret() -> str:

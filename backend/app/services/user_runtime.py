@@ -9,12 +9,39 @@ from types import SimpleNamespace
 from app.services.path_locks import path_lock
 from app.services.user_context import UserContext, current_user, user_data_dir, user_scope
 
+_BG_ACTIVE_EPOCH_LOCK = threading.Lock()
+_BG_ACTIVE_EPOCH = 0
+
+
+def invalidate_background_active_cache() -> None:
+    """账号/规则/模拟盘变更时递增全局版本，立即失效 background_active() 缓存。"""
+    global _BG_ACTIVE_EPOCH
+    with _BG_ACTIVE_EPOCH_LOCK:
+        _BG_ACTIVE_EPOCH += 1
+
+
+def _safe_stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
 
 class UserRuntimeRegistry:
     def __init__(self, app_state):
         self.state = app_state
         self._lock = threading.RLock()
         self._runtimes: dict[str, SimpleNamespace] = {}
+        self._bg_cache_epoch: int = -1
+        self._bg_cache_sig: tuple | None = None
+        self._bg_cache_user_ids: tuple[str, ...] = ()
+        self._bg_cache_result: list[SimpleNamespace] | None = None
+
+    def invalidate_background_active(self) -> None:
+        with self._lock:
+            self._bg_cache_result = None
+            self._bg_cache_sig = None
 
     def get(self, user: UserContext):
         root = self.state.repo.store.data_dir
@@ -29,6 +56,7 @@ class UserRuntimeRegistry:
                     with user_scope(user):
                         existing.monitor_engine.set_rules(monitor_rules.load_all(self.state.repo.store.data_dir))
                         existing.monitor_engine.invalidate_strategy_state()
+                    self.invalidate_background_active()
                 return existing
             from app.services.screener import ScreenerService
             from app.services.sector_monitor import SectorMonitorService
@@ -68,11 +96,15 @@ class UserRuntimeRegistry:
                 runtime.sector_monitor_service = sector
                 with self._lock:
                     self._runtimes[user.id] = runtime
+                    self._bg_cache_result = None
+                    self._bg_cache_sig = None
                 return runtime
 
     def invalidate_shared_strategy_state(self):
         with self._lock:
             runtimes = list(self._runtimes.values())
+            self._bg_cache_result = None
+            self._bg_cache_sig = None
         for runtime in runtimes:
             runtime.strategy_engine.clear_realtime_matrices()
             runtime.monitor_engine.invalidate_strategy_state()
@@ -81,12 +113,16 @@ class UserRuntimeRegistry:
     def stop_user(self, uid: str):
         with self._lock:
             runtime = self._runtimes.get(uid)
+            self._bg_cache_result = None
+            self._bg_cache_sig = None
         if runtime is not None:
             runtime.mining_manager.shutdown()
 
     def forget_user(self, uid: str):
         with self._lock:
             self._runtimes.pop(uid, None)
+            self._bg_cache_result = None
+            self._bg_cache_sig = None
 
     def recover_interrupted(self):
         # Recovery needs persisted manifests, not an engine per registered account.
@@ -97,14 +133,61 @@ class UserRuntimeRegistry:
             with suppress(AuthError), user_scope(UserContext(row['id'], row['role'], root)):
                 MiningRunStore(root).recover_interrupted()
 
+    def _background_active_sig(
+        self, root: Path, user_ids: tuple[str, ...], hooks: tuple,
+    ) -> tuple:
+        per_user = tuple(
+            (
+                uid,
+                _safe_stat_sig(root / 'users' / uid / 'user_data' / 'paper'),
+                _safe_stat_sig(root / 'users' / uid / 'user_data' / 'monitor_rules.json'),
+                _safe_stat_sig(root / 'users' / uid / 'user_data' / 'preferences.json'),
+            )
+            for uid in user_ids
+        )
+        return (
+            _safe_stat_sig(root / 'auth' / 'auth.sqlite3'),
+            _safe_stat_sig(root / 'auth' / 'auth.sqlite3-wal'),
+            _safe_stat_sig(root / 'users'),
+            per_user,
+            hooks,
+        )
+
     def background_active(self):
-        """Keep offline tasks running without constructing idle users' engines."""
-        from app.services import preferences
-        from app.services.auth import AuthError, get_store
+        """Keep offline tasks running without constructing idle users' engines.
+
+        使用轻量文件 stat 签名 + 全局失效版本缓存活跃列表, 避免实时行情每轮重复
+        查询 SQLite、加 user_scope 文件锁与全目录 glob 扫描。
+        """
+        from app.services import auth, preferences
+        from app.services.auth import AuthError
         from app.strategy import monitor_rules, paper
+
         root = self.state.repo.store.data_dir
+        hooks = (
+            auth.get_store,
+            monitor_rules.load_all,
+            preferences.get_strategy_monitor_enabled,
+            preferences.get_strategy_monitor_ids,
+        )
+        with _BG_ACTIVE_EPOCH_LOCK:
+            epoch = _BG_ACTIVE_EPOCH
+        with self._lock:
+            cached_result = self._bg_cache_result
+            cached_epoch = self._bg_cache_epoch
+            cached_sig = self._bg_cache_sig
+            cached_user_ids = self._bg_cache_user_ids
+        if (
+            cached_result is not None
+            and cached_epoch == epoch
+            and self._background_active_sig(root, cached_user_ids, hooks) == cached_sig
+        ):
+            return list(cached_result)
+
         result = []
-        for row in get_store(root).list_active_users():
+        active_rows = auth.get_store(root).list_active_users()
+        user_ids = tuple(row['id'] for row in active_rows)
+        for row in active_rows:
             user = UserContext(row['id'], row['role'], root)
             with suppress(AuthError), user_scope(user):
                 with self._lock:
@@ -119,6 +202,12 @@ class UserRuntimeRegistry:
                     or (preferences.get_strategy_monitor_enabled() and preferences.get_strategy_monitor_ids())
                 )):
                     result.append(self.get(user))
+        sig = self._background_active_sig(root, user_ids, hooks)
+        with self._lock:
+            self._bg_cache_epoch = epoch
+            self._bg_cache_user_ids = user_ids
+            self._bg_cache_sig = sig
+            self._bg_cache_result = list(result)
         return result
 
     def shutdown(self):

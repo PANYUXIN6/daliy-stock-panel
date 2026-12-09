@@ -160,9 +160,11 @@ async def run_scheduled(repo) -> dict | None:
     if evening_job is not None:
         return evening_job
     key = f"postmarket:{now.date()}"
-    # 既有任务终态已落盘，重启仍能去重；失败或取消不视为完成。
-    if any(job.get("request_key") == key and (job["status"] == "succeeded"
-           or job.get("error") == "用户手动取消")
+    # 既有任务终态已落盘，重启仍能去重；失败不视为完成，手动取消当天不再自动重试。
+    if any(job.get("request_key") == key and (
+            job["status"] == "succeeded"
+            or job.get("outcome") == "cancelled"
+            or job.get("error") == "用户手动取消")
            for job in job_store.list_recent(limit=200)):
         return None
     state = _get_app_state()

@@ -172,14 +172,27 @@ def run_repair(repo, capset, report_id: str, on_progress: Callable | None = None
     return report
 
 
-def repair_known_data(repo, capset, on_progress=None) -> None:
+def repair_known_data(
+    repo,
+    capset,
+    on_progress=None,
+    *,
+    assets: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> None:
     """常规管道在计算前处理已经发现的异常, 与手动修补共用同一入口。"""
     root = Path(repo.store.data_dir)
-    active = {data_integrity.TABLE_FAMILY[t] for t in data_integrity.active_daily_tables()}
-    assets = sorted({e["asset_type"] for e in daily_health.snapshot(root)["entries"]} & active)
-    if assets:
-        report = run_check(root, asset_types=assets, on_progress=on_progress)
+    if assets is None:
+        active = {data_integrity.TABLE_FAMILY[t] for t in data_integrity.active_daily_tables()}
+    else:
+        active = set(assets)
+    # 股票可用性校验依赖指数数据 (daily_health.assert_usable("stock") 会检查 index),
+    # 必须自动补齐 index 避免历史偏好关闭 pipeline_pull_index 时产生死锁。
+    if "stock" in active:
+        active.add("index")
+    target_assets = sorted({e["asset_type"] for e in daily_health.snapshot(root)["entries"]} & active)
+    if target_assets:
+        report = run_check(root, asset_types=target_assets, on_progress=on_progress)
         if report["repairable_count"]:
             run_repair(repo, capset, report["id"], on_progress=on_progress)
-    for asset in active:
+    for asset in sorted(active):
         daily_health.assert_usable(root, asset)

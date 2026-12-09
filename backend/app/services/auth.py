@@ -113,6 +113,8 @@ class AuthStore:
         self.path = self.data_dir / "auth" / "auth.sqlite3"
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self._connection() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS users (
                     id TEXT PRIMARY KEY, username TEXT UNIQUE COLLATE NOCASE NOT NULL,
@@ -149,6 +151,7 @@ class AuthStore:
         db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA busy_timeout=30000")
         try:
             if write:
                 db.execute("BEGIN IMMEDIATE")
@@ -187,6 +190,7 @@ class AuthStore:
     def prepare_user_deletion(self, uid: str, *, actor_id: str) -> dict:
         """Persist intent before draining writers; failed cleanup remains retryable."""
         from app.services.user_context import user_data_dir
+        from app.services.user_runtime import invalidate_background_active_cache
 
         with self._connection(True) as db:
             self._admin(db, actor_id)
@@ -194,7 +198,9 @@ class AuthStore:
             user_data_dir(self.data_dir, uid)  # Validate the deletion boundary before changing state.
             db.execute("UPDATE users SET is_active=0,deletion_pending=1 WHERE id=?", (uid,))
             db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-            return _public(row)
+            result = _public(row)
+        invalidate_background_active_cache()
+        return result
 
     def finish_user_deletion(self, uid: str, *, actor_id: str) -> None:
         """Called only after personal files and the AI ledger have been removed."""
@@ -263,6 +269,8 @@ class AuthStore:
             return {"users": [_public(r) for r in rows], "total": total}
 
     def create_user(self, username, password, role="guest", pro_expires_on=None, *, actor_id=None):
+        from app.services.user_runtime import invalidate_background_active_cache
+
         username, hashed = _username(username), _password_hash(password)
         role, expires = _role(role, pro_expires_on)
         with self._connection(True) as db:
@@ -275,9 +283,13 @@ class AuthStore:
                 )
             except sqlite3.IntegrityError:
                 raise AuthError("用户名已存在", 409) from None
-            return _public(db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone())
+            result = _public(db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone())
+        invalidate_background_active_cache()
+        return result
 
     def update_user(self, uid, changes, *, actor_id=None):
+        from app.services.user_runtime import invalidate_background_active_cache
+
         with self._connection(True) as db:
             self._admin(db, actor_id)
             row = self._managed_user(db, uid)
@@ -292,7 +304,9 @@ class AuthStore:
             )
             if not active:
                 db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-            return _public(db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone())
+            result = _public(db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone())
+        invalidate_background_active_cache()
+        return result
 
     def reset_password(self, uid, password, *, actor_id=None):
         hashed = _password_hash(password)
@@ -315,35 +329,60 @@ class AuthStore:
 
     def login(self, username, password, ip, user_agent):
         now = time.time()
+        clean_username = username.strip()
+        # 1. 无写锁读取限流与目标用户密码哈希，将高耗时 PBKDF2 移出 BEGIN IMMEDIATE 写事务。
+        with self._connection() as db:
+            pre_limit = db.execute("SELECT * FROM login_limits WHERE ip=?", (ip,)).fetchone()
+            pre_row = db.execute("SELECT * FROM users WHERE username=?", (clean_username,)).fetchone()
+
+        pre_rate_limited = bool(
+            pre_limit and pre_limit["until"] > now and pre_limit["failures"] >= 5
+        )
+        checked_hash: str | None = None
+        verified = False
+        if not pre_rate_limited:
+            if pre_row is not None:
+                checked_hash = pre_row["password_hash"]
+                verified = _verify(password, checked_hash)
+            else:
+                # Unknown accounts do equivalent hash work without persisting credentials.
+                hashlib.pbkdf2_hmac(
+                    "sha256", password.encode(), b"unknown-account!", _ITERATIONS
+                )
+
         error = None
+        token = None
         with self._connection(True) as db:
             db.execute("DELETE FROM login_events WHERE occurred<?", (now - 90 * 86400,))
             db.execute("DELETE FROM login_limits WHERE until<?", (now,))
             limit = db.execute("SELECT * FROM login_limits WHERE ip=?", (ip,)).fetchone()
-            row = db.execute("SELECT * FROM users WHERE username=?", (username.strip(),)).fetchone()
+            row = db.execute("SELECT * FROM users WHERE username=?", (clean_username,)).fetchone()
             if limit and limit["until"] > now and limit["failures"] >= 5:
                 error = AuthError("登录失败次数过多，请稍后重试", 429, "RATE_LIMITED")
                 reason = "rate_limited"
-            elif not row or not _verify(password, row["password_hash"]) or not row["is_active"]:
-                # Unknown accounts do equivalent hash work without persisting credentials.
-                if not row:
-                    hashlib.pbkdf2_hmac(
-                        "sha256", password.encode(), b"unknown-account!", _ITERATIONS
-                    )
-                failures = (limit["failures"] if limit and limit["until"] > now else 0) + 1
-                db.execute(
-                    "INSERT OR REPLACE INTO login_limits VALUES(?,?,?)", (ip, failures, now + 300)
-                )
-                error = AuthError("用户名或密码错误，或账号已禁用", 401, "INVALID_CREDENTIALS")
-                reason = "invalid_credentials"
             else:
-                token = self._issue(db, row["id"], now)
-                db.execute("DELETE FROM login_limits WHERE ip=?", (ip,))
-                db.execute(
-                    "UPDATE users SET login_count=login_count+1,last_login_at=?,last_login_ip=? WHERE id=?",
-                    (_iso(now), ip, row["id"]),
+                # 若并发期间密码哈希被改写或账号新建，保守拒绝避免持锁重跑 PBKDF2。
+                credentials_ok = bool(
+                    row
+                    and row["is_active"]
+                    and verified
+                    and row["password_hash"] == checked_hash
                 )
-                reason = "success"
+                if not credentials_ok:
+                    failures = (limit["failures"] if limit and limit["until"] > now else 0) + 1
+                    db.execute(
+                        "INSERT OR REPLACE INTO login_limits VALUES(?,?,?)", (ip, failures, now + 300)
+                    )
+                    error = AuthError("用户名或密码错误，或账号已禁用", 401, "INVALID_CREDENTIALS")
+                    reason = "invalid_credentials"
+                else:
+                    token = self._issue(db, row["id"], now)
+                    db.execute("DELETE FROM login_limits WHERE ip=?", (ip,))
+                    db.execute(
+                        "UPDATE users SET login_count=login_count+1,last_login_at=?,last_login_ip=? WHERE id=?",
+                        (_iso(now), ip, row["id"]),
+                    )
+                    reason = "success"
             db.execute(
                 "INSERT INTO login_events(user_id,username,occurred,ip,user_agent,success,reason) VALUES(?,?,?,?,?,?,?)",
                 (
@@ -393,24 +432,38 @@ class AuthStore:
             db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
 
     def change_password(self, token, old_password, new_password):
-        hashed = _password_hash(new_password)
         now = time.time()
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        # 1. 无写锁读取当前用户哈希，并在锁外完成旧密码校验与新密码 PBKDF2 派生。
+        with self._connection() as db:
+            pre_row = db.execute(
+                "SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.digest=? AND s.expires>? AND u.is_active=1",
+                (digest, now),
+            ).fetchone()
+        if not pre_row:
+            raise AuthError("未登录或会话已过期", 401)
+        orig_hash = pre_row["password_hash"]
+        if not _verify(old_password, orig_hash):
+            raise AuthError("旧密码错误", 400)
+        if _verify(new_password, orig_hash):
+            raise AuthError("新密码不能与旧密码相同")
+        hashed = _password_hash(new_password)
+
+        # 2. 短写事务内校验会话与原哈希未并发变更后原子更新。
         with self._connection(True) as db:
             row = db.execute(
                 "SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.digest=? AND s.expires>? AND u.is_active=1",
-                (hashlib.sha256(token.encode()).hexdigest(), now),
+                (digest, time.time()),
             ).fetchone()
             if not row:
                 raise AuthError("未登录或会话已过期", 401)
-            if not _verify(old_password, row["password_hash"]):
+            if row["password_hash"] != orig_hash:
                 raise AuthError("旧密码错误", 400)
-            if _verify(new_password, row["password_hash"]):
-                raise AuthError("新密码不能与旧密码相同")
             db.execute(
                 "UPDATE users SET password_hash=?,must_change_password=0 WHERE id=?",
                 (hashed, row["id"]),
             )
-            new_token = self._issue(db, row["id"], now)
+            new_token = self._issue(db, row["id"], time.time())
         return new_token, self.status(new_token)
 
     def login_events(self, user_id=None, limit=50, offset=0):

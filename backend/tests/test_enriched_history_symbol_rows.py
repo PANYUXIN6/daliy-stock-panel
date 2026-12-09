@@ -40,6 +40,7 @@ def test_screener_backfills_suspended_symbol_and_bounds_each_window(tmp_path, mo
             .with_columns(pl.when((pl.col("symbol") == "A") & (pl.col("date") == target))
                           .then(14.).otherwise(pl.col("close")).alias("close"))
         )
+        repo._enriched_history_generation = repo.get_matrix_data_generation("stock")
     monkeypatch.setattr("app.services.screener._history_cache", __import__("app.services.snapshot_cache", fromlist=["SnapshotCache"]).SnapshotCache(120, 10))
     service = ScreenerService(repo)
 
@@ -66,6 +67,7 @@ def test_repository_keeps_previous_actual_rows_without_expanding_output(tmp_path
     frame, target = _history()
     repo = KlineRepository(DataStore(tmp_path))
     repo._enriched_history_cache = frame
+    repo._enriched_history_generation = repo.get_matrix_data_generation("stock")
 
     history = repo.get_enriched_history(target, 2)
 
@@ -78,6 +80,7 @@ def test_complete_repository_window_does_not_read_parquet(tmp_path, monkeypatch)
     frame, target = _history()
     repo = KlineRepository(DataStore(tmp_path))
     repo._enriched_history_cache = frame.filter(pl.col("symbol") != "NEW")
+    repo._enriched_history_generation = repo.get_matrix_data_generation("stock")
     monkeypatch.setattr("app.services.screener.scan_enriched_parquet", lambda _path: pytest.fail(
         "完整缓存窗口不应读取磁盘",
     ))

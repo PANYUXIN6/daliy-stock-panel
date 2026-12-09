@@ -500,3 +500,31 @@ it('总龙关注按正负零及缺失数值正确格式化异动空间', async (
     }
   }
 })
+
+it('右上角重新生成按钮仅对管理员在当日16:00-24:00开放，且需二次确认才提交 force=true', async () => {
+  mocks.status.mockResolvedValue({ date: '2026-11-02', status: 'published', can_regenerate: true })
+  mocks.rebuild.mockResolvedValue({ job_id: 'regen-job-1', status: 'generating' })
+
+  // 普通访客不可见
+  await render('guest')
+  expect(host.textContent).not.toContain('重新生成')
+
+  // 管理员但非当日可重生成窗口（can_regenerate=false）不可见
+  mocks.status.mockResolvedValue({ date: '2026-11-02', status: 'published', can_regenerate: false })
+  await act(async () => root.render(null))
+  client.clear()
+  await render('admin')
+  expect(host.textContent).not.toContain('重新生成')
+
+  // 管理员且当日 16:00-24:00（can_regenerate=true）可见，二次确认后调用 force=true
+  mocks.status.mockResolvedValue({ date: '2026-11-02', status: 'published', can_regenerate: true })
+  await act(async () => root.render(null))
+  client.clear()
+  await render('admin')
+  expect(host.textContent).toContain('重新生成')
+  await click('重新生成')
+  expect(host.textContent).toContain('覆盖当日晚报？')
+  expect(mocks.rebuild).not.toHaveBeenCalled()
+  await click('确认')
+  expect(mocks.rebuild).toHaveBeenCalledWith('2026-11-02', true)
+})

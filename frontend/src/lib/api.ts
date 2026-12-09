@@ -2757,6 +2757,8 @@ export interface EveningReportStatus {
   date: string
   status: 'waiting' | 'ready' | 'generating' | 'published' | 'failed' | 'cancelled' | 'unpublished' | 'missing'
   can_generate?: boolean
+  can_regenerate?: boolean
+  regenerating?: boolean
   reason?: string | null
   job_id?: string | null
   last_attempt_at?: string | null
@@ -2810,7 +2812,7 @@ export const api = {
   eveningReportStatus: (date = '', signal?: AbortSignal) => request<EveningReportStatus>(`/api/evening-report/status${date ? `?date=${encodeURIComponent(date)}` : ''}`, { signal, quiet: true }),
   eveningIntradaySlot: (date: string, slot: EveningIntradaySlotName, signal?: AbortSignal) =>
     request<EveningIntradaySlot>(`/api/evening-report/intraday-slot?${new URLSearchParams({ date, slot })}`, { signal, quiet: true }),
-  eveningReportRebuild: (date: string) => request<{ job_id?: string; status: string; version?: string }>('/api/evening-report/rebuild', { method: 'POST', body: JSON.stringify({ date }), quiet: true }),
+  eveningReportRebuild: (date: string, force = false) => request<{ job_id?: string; status: string; version?: string }>('/api/evening-report/rebuild', { method: 'POST', body: JSON.stringify(force ? { date, force: true } : { date }), quiet: true }),
   sectorReviewAvailability: (signal?: AbortSignal) => request<SectorReviewAvailability>('/api/sector-review/availability', { signal, quiet: true }),
   sectorReview: (mode: SectorReviewMode, params: SectorReviewParams, signal?: AbortSignal) => request<SectorReviewResult>(`/api/sector-review/${mode}?${sectorReviewQuery(params)}`, { signal, quiet: true }),
   sectorReviewMembers: (mode: SectorReviewMode, params: SectorReviewParams, sectorId: string, snapshotId: string, page: number, signal?: AbortSignal) => request<SectorReviewMembers>(`/api/sector-review/members?${sectorReviewQuery({ ...params, mode, sector_id: sectorId, snapshot_id: snapshotId, page, page_size: 30 })}`, { signal, quiet: true }),

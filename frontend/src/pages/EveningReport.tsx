@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { RefreshCw } from 'lucide-react'
+import { RefreshCw, RotateCcw } from 'lucide-react'
 import { api, type EveningReport as Report, type EveningRecord, type EveningReportStatus, type IndexCode } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { eveningPerformanceQueryOptions, refreshEveningPerformance } from '@/lib/useSharedQueries'
@@ -35,22 +35,26 @@ export function EveningReport() {
   const chosenDate = searchParams.get('date') ?? ''
   const version = searchParams.get('version') ?? ''
   const [submittedJob, setSubmittedJob] = useState<{ date: string; id: string } | null>(null)
-  const latest = useQuery({ queryKey: QK.eveningReportStatus(), queryFn: ({ signal }) => api.eveningReportStatus('', signal), refetchInterval: query => query.state.data?.status === 'generating' ? 2_000 : 30_000 })
+  const [confirmRegen, setConfirmRegen] = useState(false)
+  const latest = useQuery({ queryKey: QK.eveningReportStatus(), queryFn: ({ signal }) => api.eveningReportStatus('', signal), refetchInterval: query => (query.state.data?.status === 'generating' || query.state.data?.regenerating) ? 2_000 : 30_000 })
   const day = chosenDate || latest.data?.date || ''
   const report = useQuery({ queryKey: QK.eveningReport(day, version), queryFn: ({ signal }) => api.eveningReport(day, version, signal), enabled: !!day })
-  const selectedStatus = useQuery({ queryKey: QK.eveningReportStatus(chosenDate), queryFn: ({ signal }) => api.eveningReportStatus(chosenDate, signal), enabled: !!chosenDate && chosenDate !== latest.data?.date, refetchInterval: query => query.state.data?.status === 'generating' ? 2_000 : 30_000 })
+  const selectedStatus = useQuery({ queryKey: QK.eveningReportStatus(chosenDate), queryFn: ({ signal }) => api.eveningReportStatus(chosenDate, signal), enabled: !!chosenDate && chosenDate !== latest.data?.date, refetchInterval: query => (query.state.data?.status === 'generating' || query.state.data?.regenerating) ? 2_000 : 30_000 })
   const status = !chosenDate || chosenDate === latest.data?.date ? latest : selectedStatus
   const data = report.data && 'records' in report.data ? report.data : undefined
   const displayStatus = report.data?.status === 'missing' ? report.data as EveningReportStatus : status.data ?? (report.data && !data ? report.data as EveningReportStatus : undefined)
   const refresh = () => { void qc.invalidateQueries({ queryKey: QK.eveningReportRoot }); void qc.invalidateQueries({ queryKey: QK.indexWaveRoot }); if (user) void qc.invalidateQueries({ queryKey: QK.eveningPersonalRoot(user.id) }) }
   const job = useCollectorJob((submittedJob?.date === day ? submittedJob.id : null) ?? (user?.role === 'admin' ? status.data?.job_id ?? null : null), refresh)
   const rebuild = useMutation({
-    mutationFn: api.eveningReportRebuild,
-    onSuccess: (result, date) => {
-      setSubmittedJob(result.job_id ? { date, id: result.job_id } : null)
+    mutationFn: ({ date, force = false }: { date: string; force?: boolean }) => api.eveningReportRebuild(date, force),
+    onSuccess: (result, vars) => {
+      setConfirmRegen(false)
+      setSubmittedJob(result.job_id ? { date: vars.date, id: result.job_id } : null)
       refresh()
     },
   })
+  const canRegenerate = user?.role === 'admin' && Boolean(data) && !version && status.data?.can_regenerate === true
+  const regenBusy = rebuild.isPending || job.running || status.data?.status === 'generating' || status.data?.regenerating === true
   function changeDate(value: string) {
     const next = new URLSearchParams(searchParams)
     next.delete('version')
@@ -58,23 +62,60 @@ export function EveningReport() {
     else next.delete('date')
     setSearchParams(next, { replace: true })
     setSubmittedJob(null)
+    setConfirmRegen(false)
     rebuild.reset()
   }
 
   const loading = (!chosenDate && latest.isLoading) || (day && report.isLoading)
+  const showPublishedJobBanner = user?.role === 'admin' && Boolean(data) && (
+    rebuild.isError || job.running || status.data?.regenerating === true || job.isError || job.cancel.isError ||
+    (submittedJob?.date === day && Boolean(job.data) && job.data?.status !== 'succeeded')
+  )
   return <div className="mx-auto min-w-0 max-w-[1600px] space-y-5 break-words p-4 pb-8 sm:p-6 sm:pb-10 lg:p-8">
     <PageHeader className="flex-col items-start px-0 pt-0 pb-4 sm:flex-row sm:items-center" title="每日晚报" right={
-      <div className="flex w-full items-center gap-2 sm:w-auto">
+      <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
         <label className="min-w-0 flex-1 sm:flex-none"><span className="sr-only">报告日期</span><input aria-label="报告日期" type="date" className={`${control} h-9 w-full tabular-nums [color-scheme:light] dark:[color-scheme:dark] sm:w-auto`} value={day} onChange={e => changeDate(e.target.value)} /></label>
         <button className={`${control} inline-flex h-9 shrink-0 items-center gap-1.5`} onClick={refresh} aria-label="刷新晚报" aria-busy={report.isFetching}><RefreshCw className={`h-3.5 w-3.5 ${report.isFetching ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" />刷新</button>
+        {canRegenerate && (confirmRegen ? (
+          <span className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-2.5 text-xs">
+            <span className="text-amber-700 dark:text-amber-300">覆盖当日晚报？</span>
+            <button type="button" className="rounded bg-amber-600 px-2 py-1 text-[11px] font-medium text-white disabled:opacity-50" disabled={regenBusy} onClick={() => rebuild.mutate({ date: day, force: true })}>{rebuild.isPending ? '提交中…' : '确认'}</button>
+            <button type="button" className="rounded border border-border bg-surface px-2 py-1 text-[11px] text-secondary hover:text-foreground" onClick={() => setConfirmRegen(false)}>取消</button>
+          </span>
+        ) : (
+          <button
+            type="button"
+            className={`${control} inline-flex h-9 shrink-0 items-center gap-1.5`}
+            disabled={regenBusy}
+            title="按当前最新规则重新生成当日晚报（仅北京时间当日16:00-24:00可用）"
+            onClick={() => { rebuild.reset(); setConfirmRegen(true) }}
+          >
+            <RotateCcw className={`h-3.5 w-3.5 ${regenBusy ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" />
+            {regenBusy ? '重生成中…' : '重新生成'}
+          </button>
+        ))}
       </div>
     } />
     <EveningPersonalNav />
     {(report.isError || status.isError) && <div role="alert" className={`${panel} text-danger`}>读取失败：{report.error?.message ?? status.error?.message}<button className={`${control} ml-3`} onClick={refresh}>重试读取</button></div>}
+    {showPublishedJobBanner && (
+      <div role="status" className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-surface px-4 py-2.5 text-xs">
+        {rebuild.isError && <span role="alert" className="text-danger">重生成提交失败：{rebuild.error.message}</span>}
+        {(job.data || status.data?.regenerating) && (
+          <span>
+            重新生成当日晚报：{job.data?.outcome === 'cancelled' ? '已取消' : job.data?.status === 'failed' ? '失败' : '进行中'} · {job.data?.progress ?? status.data?.progress ?? 0}%
+            {(job.message || status.data?.reason) ? ` · ${job.message || status.data?.reason}` : ''}
+          </span>
+        )}
+        {job.data?.error && <span className="text-danger">{job.data.error}</span>}
+        {job.running && <button type="button" className={`${control} ml-auto`} disabled={job.cancel.isPending} onClick={() => job.cancel.mutate()}>取消生成</button>}
+        {(job.isError || job.cancel.isError) && <span role="alert" className="text-danger">任务操作失败：{job.error?.message ?? job.cancel.error?.message}</span>}
+      </div>
+    )}
     {loading && <div className={`${panel} animate-pulse`} role="status">正在读取 {day || '最近交易日'} 晚报观察名单…</div>}
     {displayStatus && (displayStatus.status !== 'published' || !data) && <section className={panel}><Status value={displayStatus} /></section>}
     {user?.role === 'admin' && !data && status.data?.can_generate && <details className="rounded-lg border border-border px-4 py-3 text-xs"><summary className="cursor-pointer text-secondary">生成管理{job.running ? ' · 生成中' : ''}</summary>
-      <div className="mt-3 space-y-3"><div className="flex flex-wrap items-center gap-3"><button className={control} disabled={rebuild.isPending || job.running || status.data?.status === 'generating'} onClick={() => rebuild.mutate(day)}>{rebuild.isPending ? '提交中…' : '生成晚报'}</button><span className="text-muted">北京时间16:00后可准备正式数据并生成。发布后直接读取定稿。</span></div>
+      <div className="mt-3 space-y-3"><div className="flex flex-wrap items-center gap-3"><button className={control} disabled={rebuild.isPending || job.running || status.data?.status === 'generating'} onClick={() => rebuild.mutate({ date: day })}>{rebuild.isPending ? '提交中…' : '生成晚报'}</button><span className="text-muted">北京时间16:00后可准备正式数据并生成。发布后直接读取定稿。</span></div>
       {rebuild.isError && <p role="alert" className="text-danger">提交失败：{rebuild.error.message}</p>}
       {job.data && <div role="status">任务：{job.data.outcome === 'cancelled' ? '已取消' : job.data.status === 'succeeded' ? '已完成' : job.data.status === 'failed' ? '失败' : '生成中'} · {job.data.progress}% · {job.message}{job.data.error && <p className="text-danger">{job.data.error}</p>}{job.running && <button className={`${control} ml-3`} disabled={job.cancel.isPending} onClick={() => job.cancel.mutate()}>取消生成</button>}</div>}
       {(job.isError || job.cancel.isError) && <p role="alert" className="text-danger">任务操作失败：{job.error?.message ?? job.cancel.error?.message}</p>}

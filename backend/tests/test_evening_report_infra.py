@@ -852,3 +852,47 @@ def test_wave_adjustment_requires_a_formal_bar_of_the_selected_index(tmp_path):
         rows = client.get(path, params={'start': days[0], 'end': days[-1]}).json()['000001.SH']
         assert len(rows) == 4
         assert all(r['retrospective']['manual'] and r['retrospective']['wave'] == 'B' for r in rows)
+
+
+def test_admin_force_regenerate_only_allowed_same_day_after_1600(manual_runtime, monkeypatch):
+    state, _, _, _ = manual_runtime
+    store = EveningReportStore(state.root)
+    date_key = str(state.day)
+    first = store.save(date_key, {'audit': {}, 'records': [], 'summary': '初版晚报'}, {'stock_generation': 'g1'})
+
+    # 当日 16:00 后状态允许重新生成
+    monkeypatch.setattr(jobs, 'cn_now', lambda: state.now.replace(hour=17, minute=30))
+    st_allowed = jobs.status(state.root, date_key)
+    assert st_allowed['status'] == 'published'
+    assert st_allowed['can_regenerate'] is True
+
+    # 常规默认触发仍幂等复用旧版
+    reused = asyncio.run(jobs.trigger(state.repo, day=state.day))
+    assert reused == {'date': date_key, 'status': 'published', 'version': first['version'], 'reused': True}
+
+    # automatic=True 即使传 force=True 也绝不覆写
+    auto_reused = asyncio.run(jobs.trigger(state.repo, day=state.day, automatic=True, force=True))
+    assert auto_reused['reused'] is True and auto_reused['version'] == first['version']
+
+    # 当日 16:00 前拒绝重新生成
+    monkeypatch.setattr(jobs, 'cn_now', lambda: state.now.replace(hour=15, minute=59))
+    assert jobs.status(state.root, date_key)['can_regenerate'] is False
+    with pytest.raises(HTTPException) as before_close:
+        asyncio.run(jobs.trigger(state.repo, day=state.day, force=True))
+    assert before_close.value.status_code == 409
+
+    # 跨日（历史日期）拒绝重新生成
+    monkeypatch.setattr(jobs, 'cn_now', lambda: state.now + timedelta(days=1))
+    assert jobs.status(state.root, date_key)['can_regenerate'] is False
+    with pytest.raises(HTTPException) as historical:
+        asyncio.run(jobs.trigger(state.repo, day=state.day, force=True))
+    assert historical.value.status_code == 409
+
+    # 回到当日 16:00-24:00 执行 force=True 重新生成，原子切向新版本且旧归档文件保留
+    monkeypatch.setattr(jobs, 'cn_now', lambda: state.now.replace(hour=20, minute=0))
+    res = jobs.generate(state.repo, state.day, progress=lambda *a, **k: None, force=True)
+    assert res['status'] == 'published' and res['reused'] is False
+    assert res['version'] != first['version']
+    assert store.get(date_key)['version'] == res['version']
+    assert (store.root / 'archive' / f'{first["version"]}.json.gz').exists()
+    assert (store.root / 'archive' / f'{res["version"]}.json.gz').exists()

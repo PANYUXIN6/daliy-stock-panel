@@ -16,6 +16,7 @@ router = APIRouter(prefix='/api/evening-report', tags=['evening-report'])
 class RebuildRequest(BaseModel):
     date: _date
     mode: Literal['live', 'revision'] = 'live'
+    force: bool = Field(default=False, strict=True)
     diagnostics: bool = Field(default=False, strict=True)
 
 
@@ -85,6 +86,7 @@ async def rebuild(request: Request, body: RebuildRequest) -> dict:
     return await evening_report_jobs.trigger(request.app.state.repo,
                                              getattr(request.app.state, 'quote_service', None),
                                              day=body.date, revision=body.mode == 'revision',
+                                             force=body.force,
                                              diagnostics=body.diagnostics,
                                              capset=request.app.state.capabilities)
 

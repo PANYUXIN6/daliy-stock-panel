@@ -400,3 +400,42 @@ def test_completed_endpoints_retry_only_the_missing_path(history):
         assert after[window]['path']['missing_count'] == 0
         assert after[window]['path']['max_adverse_return'] == pytest.approx(-.10)
     assert tracking.refresh_tracking(history.root, inputs)['evaluated_recommendations'] == 0
+
+
+def test_same_day_regeneration_replaces_tracking_without_duplicating_or_drifting_episodes(history):
+    # 第 0 日入选 SYMBOL，第 1 日先发布不含 SYMBOL 的旧版（absence_count 增至 1）
+    day0 = history.days[0]
+    day1 = history.days[1]
+    history.publish(0)
+    obs = {
+        'decision': {'all_reason_codes': [], 'steps': [], 'comparison_eligible': True, 'comparison_group': None,
+                     'rank_global_role': 1, 'rank_within_niche': 1},
+        'pool': {'id': 'A'}, 'niche': {'id': 'relay'},
+        'eligibility': {'inputs': {}}, 'data_completeness': {'missing_fields': []},
+    }
+    old_day1 = history.store.save(day1, {
+        'trade_date': day1, 'cutoff': day1 + 'T16:00:00+08:00', 'audit': {},
+        'records': [{'symbol': '000002.SZ', 'name': '旧入选', 'selected': True, 'observation': obs}],
+    }, {'input_id': 'old'})
+    tracking.refresh_tracking(history.root, SimpleNamespace(calendar=history.days, trade_date=day1, provenance={}), evaluate=False)
+    before = tracking.personal_history(history.root)['records']
+    assert {r['symbol'] for r in before if r['day'] == day1} == {'000002.SZ'}
+
+    # 当日重新生成：SYMBOL 重新入选、000002.SZ 移除
+    new_day1 = history.store.save(day1, {
+        'trade_date': day1, 'cutoff': day1 + 'T16:00:00+08:00', 'audit': {},
+        'records': [{'symbol': SYMBOL, 'name': '示例股', 'selected': True, 'observation': obs}],
+    }, {'input_id': 'new'}, overwrite=True)
+    assert new_day1['version'] != old_day1['version']
+    tracking.refresh_tracking(history.root, SimpleNamespace(calendar=history.days, trade_date=day1, provenance={}), evaluate=False)
+
+    after = tracking.personal_history(history.root)['records']
+    day1_rows = [r for r in after if r['day'] == day1]
+    assert len(day1_rows) == 1
+    assert day1_rows[0]['symbol'] == SYMBOL
+    assert day1_rows[0]['version'] == new_day1['version']
+    assert day1_rows[0]['started_at'] == day0
+    assert day1_rows[0]['last_seen'] == day1
+    assert day1_rows[0]['appearance_seq'] == 2
+    assert tracking.personal_report(history.root, day1, old_day1['version'])['ready'] is False
+    assert tracking.personal_report(history.root, day1, new_day1['version'])['ready'] is True

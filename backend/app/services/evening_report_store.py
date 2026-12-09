@@ -175,13 +175,19 @@ class EveningReportStore:
                 result.append({'date': path.stem, 'status': 'published', 'versions': [entry]})
         return result
 
-    def save(self, day: str, payload: dict, input_reference: dict, *, before_publish=None) -> dict:
+    def save(self, day: str, payload: dict, input_reference: dict, *, before_publish=None,
+             overwrite: bool = False) -> dict:
         with _LOCK:
+            previous_entries: list[dict] = []
             if self._path(day).exists():
-                report = self.get(day)
-                if report is None:
-                    raise ValueError('该日已发布，定稿口径不符或归档无法读取，保留原件')
-                return report
+                if not overwrite:
+                    report = self.get(day)
+                    if report is None:
+                        raise ValueError('该日已发布，定稿口径不符或归档无法读取，保留原件')
+                    return report
+                prior = read_json(self._path(day))
+                if isinstance(prior, dict) and isinstance(prior.get('versions'), list):
+                    previous_entries = [item for item in prior['versions'] if isinstance(item, dict)]
             if payload.get('selection_policy_version', SELECTION_POLICY_VERSION) != SELECTION_POLICY_VERSION:
                 raise ValueError('只能发布现行选股规则的晚报')
             report = {**payload, 'selection_policy_version': SELECTION_POLICY_VERSION, 'date': day, 'mode': 'live', 'status': 'published',
@@ -196,7 +202,7 @@ class EveningReportStore:
             try:
                 for destination, value in files:
                     atomic_json(destination, value)
-                atomic_json(self._path(day), {'versions': [entry]}, before_commit=before_publish)
+                atomic_json(self._path(day), {'versions': [entry, *previous_entries]}, before_commit=before_publish)
             except BaseException:
                 for destination, _ in files:
                     destination.unlink(missing_ok=True)

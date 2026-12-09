@@ -80,7 +80,26 @@ def status(data_dir: Path, day: str | None = None) -> dict:
             return {'date': '', 'status': 'waiting', 'reason': '交易日历尚未就绪，暂时无法确定最近交易日'}
     original = store.original_metadata(day)
     if original:
-        return {'date': day, 'status': 'published', 'version': original['version'], 'has_report': True}
+        now = cn_now()
+        can_regenerate = _generation_blocker(date.fromisoformat(day), now, data_dir) is None
+        result = {
+            'date': day,
+            'status': 'published',
+            'version': original['version'],
+            'has_report': True,
+            'can_regenerate': can_regenerate,
+        }
+        attempt = _read_attempt(data_dir, day)
+        job = job_store.get(attempt['job_id']) if attempt.get('job_id') else None
+        if job and job['status'] in ('pending', 'running'):
+            message = next((entry['msg'] for entry in reversed(job.get('log', [])) if not entry.get('task_id')), None)
+            result.update({
+                'regenerating': True,
+                'job_id': attempt['job_id'],
+                'progress': job.get('progress', 0),
+                'reason': message or '正在重新生成每日晚报',
+            })
+        return result
     now = cn_now()
     blocker = _generation_blocker(date.fromisoformat(day), now, data_dir)
     can_generate = blocker is None
@@ -152,14 +171,15 @@ def _refresh_selected_financials(repo, capset, inputs, payload: dict, progress, 
     return payload
 
 
-def generate(repo, day: date, *, progress, diagnostics: bool = False, capset=None) -> dict:
+def generate(repo, day: date, *, progress, diagnostics: bool = False, capset=None,
+             force: bool = False) -> dict:
     from app.services.evening_report_engine import build_report
 
     data_dir = repo.store.data_dir
     store = EveningReportStore(data_dir)
     report_date = day.isoformat()
     original = store.original_metadata(report_date)
-    if original:
+    if original and not force:
         changed = _sync_monitor(store, report_date)
         _notify_final(data_dir, report_date, original['version'], force_publish=changed)
         return {'date': report_date, 'status': 'published', 'version': original['version'], 'reused': True}
@@ -175,9 +195,9 @@ def generate(repo, day: date, *, progress, diagnostics: bool = False, capset=Non
     if diagnostics:
         store.save_diagnostic(payload, reason='administrator_requested')
     reference = {key: evidence[key] for key in ('stock_generation', 'cutoff')}
-    report = store.save(report_date, payload, reference, before_publish=check)
+    report = store.save(report_date, payload, reference, before_publish=check, overwrite=force)
     changed = _sync_monitor(store, report_date, report)
-    _notify_final(data_dir, report_date, report['version'], force_publish=changed)
+    _notify_final(data_dir, report_date, report['version'], force_publish=changed or force)
     return {'date': report_date, 'status': 'published', 'version': report['version'], 'reused': False}
 
 
@@ -199,13 +219,14 @@ def _require_preparation_time(day: date) -> None:
 
 
 def _prepare_and_generate(repo, quote_service, capset, day: date, *,
-                          progress, automatic: bool, diagnostics: bool) -> dict:
+                          progress, automatic: bool, diagnostics: bool,
+                          force: bool = False) -> dict:
     from app.api.pipeline import finalize_market_data
     from app.jobs import daily_pipeline
     from app.services import trading_day
 
     data_dir = repo.store.data_dir
-    if EveningReportStore(data_dir).has_original(day.isoformat()):
+    if not force and EveningReportStore(data_dir).has_original(day.isoformat()):
         return generate(repo, day, progress=progress)
     progress('evening_report', 0, '核验每日晚报输入…')
     try:
@@ -236,15 +257,16 @@ def _prepare_and_generate(repo, quote_service, capset, day: date, *,
             finalize_market_data(repo, quote_service)
         progress('evening_report', 75, '必要数据验收完成，开始生成每日晚报…')
         require_ready(data_dir, day)
-    return generate(repo, day, progress=progress, diagnostics=diagnostics, capset=capset)
+    return generate(repo, day, progress=progress, diagnostics=diagnostics, capset=capset, force=force)
 
 
 async def trigger(repo, quote_service=None, *, day: date, revision: bool = False, automatic: bool = False,
-                  diagnostics: bool = False, capset=None) -> dict:
+                  diagnostics: bool = False, capset=None, force: bool = False) -> dict:
     from app.api.pipeline import _submit_job
 
     data_dir = repo.store.data_dir
     store = EveningReportStore(data_dir)
+    force = bool(force) and not automatic
     if not automatic:
         from app.services.auth import AuthError, require_current_session
 
@@ -254,7 +276,7 @@ async def trigger(repo, quote_service=None, *, day: date, revision: bool = False
         raise HTTPException(status_code=409, detail='每日晚报发布即定稿，修订写入口已关闭')
     report_date = day.isoformat()
     original = store.original_metadata(report_date)
-    if original:
+    if original and not force:
         changed = await asyncio.to_thread(_sync_monitor, store, report_date)
         try:
             _notify_final(data_dir, report_date, original['version'], force_publish=changed)
@@ -263,6 +285,8 @@ async def trigger(repo, quote_service=None, *, day: date, revision: bool = False
         return {'date': report_date, 'status': 'published', 'version': original['version'], 'reused': True}
     now = cn_now()
     if day != now.date():
+        if force:
+            raise HTTPException(status_code=409, detail='仅允许在北京时间当日16:00后重新生成当日晚报，历史定稿不可覆写')
         return {'date': report_date, 'status': 'unpublished', 'reason': '该日无正式晚报'}
     if blocker := _generation_blocker(day, now, data_dir):
         raise HTTPException(status_code=409, detail=blocker)
@@ -277,7 +301,7 @@ async def trigger(repo, quote_service=None, *, day: date, revision: bool = False
         repo, quote_service,
         lambda progress: lambda: context.run(_prepare_and_generate, repo, quote_service, capset, day,
                                              progress=progress,
-                                             automatic=automatic, diagnostics=diagnostics),
+                                             automatic=automatic, diagnostics=diagnostics, force=force),
         request_key=key, datasets=['evening_report'], finalize=lambda: None,
     )
     prior_attempt = _read_attempt(data_dir, report_date)

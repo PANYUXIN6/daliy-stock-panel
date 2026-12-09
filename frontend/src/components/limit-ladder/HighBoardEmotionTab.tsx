@@ -10,6 +10,13 @@ import { EmptyState } from '@/components/EmptyState'
 import { ErrorState } from '@/components/ErrorState'
 import { PageHeader } from '@/components/PageHeader'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
+import {
+  deviationValueClass,
+  fmtSignedPct,
+  formatAbnormalRule,
+  formatRuleList,
+  isGemBoard,
+} from './abnormalFormat'
 
 const GROUP_STYLES: Record<HighBoardEmotionGroup['id'], { border: string; badge: string; icon: typeof Flame }> = {
   severe: {
@@ -36,16 +43,34 @@ const BADGE_TONE_CLS: Record<string, string> = {
   info: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30',
 }
 
-function fmtSignedPct(v: number | null | undefined): string {
-  if (v == null || !Number.isFinite(v)) return '—'
-  return `${v >= 0 ? '+' : ''}${(v * 100).toFixed(2)}%`
-}
-
-function formatBadgeText(b: AbnormalBadge): string {
+function formatBadgeText(b: AbnormalBadge, board: string, sameDirThreshold?: number | null): string {
   if (b.code === 'next_day_warning' && b.cap_pct != null) {
-    return `明限 ${b.cap_pct >= 0 ? '+' : ''}${(b.cap_pct * 100).toFixed(1)}%`
+    const rule = formatAbnormalRule(b.binding_window ?? '10d', board, sameDirThreshold)
+    return `安全 ${fmtSignedPct(b.cap_pct, 1)} · ${rule}`
   }
   return b.label
+}
+
+function DeviationCell({
+  label,
+  thresholdLabel,
+  metric,
+}: {
+  label: string
+  thresholdLabel: string
+  metric?: { value: number | null; closeness: number | null } | null
+}) {
+  return (
+    <div className="flex flex-col gap-0.5">
+      <div className="flex items-center justify-between text-[10px] text-muted">
+        <span>{label}</span>
+        <span className="font-mono text-[9px] text-muted/70">{thresholdLabel}</span>
+      </div>
+      <div className={`font-mono text-[11px] tabular-nums ${deviationValueClass(metric ? { value: metric.value, threshold: 0, closeness: metric.closeness } : null)}`}>
+        {fmtSignedPct(metric?.value)}
+      </div>
+    </div>
+  )
 }
 
 function EmotionCard({
@@ -62,14 +87,23 @@ function EmotionCard({
   const sd = stock.windows['same_dir_10d']
   const hr = stock.headroom
   const isTodayMode = hr?.mode === 'today'
-  const prefix = isTodayMode ? '今限' : '明限'
-
-  // 选择最关键的红线展示（严重异动/高危绕线优先严异线，即将异动优先一般异动线）
+  // 即将异动档主看一般异动(3日20%/30%)，异动与严重异动档主看严重异动(10日100%/30日200%/10日同向)
   const showOrdinaryPrimary = stock.tier === 'approaching'
   const capPct = showOrdinaryPrimary ? hr?.ordinary_cap_pct : hr?.severe_cap_pct
   const triggerPrice = showOrdinaryPrimary ? hr?.ordinary_trigger_price : hr?.severe_trigger_price
   const remPct = showOrdinaryPrimary ? hr?.remaining_ordinary_from_last_pct : hr?.remaining_severe_from_last_pct
+  const capLabel = isTodayMode ? '今日安全涨幅' : '明日安全涨幅'
+  const sameDirThreshold = sd?.threshold ?? hr?.same_dir_threshold ?? (isGemBoard(stock.board) ? 3 : 4)
+  const ruleLabel = showOrdinaryPrimary
+    ? formatAbnormalRule('3d', stock.board)
+    : formatAbnormalRule(hr?.binding_window ?? '10d', stock.board, sameDirThreshold)
+  const triggeredRuleText = formatRuleList(stock.triggered_rules, stock.board, sameDirThreshold)
+  const willTriggerOnLimit = showOrdinaryPrimary ? hr?.limit_triggers_ordinary === true : hr?.limit_triggers_severe === true
   const isHighRiskBanner = stock.tier === 'ordinary' && stock.high_risk_severe
+  const subReasonText = stock.tier === 'severe' && triggeredRuleText && stock.sub_reason === '当日触发严重异动'
+    ? `当日触发 · ${triggeredRuleText}`
+    : stock.sub_reason
+  const w3ThresholdText = isGemBoard(stock.board) ? '30%' : '20%'
 
   const visibleBadges = stock.abnormal_badges.filter(b => b.code !== 'next_day_warning')
 
@@ -79,9 +113,9 @@ function EmotionCard({
       onClick={() => onClick(stock.symbol, stock.name ?? undefined)}
       className={`flex flex-col gap-1.5 rounded-md border p-2.5 text-left transition-all cursor-pointer hover:border-accent/50 ${
         stock.is_halted
-          ? 'border-rose-500/40 bg-rose-500/[0.06]'
+          ? 'border-rose-500/35 bg-rose-500/[0.04]'
           : isHighRiskBanner
-            ? 'border-amber-500/45 bg-amber-500/[0.06]'
+            ? 'border-amber-500/35 bg-amber-500/[0.03]'
             : 'border-border bg-elevated/40'
       }`}
     >
@@ -105,42 +139,84 @@ function EmotionCard({
       <div className="flex items-center gap-1.5 text-[10px] text-muted w-full">
         <span className="font-mono">{code}</span>
         {stock.close != null && <span className="font-mono">{fmtPrice(stock.close)}</span>}
-        <span className="ml-auto truncate text-secondary">{stock.sub_reason}</span>
+        <span className="ml-auto truncate text-secondary">{subReasonText}</span>
       </div>
 
-      {/* 即将严异置顶高亮条 */}
-      {isHighRiskBanner && hr?.severe_cap_pct != null && (
-        <div className="flex items-center justify-between rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
-          <span>即将严异 · {prefix} {fmtSignedPct(hr.severe_cap_pct)}</span>
-          {hr.severe_trigger_price != null && <span className="font-mono">{hr.severe_trigger_price.toFixed(2)}元</span>}
+      {/* 核心区：安全涨幅 + 触发规则（克制分隔，无多余色块套娃） */}
+      {stock.is_halted ? (
+        <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-1.5 text-[10px]">
+          <div className="flex flex-col">
+            <span className="text-muted">停牌前10日偏离</span>
+            <span className="font-mono text-xs font-semibold tabular-nums text-rose-600 dark:text-rose-300">
+              {fmtSignedPct(stock.halt_info?.pre_halt_10d_dev)}
+            </span>
+          </div>
+          <div className="flex flex-col items-end">
+            <span className="text-muted">触发规则</span>
+            <span className="font-medium text-rose-600 dark:text-rose-300">
+              {stock.halt_info?.kind === 'immediate_severe_halt' ? '严重异动 · 特停' : '停牌核查'}
+            </span>
+          </div>
         </div>
-      )}
-
-      {/* 偏离与同向进度 */}
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] font-mono tabular-nums text-secondary">
-        {w3?.value != null && <span>3d {fmtSignedPct(w3.value)}</span>}
-        {w10?.value != null && <span>10d {fmtSignedPct(w10.value)}</span>}
-        {w30?.value != null && (w30.closeness ?? 0) >= 0.5 && <span>30d {fmtSignedPct(w30.value)}</span>}
-        {sd && (sd.up ?? 0) > 0 && (
-          <span className="text-amber-600 dark:text-amber-400">同向 {sd.up}/{sd.threshold}</span>
-        )}
-      </div>
-
-      {/* 安全空间与触发价 */}
-      {!stock.is_halted && capPct != null && (
-        <div className="flex items-center justify-between gap-1 rounded bg-surface/80 px-1.5 py-1 text-[10px] font-mono tabular-nums">
-          <span className="text-muted">
-            {showOrdinaryPrimary ? '一般异动' : `严异(${hr?.binding_window || '10d'})`}
-          </span>
-          <span className={capPct <= 0.105 ? 'font-semibold text-rose-500' : 'text-foreground'}>
-            {prefix} {fmtSignedPct(capPct)}
-            {triggerPrice != null ? ` / ${triggerPrice.toFixed(2)}元` : ''}
-          </span>
+      ) : capPct != null ? (
+        <div className="flex flex-col gap-1 border-t border-border/50 pt-1.5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex flex-col min-w-0">
+              <span className="text-[10px] text-muted">{capLabel}</span>
+              <div className="flex items-baseline gap-1.5 font-mono tabular-nums">
+                <span className={`text-xs font-semibold ${
+                  willTriggerOnLimit || capPct <= 0.105
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-foreground'
+                }`}>
+                  {fmtSignedPct(capPct)}
+                </span>
+                {triggerPrice != null && triggerPrice > 0 && (
+                  <span className="text-[10px] text-muted">{triggerPrice.toFixed(2)}元</span>
+                )}
+              </div>
+            </div>
+            <div className="flex flex-col items-end shrink-0">
+              <span className="text-[10px] text-muted">触发规则</span>
+              <span className="mt-0.5 text-[11px] font-medium text-foreground">
+                {ruleLabel}
+              </span>
+            </div>
+          </div>
+          {(willTriggerOnLimit || (isTodayMode && remPct != null)) && (
+            <div className="flex items-center justify-between gap-2 text-[10px]">
+              {isTodayMode && remPct != null ? (
+                <span className="font-mono tabular-nums text-muted">距现价 {fmtSignedPct(remPct)}</span>
+              ) : (
+                <span />
+              )}
+              {willTriggerOnLimit && (
+                <span className="text-amber-600 dark:text-amber-300">
+                  {isTodayMode ? '今日' : '明日'}涨停触{showOrdinaryPrimary ? '异动' : '严异'}
+                </span>
+              )}
+            </div>
+          )}
         </div>
-      )}
-      {isTodayMode && remPct != null && !stock.is_halted && (
-        <div className="text-[10px] font-mono text-muted">
-          距现价剩余 {fmtSignedPct(remPct)}
+      ) : null}
+
+      {/* 固定双列：10日偏离 & 30日偏离（始终可见，轻量无进度条） */}
+      {!stock.is_halted && (
+        <div className="flex flex-col gap-1 border-t border-border/50 pt-1.5">
+          <div className="grid grid-cols-2 gap-3">
+            <DeviationCell label="10日偏离" thresholdLabel="100%" metric={w10} />
+            <DeviationCell label="30日偏离" thresholdLabel="200%" metric={w30} />
+          </div>
+          {(w3?.value != null || (sd && (sd.up ?? 0) > 0)) && (
+            <div className="flex flex-wrap items-center justify-between gap-x-2 text-[10px] font-mono tabular-nums text-muted/80">
+              {w3?.value != null && (
+                <span>3日 {fmtSignedPct(w3.value)}/{w3ThresholdText}</span>
+              )}
+              {sd && (sd.up ?? 0) > 0 && (
+                <span>同向 {sd.up}/{sameDirThreshold}次</span>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -167,7 +243,7 @@ function EmotionCard({
             key={b.code}
             className={`rounded-sm border px-1 py-0.5 text-[9px] font-medium leading-none ${BADGE_TONE_CLS[b.tone ?? 'info'] ?? BADGE_TONE_CLS.info}`}
           >
-            {formatBadgeText(b)}
+            {formatBadgeText(b, stock.board, sameDirThreshold)}
           </span>
         ))}
       </div>
@@ -310,7 +386,7 @@ export function HighBoardEmotionTab({
                 {group.stocks.length === 0 ? (
                   <p className="px-3 py-3 text-xs text-muted">本档暂无标的</p>
                 ) : (
-                  <div className="grid grid-cols-[repeat(auto-fill,minmax(230px,1fr))] gap-2.5 p-3">
+                  <div className="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-2.5 p-3">
                     {group.stocks.map(stock => (
                       <EmotionCard key={stock.symbol} stock={stock} onClick={openStock} />
                     ))}

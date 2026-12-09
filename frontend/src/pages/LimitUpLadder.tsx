@@ -24,6 +24,7 @@ import { StrengthLadder } from '@/components/StrengthLadder'
 import { RegulatoryCockpitBar } from '@/components/limit-ladder/RegulatoryCockpitBar'
 import { HighBoardEmotionTab } from '@/components/limit-ladder/HighBoardEmotionTab'
 import { PrimarySectorStats, buildSectorGroups } from '@/components/limit-ladder/SectorGrouping'
+import { buildAbnormalTooltip, fmtSignedPct, formatAbnormalRule } from '@/components/limit-ladder/abnormalFormat'
 
 // ===== Ext 字段配置 =====
 
@@ -152,10 +153,11 @@ function boardTag(symbol: string): { label: string; cls: string } | null {
   return null
 }
 
-function fmtAbnormalBadge(badge: AbnormalBadge): { text: string; cls: string } {
+function fmtAbnormalBadge(badge: AbnormalBadge, symbol: string, sameDirThreshold?: number | null): { text: string; cls: string } {
   if (badge.code === 'next_day_warning' && badge.cap_pct != null) {
+    const rule = formatAbnormalRule(badge.binding_window ?? '10d', symbol, sameDirThreshold)
     return {
-      text: `明限 ${badge.cap_pct >= 0 ? '+' : ''}${(badge.cap_pct * 100).toFixed(1)}%`,
+      text: `安全 ${fmtSignedPct(badge.cap_pct, 1)} · ${rule}`,
       cls: 'text-amber-700 bg-amber-500/15 border-amber-500/30 dark:text-amber-300',
     }
   }
@@ -390,23 +392,50 @@ const StockCard = React.memo(function StockCard({ stock, extFields, direction, s
           )}
         </span>
       </div>
-      {/* 异动博弈与空间角标行 */}
-      {abnormalBadges.length > 0 && (
-        <div className="flex flex-wrap gap-1 w-full">
-          {abnormalBadges.slice(0, 2).map(b => {
-            const view = fmtAbnormalBadge(b)
-            return (
-              <span
-                key={b.code}
-                title={b.trigger_price != null ? `${b.label} · 触发价约 ${b.trigger_price.toFixed(2)}元` : b.label}
-                className={`rounded-sm border px-1 py-px text-[9px] font-medium leading-none ${view.cls}`}
-              >
-                {view.text}
-              </span>
-            )
-          })}
-        </div>
-      )}
+      {/* 异动博弈、安全涨幅与 10/30 日偏离行 */}
+      {(abnormalBadges.length > 0 || (stock.abnormal_windows && ((stock.abnormal_windows['10d']?.value ?? 0) >= 0.5 || (stock.abnormal_windows['30d']?.value ?? 0) >= 1.0 || stock.headroom?.limit_triggers_severe))) && (() => {
+        const w10 = stock.abnormal_windows?.['10d']
+        const w30 = stock.abnormal_windows?.['30d']
+        const tooltip = buildAbnormalTooltip({
+          boardOrSymbol: stock.symbol,
+          headroom: stock.headroom,
+          windows: stock.abnormal_windows,
+        })
+        const hasWarningBadge = abnormalBadges.some(b => b.code === 'next_day_warning')
+        const fallbackSafeCap = !hasWarningBadge && stock.headroom?.limit_triggers_severe && stock.headroom?.severe_cap_pct != null
+          ? stock.headroom
+          : null
+        return (
+          <div className="flex flex-col gap-0.5 w-full" title={tooltip}>
+            {(abnormalBadges.length > 0 || fallbackSafeCap) && (
+              <div className="flex flex-wrap gap-1 w-full">
+                {abnormalBadges.slice(0, 2).map(b => {
+                  const view = fmtAbnormalBadge(b, stock.symbol, stock.headroom?.same_dir_threshold)
+                  return (
+                    <span
+                      key={b.code}
+                      className={`rounded-sm border px-1 py-px text-[9px] font-medium leading-none ${view.cls}`}
+                    >
+                      {view.text}
+                    </span>
+                  )
+                })}
+                {fallbackSafeCap && (
+                  <span className="rounded-sm border border-amber-500/30 bg-amber-500/15 px-1 py-px text-[9px] font-medium leading-none text-amber-700 dark:text-amber-300">
+                    安全 {fmtSignedPct(fallbackSafeCap.severe_cap_pct, 1)} · {formatAbnormalRule(fallbackSafeCap.binding_window ?? '10d', stock.symbol, fallbackSafeCap.same_dir_threshold)}
+                  </span>
+                )}
+              </div>
+            )}
+            {(w10?.value != null || w30?.value != null) && (
+              <div className="flex items-center gap-2 font-mono text-[9px] tabular-nums text-muted">
+                <span>10日 {fmtSignedPct(w10?.value, 1)}</span>
+                <span>30日 {fmtSignedPct(w30?.value, 1)}</span>
+              </div>
+            )}
+          </div>
+        )
+      })()}
       {/* 标签行 */}
       {hasTags && (
         <div className="flex flex-col gap-0.5 w-full">

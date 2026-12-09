@@ -8,6 +8,7 @@ from bisect import bisect_left
 from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import Future
 from datetime import date
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,8 @@ from app.indicators.abnormal_rules import (
     VERSION,
     advance,
     benchmark_key,
+    positive,
+    project_headroom,
     replay,
 )
 from app.indicators.pipeline import current_benchmark_returns
@@ -172,15 +175,17 @@ def refresh_report_moves(root, day, records):
 
 def build_overview(repo, quote_service=None, *, min_closeness=.5, limit=200, background=False,
                    snapshot: tuple[pl.DataFrame, date | None] | None = None,
-                   benchmark_returns: dict[str, float] | None = None):
+                   benchmark_returns: dict[str, float] | None = None,
+                   include_headroom: bool = True):
     latest, cache_day = repo.get_enriched_latest() if snapshot is None else snapshot
     root = Path(repo.store.data_dir)
     today = cn_today()
     calendar = [d for d in calendar_status(root).get("days", []) if cache_day and d <= cache_day.isoformat()]
     meta = _metadata(root)
     rows = []
+    headroom_ctx: dict[str, tuple[Any, bool, float | None, float | None, float | None, float | None]] = {}
     bases = {}
-    fields = ("symbol", "name", "close", "change_pct", "quote_ts", "turnover_rate")
+    fields = ("symbol", "name", "close", "raw_close", "change_pct", "quote_ts", "turnover_rate")
     for row in latest.select(c for c in fields if c in latest.columns).iter_rows(named=True):
         symbol = row["symbol"]
         info = meta.get(symbol, {})
@@ -204,25 +209,84 @@ def build_overview(repo, quote_service=None, *, min_closeness=.5, limit=200, bac
                 return None
             for s, (state, result) in states.items():
                 row, name, listing = bases[s]
+                est_stock = None
+                est_index = None
                 if live:
                     projecting = True
                     rt, index_rt = row.get("change_pct"), benchmark_returns.get(state.benchmark)
-                    stock = state.prev_stock * (1 + rt) if state.prev_stock and rt is not None else None
-                    index = state.prev_index * (1 + index_rt) if state.prev_index and index_rt is not None else None
+                    est_stock = state.prev_stock * (1 + rt) if state.prev_stock and rt is not None else None
+                    est_index = state.prev_index * (1 + index_rt) if state.prev_index and index_rt is not None else None
                     listed = parse_listing_date(listing)
                     free = is_no_limit_day(s, listed, today, day_rank=len(calendar) - bisect_left(calendar, listing)) if listed else False
-                    result = advance(state, calendar[-1], stock, index, row.get("turnover_rate"), unrestricted=free, estimate=True)
+                    result = advance(state, calendar[-1], est_stock, est_index, row.get("turnover_rate"), unrestricted=free, estimate=True)
                 if result:
                     rows.append(dict(**result, symbol=s, name=name, board="创业板" if s.startswith("30") else "主板",
                                      st=False, close=row.get("close"), rt_pct=row.get("change_pct")))
+                    if include_headroom:
+                        headroom_ctx[s] = (
+                            state, live,
+                            est_stock if live else row.get("close"),
+                            row.get("raw_close"),
+                            row.get("change_pct"),
+                            est_index,
+                        )
     counts = Counter(r["status"] for r in rows)
     counts["triggered"] = counts["ordinary_triggered"] + counts["severe_triggered"]
     visible = [r for r in rows if r["max_closeness"] >= min_closeness or r["key_monitoring"]
                or r["status"] in ("pending_benchmark", "data_gap")]
     visible.sort(key=lambda r: (-r["max_closeness"], r["symbol"]))
+    top_rows = visible[:limit]
+    if include_headroom:
+        target_day_s = calendar[-1] if calendar else None
+        for item in top_rows:
+            if item.get("price_gap") or item.get("status") in ("pending_benchmark", "data_gap"):
+                continue
+            ctx = headroom_ctx.get(item["symbol"])
+            if not ctx:
+                continue
+            state, is_live, qfq_val, raw_val, chg, est_idx = ctx
+            if not positive(raw_val):
+                continue
+            if is_live:
+                if (
+                    not positive(est_idx)
+                    or not positive(qfq_val)
+                    or chg is None
+                    or not isfinite(chg)
+                    or (1.0 + chg) <= 0
+                ):
+                    continue
+                prev_raw = raw_val / (1.0 + chg)
+                hr = project_headroom(
+                    state, target_day_s, state.prev_stock, prev_raw,
+                    symbol=item["symbol"], est_index=est_idx, current_qfq=qfq_val, mode="today",
+                )
+            else:
+                qfq_base = qfq_val if positive(qfq_val) else state.prev_stock
+                if not positive(qfq_base):
+                    continue
+                hr = project_headroom(
+                    state, None, qfq_base, raw_val,
+                    symbol=item["symbol"], mode="next_day",
+                )
+            if hr.get("status") == "known":
+                item["headroom"] = {
+                    "mode": hr.get("mode"),
+                    "severe_cap_pct": hr.get("severe_cap_pct"),
+                    "severe_trigger_price": hr.get("severe_trigger_price"),
+                    "ordinary_cap_pct": hr.get("ordinary_cap_pct"),
+                    "ordinary_trigger_price": hr.get("ordinary_trigger_price"),
+                    "remaining_severe_from_last_pct": hr.get("remaining_severe_from_last_pct"),
+                    "remaining_ordinary_from_last_pct": hr.get("remaining_ordinary_from_last_pct"),
+                    "binding_window": hr.get("binding_window"),
+                    "limit_triggers_severe": hr.get("limit_triggers_severe"),
+                    "limit_triggers_ordinary": hr.get("limit_triggers_ordinary"),
+                    "same_dir_up": hr.get("prior_same_dir_up"),
+                    "same_dir_threshold": hr.get("same_dir_threshold"),
+                }
     return dict(asof=time.time(), cache_date=cache_day.isoformat() if cache_day else None,
                 includes_today=cache_day == today and not projecting, is_intraday_estimate=projecting,
-                rule_version=VERSION, rules=RULES_META, counts=counts, rows=visible[:limit])
+                rule_version=VERSION, rules=RULES_META, counts=counts, rows=top_rows)
 
 
 # ================================================================

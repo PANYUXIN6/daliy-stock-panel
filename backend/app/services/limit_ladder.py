@@ -111,6 +111,7 @@ def _compact_headroom(hr: dict[str, Any] | None, result: dict[str, Any] | None) 
         "remaining_severe_from_last_pct": hr.get("remaining_severe_from_last_pct"),
         "remaining_ordinary_from_last_pct": hr.get("remaining_ordinary_from_last_pct"),
         "binding_window": hr.get("binding_window"),
+        "severe_reasons": list(hr.get("severe_reasons") or []),
         "limit_triggers_severe": hr.get("limit_triggers_severe"),
         "limit_triggers_ordinary": hr.get("limit_triggers_ordinary"),
         "same_dir_up": same_dir.get("up", hr.get("prior_same_dir_up")),
@@ -727,6 +728,7 @@ def build_high_board_emotion(
             "boards": int(h.get("pre_halt_boards") or 0),
             "tier": "severe",
             "sub_reason": h.get("announcement_tag") or "停牌核查中",
+            "triggered_rules": [],
             "is_halted": True,
             "halt_info": h,
             "key_monitoring": None,
@@ -757,16 +759,21 @@ def build_high_board_emotion(
             boards = 1
         km = res.get("key_monitoring")
         km_active = is_positive_key_monitoring(res)
-        triggered_severe = bool(positive_severe_reasons(res))
+        severe_hit_rules = positive_severe_reasons(res)
+        triggered_severe = bool(severe_hit_rules)
         w3 = windows.get("3d") or {}
         w10 = windows.get("10d") or {}
         wt = windows.get("turnover_3d") or {}
         sd = windows.get("same_dir_10d") or {}
         same_up = int(sd.get("up") or 0)
-        triggered_pos_ordinary = bool(
-            (w3.get("value", 0.0) > 0 and w3.get("closeness", 0.0) >= 1.0)
-            or (wt.get("closeness", 0.0) >= 1.0 and (chg is None or chg >= 0))
-        )
+        ordinary_hit_rules = [
+            key for key, hit in (
+                ("3d", w3.get("value", 0.0) > 0 and w3.get("closeness", 0.0) >= 1.0),
+                ("turnover_3d", wt.get("closeness", 0.0) >= 1.0 and (chg is None or chg >= 0)),
+            )
+            if hit
+        ]
+        triggered_pos_ordinary = bool(ordinary_hit_rules)
         max_pos_c = _positive_closeness(windows, keys=("3d", "10d", "30d", "turnover_3d"), change_pct=chg)
         sev_pos_c = _positive_closeness(windows, keys=("10d", "30d", "same_dir_10d"), change_pct=chg)
         if hr.get("status") == "known" and hr.get("binding_window") == "same_dir_10d":
@@ -831,6 +838,7 @@ def build_high_board_emotion(
             "is_limit_up": bool(row.get("signal_limit_up")),
             "tier": tier,
             "sub_reason": sub_reason,
+            "triggered_rules": severe_hit_rules if triggered_severe else ordinary_hit_rules,
             "is_halted": halt_info is not None,
             "halt_info": halt_info,
             "key_monitoring": km if km_active else None,

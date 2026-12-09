@@ -1345,6 +1345,7 @@ export interface AbnormalRow extends AbnormalMoveSummary {
   st: boolean
   close: number | null
   rt_pct: number | null
+  headroom?: LadderAbnormalHeadroom | null
 }
 
 export interface AbnormalOverview {
@@ -1739,6 +1740,7 @@ export interface LadderAbnormalHeadroom {
   remaining_severe_from_last_pct: number | null
   remaining_ordinary_from_last_pct: number | null
   binding_window: string | null
+  severe_reasons?: string[]
   limit_triggers_severe: boolean | null
   limit_triggers_ordinary: boolean | null
   same_dir_up: number | null
@@ -1830,6 +1832,7 @@ export interface HighBoardEmotionStock {
   is_limit_up?: boolean
   tier: 'severe' | 'ordinary' | 'approaching'
   sub_reason: string
+  triggered_rules?: string[]
   is_halted: boolean
   halt_info?: RegulatoryHaltCheck | null
   key_monitoring?: LadderAbnormalHeadroom['key_monitoring']

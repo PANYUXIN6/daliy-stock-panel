@@ -143,6 +143,12 @@ def test_limit_ladder_pure_universe_counts_and_high_board_three_tiers(tmp_path):
     assert groups["ordinary"] == ["600002.SH"]
     assert groups["approaching"] == ["600003.SH"]
     assert emotion["counts"] == {"severe": 2, "ordinary": 1, "approaching": 1, "total": 4}
+    cards_by_sym = {s["symbol"]: s for g in emotion["groups"] for s in g["stocks"]}
+    assert set(cards_by_sym["600001.SH"]["triggered_rules"]) == {"10d", "same_dir_10d"}
+    assert cards_by_sym["600002.SH"]["triggered_rules"] == ["3d"]
+    assert cards_by_sym["600003.SH"]["triggered_rules"] == []
+    assert isinstance(cards_by_sym["600001.SH"]["headroom"]["severe_reasons"], list)
+    assert cards_by_sym["600002.SH"]["headroom"]["severe_reasons"] == []
 
     # 3) FastAPI 路由端到端验证
     app = FastAPI()
@@ -244,3 +250,51 @@ def test_high_board_emotion_excludes_crash_severe_and_negative_monitoring(tmp_pa
     assert "breakthrough" not in rebound_codes
     assert "tripped_severe" not in rebound_codes
     assert "breakthrough" in {b["code"] for b in by_sym["600001.SH"]["abnormal_badges"]}
+
+
+def test_high_board_emotion_triggered_rules_and_next_day_severe_reasons(tmp_path):
+    """验证次日涨停即触发严重异动标的的 headroom.severe_reasons 与当日触发标的的 triggered_rules。"""
+    days = _days(12)
+    target = date.fromisoformat(days[-1])
+
+    # 600031.SH: 10日累计已涨 +90%（未触 100%），末日涨停且 3d >= +20% -> ordinary，且次日涨停触 10d 严异
+    seq_near_10d = [10.0, 10.0, 10.0, 10.8, 11.6, 12.5, 13.5, 14.5, 15.5, 16.5, 17.3, 19.03]
+    for i, d in enumerate(days):
+        _write_index_day(tmp_path, d)
+        c = seq_near_10d[i]
+        prev = seq_near_10d[i - 1] if i > 0 else 10.0
+        _write_enriched_day(tmp_path, d, [{
+            "symbol": "600031.SH", "date": date.fromisoformat(d), "name": "次日触严异",
+            "open": c, "high": c, "low": c, "close": c,
+            "raw_close": c, "raw_high": c, "raw_low": c,
+            "change_pct": c / prev - 1.0, "turnover_rate": 4.0, "volume": 1000.0,
+            "momentum_10d": c / 10.0 - 1.0,
+            "signal_limit_up": i == 11, "signal_limit_down": False,
+            "signal_broken_limit_up": False, "signal_limit_down_recovery": False,
+            "consecutive_limit_ups": 1 if i == 11 else 0, "consecutive_limit_downs": 0,
+            "quote_ts": None,
+        }])
+
+    latest_df = pl.read_parquet(tmp_path / "kline_daily_enriched" / f"date={days[-1]}" / "part.parquet")
+    repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path, db=None),
+        enriched_latest_date=lambda: target,
+        get_enriched_latest=lambda: (latest_df, target),
+        get_enriched_latest_asset=lambda asset, *, end=None: (latest_df, target),
+        get_enriched_history=lambda *args: None,
+        get_instruments_asset=lambda asset: pl.DataFrame(),
+        get_historical_shares=lambda: pl.DataFrame(),
+    )
+
+    emotion = build_high_board_emotion(repo, as_of=target)
+    cards = {s["symbol"]: s for g in emotion["groups"] for s in g["stocks"]}
+    card = cards["600031.SH"]
+    assert card["triggered_rules"] == ["3d"]
+    assert card["headroom"]["binding_window"] == "10d"
+    assert card["headroom"]["limit_triggers_severe"] is True
+    assert card["headroom"]["severe_reasons"] == ["10d"]
+
+    ladder = build_limit_ladder(repo, as_of=target, direction="up")
+    assert ladder is not None
+    stock = ladder["tiers"][0]["stocks"][0]
+    assert stock["headroom"]["severe_reasons"] == ["10d"]

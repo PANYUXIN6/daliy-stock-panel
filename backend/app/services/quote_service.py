@@ -1285,6 +1285,7 @@ class QuoteService:
             round_data["abnormal_overview"] = abnormal_moves.build_overview(
                 self._repo, min_closeness=0, limit=enriched.height, background=True,
                 snapshot=round_data["enriched"], benchmark_returns=benchmark_returns,
+                include_headroom=False,
             )
         overview = round_data["abnormal_overview"]
         if overview is None:

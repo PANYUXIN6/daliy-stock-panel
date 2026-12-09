@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import secrets
 import threading
 import uuid
 from collections.abc import Callable
@@ -156,7 +157,7 @@ class JobStore:
     def _write_file(self, job: dict[str, Any]) -> None:
         """将 job 快照写入独立 JSON 文件(在锁外执行, 经 _io_lock 保序)。"""
         path = self._store_dir / f"{job['id']}.json"
-        tmp = self._store_dir / f".{job['id']}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        tmp = self._store_dir / f".{job['id']}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
         payload = json.dumps(job, ensure_ascii=False, indent=None)
         with self._io_lock:
             try:
@@ -188,10 +189,12 @@ class JobStore:
             return None
 
     def _delete_oldest(self) -> None:
-        """按 created_at_ns 淘汰最老的非当日 job 文件，保护北京时间当日记录不被误删。"""
+        """按 created_at_ns 优先淘汰非当日最老 job 文件，必要时再淘汰当日最老非活跃记录以维持 max_jobs 上限。"""
         from app.market_time import CN_TZ, cn_today
 
         today = cn_today()
+        with self._lock:
+            active_ids = set(self._active_jobs)
         with self._io_lock:
             try:
                 paths = list(self._store_dir.glob("*.json"))
@@ -199,8 +202,10 @@ class JobStore:
                 return
             if len(paths) < self._max_jobs:
                 return
-            entries: list[tuple[int, bool, Path]] = []
+            entries: list[tuple[bool, int, Path]] = []
             for path in paths:
+                if path.stem in active_ids:
+                    continue
                 try:
                     stat = path.stat()
                     created_ns = stat.st_mtime_ns
@@ -215,14 +220,13 @@ class JobStore:
                                 is_today = _parse_utc(ts_text).astimezone(CN_TZ).date() == today
                             else:
                                 is_today = datetime.fromtimestamp(created_ns / 1e9, tz=CN_TZ).date() == today
-                    entries.append((created_ns, is_today, path))
+                    entries.append((is_today, created_ns, path))
                 except OSError:
                     continue
-            entries.sort(key=lambda item: item[0])
-            evictable = [path for _, is_today, path in entries if not is_today]
-            to_remove = len(entries) - self._max_jobs + 1
+            entries.sort(key=lambda item: (item[0], item[1]))
+            to_remove = len(paths) - self._max_jobs + 1
             removed_ids: list[str] = []
-            for oldest in evictable[:max(0, to_remove)]:
+            for _, _, oldest in entries[:max(0, to_remove)]:
                 try:
                     oldest.unlink()
                     removed_ids.append(oldest.stem)

@@ -14,18 +14,16 @@ def upward_gap_expr() -> pl.Expr:
 
 
 def _pullback_prices(bars: pl.DataFrame) -> pl.DataFrame:
+    if "symbol" in bars.columns:
+        ordered = bars.sort(["symbol", "date"])
+        return compute_indicators(ordered, needed={"bull_bear_line", "ma20"}, assume_sorted=True).with_columns(
+            (pl.col("close") > pl.col("close").shift(1).over("symbol")).fill_null(False)
+            .cast(pl.Float64).rolling_sum(12, min_samples=1).over("symbol")
+            .truediv(12).mul(100).alias("_eg_psy"),
+        )
     return compute_indicators(bars.sort("date"), needed={"bull_bear_line", "ma20"}, assume_sorted=True).with_columns(
         (pl.col("close") > pl.col("close").shift(1)).fill_null(False)
         .cast(pl.Float64).rolling_sum(12, min_samples=1).truediv(12).mul(100).alias("_eg_psy"),
-    )
-
-
-def _pullback_prices_vectorized(bars: pl.DataFrame) -> pl.DataFrame:
-    ordered = bars.sort(["symbol", "date"])
-    return compute_indicators(ordered, needed={"bull_bear_line", "ma20"}, assume_sorted=True).with_columns(
-        (pl.col("close") > pl.col("close").shift(1).over("symbol")).fill_null(False)
-        .cast(pl.Float64).rolling_sum(12, min_samples=1).over("symbol")
-        .truediv(12).mul(100).alias("_eg_psy"),
     )
 
 
@@ -50,7 +48,7 @@ def pullback_price_candidates(
     valid = filter_halt_days(bars)
     if valid.is_empty() or targets.is_empty():
         return targets.select("symbol", "date").head(0)
-    prices = _pullback_prices_vectorized(valid)
+    prices = _pullback_prices(valid)
     if prepared is not None:
         for group in prices.partition_by("symbol", maintain_order=True):
             prepared[str(group["symbol"][0])] = group

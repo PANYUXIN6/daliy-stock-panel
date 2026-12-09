@@ -43,17 +43,17 @@ def test_interval_setter_does_not_clobber_a_concurrent_save(prefs_path, monkeypa
     release_first_load = threading.Event()
     other_save_done = threading.Event()
     load_calls = []
-    real_load = preferences.load
+    real_read = preferences._read
 
-    def _load_pausing_on_first_call() -> dict:
-        snapshot = real_load()
+    def _read_pausing_on_first_call(path, *, deepcopy_result: bool = True) -> dict:
+        snapshot = real_read(path, deepcopy_result=deepcopy_result)
         load_calls.append(1)
         if len(load_calls) == 1:
             first_load_entered.set()
             release_first_load.wait(10)
         return snapshot
 
-    monkeypatch.setattr(preferences, "load", _load_pausing_on_first_call)
+    monkeypatch.setattr(preferences, "_read", _read_pausing_on_first_call)
 
     def _set_interval() -> None:
         preferences.set_realtime_quote_interval(9.0)
@@ -64,7 +64,7 @@ def test_interval_setter_does_not_clobber_a_concurrent_save(prefs_path, monkeypa
 
     interval_thread = threading.Thread(target=_set_interval, name="set-interval")
     interval_thread.start()
-    assert first_load_entered.wait(10), "间隔 setter 没有进入 load"
+    assert first_load_entered.wait(10), "间隔 setter 没有进入 _read"
 
     other_thread = threading.Thread(target=_save_other, name="save-other")
     other_thread.start()
@@ -77,7 +77,7 @@ def test_interval_setter_does_not_clobber_a_concurrent_save(prefs_path, monkeypa
     other_thread.join(10)
     assert not interval_thread.is_alive() and not other_thread.is_alive()
 
-    monkeypatch.setattr(preferences, "load", real_load)
+    monkeypatch.setattr(preferences, "_read", real_read)
     preferences._invalidate_cache()
     stored = _read(prefs_path)
     assert stored["realtime_quote_interval"] == 9.0

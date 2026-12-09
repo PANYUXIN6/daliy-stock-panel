@@ -66,7 +66,8 @@ def test_email_adapter_uses_starttls_login_and_multiple_recipients(monkeypatch):
         def ehlo(self):
             self.calls.append(("ehlo",))
 
-        def starttls(self):
+        def starttls(self, *, context=None):
+            assert context is not None
             self.calls.append(("starttls",))
 
         def login(self, username, password):

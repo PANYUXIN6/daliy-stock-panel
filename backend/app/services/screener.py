@@ -340,13 +340,8 @@ class ScreenerService:
         t0 = time.perf_counter()
         cached = None
         short_symbols = []
-        exhausted_key = (
-            str(self.repo.store.data_dir.resolve()),
-            self.asset_type,
-            target_date,
-            lookback_days,
-            _enriched_dir_mtime(self.repo.store.data_dir / self._enriched_dirname),
-        )
+        exhausted_key = None
+        store = getattr(self.repo, "store", None)
         if self.asset_type == "stock":
             cached = self.repo.get_enriched_history(target_date, lookback_days)
             if cached is not None and not cached.is_empty():
@@ -363,8 +358,17 @@ class ScreenerService:
                     cached = cached.join(instruments.select(inst_cols), on="symbol", how="left")
                 if short_counts:
                     recent_ipos = _filter_recent_ipo_symbols(short_counts, instruments, target_date, lookback_days)
-                    with _EXHAUSTED_LOCK:
-                        known_exhausted = _EXHAUSTED_SHORT_SYMBOLS.get(exhausted_key, {})
+                    known_exhausted: dict[str, int] = {}
+                    if store is not None:
+                        exhausted_key = (
+                            str(store.data_dir.resolve()),
+                            self.asset_type,
+                            target_date,
+                            lookback_days,
+                            _enriched_dir_mtime(store.data_dir / self._enriched_dirname),
+                        )
+                        with _EXHAUSTED_LOCK:
+                            known_exhausted = _EXHAUSTED_SHORT_SYMBOLS.get(exhausted_key, {})
                     short_symbols = [
                         sym for sym, cnt in short_counts.items()
                         if sym not in recent_ipos and cnt < known_exhausted.get(sym, lookback_days + 1)

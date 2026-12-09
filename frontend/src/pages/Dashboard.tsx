@@ -6,7 +6,8 @@ import { DatePicker } from '@/components/DatePicker'
 import { api, type AlertEvent } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { DimensionMembersDialog, type DimensionMembersTarget } from '@/components/DimensionMembersDialog'
-import { useDataStatus, useCapabilities } from '@/lib/useSharedQueries'
+import { useDataStatus, useCapabilityMatrix } from '@/lib/useSharedQueries'
+import { routeCapUsable } from '@/lib/capability-labels'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import type { NavItem } from '@/lib/listNav'
 import { quoteAge } from '@/components/dashboard/shared'
@@ -60,8 +61,8 @@ export function Dashboard() {
     staleTime: 5_000,
   })
   const data = overview.data
-  const caps = useCapabilities()
-  const hasDepth = !!caps.data?.capabilities?.['depth5.batch']
+  const matrix = useCapabilityMatrix()
+  const hasDepth = routeCapUsable(matrix.data, 'depth5') === true
   const sealedReady = !!data?.limit?.sealed_ready
   const isSealedDegrade = !hasDepth || !sealedReady
 

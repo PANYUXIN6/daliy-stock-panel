@@ -40,9 +40,9 @@ export function DefaultStrategyParamsDialog({ show, onClose }: Props) {
   const [applyProgress, setApplyProgress] = useState({ done: 0, total: 0, failed: 0 })
   const qc = useQueryClient()
 
-  // 全部股票策略 (与策略页同一 query key, 复用缓存); 仅弹窗打开时启用
+  // 全部股票策略 (与策略页、模拟盘同一 query key, 复用缓存); 仅弹窗打开时启用
   const strategiesQuery = useQuery({
-    queryKey: [...QK.screenerStrategies('all'), 'all'],
+    queryKey: QK.screenerStrategies('any', 'all'),
     queryFn: () => api.screenerStrategies(undefined, 'all'),
     enabled: show,
   })

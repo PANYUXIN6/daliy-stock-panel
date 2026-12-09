@@ -16,6 +16,7 @@ import { boardTag } from '@/components/stock-table/primitives'
 import { toNavItems } from '@/lib/listNav'
 import { api, type DimensionIntradayPoint, type MarketSnapshotRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
+import { useQuoteStatus } from '@/lib/useSharedQueries'
 import { fmtBigNum, fmtPct, fmtPrice, priceColorClass } from '@/lib/format'
 import { useChartTheme } from '@/lib/theme'
 import type { DimensionKind, DimensionMembersTarget, Props } from './DimensionMembersDialog'
@@ -320,6 +321,10 @@ function lastNonNull(points: DimensionIntradayPoint[], key: 'sector' | 'market')
   return null
 }
 
+function todayInBeijing(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date())
+}
+
 function DimensionIntradaySection({ configId, field, value, date, kind }: {
   configId: string
   field: string
@@ -327,11 +332,19 @@ function DimensionIntradaySection({ configId, field, value, date, kind }: {
   date?: string
   kind: DimensionKind
 }) {
+  const { data: quoteStatus } = useQuoteStatus()
+  const isHistorical = !!date && date < todayInBeijing()
+  const isLiveTrading = quoteStatus?.is_trading_hours === true && quoteStatus?.running === true
   const query = useQuery({
     queryKey: QK.dimensionIntraday(configId, field, value, date),
     queryFn: () => api.dimensionIntraday(configId, { field, value, date }),
     staleTime: 15_000,
-    refetchInterval: 60_000,
+    // 仅当日盘中实时运行且非 no_data 时每 60s 轮询；历史日与非交易时段关闭轮询
+    refetchInterval: (q) => {
+      if (isHistorical || !isLiveTrading) return false
+      if (q.state.data?.status === 'no_data') return false
+      return 60_000
+    },
   })
   const data = query.data
 

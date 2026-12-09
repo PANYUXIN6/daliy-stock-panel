@@ -12,8 +12,9 @@ import {
   usePreferences,
   useQuoteStatus,
   useQuoteInterval,
-  useCapabilities,
+  useCapabilityMatrix,
 } from '@/lib/useSharedQueries'
+import { routeCapUsable } from '@/lib/capability-labels'
 import { useUpdateQuoteInterval, useToggleRealtimeQuotes } from '@/lib/useSharedMutations'
 import { api, type EmailSmtpConfig } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
@@ -47,7 +48,7 @@ const EMPTY_EMAIL_SMTP: EmailSmtpConfig = {
 export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = {}) {
   const qc = useQueryClient()
   const { data: prefs } = usePreferences()
-  const { data: caps } = useCapabilities()
+  const matrix = useCapabilityMatrix()
   const { data: quoteStatus } = useQuoteStatus()
   const { data: intervalData } = useQuoteInterval()
   const updateInterval = useUpdateQuoteInterval()
@@ -58,7 +59,7 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
   const intradayInterval = prefs?.minute_intraday_refresh_interval ?? 6
   // 滑块本地草稿: 拖动时即时反馈, 停顿 2s 后落库 (与行情轮询滑块一致)
   const [intradayIntervalDraft, setIntradayIntervalDraft] = useState(intradayInterval)
-  // 盘中分钟增量 (Expert 专有): 间隔 (秒), 与后端 [3,120] clamp 对齐; 默认 6
+  // 盘中分钟增量间隔 (秒), 与后端 [3,120] clamp 对齐; 默认 6
   const minuteRefreshInterval = prefs?.minute_refresh_interval ?? 6
   const [minuteRefreshIntervalDraft, setMinuteRefreshIntervalDraft] = useState(minuteRefreshInterval)
   // 盘中增量服务状态 (15s 轮询; 无服务时 available=false)
@@ -69,10 +70,9 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
   })
   const refreshPages = prefs?.sse_refresh_pages ?? {}
   const limitLadderMonitor = prefs?.limit_ladder_monitor_enabled ?? false
-  const hasDepth = !!caps?.capabilities?.['depth5.batch']
-  // 全量分钟 = intraday.universe 能力 (TickFlow Expert 专有): 标的池单请求拉全市场当日分钟,
-  // 修复轮的 intraday.batch 与其同档, 见后端 minute_refresh 服务
-  const hasFullMinuteCap = !!caps?.capabilities?.['intraday.universe']
+  const hasDepth = routeCapUsable(matrix.data, 'depth5') === true
+  // 全量分钟按能力路由矩阵 usable 判定（数据源无关）
+  const hasFullMinuteCap = routeCapUsable(matrix.data, 'full_minute') === true
   const rs = refreshStatus.data
   // 新建监控规则时默认勾选的推送渠道 (全局默认值数组, 单条规则可独立修改)
   const webhookDefaultChannels = prefs?.webhook_default_channels ?? []
@@ -147,14 +147,20 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
     setBotSecretDraft(wecomBotSecret)
   }, [wecomBotId, wecomBotSecret])
 
-  const save = useCallback(async (cfg: Record<string, unknown>) => {
-    try {
-      await api.updateRealtimeMonitorConfig(cfg)
+  const { mutate: saveMutate } = useMutation({
+    mutationFn: (cfg: Record<string, unknown>) => api.updateRealtimeMonitorConfig(cfg),
+    onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.preferences })
-    } catch (e) {
-      // 忽略 — Toast 已在 request 层处理
-    }
-  }, [qc])
+    },
+    onError: (e: unknown) => {
+      setIntradayIntervalDraft(intradayInterval)
+      setMinuteRefreshIntervalDraft(minuteRefreshInterval)
+      toast(e instanceof Error ? e.message : '监控配置保存失败', 'error')
+    },
+  })
+  const save = useCallback((cfg: Record<string, unknown>) => {
+    saveMutate(cfg)
+  }, [saveMutate])
 
   const handleToggleQuote = useCallback(async (enabled: boolean) => {
     await toggleQuote.mutateAsync(enabled)
@@ -463,12 +469,12 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
 
       {/* ========== 右列 ========== */}
       <div className="space-y-6">
-        {/* 全量分钟: 盘中全市场分钟落盘, 按能力路由 (TickFlow Expert 或声明 full_minute 的插件/自定义源) */}
+        {/* 全量分钟: 盘中全市场分钟落盘, 按能力路由矩阵生效源判定 */}
         <Card icon={Zap} title="全量分钟" anchor="minute-refresh">
           <ToggleRow
             label="全量分钟落盘"
             desc={
-              !hasFullMinuteCap ? '需要全量分钟能力 (TickFlow Expert 或声明该能力的自定义源)'
+              !hasFullMinuteCap ? '需要全量分钟能力，请前往 设置 → 数据源 配置支持全量分钟的数据源'
               : rs?.repair_only ? `服务运行中 · ${rs?.provider ?? '自定义源'} 无廉价增量端点, 按 ≥60s 全天批量节奏`
               : rs?.running ? (rs?.in_trading_hours ? '服务运行中' : '运行中 · 非连续竞价时段暂停')
               : '已关闭'

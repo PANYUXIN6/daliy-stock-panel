@@ -176,3 +176,25 @@ it('invalidates on daily/classification/calendar/config updates without quote-dr
   expect(SSE_INVALIDATE_PREFIXES).not.toContain('sector-review')
   expect(QK.sectorReview('event', { event_date: '2026-10-19' })).not.toEqual(QK.sectorReview('event', { event_date: '2026-10-20' }))
 })
+
+it.each([true, false])('展开板块详情在桌面(%s)/移动端仅挂载单份实例', async (desktop) => {
+  const prevMatchMedia = window.matchMedia
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    writable: true,
+    value: vi.fn().mockImplementation(() => ({
+      matches: desktop,
+      media: '(min-width: 768px)',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })),
+  })
+  try {
+    const { host } = await mount()
+    await click(host, '测试行业')
+    const memberTriggers = [...host.querySelectorAll('button')].filter(b => b.textContent?.includes('查看历史成员证据'))
+    expect(memberTriggers).toHaveLength(1)
+  } finally {
+    Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: prevMatchMedia })
+  }
+})

@@ -16,7 +16,8 @@ import { PageHeader } from '@/components/PageHeader'
 import { EmptyState } from '@/components/EmptyState'
 import { ErrorState } from '@/components/ErrorState'
 import { useTheme } from '@/lib/theme'
-import { useCapabilities, usePreferences } from '@/lib/useSharedQueries'
+import { useCapabilityMatrix, usePreferences } from '@/lib/useSharedQueries'
+import { routeCapUsable } from '@/lib/capability-labels'
 import { SealedBadge } from '@/components/SealedBadge'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import type { ExtColumnDisplayConfig } from '@/lib/watchlist-columns'
@@ -236,8 +237,8 @@ const STATUS_STYLE: Record<string, { bg: string; bar: string; nameCls: string; c
  *  (否则休市日/节假日会把最新交易日误判为历史)。
  */
 function useSealedDegrade(asOf: string, latestDate: string | undefined, sealedReady: boolean | undefined, sealedCounts?: { real: number; fake: number; pending: number }) {
-  const { data: caps } = useCapabilities()
-  const hasDepth = !!caps?.capabilities?.['depth5.batch']
+  const matrix = useCapabilityMatrix()
+  const hasDepth = routeCapUsable(matrix.data, 'depth5') === true
   // 历史判定: 用户主动选了早于最新交易日的日期
   const isHistorical = !!asOf && !!latestDate && asOf < latestDate
   // 降级: 无能力 / 历史日期 / 最新日但 sealed 未就绪
@@ -898,7 +899,6 @@ function OverviewBar({ tiers, dateValue, onDateChange, filterKeys, bf, direction
   bf?: BrokenFailedConfig
   direction: Direction
 }) {
-  if (tiers.length === 0) return null
   const cfg = { ...DEFAULT_BF, ...bf }
   const mainStatus = direction === 'down' ? 'limit_down' : 'limit_up'
   const brokenStatus = direction === 'down' ? 'recovery' : 'broken'
@@ -1808,40 +1808,8 @@ function LimitBoardLadder({ asOf, setAsOf }: { asOf: string; setAsOf: (value: st
 
   // sealed 降级判定
   const sealedDegrade = useSealedDegrade(asOf, data?.as_of, data?.sealed_ready, data?.sealed_counts)
-
-  if (isLoading) {
-    return (
-      <div className="flex items-center justify-center h-full">
-        <RefreshCw className="h-5 w-5 animate-spin text-muted" />
-      </div>
-    )
-  }
-
   const dateValue = displayDate || new Date().toISOString().slice(0, 10)
-
-  // 请求失败与空数据分开呈现: 失败显示错误态 + 重试, 而非误导性的「暂无连板数据」
-  if (isError) {
-    return (
-      <div className="flex flex-col h-full">
-        <PageHeader title={direction === 'down' ? '连跌梯队' : '连板梯队'} />
-        <ErrorState
-          title={direction === 'down' ? '连跌数据加载失败' : '连板数据加载失败'}
-          hint="行情接口暂时不可用，请重试；多次失败可检查数据源配置与网络"
-          retrying={isFetching}
-          onRetry={() => refetch()}
-        />
-      </div>
-    )
-  }
-
-  if (!data || rawTiers.length === 0) {
-    return (
-      <div className="flex flex-col h-full">
-        <PageHeader title={direction === 'down' ? '连跌梯队' : '连板梯队'} />
-        <EmptyState icon={Flame} title={direction === 'down' ? '暂无连跌数据' : '暂无连板数据'} hint={direction === 'down' ? '该日期无跌停股或 enriched 数据未就绪' : '该日期无涨停股或 enriched 数据未就绪'} />
-      </div>
-    )
-  }
+  const hasContent = !isLoading && !isError && !!data && rawTiers.length > 0
 
   return (
     <div className="flex flex-col h-full">
@@ -2010,10 +1978,29 @@ function LimitBoardLadder({ asOf, setAsOf }: { asOf: string; setAsOf: (value: st
         }
       />
 
-      {/* 总览条 + 日期 */}
+      {/* 总览条 + 日期（空态/错误态常驻，避免用户陷入死路） */}
       <OverviewBar tiers={tiers} dateValue={dateValue} onDateChange={setAsOf} filterKeys={filterKeys} bf={extFields.bf} direction={direction} />
 
-      {/* 概念/主驱动板块统计 */}
+      {isLoading ? (
+        <div className="flex flex-1 items-center justify-center">
+          <RefreshCw className="h-5 w-5 animate-spin text-muted" />
+        </div>
+      ) : isError ? (
+        <ErrorState
+          title={direction === 'down' ? '连跌数据加载失败' : '连板数据加载失败'}
+          hint="行情接口暂时不可用，请重试；多次失败可检查数据源配置与网络"
+          retrying={isFetching}
+          onRetry={() => refetch()}
+        />
+      ) : !hasContent ? (
+        <EmptyState
+          icon={Flame}
+          title={direction === 'down' ? '暂无连跌数据' : '暂无连板数据'}
+          hint={direction === 'down' ? '该日期无跌停股或 enriched 数据未就绪' : '该日期无涨停股或 enriched 数据未就绪'}
+        />
+      ) : (
+        <>
+          {/* 概念/主驱动板块统计 */}
       {(extFields.showConceptStats ?? true) && (
         statsMode === 'primary' ? (
           <PrimarySectorStats
@@ -2130,6 +2117,8 @@ function LimitBoardLadder({ asOf, setAsOf }: { asOf: string; setAsOf: (value: st
           ))
         )}
       </div>
+        </>
+      )}
 
       <DimensionMembersDialog
         target={dimensionTarget}

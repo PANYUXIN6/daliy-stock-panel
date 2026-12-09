@@ -608,25 +608,25 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
 
   const selectedCustom = customList.find(s => s.name === selected)
 
-  // ===== 各能力当前的有效提供方 (除权 same_as_daily = 跟随日K) =====
+  // ===== 各能力当前的有效提供方 (优先能力矩阵 effective，独立路由无跟随推导) =====
   // 用于能力芯片"服务中"态与详情卡标识: 路由切换在上方能力路由区, 这里只读展示
-  const dailyPref = prefs.data?.daily_data_provider || 'tickflow'
-  const adjPref = prefs.data?.adj_factor_provider || 'same_as_daily'
+  const matrixCaps = matrix.data?.capabilities ?? []
   const effProvider: Record<string, string> = {
-    daily: dailyPref,
-    adj_factor: adjPref === 'same_as_daily' ? dailyPref : adjPref,
-    minute: prefs.data?.minute_data_provider || 'tickflow',
-    full_minute: prefs.data?.full_minute_data_provider || 'tickflow',
-    realtime: prefs.data?.realtime_data_provider || 'tickflow',
-    depth5: prefs.data?.depth5_data_provider || 'tickflow',
-    financial: prefs.data?.financial_data_provider || 'tickflow',
-    fund_nav: prefs.data?.fund_nav_provider || 'fuyao',
+    daily: prefs.data?.daily_data_provider || DEFAULT_ROUTING.daily_data_provider,
+    adj_factor: prefs.data?.adj_factor_provider || DEFAULT_ROUTING.adj_factor_provider,
+    minute: prefs.data?.minute_data_provider || DEFAULT_ROUTING.minute_data_provider,
+    full_minute: prefs.data?.full_minute_data_provider || DEFAULT_ROUTING.full_minute_data_provider,
+    realtime: prefs.data?.realtime_data_provider || DEFAULT_ROUTING.realtime_data_provider,
+    depth5: prefs.data?.depth5_data_provider || DEFAULT_ROUTING.depth5_data_provider,
+    financial: prefs.data?.financial_data_provider || DEFAULT_ROUTING.financial_data_provider,
+    fund_nav: prefs.data?.fund_nav_provider || DEFAULT_ROUTING.fund_nav_provider,
+  }
+  for (const cap of matrixCaps) {
+    if (cap.effective) effProvider[cap.id] = cap.effective
   }
   const servingDatasets = (name: string) =>
     Object.entries(effProvider).filter(([, v]) => v === name).map(([k]) => k)
   const servingSetOf = (name: string) => new Set(servingDatasets(name))
-
-  const matrixCaps = matrix.data?.capabilities ?? []
 
   // 数据源集合/插件可用性/档位变化都会改变能力候选集 → 统一连带失效
   const invalidateSources = () => {
@@ -664,15 +664,17 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
       const supported = new Set(
         allItems.find(s => s.name === name)?.datasets ?? []
       )
-      const pick = (dataset: string) =>
-        supported.has(dataset) ? name : DEFAULT_ROUTING[`${dataset}_data_provider` as ProviderField] ?? 'tickflow'
+      const pick = (dataset: string, field: ProviderField) =>
+        supported.has(dataset) ? name : DEFAULT_ROUTING[field]
       return api.updateDataProviders({
-        daily_data_provider: pick('daily'),
-        adj_factor_provider: pick('adj_factor'),
-        realtime_data_provider: pick('realtime'),
-        minute_data_provider: pick('minute'),
-        financial_data_provider: pick('financial'),
-        fund_nav_provider: supported.has('fund_nav') ? name : DEFAULT_ROUTING.fund_nav_provider,
+        daily_data_provider: pick('daily', 'daily_data_provider'),
+        adj_factor_provider: pick('adj_factor', 'adj_factor_provider'),
+        realtime_data_provider: pick('realtime', 'realtime_data_provider'),
+        minute_data_provider: pick('minute', 'minute_data_provider'),
+        full_minute_data_provider: pick('full_minute', 'full_minute_data_provider'),
+        depth5_data_provider: pick('depth5', 'depth5_data_provider'),
+        financial_data_provider: pick('financial', 'financial_data_provider'),
+        fund_nav_provider: pick('fund_nav', 'fund_nav_provider'),
       })
     },
     onSuccess: (_d, name) => {

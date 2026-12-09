@@ -49,42 +49,42 @@ export function financialMetricsQueryOptions(symbol?: string) {
   }
 }
 
-export function useFinancialMetrics(symbol?: string) {
-  return useQuery({ ...financialMetricsQueryOptions(symbol), enabled: !!symbol })
+export function useFinancialMetrics(symbol?: string, enabled = true) {
+  return useQuery({ ...financialMetricsQueryOptions(symbol), enabled: !!symbol && enabled })
 }
 
-export function useFinancialIncome(symbol?: string) {
+export function useFinancialIncome(symbol?: string, enabled = true) {
   return useQuery({
     queryKey: FINANCIAL_QK.income(symbol),
     queryFn: () => api.financialIncome(symbol),
-    enabled: !!symbol,
+    enabled: !!symbol && enabled,
     staleTime: 300_000,
   })
 }
 
-export function useFinancialBalanceSheet(symbol?: string) {
+export function useFinancialBalanceSheet(symbol?: string, enabled = true) {
   return useQuery({
     queryKey: FINANCIAL_QK.balanceSheet(symbol),
     queryFn: () => api.financialBalanceSheet(symbol),
-    enabled: !!symbol,
+    enabled: !!symbol && enabled,
     staleTime: 300_000,
   })
 }
 
-export function useFinancialCashFlow(symbol?: string) {
+export function useFinancialCashFlow(symbol?: string, enabled = true) {
   return useQuery({
     queryKey: FINANCIAL_QK.cashFlow(symbol),
     queryFn: () => api.financialCashFlow(symbol),
-    enabled: !!symbol,
+    enabled: !!symbol && enabled,
     staleTime: 300_000,
   })
 }
 
-export function useFinancialShares(symbol?: string) {
+export function useFinancialShares(symbol?: string, enabled = true) {
   return useQuery({
     queryKey: FINANCIAL_QK.shares(symbol),
     queryFn: () => api.financialShares(symbol),
-    enabled: !!symbol,
+    enabled: !!symbol && enabled,
     staleTime: 300_000,
   })
 }

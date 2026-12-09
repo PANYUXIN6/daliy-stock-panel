@@ -157,11 +157,11 @@ export function StockFinancialDetail({ symbol, name }: Props) {
     if (r.error) toast(r.error, 'error')
   }
 
-  const metrics = useFinancialMetrics(symbol)
-  const income = useFinancialIncome(symbol)
-  const balance = useFinancialBalanceSheet(symbol)
-  const cashFlow = useFinancialCashFlow(symbol)
-  const shares = useFinancialShares(symbol)
+  const metrics = useFinancialMetrics(symbol, tab === 'metrics')
+  const income = useFinancialIncome(symbol, tab === 'income')
+  const balance = useFinancialBalanceSheet(symbol, tab === 'balance_sheet')
+  const cashFlow = useFinancialCashFlow(symbol, tab === 'cash_flow')
+  const shares = useFinancialShares(symbol, tab === 'shares')
   const collection = useFinancialCollectionOptions()
   const fetch = useFinancialFetch()
   const fetching = fetch.isPending && fetch.variables?.symbol === symbol && fetch.variables?.table === tab

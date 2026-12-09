@@ -9,6 +9,7 @@ import { CustomSignalDialog } from '@/components/signals/CustomSignalDialog'
 import { Skeleton } from '@/components/data/Skeleton'
 import { PageHeader } from '@/components/PageHeader'
 import { AnchorWrap } from '@/lib/useCardFlash'
+import { toast } from '@/components/Toast'
 
 type SignalSection = 'builtin' | 'custom'
 
@@ -86,8 +87,15 @@ function SignalsBody({ highlight }: { highlight: string }) {
     },
   })
 
+  const toggleMut = useMutation({
+    mutationFn: (sig: CustomSignal) => api.customSignalSave({ ...sig, enabled: !sig.enabled }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: QK.customSignals }),
+    onError: (e: unknown) => toast(e instanceof Error ? e.message : '更新信号状态失败', 'error'),
+  })
+
   const toggleEnabled = (sig: CustomSignal) => {
-    api.customSignalSave({ ...sig, enabled: !sig.enabled }).then(() => qc.invalidateQueries({ queryKey: QK.customSignals }))
+    if (toggleMut.isPending && toggleMut.variables?.id === sig.id) return
+    toggleMut.mutate(sig)
   }
 
   const handleDeleteClick = (sig: CustomSignal) => {
@@ -161,7 +169,12 @@ function SignalsBody({ highlight }: { highlight: string }) {
                     <p className="mt-1 truncate font-mono text-[11px] text-muted">csg_{sig.id}</p>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
-                    <button onClick={() => toggleEnabled(sig)} title={sig.enabled ? '停用' : '启用'} className={`cursor-pointer rounded p-1 ${sig.enabled ? 'text-emerald-400 hover:bg-emerald-400/10' : 'text-muted hover:bg-elevated'}`}>
+                    <button
+                      onClick={() => toggleEnabled(sig)}
+                      disabled={toggleMut.isPending && toggleMut.variables?.id === sig.id}
+                      title={sig.enabled ? '停用' : '启用'}
+                      className={`cursor-pointer rounded p-1 disabled:cursor-not-allowed disabled:opacity-50 ${sig.enabled ? 'text-emerald-400 hover:bg-emerald-400/10' : 'text-muted hover:bg-elevated'}`}
+                    >
                       <Zap className="h-3.5 w-3.5" />
                     </button>
                     <button onClick={() => openEdit(sig)} className="cursor-pointer rounded p-1 text-muted hover:bg-accent/10 hover:text-accent" title="编辑">

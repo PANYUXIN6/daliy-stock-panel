@@ -36,10 +36,30 @@ export function EveningReport() {
   const version = searchParams.get('version') ?? ''
   const [submittedJob, setSubmittedJob] = useState<{ date: string; id: string } | null>(null)
   const [confirmRegen, setConfirmRegen] = useState(false)
-  const latest = useQuery({ queryKey: QK.eveningReportStatus(), queryFn: ({ signal }) => api.eveningReportStatus('', signal), refetchInterval: query => (query.state.data?.status === 'generating' || query.state.data?.regenerating) ? 2_000 : 30_000 })
+  const pollIntervalForStatus = (st?: EveningReportStatus) => {
+    if (!st) return false
+    if (st.status === 'generating' || st.regenerating) return 2_000
+    // 仅当日待发布阶段按 30s 兜底轮询；已定稿/历史/终态由 SSE data_updated(evening_report) 失效，不轮询
+    if (st.status === 'waiting' || st.status === 'ready') return 30_000
+    return false
+  }
+  const latest = useQuery({
+    queryKey: QK.eveningReportStatus(),
+    queryFn: ({ signal }) => api.eveningReportStatus('', signal),
+    refetchInterval: query => {
+      const st = query.state.data
+      if (chosenDate && st?.date && chosenDate !== st.date) return false
+      return pollIntervalForStatus(st)
+    },
+  })
   const day = chosenDate || latest.data?.date || ''
   const report = useQuery({ queryKey: QK.eveningReport(day, version), queryFn: ({ signal }) => api.eveningReport(day, version, signal), enabled: !!day })
-  const selectedStatus = useQuery({ queryKey: QK.eveningReportStatus(chosenDate), queryFn: ({ signal }) => api.eveningReportStatus(chosenDate, signal), enabled: !!chosenDate && chosenDate !== latest.data?.date, refetchInterval: query => (query.state.data?.status === 'generating' || query.state.data?.regenerating) ? 2_000 : 30_000 })
+  const selectedStatus = useQuery({
+    queryKey: QK.eveningReportStatus(chosenDate),
+    queryFn: ({ signal }) => api.eveningReportStatus(chosenDate, signal),
+    enabled: !!chosenDate && chosenDate !== latest.data?.date,
+    refetchInterval: query => pollIntervalForStatus(query.state.data),
+  })
   const status = !chosenDate || chosenDate === latest.data?.date ? latest : selectedStatus
   const data = report.data && 'records' in report.data ? report.data : undefined
   const displayStatus = report.data?.status === 'missing' ? report.data as EveningReportStatus : status.data ?? (report.data && !data ? report.data as EveningReportStatus : undefined)

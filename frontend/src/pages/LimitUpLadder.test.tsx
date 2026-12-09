@@ -24,7 +24,7 @@ vi.mock('@/lib/api', () => ({
     regulatoryStance: mocks.stance,
   },
 }))
-vi.mock('@/lib/useSharedQueries', () => ({ useCapabilities: () => ({ data: {} }), usePreferences: () => ({ data: {} }) }))
+vi.mock('@/lib/useSharedQueries', () => ({ useCapabilityMatrix: () => ({ data: undefined }), usePreferences: () => ({ data: {} }) }))
 vi.mock('@/components/StockPreviewDialog', () => ({ StockPreviewDialog: (props: unknown) => { mocks.preview(props); return null } }))
 vi.mock('@/components/DimensionMembersDialog', () => ({ DimensionMembersDialog: () => null }))
 vi.mock('@/components/DatePicker', () => ({ DatePicker: ({ value, onChange }: { value: string; onChange: (value: string) => void }) => <input aria-label="交易日期" type="date" value={value} onChange={event => onChange(event.target.value)} /> }))
@@ -353,4 +353,18 @@ it('renders immediate_severe_halt card with generic severe halt label instead of
   expect(host.textContent).toContain('特停示例')
   expect(host.textContent).toContain('严重异动 · 特停')
   expect(host.textContent).not.toContain('10日100% · 特停')
+})
+
+it('空态与错误态均保留日期选择器与涨跌切换控件，避免陷入死路', async () => {
+  mocks.limit.mockResolvedValueOnce({ as_of: '2026-12-07', counts: { up: 0, down: 0 }, tiers: [] })
+  const emptyView = await mount(<LimitUpLadder />)
+  expect(emptyView.host.textContent).toContain('暂无连板数据')
+  expect(emptyView.host.querySelector('input[aria-label="交易日期"]')).not.toBeNull()
+  expect([...emptyView.host.querySelectorAll('button')].some(b => b.textContent?.includes('跌停'))).toBe(true)
+
+  mocks.limit.mockRejectedValueOnce(new Error('接口暂不可用'))
+  const errorView = await mount(<LimitUpLadder />)
+  expect(errorView.host.textContent).toContain('连板数据加载失败')
+  expect(errorView.host.querySelector('input[aria-label="交易日期"]')).not.toBeNull()
+  expect([...errorView.host.querySelectorAll('button')].some(b => b.textContent?.includes('涨停'))).toBe(true)
 })

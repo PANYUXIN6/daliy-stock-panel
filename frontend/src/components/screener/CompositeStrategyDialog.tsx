@@ -59,6 +59,7 @@ export function CompositeStrategyDialog({ open, onClose, onSavedId, editStrategy
 
   useEffect(() => {
     if (!open) return
+    let cancelled = false
     // 重置表单
     setName('')
     setDescription('')
@@ -72,10 +73,11 @@ export function CompositeStrategyDialog({ open, onClose, onSavedId, editStrategy
     setNameDirty(isEdit)
     setEditingChildId(null)
     loadAvailable()
-    // 编辑模式: 加载现有配置回显
+    // 编辑模式: 加载现有配置回显（加 cancelled 守卫防延迟覆盖新建态，失败展示错误）
     if (isEdit && editStrategyId) {
       api.strategyGet(editStrategyId)
         .then(detail => {
+          if (cancelled) return
           setName(detail.name)
           setDescription(detail.description)
           setMergeMode((detail.params_defaults?.merge_mode as 'union' | 'intersect') ?? 'union')
@@ -86,8 +88,12 @@ export function CompositeStrategyDialog({ open, onClose, onSavedId, editStrategy
             setChildren(detail.composite_children.map((c, i) => ({ strategy_id: c.id, weight: pcts[i] })))
           }
         })
-        .catch(() => {})
+        .catch((e: unknown) => {
+          if (cancelled) return
+          setError(e instanceof Error ? e.message : '加载策略详情失败')
+        })
     }
+    return () => { cancelled = true }
   }, [open, isEdit, editStrategyId, loadAvailable])
 
   const filteredAvailable = useMemo(() => {
@@ -151,11 +157,12 @@ export function CompositeStrategyDialog({ open, onClose, onSavedId, editStrategy
         mode: isEdit ? 'update' : 'create',
       })
       await onSavedId?.(result.strategy_id)
-      setTimeout(() => onClose(), 800)
+      onClose()
     } catch (e: any) {
       setError(String(e?.message ?? '保存失败'))
+    } finally {
+      setSaving(false)
     }
-    setSaving(false)
   }
 
   return (

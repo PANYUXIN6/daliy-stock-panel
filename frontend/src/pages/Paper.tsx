@@ -29,6 +29,7 @@ import { boardTag } from '@/components/stock-table/primitives'
 import { MethodHelp } from '@/components/MethodHelp'
 import { PageHeader } from '@/components/PageHeader'
 import { Modal } from '@/components/Modal'
+import { toast } from '@/components/Toast'
 
 const ORDER_TYPE_LABEL: Record<string, string> = {
   market: '即时',
@@ -2059,18 +2060,18 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
 
   const overviewQ = useQuery({ queryKey: QK.paperOverview(acc), queryFn: () => api.paperOverview(acc) })
   const ordersQ = useQuery({ queryKey: QK.paperOrders(acc), queryFn: () => api.paperOrders(undefined, acc) })
-  const tradesQ = useQuery({ queryKey: QK.paperTrades(acc), queryFn: () => api.paperTrades(acc) })
+  const tradesQ = useQuery({ queryKey: QK.paperTrades(acc), queryFn: () => api.paperTrades(acc), enabled: tab === 'trades' })
   const navQ = useQuery({ queryKey: QK.paperNav(acc), queryFn: () => api.paperNav(acc) })
   const statsQ = useQuery({ queryKey: QK.paperStats(acc), queryFn: () => api.paperStats(acc) })
-  const roundsQ = useQuery({ queryKey: QK.paperRounds(acc), queryFn: () => api.paperRounds(acc) })
+  const roundsQ = useQuery({ queryKey: QK.paperRounds(acc), queryFn: () => api.paperRounds(acc), enabled: tab === 'rounds' })
   const rounds: PaperRound[] = [...(roundsQ.data?.rounds ?? [])].reverse() // 最新回合在前
 
   // 持仓+回合代码→名称 (#454): 就地显示名称, 不用切页查询。股票/ETF/指数都覆盖。
-  // 回合标的可能已清仓 (不在持仓), 合并去重一起查
+  // 回合标的可能已清仓 (不在持仓), 合并去重并排序避免缓存键顺序敏感
   const holdingSymbols = Array.from(new Set([
     ...(overviewQ.data?.holdings ?? []).map(h => h.symbol),
     ...rounds.map(r => r.symbol),
-  ]))
+  ])).sort()
   const namesQ = useQuery({
     queryKey: ['instrument-names', holdingSymbols.join(',')],
     queryFn: () => api.instrumentNames(holdingSymbols),
@@ -2089,6 +2090,11 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
   const queueM = useMutation({
     mutationFn: (on: boolean) => api.paperSettings({ queue_limit_orders: on }, acc),
     onSuccess: invalidateAll,
+  })
+  const freezeM = useMutation({
+    mutationFn: (freeze: boolean) => api.paperFreeze(freeze, acc),
+    onSuccess: invalidateAll,
+    onError: (e: unknown) => toast(e instanceof Error ? e.message : '账户状态更新失败', 'error'),
   })
 
   if (overviewQ.isLoading) {
@@ -2126,14 +2132,27 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
   const pnlPct = ov.initial_cash && ov.initial_cash > 0 ? ((ov.total_pnl ?? 0) / ov.initial_cash) * 100 : 0
 
   /** 导出全部成交台账 CSV (带 BOM, Excel 可直接打开); 口径与页面「成交台账」一致 */
-  const exportTradesCsv = () => {
-    if (allFills.length === 0) return
+  const exportTradesCsv = async () => {
+    let fills = tradesQ.data?.fills
+    if (!fills) {
+      try {
+        const res = await qc.fetchQuery({
+          queryKey: QK.paperTrades(acc),
+          queryFn: () => api.paperTrades(acc),
+        })
+        fills = res.fills ?? []
+      } catch (e) {
+        toast(e instanceof Error ? e.message : '导出成交台账失败', 'error')
+        return
+      }
+    }
+    if (fills.length === 0) return
     const esc = (v: string | number | null | undefined) => {
       const s = v == null ? '' : String(v)
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
     }
     const lines = ['日期,代码,方向,数量,成交价,费用,类型,订单号']
-    for (const f of allFills) {
+    for (const f of fills) {
       lines.push([
         f.date, f.symbol,
         f.kind === 'corp_action' ? '除权' : f.side === 'buy' ? '买入' : '卖出',
@@ -2171,8 +2190,9 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
           佣金 {((ov.fees?.commission_pct ?? 0) * 10000).toFixed(1)}‱ · 印花税 {((ov.fees?.stamp_tax_pct ?? 0) * 1000).toFixed(1)}‰ · 滑点 {ov.fees?.slippage_bps ?? 0}bps
         </button>
         <button
-          onClick={() => api.paperFreeze(ov.status !== 'frozen', acc).then(invalidateAll)}
-          className="rounded-btn border border-border px-2 py-0.5 text-[11px] text-muted transition-colors hover:border-warning/40 hover:text-warning"
+          onClick={() => freezeM.mutate(ov.status !== 'frozen')}
+          disabled={freezeM.isPending}
+          className="rounded-btn border border-border px-2 py-0.5 text-[11px] text-muted transition-colors hover:border-warning/40 hover:text-warning disabled:cursor-not-allowed disabled:opacity-50"
         >
           {ov.status === 'frozen' ? '解冻账户' : '冻结账户'}
         </button>
@@ -2336,12 +2356,15 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                 </div>
               ) : tab === 'trades' ? (
                 <div className="mt-2 space-y-1">
-                  {trades.length === 0 && <div className="py-6 text-center text-xs text-muted">暂无成交</div>}
-                  {trades.map((f: PaperFill) => (
+                  {tradesQ.isLoading && <div className="py-6 text-center text-xs text-muted">加载中…</div>}
+                  {!tradesQ.isLoading && trades.length === 0 && <div className="py-6 text-center text-xs text-muted">暂无成交</div>}
+                  {trades.map((f: PaperFill) => {
+                    const qtyAfter = f.qty ?? Number(((f.qty_before ?? 0) * (f.factor ?? 1)).toFixed(6))
+                    return (
                     <div key={`${f.seq}-${f.order_id ?? 'corp'}`} className="flex items-center gap-2 rounded-btn px-2 py-1.5 font-mono text-xs hover:bg-elevated/50">
                       <span className="w-14 shrink-0 text-muted">{f.date}</span>
                       {f.kind === 'corp_action' ? (
-                        <span className="text-accent">除权 ×{f.factor} ({f.symbol}: {f.qty_before} → )</span>
+                        <span className="text-accent">除权 ×{f.factor} ({f.symbol}: {f.qty_before} → {qtyAfter})</span>
                       ) : (
                         <>
                           <span className={cn('w-8 shrink-0 font-sans font-medium', f.side === 'buy' ? 'text-bull' : 'text-bear')}>
@@ -2354,11 +2377,14 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                         </>
                       )}
                     </div>
-                  ))}
+                    )
+                  })}
                 </div>
               ) : (
                 <div className="mt-2">
-                  {rounds.length === 0 ? (
+                  {roundsQ.isLoading ? (
+                    <div className="py-6 text-center text-xs text-muted">加载中…</div>
+                  ) : rounds.length === 0 ? (
                     <div className="py-6 text-center text-xs text-muted">暂无完整回合 — FIFO 配对买卖后在此展示每笔回合的盈亏明细</div>
                   ) : (
                     <table className="w-full text-xs">

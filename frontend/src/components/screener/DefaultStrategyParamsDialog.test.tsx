@@ -37,7 +37,7 @@ async function render(props: { show: boolean; onClose?: () => void }) {
     defaultOptions: { queries: { retry: false } },
   })
   await queryClient.fetchQuery({
-    queryKey: [...QK.screenerStrategies('all'), 'all'],
+    queryKey: QK.screenerStrategies('any', 'all'),
     queryFn: () => api.screenerStrategies(undefined, 'all'),
   })
   root = createRoot(container)

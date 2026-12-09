@@ -240,47 +240,93 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onDeleted
     setBasicFilter(prev => ({ ...prev, [key]: value }))
   }, [])
 
-  // 加载策略详情
+  // 统一回填策略详情到编辑草稿（初始加载与重置共用，确保叠加权重百分比转换一致）
+  const applyDetail = useCallback((d: StrategyDetail) => {
+    setDetail(d)
+    setStrategyName(d.name ?? '')
+    setStrategyDesc(d.description ?? '')
+    // 确保 boards 有默认值
+    const bf = { ...d.basic_filter }
+    if (!bf.boards) bf.boards = ALL_BOARDS
+    setBasicFilter(bf)
+    setParams(d.params_defaults)
+    setScoring(d.scoring)
+    setScoringDirections(d.scoring_directions ?? {})
+    setStopLoss(d.stop_loss)
+    setMaxHoldDays(d.max_hold_days)
+    setEntrySignals(d.entry_signals ?? [])
+    setExitSignals(d.exit_signals ?? [])
+    setOverlayFilter((d.overlay_filter ?? []).map(c => ({ ...c })))
+    setDisplayLimit(d.display_limit ?? null)
+    setBasicFilterEnabled(d.basic_filter?.enabled !== false)
+    setCompositeChildren((() => {
+      // 存储的小数权重 → 滑块百分比口径
+      const list = d.composite_children ?? []
+      const pcts = toPercentages(list.map(c => c.weight))
+      return list.map((c, i) => ({ ...c, weight: pcts[i] }))
+    })())
+  }, [])
+
+  // 加载策略详情（加 cancelled 守卫并在关闭/strategyId==null 时重置草稿）
   useEffect(() => {
-    if (!strategyId) return
+    if (!strategyId) {
+      setDetail(null)
+      setStrategyName('')
+      setStrategyDesc('')
+      setBasicFilter({})
+      setParams({})
+      setScoring({})
+      setScoringDirections({})
+      setStopLoss(null)
+      setMaxHoldDays(null)
+      setEntrySignals([])
+      setExitSignals([])
+      setOverlayFilter([])
+      setDisplayLimit(null)
+      setBasicFilterEnabled(true)
+      setCompositeChildren([])
+      setAllStrategies([])
+      setEditingChildId(null)
+      setShowAddChild(false)
+      setShowDeleteConfirm(false)
+      setDeleteError('')
+      setSaveError('')
+      setLoading(false)
+      return
+    }
+    let cancelled = false
     setEditingChildId(null)
+    setShowAddChild(false)
+    setShowDeleteConfirm(false)
+    setDeleteError('')
     setLoading(true)
     setSaveError('')
     api.strategyGet(strategyId)
       .then(d => {
-        setDetail(d)
-        setStrategyName(d.name ?? '')
-        setStrategyDesc(d.description ?? '')
-        // 确保 boards 有默认值
-        const bf = { ...d.basic_filter }
-        if (!bf.boards) bf.boards = ALL_BOARDS
-        setBasicFilter(bf)
-        setParams(d.params_defaults)
-        setScoring(d.scoring)
-        setScoringDirections(d.scoring_directions ?? {})
-        setStopLoss(d.stop_loss)
-        setMaxHoldDays(d.max_hold_days)
-        setEntrySignals(d.entry_signals ?? [])
-        setExitSignals(d.exit_signals ?? [])
-        setOverlayFilter((d.overlay_filter ?? []).map(c => ({ ...c })))
-        setDisplayLimit(d.display_limit ?? null)
-        setBasicFilterEnabled(d.basic_filter?.enabled !== false)
-        setCompositeChildren((() => {
-          // 存储的小数权重 → 滑块百分比口径
-          const list = d.composite_children ?? []
-          const pcts = toPercentages(list.map(c => c.weight))
-          return list.map((c, i) => ({ ...c, weight: pcts[i] }))
-        })())
+        if (cancelled) return
+        applyDetail(d)
         // composite 策略: 加载全部可选子策略(排除自身和其他 composite)供添加
         if (d.source === 'composite') {
           api.screenerStrategies().then(data => {
+            if (cancelled) return
             setAllStrategies((data.presets ?? []).filter(s => s.id !== strategyId && s.source !== 'composite'))
-          }).catch(() => setAllStrategies([]))
+          }).catch(() => {
+            if (!cancelled) setAllStrategies([])
+          })
+        } else {
+          setAllStrategies([])
         }
       })
-      .catch(() => setDetail(null))
-      .finally(() => setLoading(false))
-  }, [strategyId])
+      .catch(error => {
+        if (cancelled) return
+        setDetail(null)
+        setSaveError(error instanceof Error ? error.message : String(error))
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => { cancelled = true }
+  }, [strategyId, applyDetail])
 
   // 叠加策略: 滑块百分比口径, 允许总和 ≠100, 保存时自动按比例归一
   const compositeTotal = compositeChildren.reduce((s, c) => s + (c.weight || 0), 0)
@@ -342,23 +388,9 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onDeleted
       await api.strategyResetConfig(strategyId)
       // 重新加载默认值
       const d = await api.strategyGet(strategyId)
-      setDetail(d)
-      setStrategyName(d.name ?? '')
-      setStrategyDesc(d.description ?? '')
-      const bf = { ...d.basic_filter }
-      if (!bf.boards) bf.boards = ALL_BOARDS
-      setBasicFilter(bf)
-      setParams(d.params_defaults)
-      setScoring(d.scoring)
-      setScoringDirections(d.scoring_directions ?? {})
-      setStopLoss(d.stop_loss)
-      setMaxHoldDays(d.max_hold_days)
-      setEntrySignals(d.entry_signals ?? [])
-      setExitSignals(d.exit_signals ?? [])
-      setOverlayFilter((d.overlay_filter ?? []).map(c => ({ ...c })))
-      setDisplayLimit(d.display_limit ?? null)
-      setBasicFilterEnabled(d.basic_filter?.enabled !== false)
-      setCompositeChildren(d.composite_children ?? [])
+      applyDetail(d)
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : String(error))
     } finally {
       setResetting(false)
     }
@@ -558,7 +590,6 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onDeleted
                     <Section icon={Filter} title="叠加条件" accent="text-sky-400">
                       <OverlayFilterEditor conditions={overlayFilter} onChange={setOverlayFilter} backend={detail.execution_backend} />
                     </Section>
-                    {saveError && <p role="alert" className="text-xs text-danger mt-2">{saveError}</p>}
                   </div>
                   {/* 列1：选股条件 */}
                     <Section icon={Filter} title="基础参数" accent="text-sky-400">
@@ -680,9 +711,12 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onDeleted
                   </div>
                 </div>
                 )}
+                {saveError && <p role="alert" className="text-xs text-danger">{saveError}</p>}
               </>
             ) : (
-              <div className="flex items-center justify-center py-16 text-sm text-muted">加载失败</div>
+              <div className="flex items-center justify-center py-16 text-sm text-muted">
+                {saveError ? `加载失败：${saveError}` : '加载失败'}
+              </div>
             )}
           </div>
 

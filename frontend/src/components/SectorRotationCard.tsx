@@ -218,7 +218,7 @@ export function SectorRotationCard({ kind }: { kind: 'concept' | 'industry' }) {
   const [pickerSearch, setPickerSearch] = useState('')
 
   const schemaQuery = useQuery({
-    queryKey: QK.extSchemaAll,
+    queryKey: QK.extDataSchemaAll,
     queryFn: api.extDataSchemaAll,
     staleTime: 300_000,
   })

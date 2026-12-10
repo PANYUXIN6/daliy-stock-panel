@@ -199,7 +199,12 @@ def deployment(tmp_path):
         executable = binary / name
         executable.write_text(f"#!{sys.executable}\n" + code)
         executable.chmod(0o755)
-    environment = dict(os.environ, PATH=str(binary) + os.pathsep + os.environ["PATH"], DEPLOY_TEST_STATE=str(state))
+    environment = dict(
+        os.environ,
+        PATH=str(binary) + os.pathsep + os.environ["PATH"],
+        DEPLOY_TEST_STATE=str(state),
+        DEPLOY_WAIT_TIMEOUT_SECONDS="0",
+    )
     archive = _archive(tmp_path / "source.tar.gz")
     return runtime, state, environment, archive
 
@@ -424,11 +429,41 @@ def test_active_tasks_abort_before_replacing_containers(deployment, kind):
     relative = "job_store/active.json" if kind == "pipeline" else "users/admin/research/mining/runs/active/manifest.json"
     target = runtime / "data" / relative
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps({"status": "running" if kind == "pipeline" else "cancelling"}))
+    payload = {"status": "running", "request_key": "etf_flow"} if kind == "pipeline" else {"status": "cancelling"}
+    target.write_text(json.dumps(payload))
     result = _run(deployment)
     assert result.returncode != 0
     assert "task status prevents deployment" in result.stderr
+    assert relative in result.stderr
+    if kind == "pipeline":
+        assert "request_key=etf_flow" in result.stderr
     assert not any("up" in call for call in json.loads(state_file.read_text())["calls"])
+
+
+def test_active_task_waits_and_continues_once_terminal(deployment):
+    runtime, state_file, environment, default_archive = deployment
+    environment["DEPLOY_WAIT_TIMEOUT_SECONDS"] = "5"
+    environment["DEPLOY_WAIT_INTERVAL_SECONDS"] = "0.05"
+    target = runtime / "data" / "job_store" / "active.json"
+    target.write_text(json.dumps({"status": "running", "request_key": "etf_flow"}))
+
+    proc = subprocess.Popen(
+        ["bash", str(DEPLOY), str(default_archive), SHA, str(runtime)],
+        env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    stderr_lines = []
+    waited = False
+    assert proc.stderr is not None
+    for line in proc.stderr:
+        stderr_lines.append(line)
+        if "Waiting for active task before deployment" in line and not waited:
+            waited = True
+            target.write_text(json.dumps({"status": "succeeded", "request_key": "etf_flow"}))
+    stdout, _ = proc.communicate(timeout=15)
+    stderr = "".join(stderr_lines)
+    assert proc.returncode == 0, stderr or stdout
+    assert waited and "request_key=etf_flow" in stderr
+    assert json.loads(state_file.read_text())["running"] == {"web": NEW_IMAGE, "collector": NEW_IMAGE}
 
 
 @pytest.mark.parametrize("worker", [False, True], ids=["resource-tracker-only", "spawned-worker"])

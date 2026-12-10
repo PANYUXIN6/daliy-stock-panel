@@ -308,10 +308,20 @@ fi
 "${compose[@]}" "${new_files[@]}" config --quiet
 
 # Inspect only persisted status fields; importing application stores would mutate them.
-docker inspect "$old_collector" | python3 -c '
-import json, pathlib, sys
+# Wait up to DEPLOY_WAIT_TIMEOUT_SECONDS (default 600s) for known active jobs/workers to finish;
+# abort immediately on corrupt files, path escapes, or unknown statuses.
+python3 - "$old_collector" "${DEPLOY_WAIT_TIMEOUT_SECONDS:-600}" "${DEPLOY_WAIT_INTERVAL_SECONDS:-10}" <<'PY'
+import json, pathlib, re, subprocess, sys, time
 
-container, = json.load(sys.stdin)
+collector = sys.argv[1]
+try:
+    timeout = max(0.0, float(sys.argv[2]))
+    interval = max(0.05, float(sys.argv[3]))
+except ValueError:
+    sys.exit("Invalid deployment wait timeout or interval")
+
+info = json.loads(subprocess.check_output(["docker", "inspect", collector], text=True))
+container, = info
 environment = dict(item.split("=", 1) for item in container["Config"]["Env"] if "=" in item)
 if environment.get("DATA_DIR") != "/app/data":
     sys.exit("Cannot locate the current collector data directory safely")
@@ -319,34 +329,71 @@ mounts = [item for item in container["Mounts"] if item["Destination"] == "/app/d
 if len(mounts) != 1:
     sys.exit("Cannot locate the current collector data mount safely")
 root = pathlib.Path(mounts[0]["Source"]).resolve(strict=True)
-groups = [
-    (root.glob("job_store/*.json"), {"succeeded", "failed"}),
-    (root.glob("users/*/research/mining/runs/*/manifest.json"), {
-        "succeeded", "succeeded_with_budget_exhausted", "failed", "cancelled", "interrupted", "skipped_prerequisite"
-    }),
-]
-for paths, terminal in groups:
-    for path in paths:
-        if not path.resolve().is_relative_to(root):
-            sys.exit("Task state path escapes the collector data directory")
-        try:
-            with path.open(encoding="utf-8") as source:
-                record = json.load(source)
-        except FileNotFoundError:
-            continue
-        except (OSError, UnicodeError, ValueError):
-            sys.exit("Cannot read task status safely; deployment aborted")
-        if not isinstance(record, dict) or not isinstance(record.get("status"), str) or record["status"] not in terminal:
-            sys.exit("Active or unknown task status prevents deployment; retry after tasks finish")
-'
-# Backtest/optimization workers are process-local jobs without persisted status files.
-docker top "$old_collector" -eo pid,args -ww | python3 -c '
-import re, sys
 
-for command in sys.stdin:
-    if "multiprocessing.spawn" in command and re.search(r"\bspawn_main\s*\(", command):
-        sys.exit("Active spawned computation worker prevents deployment; retry after tasks finish")
-'
+groups = [
+    ("job_store/*.json", {"succeeded", "failed"}, {"pending", "running"}),
+    ("users/*/research/mining/runs/*/manifest.json", {
+        "succeeded", "succeeded_with_budget_exhausted", "failed", "cancelled", "interrupted", "skipped_prerequisite"
+    }, {"pending", "running", "cancelling"}),
+]
+
+
+def describe(path: pathlib.Path, record: dict) -> str:
+    rel = path.relative_to(root).as_posix()
+    key = record.get("request_key")
+    key_part = f"request_key={key}, " if isinstance(key, str) and key else ""
+    return f"{rel} ({key_part}status={record.get('status')})"
+
+
+def check_once():
+    active_tasks = []
+    for pattern, terminal, active in groups:
+        for path in sorted(root.glob(pattern)):
+            if not path.resolve().is_relative_to(root):
+                sys.exit("Task state path escapes the collector data directory")
+            try:
+                with path.open(encoding="utf-8") as source:
+                    record = json.load(source)
+            except FileNotFoundError:
+                continue
+            except (OSError, UnicodeError, ValueError):
+                sys.exit(f"Cannot read task status safely; deployment aborted: {path.relative_to(root).as_posix()}")
+            if not isinstance(record, dict) or not isinstance(record.get("status"), str):
+                sys.exit(f"Active or unknown task status prevents deployment; retry after tasks finish: {path.relative_to(root).as_posix()} (status=invalid)")
+            status = record["status"]
+            if status in terminal:
+                continue
+            if status in active:
+                active_tasks.append(describe(path, record))
+                continue
+            sys.exit(f"Active or unknown task status prevents deployment; retry after tasks finish: {describe(path, record)}")
+    if active_tasks:
+        return "task", ", ".join(active_tasks)
+    # Backtest/optimization workers are process-local jobs without persisted status files.
+    top_output = subprocess.check_output(["docker", "top", collector, "-eo", "pid,args", "-ww"], text=True)
+    for command in top_output.splitlines():
+        if "multiprocessing.spawn" in command and re.search(r"\bspawn_main\s*\(", command):
+            return "worker", "spawned computation worker"
+    return None, None
+
+
+deadline = time.monotonic() + timeout
+last_notice = None
+while True:
+    kind, detail = check_once()
+    if kind is None:
+        break
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        if kind == "worker":
+            sys.exit("Active spawned computation worker prevents deployment; retry after tasks finish")
+        sys.exit(f"Active or unknown task status prevents deployment; retry after tasks finish: {detail}")
+    notice = f"{kind}:{detail}"
+    if notice != last_notice:
+        print(f"Waiting for active {kind} before deployment ({int(remaining)}s left): {detail}", file=sys.stderr, flush=True)
+        last_notice = notice
+    time.sleep(min(interval, remaining))
+PY
 rollback_armed=1
 "${compose[@]}" "${new_files[@]}" up -d --no-build --wait --wait-timeout 240
 health "$new_image" "$new_image" "$new_caddy_image" "$domain" 0 "${new_files[@]}"

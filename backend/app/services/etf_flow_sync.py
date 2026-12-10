@@ -27,7 +27,14 @@ from app.tickflow.capabilities import Cap
 
 logger = logging.getLogger(__name__)
 JOB_KEY = "etf_flow"
-CHECK_HOUR = 20
+# 沪深交易所 ETF 份额报表为 T+1 披露；收盘后 16:00 起单次补采即可齐备 T-1 份额/净值与 T 日量价/分钟。
+CHECK_HOUR = 16
+
+
+def _expected_flow_date(data_dir, now: datetime) -> str | None:
+    calendar = trading_day.calendar_status(data_dir)
+    prior = sorted(day for day in calendar.get("days", []) if day < now.date().isoformat())
+    return prior[-1] if prior else None
 
 
 def _merge(old: list[dict], new: list[dict], start: str) -> list[dict]:
@@ -115,7 +122,8 @@ def sync_board(repo, capset, *, days: int = 22, full_history: bool = False, prog
         sessions = [d for d in available if d >= min(old_start, requested[0])]
         start = date.fromisoformat(requested[0])
         closed = [day for day in sessions if day < now.date().isoformat() or now.time() >= time(15)]
-        published = [day for day in sessions if day < now.date().isoformat() or now.hour >= CHECK_HOUR]
+        # 交易所官网 ETF 份额按 T+1 披露，当晚不预期当日份额；净值与份额统一按已披露交易日对齐。
+        published = [day for day in sessions if day < now.date().isoformat()]
         if not closed or not published:
             raise ValueError("目标区间尚无已结束交易日")
 
@@ -180,7 +188,7 @@ def sync_board(repo, capset, *, days: int = 22, full_history: bool = False, prog
         shares = [r for r in shares if r["date"] >= sessions[0]]
         share_keys = {(r["symbol"], r["date"]) for r in shares}
         window = [day for day in published if day >= requested[0]]
-        refresh_days = set() if full_history else set(published[-2:])
+        refresh_days = set() if full_history else set(published[-1:])
         sh_funds = [fund for fund in funds if fund["symbol"].endswith(".SH")]
         sh_symbols = tuple(fund["symbol"] for fund in sh_funds)
         sh_days = [day for day in window if day in refresh_days or any(
@@ -237,7 +245,7 @@ def sync_board(repo, capset, *, days: int = 22, full_history: bool = False, prog
             for index, fund in enumerate(funds):
                 report(45 + int(25 * index / len(funds)), f"同步单位净值 {index + 1}/{len(funds)}…")
                 missing = [d for d in published if d >= requested[0] and fund["list_date"] <= d
-                           and ((fund["symbol"], d) not in nav_keys or (not full_history and d in published[-2:]))]
+                           and (fund["symbol"], d) not in nav_keys]
                 if not missing:
                     continue
                 result = attempt(f"单位净值 {fund['symbol']}", lambda fund=fund, missing=missing: nav_provider.get_fund_nav(
@@ -250,8 +258,7 @@ def sync_board(repo, capset, *, days: int = 22, full_history: bool = False, prog
         checkpoint()
 
         minute_days = [day for day in requested[1:] if not profiles.get(day, {}).get("complete")
-                       or any(p["index_close"] is None for p in profiles.get(day, {}).get("points", []))
-                       or day in sessions[-2:]]
+                       or any(p["index_close"] is None for p in profiles.get(day, {}).get("points", []))]
         # 以不超过20个交易日分段，复用现有分钟路由；collect_minutes 仅在写盘临界区持锁，空响应保留缺口。
         if ordinary_minute.minute_allowed(capset):
             batches = []
@@ -311,6 +318,7 @@ def sync_board(repo, capset, *, days: int = 22, full_history: bool = False, prog
         work_path.unlink(missing_ok=True)
         report(100, f"看板已更新：{len(daily)} 个交易日，完整净申购截至 {last_complete or '暂无'}")
         return {"days": len(daily), "funds": len(funds), "flow_as_of": last_complete,
+                "expected_flow_as_of": published[-1],
                 "minute_complete": minute_complete, "stage_errors": errors}
     except JobCancelledError:
         raise
@@ -350,6 +358,7 @@ async def run_scheduled(repo):
     if (now.hour < CHECK_HOUR or not etf_flow.enabled_symbols(repo.store.data_dir)
             or trading_day.is_trading_day(now, data_dir=repo.store.data_dir) is not True):
         return None
+    expected_flow_as_of = _expected_flow_date(repo.store.data_dir, now)
     for job in job_store.list_recent(limit=200):
         if job.get("request_key") != JOB_KEY or not job.get("finished_at"):
             continue
@@ -360,7 +369,8 @@ async def run_scheduled(repo):
             return None
         result = job.get("result") or {}
         if (job.get("status") == "succeeded" and not result.get("stage_errors")
-                and result.get("flow_as_of") == now.date().isoformat()
+                and expected_flow_as_of is not None
+                and result.get("flow_as_of") == expected_flow_as_of
                 and result.get("minute_complete") is True):
             return None
     state = _get_app_state()

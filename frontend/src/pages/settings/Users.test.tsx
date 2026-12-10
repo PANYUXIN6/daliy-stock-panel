@@ -9,7 +9,7 @@ import type { AiUserUsage } from '@/lib/api'
 const mocks = vi.hoisted(() => ({ list: vi.fn(), events: vi.fn(), create: vi.fn(), update: vi.fn(), reset: vi.fn(), revoke: vi.fn(), delete: vi.fn(), toast: vi.fn() }))
 vi.mock('@/lib/api', () => ({ api: { users: mocks.list, loginEvents: mocks.events, createUser: mocks.create, updateUser: mocks.update, resetUserPassword: mocks.reset, revokeUserSession: mocks.revoke, deleteUser: mocks.delete } }))
 vi.mock('@/components/Toast', () => ({ toast: mocks.toast }))
-const alice = { id: 'a', username: 'alice', role: 'guest', pro_expires_on: null, is_active: true, must_change_password: false, login_count: 9, last_login_at: null, last_login_ip: null }
+const alice = { id: 'a', username: 'alice', role: 'guest', is_active: true, is_shared: false, must_change_password: false, login_count: 9, last_login_at: null, last_login_ip: null }
 function usage(values: Partial<AiUserUsage> = {}): AiUserUsage {
   return { period: '2026-10', monthly_points: 60, used_points: 0, reserved_points: 0,
     remaining_points: 60, unlimited: false, prompt_tokens: 0, completion_tokens: 0,
@@ -31,49 +31,37 @@ async function render() { await act(async () => root.render(<QueryClientProvider
 async function click(text: string) { const button = [...host.querySelectorAll('button')].find(b => b.textContent === text)!; await act(async () => button.click()); await settle() }
 async function fill(label: string, value: string) { const e = host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!; await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(e, value); e.dispatchEvent(new Event('input', { bubbles: true })) }) }
 async function submit() { await act(async () => host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))); await settle() }
-async function selectRole(value: string) { const role = host.querySelector<HTMLSelectElement>('select[aria-label="角色"]')!; await act(async () => { role.value = value; role.dispatchEvent(new Event('change', { bubbles: true })) }) }
-async function togglePermanent() { await act(async () => host.querySelector<HTMLInputElement>('input[aria-label="永久 Pro"]')!.click()); await settle() }
+async function toggleShared() { await act(async () => host.querySelector<HTMLInputElement>('input[aria-label="共享账号"]')!.click()); await settle() }
 it('creates a guest with a temporary password and clears modal data after success', async () => {
   await render(); await click('创建用户')
-  expect(host.querySelector<HTMLSelectElement>('select[aria-label="角色"]')!.value).toBe('guest')
-  expect([...host.querySelectorAll('select[aria-label="角色"] option')].map(option => option.getAttribute('value'))).toEqual(['guest', 'pro'])
+  expect(host.querySelector('select[aria-label="角色"]')).toBeNull()
   await fill('用户名', 'new-guest'); await fill('临时密码', 'temp-password')
   await submit()
-  expect(mocks.create).toHaveBeenCalledWith({ username: 'new-guest', password: 'temp-password', role: 'guest', pro_expires_on: null })
+  expect(mocks.create).toHaveBeenCalledWith({ username: 'new-guest', password: 'temp-password', is_shared: false })
   expect(host.querySelector('[role="dialog"]')).toBeNull()
   await click('创建用户')
   expect(host.querySelector<HTMLInputElement>('input[aria-label="临时密码"]')!.value).toBe('')
 })
-it('requires a pro expiry date and submits the selected date unchanged', async () => {
-  await render(); await click('编辑权限')
-  const role = host.querySelector<HTMLSelectElement>('select[aria-label="角色"]')!
-  expect([...role.options].map(option => option.value)).toEqual(['guest', 'pro'])
-  await act(async () => { role.value = 'pro'; role.dispatchEvent(new Event('change', { bubbles: true })) })
-  const date = host.querySelector<HTMLInputElement>('input[aria-label="Pro 到期日"]')!
-  expect(date.required).toBe(true); expect(date.checkValidity()).toBe(false)
-  await fill('Pro 到期日', '2026-12-31'); await submit()
-  expect(mocks.update).toHaveBeenCalledWith('a', { role: 'pro', pro_expires_on: '2026-12-31' })
+it('creates a shared guest account and resets form state on reopen', async () => {
+  await render(); await click('创建用户'); await toggleShared()
+  await fill('用户名', 'friends'); await fill('登录密码', 'shared-secret')
+  await submit()
+  expect(mocks.create).toHaveBeenCalledWith({ username: 'friends', password: 'shared-secret', is_shared: true })
+  await click('创建用户')
+  expect(host.querySelector<HTMLInputElement>('input[aria-label="共享账号"]')!.checked).toBe(false)
 })
-it('creates permanent pro without an expiry and resets the choice on reopening', async () => {
-  await render(); await click('创建用户'); await selectRole('pro'); await togglePermanent()
-  expect(host.querySelector('input[aria-label="Pro 到期日"]')).toBeNull()
-  await fill('用户名', 'permanent'); await fill('临时密码', 'temp-password'); await submit()
-  expect(mocks.create).toHaveBeenCalledWith({ username: 'permanent', password: 'temp-password', role: 'pro', pro_expires_on: null })
-  await click('创建用户'); await selectRole('pro')
-  expect(host.querySelector<HTMLInputElement>('input[aria-label="永久 Pro"]')!.checked).toBe(false)
-  expect(host.querySelector<HTMLInputElement>('input[aria-label="Pro 到期日"]')!.required).toBe(true)
-})
-it('switches dated pro to permanent and allows setting a date for an existing permanent pro', async () => {
-  mocks.list.mockResolvedValue({ users: [{ ...alice, role: 'pro', pro_expires_on: '2026-12-31' }], total: 1 })
-  await render(); await click('编辑权限'); await togglePermanent(); await submit()
-  expect(mocks.update).toHaveBeenCalledWith('a', { role: 'pro', pro_expires_on: null })
-  mocks.list.mockResolvedValue({ users: [{ ...alice, role: 'pro', pro_expires_on: null }], total: 1 })
-  await click('刷新用量')
-  expect(host.textContent).toContain('永久 Pro')
-  await click('编辑权限')
-  expect(host.querySelector<HTMLInputElement>('input[aria-label="永久 Pro"]')!.checked).toBe(true)
-  await togglePermanent(); await fill('Pro 到期日', '2027-01-31'); await submit()
-  expect(mocks.update).toHaveBeenLastCalledWith('a', { role: 'pro', pro_expires_on: '2027-01-31' })
+it('toggles shared flag on an existing user and warns when disabling sharing', async () => {
+  mocks.list.mockResolvedValue({ users: [{ ...alice, is_shared: true }], total: 1 })
+  await render()
+  expect(host.textContent).toContain('共享')
+  await click('编辑')
+  expect(host.querySelector<HTMLInputElement>('input[aria-label="共享账号"]')!.checked).toBe(true)
+  await toggleShared()
+  expect(host.textContent).toContain('关闭共享后将立即撤销该账号的全部在线会话')
+  await submit()
+  expect(mocks.update).toHaveBeenCalledWith('a', { is_shared: false })
+  await click('强制下线')
+  expect(host.querySelector('[role="dialog"]')?.textContent).toContain('全部在线会话将立即失效')
 })
 it('deletes only after a clear irreversible-data warning and refreshes the user and login lists', async () => {
   await render(); await click('登录记录'); await click('彻底删除')
@@ -145,25 +133,6 @@ it('supports password reset while showing service errors', async () => {
   await submit(); expect(host.textContent).toContain('不能重置此账号')
   expect(mocks.reset).toHaveBeenCalledWith('a', 'new-temp-password')
 })
-it.each([
-  ['2026-10-18T16:30:00Z', '2026-11-18'],
-  ['2028-01-31T04:00:00Z', '2028-03-01'],
-])('defaults new pro users to 30 days after Beijing today at %s', async (now, expected) => {
-  vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(now))
-  await render(); await click('创建用户'); await selectRole('pro')
-  expect(host.querySelector<HTMLInputElement>('input[aria-label="Pro 到期日"]')!.value).toBe(expected)
-  await fill('用户名', 'new-pro'); await fill('临时密码', 'temp-password'); await submit()
-  expect(mocks.create).toHaveBeenCalledWith({ username: 'new-pro', password: 'temp-password', role: 'pro', pro_expires_on: expected })
-})
-it('preserves a manually selected expiry when switching roles and resets new form data on reopen', async () => {
-  vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-10-18T04:00:00Z'))
-  await render(); await click('创建用户'); await selectRole('pro'); await fill('Pro 到期日', '2026-12-31')
-  await selectRole('guest'); await selectRole('pro')
-  expect(host.querySelector<HTMLInputElement>('input[aria-label="Pro 到期日"]')!.value).toBe('2026-12-31')
-  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
-  await click('创建用户'); await selectRole('pro')
-  expect(host.querySelector<HTMLInputElement>('input[aria-label="Pro 到期日"]')!.value).toBe('2026-11-17')
-})
 it('only allows viewing login history for the admin account', async () => {
   const admin = { ...alice, id: 'admin-id', username: 'custom-admin', role: 'admin' }
   mocks.list.mockResolvedValue({ users: [admin, alice], total: 2 })
@@ -173,7 +142,7 @@ it('only allows viewing login history for the admin account', async () => {
   const guestRow = rows.find(row => row.textContent?.includes('alice'))!
   expect([...adminRow.querySelectorAll('button')].map(button => button.textContent)).toEqual(['登录记录'])
   expect(adminRow.textContent).toContain('管理员账号受保护')
-  expect([...guestRow.querySelectorAll('button')].map(button => button.textContent)).toEqual(['编辑权限', '禁用', '重置密码', '强制下线', '彻底删除', '登录记录'])
+  expect([...guestRow.querySelectorAll('button')].map(button => button.textContent)).toEqual(['编辑', '禁用', '重置密码', '强制下线', '彻底删除', '登录记录'])
   await act(async () => adminRow.querySelector<HTMLButtonElement>('button')!.click())
   await settle()
   expect(mocks.events).toHaveBeenLastCalledWith('admin-id', 0)

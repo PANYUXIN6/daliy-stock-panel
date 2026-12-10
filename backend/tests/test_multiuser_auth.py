@@ -1,5 +1,4 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
 
 import pytest
 from fastapi import FastAPI
@@ -27,30 +26,29 @@ def test_sessions_are_atomic_persistent_and_revocable(tmp_path):
     assert all(t.encode() not in fresh.path.read_bytes() for t in tokens)
 
 
-def test_role_dates_last_admin_and_password_lifecycle(tmp_path):
+def test_role_validation_last_admin_and_password_lifecycle(tmp_path):
     store = AuthStore(tmp_path)
     admin = store.bootstrap("admin", "initial-secret")
     with pytest.raises(AuthError):
         store.update_user(admin["id"], {"is_active": False})
-    permanent = store.create_user("permanent", "temporary-secret", "pro", None)
-    assert store.get_user(permanent["id"], now=datetime(2099, 1, 1, tzinfo=UTC).timestamp())["role"] == "pro"
-    pro = store.create_user("pro", "temporary-secret", "pro", "2026-10-13")
-    before = datetime(2026, 10, 13, 15, 59, 59, tzinfo=UTC).timestamp()
-    assert store.get_user(pro["id"], now=before)["role"] == "pro"
-    assert store.get_user(pro["id"], now=before + 1)["role"] == "guest"
-    token, status = store.login("pro", "temporary-secret", "ip", "")
+    with pytest.raises(AuthError):
+        store.create_user("legacy-pro", "temporary-secret", "pro")
+    guest = store.create_user("guest", "temporary-secret")
+    assert guest["role"] == "guest"
+    assert "pro_expires_on" not in guest
+    token, status = store.login("guest", "temporary-secret", "ip", "")
     assert status["user"]["must_change_password"]
     new, status = store.change_password(token, "temporary-secret", "permanent-secret")
     assert not status["user"]["must_change_password"]
     assert store.session(token) is None
     assert store.session(new)
-    store.reset_password(pro["id"], "reset-secret")
+    store.reset_password(guest["id"], "reset-secret")
     assert store.session(new) is None
-    token, _ = store.login("pro", "reset-secret", "ip", "")
-    store.update_user(pro["id"], {"is_active": False})
+    token, _ = store.login("guest", "reset-secret", "ip", "")
+    store.update_user(guest["id"], {"is_active": False})
     assert store.session(token) is None
     with pytest.raises(AuthError):
-        store.login("pro", "reset-secret", "ip", "")
+        store.login("guest", "reset-secret", "ip", "")
 
 
 def test_http_boundary_and_forced_change(tmp_path):
@@ -97,7 +95,7 @@ def test_http_boundary_and_forced_change(tmp_path):
         assert client.get("/api/private").json()["path"] == str(tmp_path / "users" / uid)
         created = client.post(
             "/api/users",
-            json={"username": "guest", "password": "temporary-secret", "role": "guest"},
+            json={"username": "guest", "password": "temporary-secret"},
         )
         assert created.status_code == 200
         assert client.post("/api/auth/logout", headers={"X-Expected-User": uid}).status_code == 200
@@ -288,15 +286,15 @@ def test_unique_admin_is_protected_without_account_or_session_changes(tmp_path, 
     assert store.login("custom-admin", "initial-secret", "ip", "")[1]["authenticated"]
 
 
-@pytest.mark.parametrize("method,path,payload", [
-    ("POST", "/api/users", {"username": "admin2", "password": "temporary-secret", "role": "admin"}),
-    ("PATCH", "/api/users/{guest}", {"role": "admin"}),
-    ("PATCH", "/api/users/{admin}", {"role": "pro", "pro_expires_on": "2099-12-31"}),
-    ("PATCH", "/api/users/{admin}", {"is_active": False}),
-    ("POST", "/api/users/{admin}/reset-password", {"password": "reset-secret"}),
-    ("POST", "/api/users/{admin}/revoke-session", {}),
+@pytest.mark.parametrize("method,path,payload,expected_status", [
+    ("POST", "/api/users", {"username": "admin2", "password": "temporary-secret", "role": "admin"}, 422),
+    ("PATCH", "/api/users/{guest}", {"role": "admin"}, 422),
+    ("PATCH", "/api/users/{admin}", {"is_shared": True}, 409),
+    ("PATCH", "/api/users/{admin}", {"is_active": False}, 409),
+    ("POST", "/api/users/{admin}/reset-password", {"password": "reset-secret"}, 409),
+    ("POST", "/api/users/{admin}/revoke-session", {}, 409),
 ])
-def test_http_rejects_admin_management_and_preserves_login(tmp_path, method, path, payload):
+def test_http_rejects_admin_management_and_preserves_login(tmp_path, method, path, payload, expected_status):
     from app.api import auth, users
     from app.services.auth_access import install_auth_middleware
 
@@ -313,7 +311,7 @@ def test_http_rejects_admin_management_and_preserves_login(tmp_path, method, pat
         token = client.cookies.get("tf_session")
         before = store.list_users()
         response = client.request(method, path.format(admin=admin["id"], guest=guest["id"]), json=payload)
-        assert response.status_code == 409
+        assert response.status_code == expected_status
         assert store.list_users() == before
         assert store.session(token)["user"]["id"] == admin["id"]
         assert client.get("/api/users").status_code == 200
@@ -341,8 +339,8 @@ def test_admin_can_manage_ordinary_users_and_change_own_password(tmp_path):
     store = AuthStore(tmp_path)
     admin = store.bootstrap("admin", "initial-secret")
     guest = store.create_user("guest", "temporary-secret", actor_id=admin["id"])
-    user = store.update_user(guest["id"], {"role": "pro", "pro_expires_on": "2099-12-31"}, actor_id=admin["id"])
-    assert user["role"] == "pro"
+    user = store.update_user(guest["id"], {"is_shared": True}, actor_id=admin["id"])
+    assert user["role"] == "guest" and user["is_shared"] is True
     guest_token, _ = store.login("guest", "temporary-secret", "ip", "")
     store.revoke_user_session(guest["id"], actor_id=admin["id"])
     assert store.session(guest_token) is None
@@ -511,7 +509,7 @@ def test_temporary_password_owner_can_change_password_and_logout(tmp_path):
 
 
 @pytest.mark.parametrize('service_role', ['web', 'collector'])
-@pytest.mark.parametrize('role', ['guest', 'pro', 'admin'])
+@pytest.mark.parametrize('role', ['guest', 'admin'])
 def test_retired_quant_routes_do_not_execute_or_modify_settings(tmp_path, monkeypatch, service_role, role):
     from contextlib import asynccontextmanager
 
@@ -529,7 +527,7 @@ def test_retired_quant_routes_do_not_execute_or_modify_settings(tmp_path, monkey
     if role == 'admin':
         token, _ = store.login(role, 'initial-secret', 'test', '')
     else:
-        store.create_user(role, 'temporary-secret', role, '2099-12-31' if role == 'pro' else None)
+        store.create_user(role, 'temporary-secret')
         token, _ = store.login(role, 'temporary-secret', 'test', '')
         token, _ = store.change_password(token, 'temporary-secret', 'changed-secret')
 
@@ -551,3 +549,113 @@ def test_retired_quant_routes_do_not_execute_or_modify_settings(tmp_path, monkey
             assert client.post(retired, json={}).status_code in (404, 405)
         assert client.get('/api/backtest/candidates').status_code == 404
     assert path.read_bytes() == before
+
+
+def test_shared_account_multi_session_lifecycle_and_password_rules(tmp_path):
+    store = AuthStore(tmp_path)
+    admin = store.bootstrap("admin", "initial-secret")
+    shared = store.create_user("friends", "shared-secret", is_shared=True, actor_id=admin["id"])
+    assert shared["is_shared"] is True
+    assert shared["must_change_password"] is False
+    regular = store.create_user("solo", "solo-secret", is_shared=False, actor_id=admin["id"])
+    assert regular["is_shared"] is False
+    assert regular["must_change_password"] is True
+
+    # 共享账号允许多人同时登录且互不踢下线；登出只删自己会话。
+    token1, _ = store.login("friends", "shared-secret", "10.0.0.1", "ua1")
+    token2, _ = store.login("friends", "shared-secret", "10.0.0.2", "ua2")
+    assert store.session(token1)["user"]["id"] == shared["id"]
+    assert store.session(token2)["user"]["id"] == shared["id"]
+    # 注入一条过期会话，验证下次共享登录顺带清理过期会话且不影响有效会话。
+    with store._connection(True) as db:
+        db.execute("INSERT INTO sessions(digest,user_id,expires) VALUES('expired-digest',?,1.0)", (shared["id"],))
+    token3, _ = store.login("friends", "shared-secret", "10.0.0.3", "ua3")
+    with store._connection() as db:
+        digests = {row["digest"] for row in db.execute("SELECT digest FROM sessions WHERE user_id=?", (shared["id"],))}
+    assert "expired-digest" not in digests and len(digests) == 3
+
+    store.revoke_session(token1)
+    assert store.session(token1) is None
+    assert store.session(token2) is not None and store.session(token3) is not None
+
+    # 共享账号不可自行改密，返回 403。
+    with pytest.raises(AuthError) as denied:
+        store.change_password(token2, "shared-secret", "new-shared-secret")
+    assert denied.value.status == 403
+
+    # 管理员给共享账号重置密码：撤销全部会话，不设 must_change_password。
+    store.reset_password(shared["id"], "reset-shared-secret", actor_id=admin["id"])
+    assert store.session(token2) is None and store.session(token3) is None
+    after_reset, status = store.login("friends", "reset-shared-secret", "10.0.0.4", "ua4")
+    assert status["user"]["must_change_password"] is False
+
+    # 关闭共享：撤销全部在线会话。
+    another, _ = store.login("friends", "reset-shared-secret", "10.0.0.5", "ua5")
+    assert store.session(after_reset) is not None and store.session(another) is not None
+    updated = store.update_user(shared["id"], {"is_shared": False}, actor_id=admin["id"])
+    assert updated["is_shared"] is False
+    assert store.session(after_reset) is None and store.session(another) is None
+
+    # 非共享账号第二次登录会使第一次会话失效。
+    r1, _ = store.login("solo", "solo-secret", "10.0.0.6", "ua6")
+    r2, _ = store.login("solo", "solo-secret", "10.0.0.7", "ua7")
+    assert store.session(r1) is None
+    assert store.session(r2)["user"]["id"] == regular["id"]
+
+
+def test_legacy_schema_migrates_sessions_pk_and_drops_pro_role_and_expiry(tmp_path):
+    import hashlib
+    import sqlite3
+    import time
+
+    db_path = tmp_path / "auth" / "auth.sqlite3"
+    db_path.parent.mkdir(parents=True)
+    token = "legacy-active-session-token"
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with sqlite3.connect(db_path) as db:
+        db.executescript("""
+            CREATE TABLE users (
+                id TEXT PRIMARY KEY, username TEXT UNIQUE COLLATE NOCASE NOT NULL,
+                password_hash TEXT NOT NULL, role TEXT NOT NULL,
+                pro_expires_on TEXT, is_active INTEGER NOT NULL DEFAULT 1,
+                is_initial_admin INTEGER NOT NULL DEFAULT 0,
+                must_change_password INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL,
+                last_login_at TEXT, last_login_ip TEXT, login_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE sessions (
+                user_id TEXT PRIMARY KEY REFERENCES users(id),
+                digest TEXT UNIQUE NOT NULL, expires REAL NOT NULL
+            );
+            CREATE TABLE login_events (
+                id INTEGER PRIMARY KEY, user_id TEXT, username TEXT NOT NULL,
+                occurred REAL NOT NULL, ip TEXT NOT NULL, user_agent TEXT NOT NULL,
+                success INTEGER NOT NULL, reason TEXT NOT NULL
+            );
+            CREATE TABLE login_limits (
+                ip TEXT PRIMARY KEY, failures INTEGER NOT NULL, until REAL NOT NULL
+            );
+            CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        """)
+        db.execute(
+            "INSERT INTO users(id,username,password_hash,role,pro_expires_on,is_active,must_change_password,created_at) "
+            "VALUES('u-pro','legacypro','600000$00$00','pro','2099-12-31',1,0,'2026-01-01T00:00:00+00:00')"
+        )
+        db.execute(
+            "INSERT INTO sessions(user_id,digest,expires) VALUES('u-pro',?,?)",
+            (digest, time.time() + 3600),
+        )
+
+    store = AuthStore(tmp_path)
+    # 迁移后原会话仍有效，pro 变为 guest，pro_expires_on 列被删除，is_shared 存在且默认为 False。
+    session = store.session(token)
+    assert session is not None
+    assert session["user"]["id"] == "u-pro"
+    assert session["user"]["role"] == "guest"
+    assert session["user"]["is_shared"] is False
+    assert "pro_expires_on" not in session["user"]
+    with store._connection() as db:
+        user_cols = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
+        session_pk = {row["name"]: row["pk"] for row in db.execute("PRAGMA table_info(sessions)")}
+    assert "pro_expires_on" not in user_cols
+    assert "is_shared" in user_cols
+    assert session_pk == {"digest": 1, "user_id": 0, "expires": 0}

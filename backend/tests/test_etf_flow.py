@@ -387,7 +387,7 @@ def test_api_auth_validation_and_collector_ownership(tmp_path, monkeypatch):
     app = FastAPI()
     app.state.auth_store = store = AuthStore(tmp_path)
     store.bootstrap("admin", "initial-secret")
-    store.create_user("guest", "guest-secret", "guest", None)
+    store.create_user("guest", "guest-secret")
     token, _ = store.login("guest", "guest-secret", "local", "")
     token, _ = store.change_password(token, "guest-secret", "guest-permanent-secret")
     app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path),

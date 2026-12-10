@@ -237,14 +237,20 @@ def get_announcements(request: Request, symbol: str):
 
 @router.post("/announcements/refresh")
 def refresh_announcements(request: Request, req: AnnouncementRequest):
-    require_current_session()
+    def _require_admin():
+        user = require_current_session()
+        if user["role"] != "admin":
+            raise AuthError("此操作仅限管理员", 403, "ADMIN_REQUIRED")
+        return user
+
+    _require_admin()
     try:
-        snapshot = stock_announcements.refresh(request.app.state.repo.store.data_dir, req.symbol, require_current_session)
+        snapshot = stock_announcements.refresh(request.app.state.repo.store.data_dir, req.symbol, _require_admin)
     except AuthError:
         raise
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except AnnouncementSourceError as exc:
         raise HTTPException(502, str(exc)) from exc
-    require_current_session()
+    _require_admin()
     return snapshot

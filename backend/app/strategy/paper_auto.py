@@ -23,6 +23,7 @@ from pathlib import Path
 
 from app.market_time import cn_now
 from app.services.fs_utils import atomic_write_text
+from app.services.path_locks import path_lock
 from app.services.private_storage import identifier
 from app.strategy import paper
 
@@ -115,7 +116,9 @@ def _rule_path(data_dir: Path, account_id: str, rule_id: str) -> Path:
 
 def save_auto_rule(data_dir: Path, rule: dict, account_id: str = paper.DEFAULT_ACCOUNT_ID) -> dict:
     validate_rule(rule)
-    atomic_write_text(_rule_path(data_dir, account_id, str(rule["id"])), json.dumps(rule, ensure_ascii=False, indent=2))
+    p = _rule_path(data_dir, account_id, str(rule["id"]))
+    with path_lock(p):
+        atomic_write_text(p, json.dumps(rule, ensure_ascii=False, indent=2))
     return rule
 
 
@@ -127,19 +130,21 @@ def create_auto_rule(data_dir: Path, rule: dict, account_id: str = paper.DEFAULT
 
 def delete_auto_rule(data_dir: Path, rule_id: str, account_id: str = paper.DEFAULT_ACCOUNT_ID) -> bool:
     p = _rule_path(data_dir, account_id, rule_id)
-    if p.exists():
-        p.unlink()
-        return True
+    with path_lock(p):
+        if p.exists():
+            p.unlink()
+            return True
     return False
 
 
 def set_enabled(data_dir: Path, rule_id: str, enabled: bool, account_id: str = paper.DEFAULT_ACCOUNT_ID) -> dict | None:
     p = _rule_path(data_dir, account_id, rule_id)
-    if not p.exists():
-        return None
-    rule = normalize_rule(json.loads(p.read_text(encoding="utf-8")))
-    rule["enabled"] = enabled
-    return save_auto_rule(data_dir, rule, account_id)
+    with path_lock(p):
+        if not p.exists():
+            return None
+        rule = normalize_rule(json.loads(p.read_text(encoding="utf-8")))
+        rule["enabled"] = enabled
+        return save_auto_rule(data_dir, rule, account_id)
 
 
 def _matches(rule: dict, ev: dict) -> bool:

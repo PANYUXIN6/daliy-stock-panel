@@ -139,7 +139,7 @@ TOOLS += (
         "板块复盘",
         "查询调整逆势或事件共振及成分股证据。",
         "行情与市场",
-        "pro",
+        "guest",
         get_sector_review,
         parameters(
             {

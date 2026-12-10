@@ -194,18 +194,23 @@ def test_admin_is_unlimited_and_anonymous_is_rejected(credit_client):
     assert balance(client)["used_points"] == 0
 
 
-def test_pro_uses_same_price_with_larger_monthly_allowance(credit_client):
-    client, _model, _admin_token = credit_client
-    store = client.app.state.auth_store
-    store.create_user("pro-user", "temporary-secret", "pro", "2099-12-31")
-    token, _ = store.login("pro-user", "temporary-secret", "test", "")
-    token, _ = store.change_password(token, "temporary-secret", "changed-secret")
-    client.cookies.set("tf_session", token)
+def test_admin_can_raise_guest_monthly_allowance_up_to_one_million(credit_client):
+    client, _model, admin_token = credit_client
+    guest_token = client.cookies.get("tf_session")
+    client.cookies.set("tf_session", admin_token)
+    current = client.get("/api/ai/credits/policy").json()
+    current["policy"]["monthly_points"]["guest"] = 1_000_000
+    saved = client.put(
+        "/api/ai/credits/policy",
+        json={"policy_version": current["policy_version"], "policy": current["policy"]},
+    )
+    assert saved.status_code == 200
+    client.cookies.set("tf_session", guest_token)
     path, payload, price = ROUTES[0]
     assert client.post(path, json=payload).status_code == 200
     status = balance(client)
-    assert status["monthly_points"] == 4000
-    assert status["remaining_points"] == 4000 - price
+    assert status["monthly_points"] == 1_000_000
+    assert status["remaining_points"] == 1_000_000 - price
 
 
 def test_invalid_policy_version_is_rejected_before_model_call(credit_client):

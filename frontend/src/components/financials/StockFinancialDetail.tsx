@@ -15,6 +15,7 @@ import { Skeleton } from '@/components/data/Skeleton'
 import { startAnalysis, findLatestHistoryReport, openHistoryReport } from '@/lib/aiReportStore'
 import { toast } from '@/components/Toast'
 import type { FinancialTable } from '@/lib/api'
+import { useCurrentUser } from '@/lib/auth'
 import { useAiFeature } from '@/lib/useAiCredits'
 import { AiCreditHint } from '@/components/AiCreditHint'
 
@@ -125,6 +126,7 @@ function formatValue(v: number | null | undefined, fmt: FmtType): string {
 }
 
 export function StockFinancialDetail({ symbol, name }: Props) {
+  const isAdmin = useCurrentUser()?.role === 'admin'
   const quota = useAiFeature('financial_analysis')
   const [tab, setTab] = useState<TabKey>('metrics')
   // AI 分析:点击时检查历史,若已有同标的报告则二次确认
@@ -162,13 +164,13 @@ export function StockFinancialDetail({ symbol, name }: Props) {
   const balance = useFinancialBalanceSheet(symbol, tab === 'balance_sheet')
   const cashFlow = useFinancialCashFlow(symbol, tab === 'cash_flow')
   const shares = useFinancialShares(symbol, tab === 'shares')
-  const collection = useFinancialCollectionOptions()
+  const collection = useFinancialCollectionOptions(isAdmin)
   const fetch = useFinancialFetch()
   const fetching = fetch.isPending && fetch.variables?.symbol === symbol && fetch.variables?.table === tab
   const fetchingMore = fetching && !!fetch.variables?.before
   const pendingHere = fetch.variables?.symbol === symbol && fetch.variables?.table === tab
   const fetchError = fetch.isError && fetch.variables?.symbol === symbol && fetch.variables?.table === tab ? fetch.error.message : null
-  const canFetch = collection.data?.tables.includes(tab) === true
+  const canFetch = isAdmin && collection.data?.tables.includes(tab) === true
   const collect = () => { if (!fetch.isPending) fetch.mutate({ symbol, table: tab }) }
 
   const queryMap = {
@@ -267,7 +269,7 @@ export function StockFinancialDetail({ symbol, name }: Props) {
         {missingPeriods.length > 0 && (
           <div role="status" className="mb-4 flex flex-wrap items-start gap-2 rounded-btn border border-warning/30 bg-warning/10 p-3 text-xs text-warning">
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <p className="min-w-0 flex-1 break-words">数据源暂未提供以下报告期：{missingPeriods.join('、')}。可稍后重试补齐。</p>
+            <p className="min-w-0 flex-1 break-words">数据源暂未提供以下报告期：{missingPeriods.join('、')}。{canFetch ? '可稍后重试补齐。' : ''}</p>
             {canFetch && <button type="button" onClick={retryMissing} disabled={fetch.isPending || current.isFetching}
               className="shrink-0 rounded-btn border border-warning/40 px-2 py-1 hover:bg-warning/10 disabled:opacity-50">
               {fetching ? '正在重试…' : '重试补齐'}
@@ -286,7 +288,7 @@ export function StockFinancialDetail({ symbol, name }: Props) {
         ) : rows.length === 0 ? (
           <div className="py-10 text-center text-xs text-muted">
             <p>暂无{TABS.find(t => t.key === tab)?.label}数据</p>
-            {collection.isLoading ? <p className="mt-3">正在检查数据源…</p>
+            {isAdmin && (collection.isLoading ? <p className="mt-3">正在检查数据源…</p>
               : collection.isError ? <p role="alert" className="mt-3 text-warning">采集服务暂不可用。<button type="button" onClick={() => void collection.refetch()} className="ml-1 text-accent">重试连接</button></p>
               : canFetch ? <>
                 <button type="button" onClick={collect} disabled={fetch.isPending}
@@ -295,7 +297,7 @@ export function StockFinancialDetail({ symbol, name }: Props) {
                   {fetching ? '正在获取并保存…' : `获取该股${TABS.find(t => t.key === tab)?.label}`}
                 </button>
                 <p className="mt-2">默认获取近 2 年，保存后可继续向前采集，每次增加 1 年。</p>
-              </> : <p className="mt-3">当前数据源不支持此项获取，请在设置中配置可用的财务数据源。</p>}
+              </> : <p className="mt-3">当前数据源不支持此项获取，请在设置中配置可用的财务数据源。</p>)}
           </div>
         ) : (
           <div className="space-y-5">

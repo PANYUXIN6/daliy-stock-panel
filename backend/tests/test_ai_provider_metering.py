@@ -323,7 +323,7 @@ def real_credit_task(tmp_path, monkeypatch, request):
     )
     auth = AuthStore(tmp_path)
     admin = auth.bootstrap("admin", "admin-initial-secret")
-    user = auth.create_user("guest", "temporary-secret", "guest", None, actor_id=admin["id"])
+    user = auth.create_user("guest", "temporary-secret", actor_id=admin["id"])
     temporary, _ = auth.login("guest", "temporary-secret", "test", "")
     token, _ = auth.change_password(temporary, "temporary-secret", "permanent-secret")
     owner = UserContext(user["id"], "guest", tmp_path, session_token=token)

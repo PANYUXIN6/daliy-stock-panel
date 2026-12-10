@@ -4,9 +4,13 @@ import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { StockAnnouncementsSection } from './StockAnnouncementsSection'
-import { api, type StockAnnouncementSnapshot } from '@/lib/api'
+import { api, type StockAnnouncementSnapshot, type User } from '@/lib/api'
+import { AuthContext } from '@/lib/auth'
 import { QK } from '@/lib/queryKeys'
 import { toast } from './Toast'
+
+const adminUser: User = { id: 'admin', username: 'admin', role: 'admin', is_initial_admin: true, is_active: true, must_change_password: false, created_at: '', last_login_at: null, last_login_ip: null, login_count: 1 }
+const guestUser: User = { ...adminUser, id: 'guest', username: 'guest', role: 'guest', is_initial_admin: false }
 
 vi.mock('@/lib/api', () => ({ api: { stockAnnouncements: vi.fn(), stockAnnouncementsRefresh: vi.fn() } }))
 vi.mock('./Toast', () => ({ toast: vi.fn() }))
@@ -50,9 +54,9 @@ async function advance(ms = 1) {
   await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
 }
 
-async function render(code: string, assetType: 'stock' | 'index' | 'etf' = 'stock') {
+async function render(code: string, assetType: 'stock' | 'index' | 'etf' = 'stock', user: User = adminUser) {
   await act(async () => root.render(
-    <QueryClientProvider client={client}><StockAnnouncementsSection symbol={code} assetType={assetType} /></QueryClientProvider>,
+    <AuthContext.Provider value={user}><QueryClientProvider client={client}><StockAnnouncementsSection symbol={code} assetType={assetType} /></QueryClientProvider></AuthContext.Provider>,
   ))
   await advance()
 }
@@ -126,4 +130,13 @@ it('cancels an outstanding automatic refresh when the dialog closes', async () =
   await act(async () => root.render(null))
   await advance(500)
   expect(api.stockAnnouncementsRefresh).not.toHaveBeenCalled()
+})
+
+it('skips automatic refresh and hides manual refresh buttons for guest users', async () => {
+  await render(symbol, 'stock', guestUser)
+  await advance(1000)
+  expect(api.stockAnnouncementsRefresh).not.toHaveBeenCalled()
+  expect(host.querySelector('[aria-label="刷新近期公告"]')).toBeNull()
+  expect(host.textContent).not.toContain('立即拉取')
+  expect(host.textContent).toContain('尚未拉取')
 })

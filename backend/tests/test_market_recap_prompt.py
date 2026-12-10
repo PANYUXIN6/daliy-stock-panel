@@ -20,10 +20,8 @@ def accounts(tmp_path, monkeypatch):
     preferences._invalidate_cache()
     store = AuthStore(tmp_path)
     admin = store.bootstrap("admin", "initial-password")
-    users = {"admin": admin}
-    for role in ("pro", "guest"):
-        users[role] = store.create_user(role, "initial-password", role=role,
-                                        pro_expires_on="2099-12-31" if role == "pro" else None)
+    guest = store.create_user("guest", "initial-password")
+    users = {"admin": admin, "guest": guest}
     owners = {}
     for role, user in users.items():
         token, _ = store.login(role, "initial-password", role, "")
@@ -40,60 +38,45 @@ def accounts(tmp_path, monkeypatch):
 def test_prompt_http_permissions_isolation_limits_and_restore(accounts):
     _store, owners, app = accounts
     with TestClient(app) as client:
-        for role in ("pro", "admin"):
+        assert client.get("/api/market-recap/prompt").status_code == 401
+        for role in ("guest", "admin"):
             client.cookies.set("tf_session", owners[role].session_token)
             assert client.get("/api/market-recap/prompt").json()["custom"] == ""
             response = client.put("/api/market-recap/prompt", json={"prompt": f"  {role} 的模板  "})
             assert response.status_code == 200
             assert response.json()["custom"] == f"{role} 的模板"
-        client.cookies.set("tf_session", owners["pro"].session_token)
-        assert client.get("/api/market-recap/prompt").json()["custom"] == "pro 的模板"
+        client.cookies.set("tf_session", owners["guest"].session_token)
+        assert client.get("/api/market-recap/prompt").json()["custom"] == "guest 的模板"
         assert client.put("/api/market-recap/prompt", json={"prompt": "字" * 32_001}).status_code == 400
-        assert client.get("/api/market-recap/prompt").json()["custom"] == "pro 的模板"
+        assert client.get("/api/market-recap/prompt").json()["custom"] == "guest 的模板"
         assert client.put("/api/market-recap/prompt", json={"prompt": None}).status_code == 422
         restored = client.put("/api/market-recap/prompt", json={"prompt": " \n "}).json()
         assert restored["custom"] == "" and restored["customized"] is False
         assert restored["default"] == market_recap._SYSTEM_PROMPT
-        client.cookies.set("tf_session", owners["guest"].session_token)
-        assert client.get("/api/market-recap/prompt").status_code == 403
-        assert client.put("/api/market-recap/prompt", json={"prompt": "越权"}).status_code == 403
+        client.cookies.set("tf_session", owners["admin"].session_token)
+        assert client.get("/api/market-recap/prompt").json()["custom"] == "admin 的模板"
     # No template is ever stored in shared system preferences.
     shared = preferences._path()
     assert not shared.exists() or "market_recap_system_prompt" not in json.loads(shared.read_text())
 
 
-def test_downgraded_pro_uses_default_even_with_captured_context(accounts):
+def test_inactive_account_cannot_keep_using_or_changing_template(accounts):
     store, owners, app = accounts
-    owner = owners["pro"]
+    owner = owners["guest"]
     with user_scope(owner):
-        recap_prompt.save("我的模板")
+        recap_prompt.save("停用前模板")
         assert recap_prompt.snapshot()["source"] == "custom"
         with store._connection(True) as db:
-            db.execute("UPDATE users SET role='guest' WHERE id=?", (owner.id,))
-        assert recap_prompt.snapshot()["text"] == market_recap._SYSTEM_PROMPT
+            db.execute("UPDATE users SET is_active=0 WHERE id=?", (owner.id,))
+        with pytest.raises(recap_prompt.AuthError):
+            recap_prompt.snapshot()
     with TestClient(app) as client:
         client.cookies.set("tf_session", owner.session_token)
-        assert client.get("/api/market-recap/prompt").status_code == 403
-    with user_scope(owners["guest"]):
-        preferences.save({"market_recap_system_prompt": "旧模板"})
+        assert client.get("/api/market-recap/prompt").status_code == 401
+        assert client.put("/api/market-recap/prompt", json={"prompt": "停用更新"}).status_code == 401
+    # Background scope without session token falls back to default when inactive.
+    with user_scope(UserContext(owner.id, "guest", owner.data_dir)):
         assert recap_prompt.snapshot()["source"] == "default"
-
-
-def test_expired_pro_cannot_keep_using_or_changing_template(accounts):
-    store, owners, app = accounts
-    owner = owners["pro"]
-    with user_scope(owner):
-        recap_prompt.save("到期前模板")
-        with store._connection(True) as db:
-            db.execute("UPDATE users SET pro_expires_on='2000-01-01' WHERE id=?", (owner.id,))
-        assert recap_prompt.snapshot()["text"] == market_recap._SYSTEM_PROMPT
-    with TestClient(app) as client:
-        client.cookies.set("tf_session", owner.session_token)
-        assert client.get("/api/market-recap/prompt").status_code == 403
-        assert client.put("/api/market-recap/prompt", json={"prompt": "过期更新"}).status_code == 403
-    # Old personal settings remain available if the account is renewed.
-    with user_scope(owner):
-        assert preferences.load()["market_recap_system_prompt"] == "到期前模板"
 
 
 def test_generic_preferences_cannot_override_prompt(accounts):
@@ -101,7 +84,7 @@ def test_generic_preferences_cannot_override_prompt(accounts):
     _store, owners, app = accounts
     app.include_router(settings_router)
     with TestClient(app) as client:
-        for role in ("guest", "pro"):
+        for role in ("guest", "admin"):
             client.cookies.set("tf_session", owners[role].session_token)
             response = client.put("/api/settings/preferences/realtime-monitor", json={
                 "market_recap_system_prompt": "绕过专用接口" * 32_001,
@@ -128,7 +111,7 @@ async def test_manual_generation_uses_one_snapshot_and_archives_it(accounts, mod
     from app.services.analysis_archive import archive_analysis
     monkeypatch.setattr("app.services.shared_runtime.publish_data_update", lambda *args, **kwargs: None)
     _store, owners, _app = accounts
-    owner = owners["pro"]
+    owner = owners["guest"]
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=owner.data_dir))
     with user_scope(owner):
         recap_prompt.save("生成时模板")
@@ -149,15 +132,15 @@ async def test_manual_generation_uses_one_snapshot_and_archives_it(accounts, mod
     }
 
 
-async def test_schedule_uses_admin_template_and_keeps_pro_schedule_forbidden(accounts, model, monkeypatch):
+async def test_schedule_uses_admin_template_and_keeps_guest_schedule_forbidden(accounts, model, monkeypatch):
     from app.jobs import daily_pipeline
     store, owners, _app = accounts
     monkeypatch.setattr("app.services.trading_day.is_trading_day", lambda: True)
     monkeypatch.setattr("app.secrets_store.get_ai_key", lambda: "test-only")
     monkeypatch.setattr("app.services.shared_runtime.publish_data_update", lambda *args, **kwargs: None)
     monkeypatch.setattr(daily_pipeline, "_get_app_state", lambda: None)
-    with user_scope(owners["pro"]):
-        recap_prompt.save("Pro 模板")
+    with user_scope(owners["guest"]):
+        recap_prompt.save("访客模板")
         with pytest.raises(PermissionError):
             preferences.set_review_schedule(True, 16, 30)
     with user_scope(owners["admin"]):
@@ -168,7 +151,7 @@ async def test_schedule_uses_admin_template_and_keeps_pro_schedule_forbidden(acc
     assert model[0][0]["content"] == "管理员模板"
     with user_scope(owners["admin"]):
         assert market_recap_reports.list_reports()[0]["system_prompt"]["text"] == "管理员模板"
-    with user_scope(owners["pro"]):
+    with user_scope(owners["guest"]):
         assert market_recap_reports.list_reports() == []
     with store._connection(True) as db:
         db.execute("UPDATE users SET is_active=0 WHERE id=?", (owners["admin"].id,))

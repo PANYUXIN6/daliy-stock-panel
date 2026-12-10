@@ -59,7 +59,7 @@ class ToolSpec:
     label: str
     description: str
     group: str
-    default_min_role: Literal["guest", "pro", "admin"]
+    default_min_role: Literal["guest", "admin"]
     handler: Callable[[dict, ToolContext], dict]
     parameters: dict
     prompt_guidance: str

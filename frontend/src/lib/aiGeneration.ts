@@ -6,7 +6,7 @@ export interface AiCredits {
   policy_version: number
   period: string
   resets_at: string
-  role: 'guest' | 'pro' | 'admin'
+  role: 'guest' | 'admin'
   unlimited: boolean
   monthly_points: number | null
   used_points: number

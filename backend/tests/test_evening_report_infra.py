@@ -256,7 +256,7 @@ def test_browser_read_is_available_to_guest_but_shared_write_is_admin_only(tmp_p
     app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
     app.state.auth_store = AuthStore(tmp_path)
     app.state.auth_store.bootstrap('admin', 'initial-secret')
-    app.state.auth_store.create_user('guest', 'temporary-secret', 'guest', None)
+    app.state.auth_store.create_user('guest', 'temporary-secret')
     token, _ = app.state.auth_store.login('guest', 'temporary-secret', 'ip', '')
     token, _ = app.state.auth_store.change_password(token, 'temporary-secret', 'permanent-secret')
     app.include_router(evening_report.router)

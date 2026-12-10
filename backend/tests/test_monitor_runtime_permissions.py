@@ -27,8 +27,12 @@ def environment(tmp_path, monkeypatch):
     store = AuthStore(tmp_path)
     admin = store.bootstrap("admin", "initial-password")
     guest = store.create_user("guest", "temporary-password")
-    pro = store.create_user("prouser", "temporary-password", role="pro", pro_expires_on="2099-01-01")
-    users = {row["role"]: UserContext(row["id"], row["role"], tmp_path) for row in (admin, guest, pro)}
+    guest2 = store.create_user("guest2", "temporary-password")
+    users = {
+        "admin": UserContext(admin["id"], "admin", tmp_path),
+        "guest": UserContext(guest["id"], "guest", tmp_path),
+        "guest2": UserContext(guest2["id"], "guest", tmp_path),
+    }
     templates = tmp_path / "strategies" / "templates"
     templates.mkdir(parents=True)
     (templates / "permission_demo.py").write_text('''import polars as pl
@@ -116,7 +120,7 @@ def _auto_rule(env, owner, account="default", **changes):
         }, account_id=account)
 
 
-@pytest.mark.parametrize("role", ["guest", "pro", "admin"])
+@pytest.mark.parametrize("role", ["guest", "admin"])
 def test_old_monitors_and_lot_reminders_require_admin(environment, role):
     env, owner = environment, environment.users[role]
     with user_scope(owner):
@@ -168,7 +172,7 @@ def test_downgrade_clears_old_monitor_results_and_restricts_minute_subscription_
     assert "legacy_strategy" in env.registry.get(admin).monitor_engine.rules
 
 
-@pytest.mark.parametrize("role", ["guest", "pro", "admin"])
+@pytest.mark.parametrize("role", ["guest", "admin"])
 def test_strategy_follow_orders_work_without_visible_monitors_and_never_publish_internal_events(environment, role):
     env, owner = environment, environment.users[role]
     rule = _auto_rule(env, owner)
@@ -199,13 +203,13 @@ def test_visible_admin_strategy_and_internal_strategy_do_not_duplicate_orders(en
 
 
 def test_rule_lifecycle_frozen_accounts_and_owners_keep_strategy_subscriptions_isolated(environment):
-    env, guest, pro = environment, environment.users["guest"], environment.users["pro"]
+    env, guest, other = environment, environment.users["guest"], environment.users["guest2"]
     runtime = _tick(env, guest, 10)
     first = _auto_rule(env, guest)
     _auto_rule(env, guest, "second")
-    _auto_rule(env, pro)
+    _auto_rule(env, other)
     _tick(env, guest, 10)
-    _tick(env, pro, 22)  # 不把 guest 的池状态带到 pro；首帧只建立基线。
+    _tick(env, other, 22)  # 不把 guest 的池状态带到 other；首帧只建立基线。
     _tick(env, guest, 22)
     with user_scope(guest):
         assert len(paper.load_orders(env.root)) == 1
@@ -215,7 +219,7 @@ def test_rule_lifecycle_frozen_accounts_and_owners_keep_strategy_subscriptions_i
         paper.save_account(env.root, {**second, "status": "frozen"}, "second")
     _tick(env, guest, 10)
     assert runtime.paper_monitor_engine.rule_count == 0
-    with user_scope(pro):
+    with user_scope(other):
         assert paper.load_orders(env.root) == []
     with user_scope(guest):
         paper_auto.set_enabled(env.root, first["id"], True)
@@ -310,7 +314,7 @@ def test_live_abnormal_rules_observe_first_crossing_at_each_users_threshold(abno
         return pl.DataFrame({"symbol": [index], "timestamp": [int(clock * 1000)], "change_pct": [0.]})
 
     monkeypatch.setattr(service, "get_index_quotes", index_quotes)
-    users = [env.users["admin"], env.users["pro"]]
+    users = [env.users["admin"], env.users["guest2"]]
     runtimes = [env.registry.get(owner) for owner in users]
     # 测试授权之后的轮询编排。两个独立引擎都要实际运行；线上权限由同文件的角色用例覆盖。
     for runtime, threshold in zip(runtimes, (70, 90), strict=True):

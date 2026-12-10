@@ -72,7 +72,7 @@ function fmtArchivedAt(iso: string): string {
 export function Review() {
   const user = useCurrentUser()
   const isAdmin = user?.role === 'admin'
-  const canEditPrompt = isAdmin || user?.role === 'pro'
+  const canEditPrompt = Boolean(user)
   const [showPrompt, setShowPrompt] = useState(false)
   const quota = useAiFeature('market_recap')
   const qc = useQueryClient()

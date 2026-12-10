@@ -136,3 +136,42 @@ def test_formula_save_validation_prepares_financial_inputs(env, monkeypatch, aut
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=env.repo)))
     factors_trial._trial_nonempty(request, "net_margin_latest")
     assert env.fetch.call_count == 1
+
+
+def test_guest_strategy_and_factor_preparation_skip_remote_fetch(env, monkeypatch):
+    from app.config import settings
+    from app.services.auth import AuthStore
+    from app.services.user_context import UserContext, user_scope
+
+    monkeypatch.setattr(settings, "data_dir", env.root)
+    store = AuthStore(env.root)
+    store.bootstrap("admin", "initial-password")
+    guest = store.create_user("guest", "temp-password")
+    token, _ = store.login("guest", "temp-password", "test", "")
+    token, _ = store.change_password(token, "temp-password", "changed-password")
+
+    folder = env.root / "guest-strategies"
+    folder.mkdir()
+    (folder / "financial.py").write_text('''import polars as pl
+META = {"id": "financial_guest", "name": "financial_guest", "scoring": {"net_margin_latest": 1}}
+BASIC_FILTER = {"enabled": False}
+REQUIRED_FEATURES = {"net_margin_latest"}
+LOOKBACK_DAYS = 1
+def filter(df, params):
+    return pl.col("close") >= 10
+''')
+    engine = StrategyEngine(strategy_dirs=[folder])
+    service = ScreenerService(env.repo)
+    current = frame()
+
+    with user_scope(UserContext(guest["id"], "guest", env.root, session_token=token)):
+        ctx = service.build_strategy_context(
+            engine, date(2026, 9, 1), ["financial_guest"],
+            current=current, prepare_financials=True, pool=["600000.SH"],
+        )
+        assert ctx.local_financial_factors == frozenset({"net_margin_latest"})
+        env.fetch.assert_not_called()
+
+        panel = demand.prepare_factor_frame(env.root, current, ["net_margin_latest"])
+        assert panel["net_margin_latest"].item() is None
+        env.fetch.assert_not_called()

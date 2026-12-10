@@ -75,7 +75,7 @@ TOOLS = (
         "个股技术分析",
         "依据本地日线计算支撑、压力等关键价位与摘要。",
         "我的与个股",
-        "pro",
+        "guest",
         handler=_get_stock_analysis,
         parameters=parameters(
             {"symbol": {"type": "string", "description": "证券代码"}}, ["symbol"]
@@ -256,7 +256,7 @@ TOOLS += (
         "个股K线结构",
         "核对多空线、箱体、缺口与业绩断层。",
         "我的与个股",
-        "pro",
+        "guest",
         inspect_stock_structure,
         parameters(
             {

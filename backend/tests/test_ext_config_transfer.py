@@ -298,7 +298,7 @@ def test_http_permissions_preview_and_import_refresh(source, monkeypatch):
     app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=source))
     app.state.auth_store = AuthStore(source)
     app.state.auth_store.bootstrap("admin", "initial-secret")
-    user = app.state.auth_store.create_user("guest", "temporary-secret", "guest", None)
+    user = app.state.auth_store.create_user("guest", "temporary-secret")
     token, _ = app.state.auth_store.login("guest", "temporary-secret", "ip", "browser")
     guest_token, _ = app.state.auth_store.change_password(token, "temporary-secret", "changed-secret")
     app.include_router(auth.router)

@@ -283,7 +283,7 @@ export interface EmailSmtpConfig {
   from_address: string
   to_addresses: string[]
 }
-export type UserRole = 'admin' | 'pro' | 'guest'
+export type UserRole = 'admin' | 'guest'
 export interface AssistantToolPermission {
   name: string
   label: string
@@ -300,8 +300,8 @@ export interface AssistantToolPermissionsResponse {
   configuration_error: string | null
 }
 export interface User {
-  id: string; username: string; is_initial_admin: boolean; role: UserRole; pro_expires_on: string | null
-  is_active: boolean; deletion_pending?: boolean; must_change_password: boolean; created_at: string
+  id: string; username: string; is_initial_admin: boolean; role: UserRole
+  is_active: boolean; is_shared?: boolean; deletion_pending?: boolean; must_change_password: boolean; created_at: string
   last_login_at: string | null; last_login_ip: string | null; login_count: number
 }
 export interface AiUserUsage {

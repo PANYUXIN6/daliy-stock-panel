@@ -19,11 +19,9 @@ from app.services.user_context import UserContext, user_scope
 _GUEST_TOOLS = {
     "get_domain_skill", "get_evening_report", "search_securities", "get_stock_quote", "get_stock_daily", "get_market_overview", "get_indices",
     "get_sector_rotation", "get_regime", "get_abnormal", "get_watchlist", "add_to_watchlist",
-}
-_PRO_TOOLS = _GUEST_TOOLS | {
     "inspect_stock_structure", "explain_evening_stock", "get_sector_review", "get_stock_analysis", "get_financials", "list_strategies", "run_strategy",
 }
-_ADMIN_TOOLS = _PRO_TOOLS | {
+_ADMIN_TOOLS = _GUEST_TOOLS | {
     "list_data_capabilities", "check_data_coverage", "list_ext_tables", "query_ext_table",
     "get_sync_status", "get_lots",
 }
@@ -37,20 +35,16 @@ def actors(tmp_path, monkeypatch):
     admin = store.bootstrap("admin", "initial-admin-secret")
     token, _ = store.login("admin", "initial-admin-secret", "test", "")
     owners = {"admin": UserContext(admin["id"], "admin", tmp_path, session_token=token)}
-    for role in ("guest", "pro"):
-        user = store.create_user(
-            role, "temporary-secret", role,
-            "2099-12-31" if role == "pro" else None,
-            actor_id=admin["id"],
-        )
-        temporary, _ = store.login(role, "temporary-secret", "test", "")
+    for name in ("guest", "guest2"):
+        user = store.create_user(name, "temporary-secret", actor_id=admin["id"])
+        temporary, _ = store.login(name, "temporary-secret", "test", "")
         token, _ = store.change_password(temporary, "temporary-secret", "permanent-secret")
-        owners[role] = UserContext(user["id"], role, tmp_path, session_token=token)
+        owners[name] = UserContext(user["id"], "guest", tmp_path, session_token=token)
     return store, owners
 
 
 @pytest.mark.parametrize("role,expected", [
-    ("guest", _GUEST_TOOLS), ("pro", _PRO_TOOLS), ("admin", _ADMIN_TOOLS),
+    ("guest", _GUEST_TOOLS), ("admin", _ADMIN_TOOLS),
 ])
 def test_model_only_sees_current_roles_tools(actors, role, expected):
     _, owners = actors
@@ -60,7 +54,7 @@ def test_model_only_sees_current_roles_tools(actors, role, expected):
     assert len(schemas) == len(expected)
 
 
-@pytest.mark.parametrize("name", ["get_financials", "list_strategies"])
+@pytest.mark.parametrize("name", ["list_ext_tables", "get_lots"])
 async def test_unauthorized_local_and_core_tools_do_not_reach_handlers(
     actors, monkeypatch, name,
 ):
@@ -79,12 +73,17 @@ async def test_unauthorized_local_and_core_tools_do_not_reach_handlers(
     assert result["error"]
 
 
-async def test_queued_local_tool_rechecks_latest_role(actors, monkeypatch):
-    store, owners = actors
-    real_to_thread = asyncio.to_thread
+async def test_queued_local_tool_rechecks_latest_permissions(actors, monkeypatch):
+    from app.custom.assistant.permissions import set_tool_permissions
 
-    async def downgrade_before_worker(func):
-        store.update_user(owners["pro"].id, {"role": "guest"}, actor_id=owners["admin"].id)
+    _store, owners = actors
+    real_to_thread = asyncio.to_thread
+    permissions = {name: ("guest" if name in _GUEST_TOOLS else "admin") for name in _ADMIN_TOOLS}
+    permissions["get_financials"] = "admin"
+
+    async def revoke_before_worker(func):
+        with user_scope(owners["admin"]):
+            set_tool_permissions(permissions)
         return await real_to_thread(func)
 
     def forbidden(*args, **kwargs):
@@ -92,8 +91,8 @@ async def test_queued_local_tool_rechecks_latest_role(actors, monkeypatch):
 
     from dataclasses import replace
     monkeypatch.setitem(assistant_tools.TOOLS, "get_financials", replace(assistant_tools.TOOLS["get_financials"], handler=forbidden))
-    monkeypatch.setattr(assistant_tools.asyncio, "to_thread", downgrade_before_worker)
-    with user_scope(owners["pro"]):
+    monkeypatch.setattr(assistant_tools.asyncio, "to_thread", revoke_before_worker)
+    with user_scope(owners["guest"]):
         result = await assistant_tools.execute_assistant_tool(
             "get_financials", {}, assistant_tools.ToolContext.build(),
         )
@@ -173,8 +172,8 @@ async def test_guest_watchlist_requires_confirmation_and_only_writes_current_use
     results = [event for event in events if event["type"] == "tool_result"]
     assert len(results) == 1 and results[0]["ok"] is approve
     assert [row["symbol"] for row in rows] == (["600519.SH"] if approve else [])
-    for role in ("pro", "admin"):
-        with user_scope(owners[role]):
+    for name in ("guest2", "admin"):
+        with user_scope(owners[name]):
             assert watchlist.list_symbols() == []
 
 
@@ -187,9 +186,8 @@ async def test_permission_revoked_while_waiting_for_confirmation_prevents_write_
     captures = []
     _model_script(monkeypatch, "add_to_watchlist", captures)
     permissions = {name: "admin" for name in _ADMIN_TOOLS}
-    permissions.update(dict.fromkeys(_PRO_TOOLS, "pro"))
     permissions.update(dict.fromkeys(_GUEST_TOOLS, "guest"))
-    permissions["add_to_watchlist"] = "pro"
+    permissions["add_to_watchlist"] = "admin"
 
     async def revoke_and_approve(event):
         with user_scope(owners["admin"]):

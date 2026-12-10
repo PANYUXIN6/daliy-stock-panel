@@ -3,7 +3,12 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, expect, it, vi } from 'vitest'
+import { AuthContext } from '@/lib/auth'
+import type { User } from '@/lib/api'
 import { StockFinancialDetail } from './StockFinancialDetail'
+
+const adminUser: User = { id: 'admin', username: 'admin', role: 'admin', is_initial_admin: true, is_active: true, must_change_password: false, created_at: '', last_login_at: null, last_login_ip: null, login_count: 1 }
+const guestUser: User = { ...adminUser, id: 'guest', username: 'guest', role: 'guest', is_initial_admin: false }
 
 const mocks = vi.hoisted(() => ({ read: vi.fn(), fetch: vi.fn(), options: vi.fn() }))
 vi.mock('@/lib/api', () => ({ api: {
@@ -20,9 +25,9 @@ let root = createRoot(host)
 async function settle() {
   for (let i = 0; i < 5; i++) await act(async () => { await new Promise(r => setTimeout(r, 0)) })
 }
-async function render(symbol = '600000.SH') {
+async function render(symbol = '600000.SH', user: User = adminUser) {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-  await act(async () => root.render(<QueryClientProvider client={qc}><StockFinancialDetail symbol={symbol} name={symbol} /></QueryClientProvider>))
+  await act(async () => root.render(<AuthContext.Provider value={user}><QueryClientProvider client={qc}><StockFinancialDetail symbol={symbol} name={symbol} /></QueryClientProvider></AuthContext.Provider>))
   await settle()
 }
 afterEach(async () => {
@@ -165,4 +170,25 @@ it('重载可见更早年度的缺期，重试仍取原年度，切股或切表�
   await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent === '利润表')!.click())
   await settle()
   expect(host.textContent).not.toContain('2024-03-31')
+})
+
+it('guest 只浏览本地财务数据，不显示任何抓取按钮也不请求采集能力', async () => {
+  mocks.options.mockResolvedValue({ tables: ['metrics', 'income'] })
+  mocks.read.mockResolvedValue({ data: [] })
+  await render('600000.SH', guestUser)
+  expect(mocks.options).not.toHaveBeenCalled()
+  expect(host.textContent).toContain('暂无核心指标数据')
+  expect(host.textContent).not.toContain('获取该股核心指标')
+  expect(host.textContent).not.toContain('当前数据源不支持此项获取')
+
+  mocks.read.mockResolvedValue({
+    data: [{ period_end: '2026-06-30', roe: 12.3 }], history_start: '2024-10-18',
+    missing_periods: ['2026-09-30'],
+  })
+  await render('000001.SZ', guestUser)
+  expect(mocks.options).not.toHaveBeenCalled()
+  expect(host.textContent).toContain('12.30%')
+  expect(host.textContent).not.toContain('更新近 2 年')
+  expect(host.textContent).not.toContain('采集更多')
+  expect(host.textContent).not.toContain('重试补齐')
 })

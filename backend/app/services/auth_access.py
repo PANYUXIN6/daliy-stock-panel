@@ -61,14 +61,19 @@ def admin_required(path: str, method: str) -> bool:
                 "/api/settings/preferences/quote-interval",
             }
         return path.startswith("/api/ext-data/") and path.endswith(("/api-key", "/config/export"))
-    # 详情空态只允许显式补采单标的、单日期；批量维护仍限管理员。
-    if path == "/api/kline/minute/fetch" and method == "POST":
-        return False
     if path.startswith("/api/kline/"):
         return path not in {
             "/api/kline/instruments/names", "/api/kline/daily-batch", "/api/kline/minute-batch",
         }
-    if (path in {"/api/index/sync_instruments", "/api/index/sync_daily", "/api/index/etf-reference/sync", "/api/etf-flow/sync", "/api/intraday/refresh"}
+    if (path in {
+                "/api/index/sync_instruments",
+                "/api/index/sync_daily",
+                "/api/index/etf-reference/sync",
+                "/api/etf-flow/sync",
+                "/api/intraday/refresh",
+                "/api/financials/fetch",
+                "/api/stock-analysis/announcements/refresh",
+            }
             or path == "/api/screener/earnings-gap/verify"
             or path.startswith("/api/financials/sync/")
             or path == "/api/analysis-menus" or path.startswith("/api/analysis-menus/")):

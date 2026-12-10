@@ -746,7 +746,7 @@ export function Layout() {
         />
 
         <div className="border-t border-border px-3 py-2 text-xs text-muted">
-          {!railMode && <div className="mb-1 truncate" title={user?.username}>{user?.username} · {user?.role}{user?.role === 'pro' && <div>{user.pro_expires_on === null ? '永久 Pro' : `有效至 ${user.pro_expires_on}`}</div>}</div>}
+          {!railMode && <div className="mb-1 truncate" title={user?.username}>{user?.username} · {user?.role}</div>}
           <button
             className="text-secondary hover:text-foreground"
             title="退出登录"

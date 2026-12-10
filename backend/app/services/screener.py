@@ -598,18 +598,34 @@ class ScreenerService:
             current = self._load_enriched_for_date(as_of)
         financial_names = set()
         earnings_prices = None
+        allow_fetch = fetch_missing_financials
         if prepare_financials and self.asset_type == "stock" and timeframe == "1d":
-            from app.services.auth import require_current_session
+            from app.services.auth import AuthError, require_current_session
             from app.services.earnings_breakout import EarningsPriceSnapshot
             from app.services.financial_demand import prepare_strategies
+            from app.services.user_context import current_user
+
+            owner = current_user(required=False)
+            if allow_fetch and owner is not None:
+                if owner.session_token:
+                    allow_fetch = require_current_session()["role"] == "admin"
+                else:
+                    allow_fetch = owner.role == "admin"
+
+            def _require_admin_write():
+                user = require_current_session()
+                if user["role"] != "admin":
+                    raise AuthError("此操作仅限管理员", 403, "ADMIN_REQUIRED")
+                return user
+
             earnings_prices = EarningsPriceSnapshot()
             inputs = current.filter(pl.col("symbol").is_in(pool)) if pool and not current.is_empty() else current
             financial_names = prepare_strategies(
                 self.repo, engine, strategy_ids, inputs, as_of, overrides_map=overrides_map,
                 params_map=params_map,
-                before_write=require_current_session,
+                before_write=_require_admin_write,
                 price_snapshot=earnings_prices,
-                allow_fetch=fetch_missing_financials,
+                allow_fetch=allow_fetch,
             )
         if timeframe == "1m":
             # 分钟策略数据源是本地当日分钟K分区 (单分区文件直读), 与日线
@@ -667,7 +683,7 @@ class ScreenerService:
             market=market,
             cache_key=cache_key,
             earnings_prices=earnings_prices,
-            local_financial_factors=frozenset(financial_names) if not fetch_missing_financials else frozenset(),
+            local_financial_factors=frozenset(financial_names) if not allow_fetch else frozenset(),
         )
 
     def _load_minute_history(self, as_of: date, current: pl.DataFrame | None) -> pl.DataFrame:

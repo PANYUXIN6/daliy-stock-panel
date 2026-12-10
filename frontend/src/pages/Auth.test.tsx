@@ -25,7 +25,6 @@ const tempUser: User = {
   username: 'alice',
   role: 'guest',
   is_initial_admin: false,
-  pro_expires_on: null,
   is_active: true,
   must_change_password: true,
   created_at: '',

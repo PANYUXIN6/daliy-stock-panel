@@ -1,7 +1,5 @@
 """Administrator account management; no private-data impersonation endpoints."""
 
-from typing import Literal
-
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -27,15 +25,13 @@ class CreateUser(BaseModel):
     model_config = ConfigDict(extra="forbid")
     username: str = Field(min_length=3, max_length=64)
     password: str = Field(min_length=8, max_length=128)
-    role: Literal["admin", "pro", "guest"] = "guest"
-    pro_expires_on: str | None = None
+    is_shared: bool = False
 
 
 class UpdateUser(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    role: Literal["admin", "pro", "guest"] | None = None
-    pro_expires_on: str | None = None
     is_active: bool | None = None
+    is_shared: bool | None = None
 
 
 class ResetPassword(BaseModel):
@@ -80,8 +76,8 @@ def update_user(
     user_id: str, req: UpdateUser, request: Request, actor: str = Depends(require_admin)
 ):
     changes = req.model_dump(exclude_unset=True)
-    if any(changes.get(key, True) is None for key in ("role", "is_active")):
-        raise AuthError("角色和账号状态不能为空")
+    if any(changes.get(key, True) is None for key in ("is_active", "is_shared")):
+        raise AuthError("账号状态和共享状态不能为空")
     return {"user": store_for(request).update_user(user_id, changes, actor_id=actor)}
 
 

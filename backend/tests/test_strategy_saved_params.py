@@ -176,3 +176,51 @@ def test_saved_strategy_config_publishes_existing_config_update(tmp_path, monkey
         assert not (tmp_path / "runtime" / "data_update.json").exists()
     finally:
         bus.unsubscribe(subscription)
+
+
+def test_concurrent_patch_config_preserves_both_updates(tmp_path, monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.services.user_context import UserContext, user_scope
+
+    engine, _ = _make_engine()
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        strategy_engine=engine,
+        repo=SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path)),
+    )))
+    request.app.state.user_runtimes = SimpleNamespace(get=lambda _: request.app.state)
+    strategy_config.save_override(tmp_path, "saved_params", {"stop_loss": -0.05})
+
+    real_load = strategy_config.load_override
+    entered = threading.Event()
+
+    def slow_first_load(data_dir, strategy_id):
+        result = real_load(data_dir, strategy_id)
+        if not entered.is_set():
+            entered.set()
+            time.sleep(0.05)
+        return result
+
+    monkeypatch.setattr(strategy_config, "load_override", slow_first_load)
+    owner = UserContext("a" * 32, "guest", tmp_path)
+
+    def patch(overrides: dict):
+        with user_scope(owner):
+            strategy_api.patch_config(
+                strategy_api.SaveConfigRequest(strategy_id="saved_params", overrides=overrides),
+                request,
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(patch, {"params": {"min_value": 3}})
+        assert entered.wait(timeout=2)
+        f2 = pool.submit(patch, {"scoring": {"rsi_14": 1.0}})
+        f1.result()
+        f2.result()
+
+    saved = strategy_config.load_override(tmp_path, "saved_params")
+    assert saved["stop_loss"] == -0.05
+    assert saved["params"] == {"min_value": 3}
+    assert saved["scoring"] == {"rsi_14": 1.0}

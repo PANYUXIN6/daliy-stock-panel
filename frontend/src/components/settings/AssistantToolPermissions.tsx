@@ -5,8 +5,8 @@ import { api, type UserRole } from '@/lib/api'
 import { useCurrentUser } from '@/lib/auth'
 import { QK } from '@/lib/queryKeys'
 
-const ROLE_LABELS: Record<UserRole, string> = { guest: '游客', pro: 'Pro', admin: '管理员' }
-const ROLES: UserRole[] = ['guest', 'pro', 'admin']
+const ROLE_LABELS: Record<UserRole, string> = { guest: '游客', admin: '管理员' }
+const ROLES: UserRole[] = ['guest', 'admin']
 
 export function AssistantToolPermissions() {
   const isAdmin = useCurrentUser()?.role === 'admin'
@@ -31,7 +31,6 @@ export function AssistantToolPermissions() {
   }, new Map<string, typeof tools>())
   const counts = {
     guest: tools.filter(tool => permissions[tool.name] === 'guest').length,
-    pro: tools.filter(tool => permissions[tool.name] !== 'admin').length,
     admin: tools.length,
   }
   const save = useMutation({
@@ -58,7 +57,7 @@ export function AssistantToolPermissions() {
         <h2 id="assistant-tool-permissions-title" className="text-sm font-medium text-foreground">助手工具权限</h2>
       </div>
       <p className="text-xs leading-relaxed text-muted">
-        选择每个工具的最低可用角色。Pro 包含游客权限，管理员始终可用全部工具。模型只会看到当前用户有权使用的工具，执行前还会再次校验。
+        选择每个工具的最低可用角色。管理员始终可用全部工具。模型只会看到当前用户有权使用的工具，执行前还会再次校验。
       </p>
 
       {query.isLoading ? (

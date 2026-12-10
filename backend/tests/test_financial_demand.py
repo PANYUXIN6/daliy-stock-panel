@@ -207,7 +207,7 @@ def test_factor_preparation_fails_with_unavailable_symbols_instead_of_silent_ran
         demand.prepare_factors(env.root, frame, ["net_margin_latest"])
 
 
-def test_authenticated_guest_can_fetch_but_bulk_and_anonymous_stay_closed(env, monkeypatch):
+def test_financial_fetch_requires_admin_while_guest_can_read_local(env, monkeypatch):
     from app.config import settings
     from app.services.auth import AuthStore
     from app.services.auth_access import install_auth_middleware
@@ -217,7 +217,8 @@ def test_authenticated_guest_can_fetch_but_bulk_and_anonymous_stay_closed(env, m
     store.create_user("guest", "temporary-password")
     token, _ = store.login("guest", "temporary-password", "", "")
     store.change_password(token, "temporary-password", "new-guest-password")
-    token, _ = store.login("guest", "new-guest-password", "", "")
+    guest_token, _ = store.login("guest", "new-guest-password", "", "")
+    admin_token, _ = store.login("admin", "initial-password", "", "")
     app = FastAPI()
     app.state.repo = env.repo
     app.state.capabilities = CapabilitySet()
@@ -226,21 +227,23 @@ def test_authenticated_guest_can_fetch_but_bulk_and_anonymous_stay_closed(env, m
     with TestClient(app) as client:
         payload = {"symbol": "600000.SH", "table": "income"}
         assert client.post("/api/financials/fetch", json=payload).status_code == 401
-        client.cookies.set("tf_session", token)
+        client.cookies.set("tf_session", guest_token)
+        assert client.post("/api/financials/fetch", json=payload).status_code == 403
+        assert client.post("/api/financials/sync/income").status_code == 403
+        assert env.fetch.call_count == 0
+        client.cookies.set("tf_session", admin_token)
         response = client.post("/api/financials/fetch", json=payload)
         assert response.status_code == 200, response.text
         assert response.json()["rows"] == 2
-        assert client.get("/api/financials/income", params={"symbol": "600000.SH"}).json()["data"]
-        assert client.post("/api/financials/sync/income").status_code == 403
         assert client.post("/api/financials/fetch", json={**payload, "symbol": "../bad"}).status_code == 400
         assert client.post("/api/financials/fetch", json={**payload, "table": "all"}).status_code == 422
         assert client.post("/api/financials/fetch", json=payload, headers={"Origin": "https://foreign.test"}).status_code == 403
-        admin_token, _ = store.login("admin", "initial-password", "", "")
-        client.cookies.set("tf_session", admin_token)
         assert client.post("/api/financials/fetch", json=payload).json()["reused"] is True
         assert env.fetch.call_count == 1
         monkeypatch.setattr(financial_sync, "_financial_is_custom", lambda: True)
         assert client.post("/api/financials/sync/all").status_code == 410
+        client.cookies.set("tf_session", guest_token)
+        assert client.get("/api/financials/income", params={"symbol": "600000.SH"}).json()["data"]
 
 
 def test_prepare_tables_commits_validated_items_on_midway_rate_limit(env):

@@ -108,7 +108,8 @@ def test_api_read_refresh_roles_and_failure_preserves_old_snapshot(tmp_path, now
     store.create_user("guest", "temporary-password")
     token, _ = store.login("guest", "temporary-password", "", "")
     store.change_password(token, "temporary-password", "new-guest-password")
-    token, _ = store.login("guest", "new-guest-password", "", "")
+    guest_token, _ = store.login("guest", "new-guest-password", "", "")
+    admin_token, _ = store.login("admin", "initial-password", "", "")
     app = FastAPI()
     app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
     app.include_router(stock_analysis.router)
@@ -126,8 +127,12 @@ def test_api_read_refresh_roles_and_failure_preserves_old_snapshot(tmp_path, now
     with TestClient(app) as client:
         body = {"symbol": "600519.SH"}
         assert client.post(url + "/refresh", json=body).status_code == 401
-        client.cookies.set("tf_session", token)
+        client.cookies.set("tf_session", guest_token)
         assert client.get(url, params=body).json() == {**body, "fetched_at": None, "window": None, "items": []}
+        assert client.post(url + "/refresh", json=body).status_code == 403
+        org_map.assert_not_called()
+        post.assert_not_called()
+        client.cookies.set("tf_session", admin_token)
         for bad in ["000001.SH", "510300.SH", "../600519.SH"]:
             assert client.get(url, params={"symbol": bad}).status_code == 400
             assert client.post(url + "/refresh", json={"symbol": bad}).status_code == 400
@@ -136,6 +141,9 @@ def test_api_read_refresh_roles_and_failure_preserves_old_snapshot(tmp_path, now
         response = client.post(url + "/refresh", json=body)
         assert response.status_code == 200
         assert response.json()["fetched_at"] and response.json()["items"] == []
+        client.cookies.set("tf_session", guest_token)
+        assert client.get(url, params=body).json() == response.json()
+        client.cookies.set("tf_session", admin_token)
         now[0] += timedelta(seconds=3)
         for invalid in [httpx.Response(500, request=upstream), httpx.Response(200, request=upstream, json={})]:
             post.return_value = invalid

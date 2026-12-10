@@ -9,7 +9,7 @@ from app.services.auth import AuthStore
 
 
 @pytest.mark.parametrize('service_role', ['web', 'collector'])
-@pytest.mark.parametrize('role', [None, 'guest', 'pro', 'admin'])
+@pytest.mark.parametrize('role', [None, 'guest', 'admin'])
 @pytest.mark.parametrize('healthy', [True, False, None])
 def test_minute_refresh_read_status_respects_roles(tmp_path, monkeypatch, service_role, role, healthy):
     from app.config import settings
@@ -27,8 +27,7 @@ def test_minute_refresh_read_status_respects_roles(tmp_path, monkeypatch, servic
     token = None
     if role:
         if role != 'admin':
-            store.create_user(role, 'initial-secret', role,
-                              '2099-12-31' if role == 'pro' else None)
+            store.create_user(role, 'initial-secret')
         token, _ = store.login(role, 'initial-secret', 'test', '')
         if role != 'admin':
             token, _ = store.change_password(token, 'initial-secret', 'changed-secret')
@@ -62,7 +61,7 @@ def test_minute_refresh_read_status_respects_roles(tmp_path, monkeypatch, servic
                 'available': True, **(detail if role == 'admin' else {'healthy': healthy}),
             }
             assert response.json() == expected
-        if role in {'guest', 'pro'}:
+        if role == 'guest':
             for path in ('/api/settings/minute-refresh/status/private', '/api/settings/data-sources'):
                 assert client.get(path).status_code == 403
             assert client.put('/api/settings/preferences/realtime-monitor', json={
@@ -71,7 +70,7 @@ def test_minute_refresh_read_status_respects_roles(tmp_path, monkeypatch, servic
 
 
 @pytest.mark.parametrize('service_role', ['web', 'collector'])
-@pytest.mark.parametrize('role', [None, 'guest', 'pro', 'admin'])
+@pytest.mark.parametrize('role', [None, 'guest', 'admin'])
 def test_feature_routes_require_admin(tmp_path, monkeypatch, service_role, role):
     from app.config import settings
     from app.main import create_app
@@ -88,8 +87,7 @@ def test_feature_routes_require_admin(tmp_path, monkeypatch, service_role, role)
     token = None
     if role:
         if role != 'admin':
-            store.create_user(role, 'initial-secret', role,
-                              '2099-12-31' if role == 'pro' else None)
+            store.create_user(role, 'initial-secret')
         token, _ = store.login(role, 'initial-secret', 'test', '')
         if role != 'admin':
             token, _ = store.change_password(token, 'initial-secret', 'changed-secret')
@@ -128,7 +126,7 @@ def test_feature_routes_require_admin(tmp_path, monkeypatch, service_role, role)
 
 
 @pytest.mark.parametrize('service_role', ['web', 'collector'])
-@pytest.mark.parametrize('role', [None, 'guest', 'pro', 'admin'])
+@pytest.mark.parametrize('role', [None, 'guest', 'admin'])
 def test_rotation_analysis_is_available_to_authenticated_users(
     tmp_path, monkeypatch, service_role, role,
 ):
@@ -154,8 +152,7 @@ def test_rotation_analysis_is_available_to_authenticated_users(
     token = None
     if role:
         if role != 'admin':
-            store.create_user(role, 'initial-secret', role,
-                              '2099-12-31' if role == 'pro' else None)
+            store.create_user(role, 'initial-secret')
         token, _ = store.login(role, 'initial-secret', 'test', '')
         if role != 'admin':
             token, _ = store.change_password(token, 'initial-secret', 'changed-secret')
@@ -197,7 +194,7 @@ def test_rotation_analysis_is_available_to_authenticated_users(
                 {'type': 'delta', 'content': f'{kind}:{level}:关注主线'},
                 {'type': 'done'},
             ]
-        if role in {'guest', 'pro'}:
+        if role == 'guest':
             for method, path in (
                 ('POST', '/api/rps/rotation'),
                 ('POST', '/api/rps/rotation-analyze/private'),
@@ -209,9 +206,8 @@ def test_rotation_analysis_is_available_to_authenticated_users(
                 assert denied.json()['code'] == 'ADMIN_REQUIRED'
 
 
-@pytest.mark.parametrize('role', ['guest', 'pro'])
 @pytest.mark.parametrize('tool', ['run_backtest', 'get_lots'])
-async def test_assistant_cannot_bypass_feature_permissions(tmp_path, monkeypatch, tool, role):
+async def test_assistant_cannot_bypass_feature_permissions(tmp_path, monkeypatch, tool):
     from app.config import settings
     from app.custom.assistant.tools import ToolContext, execute_assistant_tool
     from app.services.user_context import UserContext, user_scope
@@ -219,11 +215,10 @@ async def test_assistant_cannot_bypass_feature_permissions(tmp_path, monkeypatch
     monkeypatch.setattr(settings, 'data_dir', tmp_path)
     store = AuthStore(tmp_path)
     store.bootstrap('admin', 'initial-secret')
-    user = store.create_user(role, 'initial-secret', role,
-                             '2099-12-31' if role == 'pro' else None)
-    token, _ = store.login(role, 'initial-secret', 'test', '')
+    user = store.create_user('guest', 'initial-secret')
+    token, _ = store.login('guest', 'initial-secret', 'test', '')
     token, _ = store.change_password(token, 'initial-secret', 'changed-secret')
-    with user_scope(UserContext(user['id'], role, tmp_path, session_token=token)):
+    with user_scope(UserContext(user['id'], 'guest', tmp_path, session_token=token)):
         result = await execute_assistant_tool(tool, {}, ToolContext(data_dir=tmp_path))
     assert result == {'ok': False, 'error': '未知工具: run_backtest' if tool == 'run_backtest' else '此操作仅限管理员'}
 
@@ -242,7 +237,7 @@ def test_only_screener_metadata_is_registered(service_role):
 
 
 @pytest.mark.parametrize('service_role', ['web', 'collector'])
-@pytest.mark.parametrize('role', [None, 'guest', 'pro', 'admin'])
+@pytest.mark.parametrize('role', [None, 'guest', 'admin'])
 def test_strategy_overlay_metadata_remains_readable_without_opening_signals(
     tmp_path, monkeypatch, service_role, role,
 ):
@@ -262,8 +257,7 @@ def test_strategy_overlay_metadata_remains_readable_without_opening_signals(
     token = None
     if role:
         if role != 'admin':
-            store.create_user(role, 'initial-secret', role,
-                              '2099-12-31' if role == 'pro' else None)
+            store.create_user(role, 'initial-secret')
         token, _ = store.login(role, 'initial-secret', 'test', '')
         if role != 'admin':
             token, _ = store.change_password(token, 'initial-secret', 'changed-secret')

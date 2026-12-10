@@ -70,7 +70,7 @@ vi.mock('@/components/DatePicker', () => ({
 
 const admin: User = {
   id: 'a'.repeat(32), username: 'admin', role: 'admin', is_initial_admin: true,
-  pro_expires_on: null, is_active: true, must_change_password: false,
+  is_active: true, must_change_password: false,
   created_at: '', last_login_at: null, last_login_ip: null, login_count: 0,
 }
 const pending: VerificationData = {
@@ -189,8 +189,8 @@ it.each(['running', 'pending'] as const)('重新打开已有%s核验任务只恢
   expect(mocks.verify).not.toHaveBeenCalled()
 })
 
-it.each(['guest', 'pro'] as const)('非管理员%s仅浏览本地结果，不发任务查询或采集命令', async role => {
-  await render({ verification: { ...pending, status: 'running', job_id: 'admin-job' } }, { ...admin, role })
+it('非管理员 guest 仅浏览本地结果，不发任务查询或采集命令', async () => {
+  await render({ verification: { ...pending, status: 'running', job_id: 'admin-job' } }, { ...admin, role: 'guest' })
   expect(host.textContent).not.toContain('重新核验')
   expect(host.textContent).toContain('按需准备财务数据')
   expect(mocks.pipelineJob).not.toHaveBeenCalled()

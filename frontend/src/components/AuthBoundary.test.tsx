@@ -9,7 +9,7 @@ import type { AuthStatus, User } from '@/lib/api'
 
 const mocks = vi.hoisted(() => ({ status: vi.fn(), login: vi.fn(), change: vi.fn(), logout: vi.fn() }))
 vi.mock('@/lib/api', () => ({ api: { authStatus: mocks.status, authLogin: mocks.login, authChangePassword: mocks.change, authLogout: mocks.logout } }))
-const user: User = { id: 'user-a', username: 'alice', role: 'guest', is_initial_admin: false, pro_expires_on: null, is_active: true, must_change_password: false, created_at: '', last_login_at: null, last_login_ip: null, login_count: 0 }
+const user: User = { id: 'user-a', username: 'alice', role: 'guest', is_initial_admin: false, is_active: true, must_change_password: false, created_at: '', last_login_at: null, last_login_ip: null, login_count: 0 }
 const anonymous: AuthStatus = { configured: true, authenticated: false, user: null, expires_at: null }
 const authenticated = (change = false): AuthStatus => ({ configured: true, authenticated: true, user: { ...user, must_change_password: change }, expires_at: new Date(Date.now() + 86400000).toISOString() })
 let host: HTMLDivElement

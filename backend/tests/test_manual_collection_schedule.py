@@ -40,7 +40,7 @@ def test_scheduler_registers_beijing_postmarket_and_keeps_maintenance(tmp_path, 
             assert str(reference.trigger.timezone) == "Asia/Shanghai"
             assert reference.coalesce and reference.max_instances == 1
             etf_flow = scheduler.get_job("etf_flow")
-            assert str(etf_flow.trigger).endswith("hour='20-23', minute='0,15,30,45']")
+            assert str(etf_flow.trigger).endswith("hour='16-23', minute='0,15,30,45']")
             assert str(etf_flow.trigger.timezone) == "Asia/Shanghai"
             assert etf_flow.coalesce and etf_flow.max_instances == 1
             postmarket = scheduler.get_job("daily_pipeline")

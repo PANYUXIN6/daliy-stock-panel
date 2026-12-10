@@ -230,7 +230,8 @@ def sync_env(tmp_path, monkeypatch):
 def test_sync_persists_partial_results_and_refreshes_snapshot(sync_env):
     repo, source, nav, daily = sync_env
     result = sync.sync_board(repo, None, source=source, nav_provider=nav, daily_provider=daily)
-    assert result["flow_as_of"] == DAYS[-1]
+    assert result["flow_as_of"] == DAYS[-2]
+    assert result["expected_flow_as_of"] == DAYS[-2]
     snapshot = flow.read_snapshot(repo.store.data_dir)
     assert snapshot["daily"][0]["net_flow_yuan"] == 800
     assert "分钟数据能力不可用" in result["stage_errors"]
@@ -247,18 +248,18 @@ def test_szse_sync_imports_entire_report_once_and_retries_missing_fund(sync_env)
         calls.append((str(start), str(end)))
         data = fetch(start, end)
         if len(calls) == 1:
-            return data.filter((pl.col("date") != date.fromisoformat(DAYS[-1])) | (pl.col("symbol") != missing_symbol))
+            return data.filter((pl.col("date") != date.fromisoformat(DAYS[-2])) | (pl.col("symbol") != missing_symbol))
         return data.filter(pl.col("symbol") != "159001.SZ")
 
     source.szse_share_report = fetch_range
     result = sync.sync_board(repo, None, source=source, nav_provider=nav, daily_provider=daily)
-    assert calls == [(DAYS[0], DAYS[-1])]
-    assert result["flow_as_of"] == DAYS[-2]
-    assert flow.read_snapshot(repo.store.data_dir)["daily"][-1]["net_flow_yuan"] is None
+    assert calls == [(DAYS[0], DAYS[-2])]
+    assert result["flow_as_of"] is None
+    assert flow.read_snapshot(repo.store.data_dir)["daily"][0]["net_flow_yuan"] is None
     result = sync.sync_board(repo, None, source=source, nav_provider=nav, daily_provider=daily)
-    assert result["flow_as_of"] == DAYS[-1]
-    assert calls[1:] == [(DAYS[-2], DAYS[-1])]
-    archive = pl.read_parquet(szse_etf_shares.partition_path(repo.store.data_dir, DAYS[-1]))
+    assert result["flow_as_of"] == DAYS[-2]
+    assert calls[1:] == [(DAYS[-2], DAYS[-2])]
+    archive = pl.read_parquet(szse_etf_shares.partition_path(repo.store.data_dir, DAYS[-2]))
     assert archive.filter(pl.col("symbol") == "159001.SZ").select("name", "shares").rows() == [("159001.SZ", 120)]
     assert archive["symbol"].n_unique() == archive.height == 10
     assert not any(r["symbol"] == "159001.SZ" for r in flow.read_snapshot(repo.store.data_dir)["funds"])
@@ -356,7 +357,8 @@ def test_sync_refreshes_expired_calendar_before_selecting_dates(sync_env, monkey
 
     monkeypatch.setattr(trading_day, "sync_calendar", refresh)
     result = sync.sync_board(repo, None, source=source, nav_provider=nav, daily_provider=daily)
-    assert result["flow_as_of"] == (DAYS[-1] if refresh_succeeds else DAYS[-2])
+    assert result["flow_as_of"] == DAYS[-2]
+    assert flow.read_snapshot(repo.store.data_dir)["sessions"][-1] == (DAYS[-1] if refresh_succeeds else DAYS[-2])
     assert ("交易日历未覆盖今天，仅更新已确认日期" in result["stage_errors"]) is not refresh_succeeds
 
 
@@ -376,11 +378,14 @@ def test_cancel_preserves_snapshot_and_supplier_errors_are_sanitized(sync_env):
     def fail(*_):
         raise ValueError("secret-credential")
 
+    snapshot = json.loads(path.read_text())
+    snapshot["nav"] = [row for row in snapshot["nav"] if row["date"] != DAYS[-2]]
+    path.write_text(json.dumps(snapshot))
     nav.get_fund_nav = fail
     sync.sync_board(repo, None, source=source, nav_provider=nav, daily_provider=daily)
     status = path.with_name("etf_flow_status.json").read_text()
     assert "secret-credential" not in status and "单位净值" in status
-    assert flow.read_snapshot(repo.store.data_dir)["daily"][0]["net_flow_yuan"] == 800
+    assert flow.read_snapshot(repo.store.data_dir)["daily"][0]["net_flow_yuan"] is None
 
 
 def test_api_auth_validation_and_collector_ownership(tmp_path, monkeypatch):
@@ -530,8 +535,35 @@ def test_history_resume_does_not_refetch_complete_share_and_nav_inputs(sync_env)
     source.sse_shares = source.szse_share_report = unexpected
     nav.get_fund_nav = unexpected
     result = sync.sync_board(repo, None, full_history=True, source=source, nav_provider=nav, daily_provider=daily)
-    assert result['flow_as_of'] == DAYS[-1]
+    assert result['flow_as_of'] == DAYS[-2]
     assert flow.read_snapshot(repo.store.data_dir)['daily'][0]['net_flow_yuan'] == 800
+
+
+def test_repeat_sync_skips_already_fetched_nav_and_t_plus_1_shares(sync_env):
+    repo, source, nav, daily = sync_env
+    nav_calls = []
+    original_nav = nav.get_fund_nav
+
+    def tracked_nav(symbols, start, end):
+        nav_calls.append((tuple(symbols), str(start), str(end)))
+        return original_nav(symbols, start, end)
+
+    nav.get_fund_nav = tracked_nav
+    # Simulate live exchanges: T-day shares are not published on T evening.
+    original_sse = source.sse_shares
+    original_szse = source.szse_share_report
+    source.sse_shares = lambda day, symbols, **k: [] if str(day) == DAYS[-1] else original_sse(day, symbols, **k)
+    source.szse_share_report = lambda start, end: original_szse(start, end).filter(pl.col("date") < date.fromisoformat(DAYS[-1]))
+
+    first = sync.sync_board(repo, None, source=source, nav_provider=nav, daily_provider=daily)
+    assert first["flow_as_of"] == DAYS[-2]
+    assert "目标交易日的深交所ETF份额报表尚未入库" not in first["stage_errors"]
+    assert len(nav_calls) == len(FOCUS_SYMBOLS)
+
+    nav_calls.clear()
+    second = sync.sync_board(repo, None, source=source, nav_provider=nav, daily_provider=daily)
+    assert second["flow_as_of"] == DAYS[-2]
+    assert nav_calls == []
 
 
 def test_sync_minutes_with_real_collect_minutes_lock_persists_without_deadlock(sync_env, monkeypatch):
@@ -587,6 +619,6 @@ def test_sync_minutes_with_real_collect_minutes_lock_persists_without_deadlock(s
         snapshot = flow.read_snapshot(data_dir)
         assert snapshot["profiles"][DAYS[-1]]["covered"] == len(FOCUS_SYMBOLS)
         assert snapshot["profiles"][DAYS[-1]]["points"][0]["index_close"] == pytest.approx(3005.0)
-        assert result["flow_as_of"] == DAYS[-1]
+        assert result["flow_as_of"] == DAYS[-2]
     finally:
         repo.db.close()

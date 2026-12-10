@@ -365,7 +365,6 @@ def test_retry_after_recompute_failure_does_not_fetch_day_k_again(env, monkeypat
 
 
 def test_known_bad_data_blocks_dependents_but_not_other_stock_or_etf(env, monkeypatch):
-    from app.backtest.engine import BacktestEngine
     from app.services import daily_health
     from app.services.screener import ScreenerService
 
@@ -375,8 +374,6 @@ def test_known_bad_data_blocks_dependents_but_not_other_stock_or_etf(env, monkey
     other = env.repo.get_daily(B, BAD_DAY, TODAY, columns=["symbol", "date", "close"])
     assert other.height == 4 and set(other["close"].to_list()) == {20.0}
     daily_health.assert_usable(env.root, "etf")
-    with pytest.raises(daily_health.DailyIntegrityError):
-        BacktestEngine(env.repo).data_generation_await(timeout_s=0.01)
     with pytest.raises(daily_health.DailyIntegrityError):
         ScreenerService(env.repo).run(TODAY, ["close > 0"])
 
@@ -556,25 +553,6 @@ def test_empty_recomputed_market_result_removes_old_rows_only_in_repaired_range(
     pl.DataFrame({"date": [before, BAD_DAY], "score": [50.0, 99.0]}).write_parquet(regime)
     regime_builder.replace_regime_range(env.root, BAD_DAY, TODAY, pl.DataFrame())
     assert pl.read_parquet(regime)["date"].to_list() == [before]
-
-
-def test_daily_correction_invalidates_completed_reconnect_jobs_only(env, private_owner, monkeypatch):
-    import time
-
-    from app.api import backtest
-    from app.services import daily_health
-
-    completed = backtest._BacktestJob("completed")
-    running = backtest._BacktestJob("running")
-    etf = backtest._BacktestJob("etf", asset_type="etf")
-    for job in (completed, etf):
-        job.done, job.finish_ts = True, time.time()
-    monkeypatch.setattr(backtest, "_running_jobs", {j.key: j for j in (completed, running, etf)})
-    daily_health.record_issues(private_owner.data_dir, [
-        data_integrity.IntegrityIssue(BAD_DAY, "kline_daily", "invalid", symbols=(A,)),
-    ])
-    backtest._cleanup_stale_jobs()
-    assert set(backtest._running_jobs) == {"running", "etf"}
 
 
 def test_manual_check_never_fetches_trading_calendar(env, monkeypatch):

@@ -3,12 +3,18 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from app.market_time import cn_now
+from app.services.fs_utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
+
+# (path, mtime_ns, size) → (start_date, end_date, frozenset(days), raw_dict)
+_CACHE_LOCK = threading.Lock()
+_CALENDAR_CACHE: dict[str, tuple[tuple[int, int], tuple[date, date, frozenset[str]] | None, dict]] = {}
 
 
 def _path(data_dir: Path | None = None) -> Path:
@@ -16,6 +22,40 @@ def _path(data_dir: Path | None = None) -> Path:
         from app.config import settings
         data_dir = settings.data_dir
     return data_dir / "calendar" / "trading_days.json"
+
+
+def _load_cached(data_dir: Path | None = None) -> tuple[tuple[date, date, frozenset[str]] | None, dict]:
+    path = _path(data_dir)
+    key = str(path)
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        with _CACHE_LOCK:
+            _CALENDAR_CACHE.pop(key, None)
+        return None, {}
+    sig = (st.st_mtime_ns, st.st_size)
+    with _CACHE_LOCK:
+        cached = _CALENDAR_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return cached[1], cached[2]
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, {}
+    parsed: tuple[date, date, frozenset[str]] | None = None
+    if isinstance(raw, dict) and raw.get("start") and raw.get("end") and isinstance(raw.get("days"), list):
+        parsed = (
+            date.fromisoformat(raw["start"]),
+            date.fromisoformat(raw["end"]),
+            frozenset(raw["days"]),
+        )
+    elif not isinstance(raw, dict):
+        raw = {}
+    with _CACHE_LOCK:
+        if len(_CALENDAR_CACHE) > 64:
+            _CALENDAR_CACHE.clear()
+        _CALENDAR_CACHE[key] = (sig, parsed, raw)
+    return parsed, raw
 
 
 def sync_calendar(data_dir: Path | None = None) -> dict:
@@ -45,25 +85,26 @@ def sync_calendar(data_dir: Path | None = None) -> dict:
         payload["end"] = max(previous["end"], payload["end"])
     path = _path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False))
+    with _CACHE_LOCK:
+        _CALENDAR_CACHE.pop(str(path), None)
     from app.services.shared_runtime import publish_data_update
     publish_data_update(path.parent.parent, ["calendar"])
     return {"updated": True, "start": payload["start"], "end": payload["end"]}
 
 
 def calendar_status(data_dir: Path | None = None) -> dict:
-    try:
-        return json.loads(_path(data_dir).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
+    _, raw = _load_cached(data_dir)
+    return dict(raw)
 
 
 def is_trading_day(now: datetime | None = None, *, data_dir: Path | None = None) -> bool | None:
     """True=交易日，False=日历确认休市，None=本地日历尚未覆盖。绝不联网。"""
     day = (now or cn_now()).date()
-    calendar = calendar_status(data_dir)
-    if not calendar or not (date.fromisoformat(calendar["start"]) <= day <= date.fromisoformat(calendar["end"])):
+    parsed, _ = _load_cached(data_dir)
+    if parsed is None:
         return None
-    return day.isoformat() in calendar["days"]
+    start_date, end_date, days_set = parsed
+    if not (start_date <= day <= end_date):
+        return None
+    return day.isoformat() in days_set

@@ -75,7 +75,7 @@ def service(monkeypatch) -> tuple[QuoteService, _StubRepo, dict]:
 
 
 def test_final_snapshot_before_boundary_skips_disk(service) -> None:
-    """竞价前快照 (时间戳 < 15:00): 通知读者, 不写 daily/enriched。"""
+    """竞价前快照 (时间戳 < 15:00): 0 条达到定版边界时保留原元信息与缓存, 不写 daily/enriched 也不误广播。"""
     qs, repo, events = service
     boundary = _beijing_ms(15, 0)
 
@@ -87,7 +87,7 @@ def test_final_snapshot_before_boundary_skips_disk(service) -> None:
     assert qs._last_final_confirmed is False
     assert repo.calls == []          # 未写 kline_daily
     assert events["enriched"] == 0   # 未写 enriched
-    assert events["broadcast"] == 1  # 展示缓存路径仍走通
+    assert events["broadcast"] == 0  # 0 条确认时不触发空广播
 
 
 def test_final_snapshot_after_boundary_writes(service) -> None:

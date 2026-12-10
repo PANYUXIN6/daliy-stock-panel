@@ -14,7 +14,7 @@ const chart = vi.hoisted(() => ({
   resize: vi.fn(),
   dispose: vi.fn(),
   getZr: () => ({ on: vi.fn(), off: vi.fn() }),
-  getOption: () => ({ dataZoom: [{ start: 0, end: 100 }] }),
+  getOption: vi.fn(() => ({ dataZoom: [{ start: 0, end: 100 }] })),
   containPixel: () => false,
   convertFromPixel: () => [0, 0],
 }))
@@ -37,6 +37,9 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
   chart.handlers = {}
   chart.setOption.mockClear()
+  chart.resize.mockClear()
+  chart.dispose.mockClear()
+  chart.getOption.mockClear()
   chart.on.mockImplementation((name: string, callback: (event?: any) => void) => {
     chart.handlers[name] = callback
   })
@@ -318,4 +321,37 @@ it('ETF日K读数、主价格轴与多空线使用三位精度，日期轴仍为
   expect(option.xAxis[0].data).toEqual(['2026-11-05'])
   expect(host.textContent).toContain('0.828')
   expect(host.textContent).toContain('0.827')
+})
+
+it('linkedPrice 走增量 setOption，副图高度变更走 resize 不 dispose，dataZoom 直读事件参数不调 getOption', async () => {
+  const data = rows(10)
+  const indicators = ['vol']
+  const nextIndicators = ['vol', 'macd']
+  await act(async () => root.render(
+    <EChartsCandlestick symbol="600000.SH" data={data} height={400} activeIndicators={indicators} linkedPrice={null} />,
+  ))
+  chart.setOption.mockClear()
+  chart.resize.mockClear()
+  chart.dispose.mockClear()
+
+  // 1) 悬停联动价位更新：必须走增量 setOption（无 notMerge=true）
+  await act(async () => root.render(
+    <EChartsCandlestick symbol="600000.SH" data={data} height={400} activeIndicators={indicators} linkedPrice={10.5} />,
+  ))
+  expect(chart.setOption).toHaveBeenCalledTimes(1)
+  expect(chart.setOption.mock.calls[0][1]).toBeUndefined()
+  expect((chart.setOption.mock.calls[0][0] as any).series[0].id).toBe('__linked-price')
+  expect((chart.setOption.mock.calls[0][0] as any).series[0].markLine.data[0].yAxis).toBe(10.5)
+
+  // 2) 增加副图改变 chartHeight：走 chart.resize({ height })，严禁 dispose 重建
+  await act(async () => root.render(
+    <EChartsCandlestick symbol="600000.SH" data={data} height={500} activeIndicators={nextIndicators} linkedPrice={10.5} />,
+  ))
+  expect(chart.dispose).not.toHaveBeenCalled()
+  expect(chart.resize).toHaveBeenCalledWith({ height: 460 })
+
+  // 3) dataZoom 携带 batch 参数时直读，不调用 chart.getOption()
+  chart.getOption.mockClear()
+  await act(async () => { chart.handlers.dataZoom?.({ batch: [{ start: 10, end: 80 }] }) })
+  expect(chart.getOption).not.toHaveBeenCalled()
 })

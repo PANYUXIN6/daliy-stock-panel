@@ -130,6 +130,12 @@ def _sync_user(root, user, wanted):
             changed = True
     if _registry:
         _registry.get(user).monitor_engine.set_rules(monitor_rules.load_all(root))
+    if changed:
+        from app.services.user_runtime import invalidate_background_active_cache
+
+        invalidate_background_active_cache()
+        if _registry and hasattr(_registry, "invalidate_background_active"):
+            _registry.invalidate_background_active()
     return changed
 
 
@@ -168,6 +174,11 @@ def _suspend_user_attack(root, user, today: str, reason: str) -> bool:
     monitor_rules.save_one(root, updated)
     if _registry:
         _registry.get(user).monitor_engine.set_rules(monitor_rules.load_all(root))
+    from app.services.user_runtime import invalidate_background_active_cache
+
+    invalidate_background_active_cache()
+    if _registry and hasattr(_registry, "invalidate_background_active"):
+        _registry.invalidate_background_active()
     return True
 
 

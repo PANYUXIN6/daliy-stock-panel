@@ -2,14 +2,12 @@
 
 import numpy as np
 
-from app.backtest.matrix import (
+from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
-    make_signal_matrix,
+    ma_breakdown_exit,
     matrix_feature,
-)
-from app.backtest.matrix import (
-    valid_shift as shift,
+    single_signal_matrix,
 )
 
 META = {
@@ -73,15 +71,13 @@ class LowVolatilityLeaderMatrixStrategy:
             entry &= matrix_feature(market, "annual_vol_20d") < float(params.get("vol_max", 0.30))
         if params.get("require_above_ma20", True):
             entry &= market.close > ma20
-        exit_ = (market.close < ma20) & (shift(market.close, 1) >= shift(ma20, 1))
-        return make_signal_matrix(
+        exit_ = ma_breakdown_exit(market, ma_values=ma20)
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=exit_.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_ma20_breakout",),
-            exit_signal_ids=("signal_ma20_breakdown",),
+            entry,
+            exit_,
+            entry_id="signal_ma20_breakout",
+            exit_id="signal_ma20_breakdown",
         )
 
 

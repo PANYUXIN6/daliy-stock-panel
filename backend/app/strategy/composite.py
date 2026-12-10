@@ -178,7 +178,7 @@ def merge_signal_matrices(
 
     返回合并后的 SignalMatrix。
     """
-    from app.backtest.matrix import make_signal_matrix
+    from app.strategy.matrix import make_signal_matrix
 
     n_times, n_assets = shape
     n_children = len(sigs)

@@ -5,10 +5,15 @@ import type { AssistantEvent, ChatHistoryMessage } from './client'
 const fixtures = vi.hoisted(() => ({
   replies: [] as AssistantEvent[][],
   requests: [] as { messages: ChatHistoryMessage[] }[],
+  customStream: null as ((body: { messages: ChatHistoryMessage[] }, signal?: AbortSignal) => AsyncGenerator<AssistantEvent>) | null,
 }))
 vi.mock('./client', () => ({
-  assistantChatStream: async function* (body: { messages: ChatHistoryMessage[] }) {
+  assistantChatStream: async function* (body: { messages: ChatHistoryMessage[] }, signal?: AbortSignal) {
     fixtures.requests.push(structuredClone(body))
+    if (fixtures.customStream) {
+      yield* fixtures.customStream(body, signal)
+      return
+    }
     for (const event of fixtures.replies.shift() ?? [{ type: 'done' }]) yield event
   },
   decideAssistantAction: async () => undefined,
@@ -19,6 +24,7 @@ beforeEach(() => {
   localStorage.clear()
   fixtures.replies.length = 0
   fixtures.requests.length = 0
+  fixtures.customStream = null
 })
 
 async function load(owner = 'owner-a') {
@@ -96,4 +102,35 @@ it('keeps saved reasoning inside its existing account partition', async () => {
   expect(fixtures.requests[1].messages).toEqual([{ role: 'user', content: 'B的问题' }])
   expect(localStorage.getItem('tf-user:owner-a:assistant.sessions.v1')).toContain('A的推理')
   expect(localStorage.getItem('tf-user:owner-b:assistant.sessions.v1')).not.toContain('A的推理')
+})
+
+it('routes abort notice and streaming=false to the original session when switching to a new session mid-stream', async () => {
+  fixtures.customStream = async function* (_body, signal) {
+    yield { type: 'delta', content: '半截回答' }
+    await new Promise<void>((_resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })
+    })
+  }
+  const store = await load()
+  store.sendMessage('旧会话问题')
+  const firstSessionId = store.activeSession()!.id
+  await vi.waitFor(() => {
+    const msg = store.activeSession()?.messages.find(m => m.role === 'assistant')
+    expect(msg && msg.role === 'assistant' ? msg.content : '').toBe('半截回答')
+  })
+
+  // 生成中新建会话，中断旧流
+  store.newSession()
+  const secondSessionId = store.activeSession()!.id
+  expect(secondSessionId).not.toBe(firstSessionId)
+
+  await vi.waitFor(() => {
+    const saved = JSON.parse(store.storage.getItem('assistant.sessions.v1')!)
+    const first = saved.sessions.find((s: any) => s.id === firstSessionId)
+    const assistantMsg = first.messages.find((m: any) => m.role === 'assistant')
+    expect(assistantMsg.streaming).toBe(false)
+    expect(first.messages.some((m: any) => m.role === 'notice' && m.content.includes('已中断'))).toBe(true)
+  })
+  // 新会话不得被旧流中断提示污染
+  expect(store.activeSession()?.messages).toEqual([])
 })

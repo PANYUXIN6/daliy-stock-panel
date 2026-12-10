@@ -1,9 +1,9 @@
-import { sessionEventSource } from '@/lib/sessionRuntime'
+import { isSessionLocked, sessionEventSource } from '@/lib/sessionRuntime'
+import { cnToday } from './format'
 import { useEffect, useRef, useCallback, useSyncExternalStore } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { SSE_INVALIDATE_PREFIXES, QK, DATASET_QUERY_PREFIXES, dataUpdateQueryPrefixes } from './queryKeys'
 import { klineDailyLatestQueryOptions, mergeLatestKlineRow } from './kline'
-import { getQueryConfig } from './useQueryConfig'
 import { toast } from '@/components/Toast'
 import { pushAlertToasts } from '@/components/AlertToast'
 import { feedReviewEvent } from './reviewStore'
@@ -22,7 +22,8 @@ const _statusListeners = new Set<() => void>()
 
 // 连续失败到达该阈值后弹一次 toast (只弹一次, 恢复后重置)
 const FAILS_BEFORE_TOAST = 3
-// 指数退避上限
+// 指数退避基数与上限
+const RECONNECT_BASE_MS = 5_000
 const BACKOFF_CAP_MS = 60_000
 
 function _emitStatus() {
@@ -118,6 +119,8 @@ export function useQuoteStream(
     // 连续失败计数 (用于指数退避 + 到阈值弹一次 toast)
     let failCount = 0
     let toastFired = false
+    let hasOpened = false
+    let focusSeq = 0
     let lastScreenerRefresh = 0
     let screenerRefreshTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -125,7 +128,7 @@ export function useQuoteStream(
       screenerRefreshTimer = undefined
       if (!enabledRef.current || pagesRef.current?.['screener-cached'] === false) return
       lastScreenerRefresh = Date.now()
-      const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date())
+      const today = cnToday()
       void qc.invalidateQueries({
         predicate: ({ queryKey }) => queryKey[0] === QK.screenerCachedRoot[0] && (
           (queryKey[1] === 'all' && queryKey[2] === today)
@@ -135,17 +138,24 @@ export function useQuoteStream(
     }
 
     const connect = () => {
+      if (isSessionLocked()) {
+        _setStatus('disconnected')
+        return
+      }
       _setStatus(failCount > 0 ? 'reconnecting' : _streamStatus)
       const es = sessionEventSource('/api/intraday/stream')
       esRef.current = es
 
       es.onopen = () => {
-        // 连接期间可能遗漏落盘与任务事件；只补读这些共享数据，保留已有页面数据。
-        const prefixes = dataUpdateQueryPrefixes(Object.keys(DATASET_QUERY_PREFIXES))
-        void qc.invalidateQueries({ predicate: query => prefixes.has(String(query.queryKey[0]))
-          && (query.queryKey[0] !== 'evening-personal' || query.queryKey[1] === userId) })
-        void loadStockAnalysisHistory()
-        void loadFinancialAnalysisHistory()
+        if (hasOpened || failCount > 0) {
+          // 断线重连（含首连失败后的首次恢复）期间可能遗漏落盘与任务事件；只补读共享数据，保留已有页面数据。
+          const prefixes = dataUpdateQueryPrefixes(Object.keys(DATASET_QUERY_PREFIXES))
+          void qc.invalidateQueries({ predicate: query => prefixes.has(String(query.queryKey[0]))
+            && (query.queryKey[0] !== 'evening-personal' || query.queryKey[1] === userId) })
+          void loadStockAnalysisHistory()
+          void loadFinancialAnalysisHistory()
+        }
+        hasOpened = true
         // 连接成功: 重置退避与 toast 标记
         failCount = 0
         toastFired = false
@@ -194,12 +204,13 @@ export function useQuoteStream(
               ),
           })
         }
-        // 焦点股票日K增量刷新: 只取内存中的当日行并合并缓存尾部。
+        // 焦点股票日K增量刷新: 只取内存中的当日行并合并缓存尾部，加序号丢弃乱序旧响应。
         if (_focusSymbol) {
           const symbol = _focusSymbol
+          const seq = ++focusSeq
           void qc.fetchQuery({ ...klineDailyLatestQueryOptions(symbol), staleTime: 0 })
             .then((latest) => {
-              if (_focusSymbol !== symbol || !latest.row) return
+              if (seq !== focusSeq || _focusSymbol !== symbol || !latest.row) return
               const latestDate = String(latest.row.date).slice(0, 10)
               const queries = qc.getQueryCache().findAll({ queryKey: ['kline', symbol] })
               for (const query of queries) {
@@ -250,7 +261,7 @@ export function useQuoteStream(
               handleAlerts(alerts)
               // 实时刷新触发记录列表 + 监控中心徽标
               qc.invalidateQueries({ queryKey: ['alerts'] })
-              qc.invalidateQueries({ queryKey: ['alerts-total'] })
+              qc.invalidateQueries({ queryKey: QK.alertsTotal })
             }
         } catch {
           // 忽略解析错误
@@ -275,6 +286,11 @@ export function useQuoteStream(
       es.onerror = () => {
         es.close()
         esRef.current = null
+        clearTimeout(retryRef.current)
+        if (isSessionLocked()) {
+          _setStatus('disconnected')
+          return
+        }
         failCount += 1
         _setStatus('reconnecting')
         // 连续失败到阈值 → 弹一次 toast (漏行情=可能漏策略告警, 需明确告知)
@@ -283,9 +299,10 @@ export function useQuoteStream(
           toast('实时连接已断开，正在重连…', 'error')
         }
         // 指数退避 (base * 2^(n-1), 上限 60s), 替代原来固定 5s
-        const base = getQueryConfig().sse.reconnectDelay
-        const delay = Math.min(base * 2 ** (failCount - 1), BACKOFF_CAP_MS)
-        retryRef.current = setTimeout(connect, delay)
+        const delay = Math.min(RECONNECT_BASE_MS * 2 ** (failCount - 1), BACKOFF_CAP_MS)
+        retryRef.current = setTimeout(() => {
+          if (!isSessionLocked()) connect()
+        }, delay)
       }
     }
 

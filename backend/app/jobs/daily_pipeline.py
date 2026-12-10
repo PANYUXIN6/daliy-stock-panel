@@ -37,8 +37,10 @@ logger = logging.getLogger(__name__)
 ProgressCb = Callable[..., None]
 
 
-def _prune_partial_enriched_partitions(daily_dir: Path, enriched_dir: Path) -> list[str]:
-    """删除 symbol 覆盖不完整的 enriched 日期分区, 返回被删的日期 (#223)。
+def _prune_partial_enriched_partitions(
+    daily_dir: Path, enriched_dir: Path, *, max_dates: int = 10,
+) -> list[str]:
+    """删除最近窗口内 symbol 覆盖不完整的 enriched 日期分区, 返回被删的日期 (#223)。
 
     自选实时路径会在全市场 enriched 生成前提前创建当日分区 (只有几只自选),
     仅按日期目录计数比较会把它误判为完整分区而跳过计算, 造成日K缺失与
@@ -46,11 +48,15 @@ def _prune_partial_enriched_partitions(daily_dir: Path, enriched_dir: Path) -> l
     行数: 正常剔除停牌记录会让 enriched 少行, 导致每次管道都删除重算。
     删除后 run_pipeline(new_dates_only=True) 会把它们当"新日期"全市场补齐。
     daily 同日分区不存在 (今日日K尚未同步) 时不处理, 留给当日正常流程。
+    限制检查最近 max_dates 个日期分区, 避免每轮管道全量扫描多年历史 Parquet。
     """
     import shutil
 
     pruned: list[str] = []
-    for part in enriched_dir.glob("date=*"):
+    parts = sorted(enriched_dir.glob("date=*"), key=lambda p: p.name)
+    if max_dates > 0 and len(parts) > max_dates:
+        parts = parts[-max_dates:]
+    for part in parts:
         daily_part = daily_dir / part.stem
         if not daily_part.exists():
             continue
@@ -322,6 +328,9 @@ def _run_now(
     # 阶段软失败累积: 下列阶段 try/except 吞异常以不中断管道, 但失败即代表数据可能陈旧。
     # 管道末尾若非空则抛 PipelineStageError, 让任务终态如实标记为 failed(而非误报成功)。
     stage_errors: list[str] = []
+    # 核心阻塞错误 (如核心指数失败) 阻断步骤 6-8 的环境/主线/晚报验收;
+    # 可选阶段 (如 ETF) 仅计入 stage_errors, 不阻断核心盘后产出。
+    core_stage_errors: list[str] = []
     from app.services import postmarket as postmarket_service
     from app.services.daily_coverage import DailyCoverage, DailyCoverageError
 
@@ -343,8 +352,17 @@ def _run_now(
         })
 
     # 显式或定时管道已持有唯一写入槽，先续修此前自检确认的历史问题。
+    from app.services import preferences as _prefs_repair
     from app.services.integrity_check import repair_known_data
-    repair_known_data(repo, capset, on_progress=emit)
+
+    repair_assets: tuple[str, ...] | None = None
+    if postmarket or with_analysis:
+        repair_assets = (
+            ("stock", "index", "etf")
+            if (not evening_only and _prefs_repair.get_pipeline_pull_etf())
+            else ("stock", "index")
+        )
+    repair_known_data(repo, capset, on_progress=emit, assets=repair_assets)
 
     # 自动盘后与显式修正都需要完整当前 A 股名单，不能使用可能只返回部分行情的池。
     require_full_universe = postmarket or with_analysis or override_start_date is not None
@@ -550,8 +568,8 @@ def _run_now(
                 logger.warning("日K新鲜度: %d 只标的落后 >3 日 (停牌/退市/拉取失败; 样例: %s)",
                                len(lagging_symbols), lagging_symbols[:10])
         except Exception as e:  # noqa: BLE001
+            # 诊断性指标，失败仅记日志，不阻断核心盘后环境/主线/晚报
             logger.warning("laggard detection failed: %s", e)
-            stage_errors.append(f"laggard detection: {e}")
 
     # Step 1.5: 同步除权因子 — 范围与日K拉取方式对齐
     #   日K范围拉取(补缺口/首次) → 除权用日K范围 [daily_range_start, now]
@@ -636,22 +654,25 @@ def _run_now(
             enriched_exists = enriched_dir.exists() and any(enriched_dir.glob("date=*"))
             prev_enriched_days = len(list(enriched_dir.glob("date=*"))) if enriched_exists else 0
 
-    # 判断新日期方向: 找 daily 和 enriched 的日期集合做比较
+    # 判断新日期方向: 找 daily 和 enriched 的日期集合做比较。
+    # 不再以 daily_days > prev_enriched_days 门控: 存在按约定保留的孤儿旧 enriched
+    # 分区时计数可能相等或更大, 直接求集合差确保当日/缺口日期不会被跳过。
     forward_incremental = False
     backward_extension = False
 
-    if daily_days > prev_enriched_days and enriched_exists:
+    if enriched_exists:
         daily_dates = sorted(d.stem.split("=")[1] for d in daily_dir.glob("date=*"))
         enriched_dates = sorted(d.stem.split("=")[1] for d in enriched_dir.glob("date=*"))
-        earliest_enriched = enriched_dates[0]
-        new_dates = set(daily_dates) - set(enriched_dates)
-        if new_dates:
-            # 有新日期早于 enriched 最早日期 → 往前扩展
-            if any(d < earliest_enriched for d in new_dates):
-                backward_extension = True
-            # 包含中间被删的异常分区; 没有新增末日也必须补算。
-            # 往前扩展仍由下方优先走全量分支。
-            forward_incremental = True
+        if daily_dates and enriched_dates:
+            earliest_enriched = enriched_dates[0]
+            new_dates = set(daily_dates) - set(enriched_dates)
+            if new_dates:
+                # 有新日期早于 enriched 最早日期 → 往前扩展
+                if any(d < earliest_enriched for d in new_dates):
+                    backward_extension = True
+                # 包含中间被删的异常分区; 没有新增末日也必须补算。
+                # 往前扩展仍由下方优先走全量分支。
+                forward_incremental = True
 
     def _enriched_batch_progress(cur: int, tot: int) -> None:
         emit("compute_enriched", 65 + int(23 * cur / tot),
@@ -716,15 +737,16 @@ def _run_now(
         if pull_etf:
             _types.append("ETF")
         emit("sync_index", 88, f"同步{'+'.join(_types)}日K…")
-        # 子阶段进度分配: 88.0(开始) → 89.0(完成), 指数占前半, ETF 占后半
-        try:
-            if pull_index:
+        # 指数与可选 ETF 使用独立异常域: 指数完成后立即刷新视图,
+        # 可选 ETF 失败计入 stage_errors 但不阻断核心盘后环境/主线/晚报。
+        index_failed = False
+        etf_errors: list[str] = []
+        if pull_index:
+            try:
                 emit("sync_index", 88, "同步指数维表…")
                 index_count = index_sync.sync_index_instruments(repo, pull_index=True, pull_etf=False)
                 emit("sync_index", 88, f"指数维表完成,{index_count} 只")
-                # 数据修正模式下用传入起点; 否则用本地指数最新日期补到今天;
-                # 完整性修复时起点再提前到最早坏日 (实时写过今天的指数分区时,
-                # "最新日期=今天"会让停机日的快照/缺口永久留存)
+
                 def _index_chunk(cur: int, tot: int) -> None:
                     emit("sync_index", 88, f"指数日K批次 {cur}/{tot}",
                          stage_pct=int(100 * cur / tot) if tot else 100, skip_log=cur < tot)
@@ -760,12 +782,22 @@ def _run_now(
                                                    _dt.min.time(), tzinfo=boundary_tz),
                             end_date=index_end, on_chunk_done=_index_chunk,
                         )
+                repo.refresh_index_views()
                 emit("sync_index", 88, f"指数日K完成,{written_index_daily} 行")
                 _invalidate("index_instruments")
                 _invalidate("index_daily")
                 _invalidate("index_enriched")
+            except Exception as e:  # noqa: BLE001
+                index_failed = True
+                logger.warning("sync_index failed: %s", e)
+                emit("sync_index", 89, f"指数同步失败:{e}")
+                msg = f"index sync: {e}"
+                core_stage_errors.append(msg)
+                stage_errors.append(msg)
+                emit.finish("failed", str(e))
 
-            if pull_etf:
+        if pull_etf:
+            try:
                 emit("sync_index", 88, "同步 ETF 维表…")
                 etf_count = index_sync.sync_etf_instruments(repo)
                 emit("sync_index", 88, f"ETF 维表完成,{etf_count} 只")
@@ -776,8 +808,8 @@ def _run_now(
                 if etf_symbols and capset.has(Cap.ADJ_FACTOR):
                     try:
                         emit("sync_index", 88, "同步 ETF 除权因子…")
-                        from datetime import datetime, timedelta
-                        adj_end = datetime.now()
+                        from datetime import timedelta
+                        adj_end = cn_now()
                         adj_path = repo.store.data_dir / "adj_factor_etf" / "all.parquet"
                         # 首次无文件时与 ETF 日K 默认一年窗口对齐, 不要只拉 30 天。
                         history_start = adj_end - timedelta(days=365)
@@ -793,7 +825,9 @@ def _run_now(
                         emit("sync_index", 88, f"ETF 除权因子完成,{etf_adj_symbols} 只")
                     except Exception as e:  # noqa: BLE001
                         logger.warning("ETF adj_factor skipped: %s", e)
-                        stage_errors.append(f"ETF adj_factor: {e}")
+                        err_msg = f"ETF adj_factor: {e}"
+                        etf_errors.append(err_msg)
+                        stage_errors.append(err_msg)
                 etf_dir = repo.store.data_dir / "kline_etf_enriched"
                 etf_dates = sorted(
                     d.name[5:] for d in etf_dir.glob("date=*")
@@ -815,32 +849,33 @@ def _run_now(
                     end_date=_dt.combine(today, _dt.min.time(), tzinfo=boundary_tz),
                     on_chunk_done=_etf_chunk,
                 )
+                repo.refresh_index_views()
                 emit("sync_index", 88, f"ETF 日K完成,{written_etf_daily} 行")
                 _invalidate("etf_instruments")
                 _invalidate("etf_daily")
+            except Exception as e:  # noqa: BLE001
+                logger.warning("sync_etf failed (optional): %s", e)
+                err_msg = f"etf sync: {e}"
+                etf_errors.append(err_msg)
+                stage_errors.append(err_msg)
 
-            repo.refresh_index_views()
+        if not index_failed:
             emit(
                 "sync_index",
                 89,
                 f"同步完成,指数 {index_count} 只/{written_index_daily} 行, ETF {etf_count} 只/{written_etf_daily} 行"
                 + (f", ETF复权 {etf_adj_symbols} 只" if etf_adj_symbols else ""),
             )
-            if any(error.startswith("ETF adj_factor:") for error in stage_errors):
-                emit.finish("failed", "; ".join(stage_errors))
-        except Exception as e:  # noqa: BLE001
-            logger.warning("sync_index/etf failed: %s", e)
-            emit("sync_index", 89, f"指数/ETF同步失败:{e}")
-            stage_errors.append(f"index/etf sync: {e}")
-            emit.finish("failed", str(e))
+            if etf_errors:
+                emit.finish("failed", "; ".join(etf_errors))
     else:
         skipped.append("sync_index")
         emit.task("sync_index", "同步指数与ETF", "skipped", message="未启用或能力不可用")
 
     if coverage is not None:
         emit("verify_postmarket", 89, "核验当日正式行情与指标覆盖…")
-        if stage_errors:
-            raise PipelineStageError(stage_errors)
+        if core_stage_errors:
+            raise PipelineStageError(core_stage_errors)
         readiness["indices"] = index_coverage.require(list(CORE_INDEX_SYMBOLS))
         if not set(CORE_INDEX_SYMBOLS).issubset(index_coverage.active):
             raise DailyCoverageError("核心指数当日有效行情未齐，不能按股票停牌豁免")
@@ -880,8 +915,8 @@ def _run_now(
 
     if with_analysis and not postmarket:
         # 手动更新也必须先让环境／主线读到本轮行情；分钟与自动当日验收保持独立。
-        if stage_errors:
-            raise PipelineStageError(stage_errors)
+        if core_stage_errors:
+            raise PipelineStageError(core_stage_errors)
         repo.refresh_cache()
         from app.services import ext_presets
         from app.services.rps_rotation import invalidate_cache as invalidate_rotation_cache
@@ -1334,50 +1369,16 @@ def _push_phase_change_alert(data_dir) -> None:
 def _run_tracked(fn, job_label: str) -> bool:
     """调度触发时包装 JobStore 跟踪，确保同步历史有记录。
 
-    单飞: 若已有活跃(pending∨running)任务(手动同步中), 本次调度直接跳过, 不并发。
-    重任务执行槽: 再挡一层僵尸并发(reap 后线程仍活时不得并行写 parquet)。
+    单飞与重任务执行槽委托给 `services.job_runner.run_tracked_sync`。
     返回 True 仅表示任务已成功并且执行槽已释放。
     """
-    from app.services.pipeline_jobs import (
-        JobCancelledError,
-        job_store,
-        release_run_slot,
-        run_with_capacity,
-        try_acquire_run_slot,
-    )
+    from app.services.job_runner import run_tracked_sync
     from app.services.trading_day import is_trading_day
+
     if is_trading_day() is not True:
         logger.info("scheduled %s skipped: local calendar not trading/ready", job_label)
         return False
-
-    job_id, is_new = job_store.create()
-    if not is_new:
-        logger.info("scheduled %s 跳过: 已有活跃任务在运行 (job_id=%s)", job_label, job_id)
-        return False
-    if not try_acquire_run_slot(job_id):
-        logger.warning("scheduled %s 跳过: 重任务执行槽被占用(疑似上次任务卡死)", job_label)
-        job_store.fail(job_id, f"scheduled {job_label} skipped: 已有数据任务在运行")
-        return False
-
-    def progress(stage: str, pct: int, msg: str, stage_pct: int | None = None,
-                 skip_log: bool = False, **task_fields) -> None:
-        job_store.progress(job_id, stage, pct, msg, stage_pct=stage_pct, skip_log=skip_log, **task_fields)
-
-    succeeded = False
-    try:
-        result = run_with_capacity(job_id, lambda: fn(on_progress=progress))
-        job_store.succeed(job_id, result)
-        succeeded = True
-        logger.info("scheduled %s completed: job_id=%s", job_label, job_id)
-    except JobCancelledError:
-        # 已由 terminate() 标记失败(卡死/手动取消), 拉取线程在分块回调处自行退出
-        logger.warning("scheduled %s cancelled: job_id=%s", job_label, job_id)
-    except Exception:
-        logger.exception("scheduled %s failed: job_id=%s", job_label, job_id)
-        job_store.fail(job_id, f"scheduled {job_label} failed")
-    finally:
-        release_run_slot(job_id)
-    return succeeded
+    return run_tracked_sync(fn, job_label)
 
 
 # ================================================================

@@ -65,14 +65,7 @@ def load_override(data_dir: Path, strategy_id: str) -> dict:
         return copy.deepcopy(cached)
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-        # 清理 basic_filter 中值为 None/空的键（避免固化无意义的空值）
-        bf = data.get("basic_filter")
-        if isinstance(bf, dict):
-            cleaned = {k: v for k, v in bf.items() if v is not None}
-            if cleaned:
-                data["basic_filter"] = cleaned
-            else:
-                del data["basic_filter"]
+        # 保留显式 None 语义（用户清空默认 basic_filter 字段时与 list_overrides 保持一致）
         _override_cache[key] = data
         _override_cache_sig[key] = sig
         return copy.deepcopy(data)

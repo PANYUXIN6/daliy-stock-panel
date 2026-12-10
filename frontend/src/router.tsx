@@ -9,7 +9,7 @@ import {
   getFrontendExtensionRoutes,
 } from './extensions/registry'
 
-// 代码分割: 页面全部 lazy 加载, 避免首屏打包所有页面 (ECharts / lightweight-charts /
+// 代码分割: 页面全部 lazy 加载, 避免首屏打包所有页面 (ECharts /
 // framer-motion 等重库) → 大幅减小首屏 bundle。命名导出用 .then 映射为 default。
 // Layout 为应用外壳, 保持同步加载。
 const EveningReport = lazy(() => import('./pages/EveningReport').then(m => ({ default: m.EveningReport })))
@@ -33,7 +33,6 @@ const Review = lazy(() => import('./pages/Review').then(m => ({ default: m.Revie
 const LimitUpLadder = lazy(() => import('./pages/LimitUpLadder').then(m => ({ default: m.LimitUpLadder })))
 const Indices = lazy(() => import('./pages/Indices').then(m => ({ default: m.Indices })))
 const EtfFlow = lazy(() => import('./pages/EtfFlow').then(m => ({ default: m.EtfFlow })))
-const Branding = lazy(() => import('./pages/Branding').then(m => ({ default: m.Branding })))
 const Settings = lazy(() => import('./pages/Settings').then(m => ({ default: m.Settings })))
 const Regime = lazy(() => import('./pages/Regime').then(m => ({ default: m.Regime })))
 const AuctionBoard = lazy(() => import('./pages/AuctionBoard').then(m => ({ default: m.AuctionBoard })))
@@ -65,18 +64,17 @@ const CORE_ROUTE_PATHS = new Set([
   '/monitor',
   '/signals',
   '/lots',
+  '/paper',
   '/limit-ladder',
   '/indices',
   '/etf-flow',
   '/regime',
   '/abnormal',
   '/auction',
-  '/branding',
   '/settings',
   '/dev',
   '/settings/keys',
   '/settings/ai',
-  '/settings/queries',
 ])
 
 finalizeFrontendExtensions(CORE_ROUTE_PATHS)
@@ -121,14 +119,12 @@ export const router = createBrowserRouter([
     { path: 'regime', element: <Regime /> },
       { path: 'auction', element: <AuctionBoard /> },
       { path: 'abnormal', element: <AbnormalMoves /> },
-      { path: 'branding', element: <Branding /> },
       { path: 'settings', element: <Settings /> },
       // 隐藏路由：开发者工具（不暴露在菜单，仅供调试）
       { path: 'dev', element: <AdminOnly><Dev /></AdminOnly> },
       // 旧路由兼容重定向
       { path: 'settings/keys', element: <Navigate to="/settings?tab=data-sources" replace /> },
       { path: 'settings/ai', element: <Navigate to="/settings?tab=ai" replace /> },
-      { path: 'settings/queries', element: <Navigate to="/settings?tab=queries" replace /> },
       ...frontendExtensionRoutes.map(route => {
         const ExtensionPage = route.component
         return {

@@ -19,15 +19,14 @@ authority_status: observed
 | `backend/app/plugins/` | 内置可选数据源插件，当前有 `fuyao/` |
 | `backend/app/indicators/` | enriched 数据生产、指标和信号计算、关键价位；核心在 `pipeline.py` |
 | `backend/app/jobs/` | `daily_pipeline.py` 管理交易日 16:00 自动／手动盘后管道、盘前基础维护及可选 AI 定时任务 |
-| `backend/app/strategy/` | 策略加载执行、评分、信号、监控规则、持仓提醒、模拟盘；内置策略在 `builtin/` |
-| `backend/app/backtest/` | 历史撮合、因子研究、矩阵、优化、步进验证、挖掘与独立 worker |
-| `backend/app/factors/` | 因子注册、DSL、自定义因子持久化及扩展字段因子 |
+| `backend/app/strategy/` | 策略加载执行、矩阵引擎（`matrix.py`）、评分、信号、监控规则、持仓提醒、模拟盘；内置策略在 `builtin/` |
+| `backend/app/factors/` | 因子注册、DSL、点时财务因子（`fundamentals.py`）、轻量试算（`trial.py`）、自定义因子持久化及扩展字段因子 |
 | `backend/app/extensions/`、`backend/app/custom/` | 后端扩展契约和加载器，以及实际定制模块；`custom/assistant/` 是 AI 助手实现 |
 | `frontend/src/pages/` | 页面编排；路由由 `frontend/src/router.tsx` 定义，主外壳在 `components/Layout.tsx` |
 | `frontend/src/components/` | 图表、个股详情、表格、弹窗和领域组件；看板组件注册在 `dashboard/registry.tsx` |
 | `frontend/src/lib/` | API 客户端及类型、查询键、共享查询、实时订阅和任务状态 |
 | `frontend/src/extensions/`、`frontend/src/custom/` | 前端扩展注册、插槽、异常隔离，以及 AI 助手定制模块 |
-| `backend/tests/`、`frontend/src/**/*.test.*` | 后端 pytest 与前端 Vitest；后端回测测试集中在 `tests/backtest/` |
+| `backend/tests/`、`frontend/src/**/*.test.*` | 后端 pytest 与前端 Vitest |
 | `Dockerfile`、`docker-compose.yml` | Linux 服务器镜像与 web / collector 双服务运行定义 |
 | `.github/workflows/`、`dev.sh`、`scripts/` | CI、服务器发布与 macOS / Linux 开发启动；后端专项脚本另在 `backend/scripts/` |
 | `docs/`、`brand/`、`screenshots/` | 领域文档、品牌素材与界面示例 |
@@ -36,7 +35,7 @@ authority_status: observed
 ## 启动入口
 
 - 网页：`app.main:app`（默认 `SERVICE_ROLE=web`）→ `_web_lifespan` → 只读 `DataStore`、`QuoteMirror`、collector 事件连接与 HTTP 转发。
-- 采集：`app.collector:app` → `create_app("collector")` → 独占进程锁与 `_application_lifespan` → 数据源、行情、调度、普通／全量分钟、策略、监控及任务执行。两个进程共享 `DATA_DIR`，网页重启不触发采集任务恢复。
+- 采集：`app.collector:app` → `create_app("collector")` → 独占进程锁（`services/process_lock.py`）与 `_application_lifespan` → 数据源、行情、调度、普通／全量分钟、策略、监控及任务执行。两个进程共享 `DATA_DIR`，网页重启不触发采集任务恢复。
 - 前端：`src/main.tsx` → `initializeFrontendExtensions` → 动态导入 `router.tsx` → `Layout` → 页面；首页 `/` 直接呈现 `pages/Dashboard.tsx`，访问认证由现有登录流程处理，共享 `QueryClient` 在 `main.tsx` 创建。
 
 页面读取已配置的凭据与能力路由。凭据归属 `backend/app/secrets_store.py`，路由归属 `backend/app/services/preferences.py`；TickFlow / AI 密钥在后端配置，`api/settings.py` 仅返回配置状态并拒绝网页写入和清除。能力路由和 AI 非密钥选项通过 settings API 保存；手动数据同步集中在 `frontend/src/pages/Data.tsx`。
@@ -67,13 +66,13 @@ authority_status: observed
 | 盘中行情或图表刷新 | `services/quote_service.py`、`services/minute_refresh.py`、`api/intraday.py` → 前端 `lib/useQuoteStream.ts`、`lib/kline.ts` | `test_realtime_turnover_rate.py`、`test_quote_index_merge.py`、`test_kline_daily_latest.py` |
 | 采集时段与盘后自动顺序 | `jobs/daily_pipeline.py::start_scheduler` → `services/postmarket.py` 判断交易日和当日成功证据 → 既有 pipeline 任务边界 → `run_now(postmarket=True)`；`instrument_sync.py` 在 TickFlow 元数据边界获取本轮完整 A 股成员名单、标记维表 `is_current`，自动股票池排除历史非当前成员；`daily_coverage.py` 验收正式日线，指标落盘核验后才计算环境；顺序约定见 [postmarket-pipeline.md](postmarket-pipeline.md)。09:10 基础资料及启动补跑保留 | `test_postmarket_pipeline.py`、`test_postmarket_universe.py`、`test_daily_sync_coverage.py`、`test_instruments_startup.py`、`test_manual_collection_schedule.py`、`test_pipeline_capacity.py` |
 | 手动重复拉取提示与普通分钟开关 | `api/data.py::sync_check` → `services/collection_status.py` 只核对本地任务与文件；`api/pipeline.py` 在既有任务结果记录路由／范围，`pipeline_jobs.py` 摘要保留 `request_key`；前端 `lib/useCollectionSyncConfirmation.tsx` 确认后调用原接口；`ordinary_minute_enabled` 仅控制普通分钟自动采集 | `test_collection_sync_check.py`、`test_ordinary_minute.py`；前端 `lib/useCollectionSyncConfirmation.test.tsx`、`components/data/MaintenanceControls.test.tsx` |
-| 数据页按目标更新 | `pages/Data.tsx` 提供更新日常数据、补齐历史和独立分钟历史入口；前两者使用 `daily_pipeline.run_now(with_analysis=True)` 串起行情至环境／主线，`api/pipeline.py::_submit_job` + `finalize_market_data` 共用任务与刷新边界；单项操作收纳到高级维护与数据卡片 | `test_postmarket_pipeline.py`、`test_collection_sync_check.py`；前端 `MaintenanceControls.test.tsx`、`ActiveJobCard.test.tsx` |
+| 数据页按目标更新 | `pages/Data.tsx` 提供更新日常数据、补齐历史和独立分钟历史入口；前两者使用 `daily_pipeline.run_now(with_analysis=True)` 串起行情至环境／主线，`services/job_runner.py::submit_job` + `finalize_market_data` 共用任务与刷新边界；单项操作收纳到高级维护与数据卡片 | `test_postmarket_pipeline.py`、`test_collection_sync_check.py`；前端 `MaintenanceControls.test.tsx`、`ActiveJobCard.test.tsx` |
 | 财务按需采集与并发复用 | `api/financials.py::fetch_financials` → `services/financial_demand.py::fetch_stock_history` → `fetch_stock`、`_fetch_table`、版本库和浏览表；页面默认近两年，按各表 `history_start` 向前每次补一年；collector 按源／股票／表／日期范围共享在途结果与持久化边界，写入串行重新合并；显式计算任务保留原历史准备；所有登录用户可单股获取，旧 HTTP 全量同步返回 410；Fuyao 支持表由 `financial_tables` 声明 | `test_financial_demand.py`、`test_financial_history.py`、`test_fuyao_financial_history.py`、`FinancialFetch.test.tsx` |
-| 策略与因子财务准备 | 显式策略命令通过 `ScreenerService.build_strategy_context(prepare_financials=True)` 准备依赖并附加点时因子；因子面板及公式试算／保存前校验通过 `financial_demand.prepare_factor_frame` 准备对应表并附加时间门控输入；`backtest/worker.py::run_worker_task` 在父 collector 为回测、优化、步进与挖掘准备输入，子进程仅计算；断层先做价格缺口必要条件筛选；GET 与实时监控不采集 | `test_financial_preparation.py`、`test_fundamental_factors.py` |
+| 策略与因子财务准备 | 显式策略命令通过 `ScreenerService.build_strategy_context(prepare_financials=True)` 准备依赖并附加点时因子；因子轻量试算（`factors/trial.py`）通过 `financial_demand.prepare_factor_frame` 准备对应表并附加时间门控输入；断层先做价格缺口必要条件筛选；GET 与实时监控不采集 | `test_financial_preparation.py`、`test_fundamental_factors.py` |
 | 补齐股票历史及分析 | “补齐历史” → `api/kline.py::repair_daily` → `services/repair_daily.py` → `daily_pipeline.run_now(override_start_date=..., with_analysis=True)`；严格 `instrument_sync` + `postmarket.stock_universe` 使用本轮完整当前 A 股成员，自动重算指标／环境／历史主线；`market_mainline.compute_mainline_incremental(refresh_from=...)` 覆盖旧结果 | `test_postmarket_universe.py`、`test_market_mainline.py`、`test_repair_progress_protocol.py` |
 | 一键检查并补齐看板历史 | `pages/Data.tsx` → `POST /api/data/history/complete` → `services/history_completion.py` 核对 2024-01-01 起的日线日期、标的和指标，按区间取数并保留正常记录；复用 `repair_daily.py` 的暂存／备份、指标重算和共享发布 | `test_data_integrity_api.py`、`MaintenanceControls.test.tsx` |
 | 旧内部批次财务股票池（按需入口不调用） | `services/financial_sync.py::_get_symbols` 使用可选 `get_financial_universe` 核对并选择供应商当前全市场代码（含本地维表缺少的代码），将双向差异保存到 `financials/universe.json`；Fuyao 从全市场快照提供清单，旧插件沿用本地维表，历史报表继续合并保留 | `test_financial_universe.py` |
-| 财务版本与回测时间 | `services/financial_sync.py` → `financial_versions.py` 保存完整版本与更新日／观察日依据，浏览表每期保留完整记录；`backtest/fundamentals.py` 重建同源指标时间线，共用于面板、矩阵与挖掘，按版本可用日后首个交易日门控；策略评分与排名排除缺失财务输入 | `test_financial_versions.py`、`test_fundamental_factors.py`、`test_strategy_scoring.py`、`backtest/test_factor_rank_research.py` |
+| 财务版本与点时时间门控 | `services/financial_sync.py` → `financial_versions.py` 保存完整版本与更新日／观察日依据，浏览表每期保留完整记录；`factors/fundamentals.py` 重建同源指标时间线，共用于面板与策略矩阵（`strategy/matrix.py`），按版本可用日后首个交易日门控；策略评分与排名排除缺失财务输入 | `test_financial_versions.py`、`test_fundamental_factors.py`、`test_strategy_scoring.py`、`test_factor_rank_research.py` |
 | 业绩断层主图指标 | `StockDailyKChart.tsx` 的独立开关 → `api/kline.py::get_earnings_breakout` → `services/earnings_breakout.py` 读取同源利润表版本并固定首次可用财报事件 → `indicators/earnings_breakout.py` 计算断层、9/42；仓库按标的下推版本与前复权价格查询，GET 不采集、不写盘 | `test_earnings_breakout.py`、`StockDailyKChart.test.tsx`、`EChartsCandlestick.test.tsx` |
 | 业绩断层回踩选股 | `strategy/builtin/earnings_breakout_pullback.py` → `strategy/market_data.py::get_earnings_breakout_signals` → `services/earnings_breakout.py::filter_pullback_signals` 批量读取利润表版本、完整前序日线并复用主图算法；通过任务内 `EarningsPriceSnapshot` 复用财务候选准备的价格与指标，输入变化时重算；策略引擎只取目标日9或42，双信号去重。仅手动日线筛选，`realtime_supported=false` 阻止实时监控 | `test_earnings_breakout_strategy.py`、`test_strategy_monitor_events.py` |
 | 业绩断层跳空选股 | 独立内置 `earnings_breakout_gap.py` → `strategy/market_data.py::get_earnings_gap_signals` → `services/earnings_breakout.py::filter_gap_signals`；与回踩共享财报版本及批量价格读取，只筛目标日 `earnings_gap`，对应K线“断”标记，不要求回踩附加条件；保留回踩策略与指标 | `test_earnings_gap_strategy.py`、`test_earnings_breakout_strategy.py` |
@@ -88,8 +87,7 @@ authority_status: observed
 | 公共快照与个人摘要缓存 | `services/snapshot_cache.py` 合并总览和历史的同键构建；`financial_snapshot.py` 按文件版本复用财务表；`strategy_cache.py` 以 `path_locks.py` 隔离文件锁并缓存摘要；`user_runtime.py::background_active` 避免空闲账号参与实时计算 | `test_snapshot_cache.py`、`test_strategy_cache.py`、`test_financial_demand.py`、`test_user_runtime_boundaries.py` |
 | 日K自检与精准修补 | `api/data.py::integrity` → `services/integrity_check.py` / `repair_daily.py` → 仓库按标的替换与指标重算；任务复用 collector 唯一写入槽，`daily_health.py` 保存已知问题、续修状态与修订版本 | `test_integrity_self_check.py`、`test_precise_daily_repair.py`、`test_daily_repair_history_discovery.py`；`DataIntegrityPanel.test.tsx` |
 | 扩展配置分享 | `api/ext_data.py` → `services/ext_config_transfer.py` / `ext_data_schema.py` / `package_archive.py`；单表白名单、脱敏、只创建新目录，再沿既有扩展数据刷新链发布 | `test_ext_config_transfer.py`；`ExtConfigTransfer.test.tsx` |
-| 旧策略回测、优化或步进验证（路由未注册） | `api/backtest.py` → `backtest/worker.py` → `backtest/strategy.py`、`engine.py`、`matrix.py`、`optimizer.py`、`walkforward.py`；正式策略回测由 `backtest/evidence.py` 保存按用户隔离的抽样核查与版本记录，`services/memory_budget.py` 为准入与批次提供容器预算；本地分钟成交研究不受当前供应商采集能力限制 | `test_backtest_local_minute_api.py`、`backtest/test_strategy_backtest_correctness.py`、`backtest/test_worker_process.py`、`backtest/test_walkforward.py` |
-| 旧因子和挖掘（路由未注册） | `api/factors.py`、`api/mining.py` → `factors/`、`backtest/factor.py`、`backtest/mining.py`、`services/mining_manager.py` | `test_factor_dsl.py`、`test_factor_registry.py`、`test_mining_jobs.py`、`test_mining_manager.py` |
+| 因子注册、DSL 与轻量试算 | `factors/registry.py`、`dsl.py`、`fundamentals.py`、`trial.py`；策略包导入校验共用 `factors/trial.py` | `test_factor_dsl.py`、`test_factor_registry.py`、`test_strategy_bundle.py` |
 | 趋势强度梯队 | `api/screener.py::strength_ladder` → `services/strength_ladder.py` → `ScreenerService._load_enriched_for_date(required_bars=60)`；最新日复用指标快照，历史逐股补足实际交易记录，覆盖长期停牌后的20日动量及60日极值；前端 `pages/LimitUpLadder.tsx` 独立趋势标签 → `components/StrengthLadder.tsx`，查询键与刷新开关复用连板页前缀，动量和连板字段分离 | `test_strength_ladder.py`；`pages/LimitUpLadder.test.tsx` |
 | 监控规则、告警与通知 | `api/monitor_rules.py` → `strategy/monitor_rules.py`、`strategy/monitor.py`；`services/user_runtime.py` 在装载、重载与角色变化时限制普通监控，`services/ordinary_minute.py` 同步过滤监控采集标的；`matched_conditions` 记录数值与布尔条件的实际命中子集，经 `quote_service.rule_event_to_alert` 及告警存储进入 `components/monitor/AlertConditionDetails.tsx`；通知通道在 `services/*_adapter.py` | `test_monitor_condition_attribution.py`、`test_monitor_runtime_permissions.py`、`test_monitor_group_scope.py`、`test_monitor_etf.py`、`test_monitor_index.py`、`test_strategy_monitor_events.py`；`AlertConditionDetails.test.tsx` |
 | 自选、持仓提醒或模拟盘 | `api/watchlist.py`、`api/lots.py`、`api/paper.py` → `services/watchlist.py`、`strategy/lots.py`、`strategy/paper.py`、`strategy/paper_auto.py`；持仓提醒页面、接口及派生提醒仅管理员可用，`services/user_runtime.py` 与 `quote_service.py` 为模拟盘策略跟单维护独立内部事件，不向普通监控结果与告警输出 | `test_monitor_runtime_permissions.py`、`test_watchlist_groups.py`、`test_lots.py`、`test_paper_trading.py`、`test_paper_t1_available_at_order.py` |
@@ -99,7 +97,7 @@ authority_status: observed
 | 工作流导航与个股信息条 | `lib/navigation.ts` 供 `components/Layout.tsx` 和 `pages/settings/MenuSettings.tsx` 共用。`StockPanel.tsx` 与 `StockInfoBar.tsx` 使用账号偏好 `stock_info_bar_fields` | `test_multiuser_auth.py`、`components/StockInfoBar.test.tsx` |
 | 龙虎榜、竞价风向标及复盘摘要 | `services/dragon_tiger.py`、`auction_benchmark.py` 由后台获取并保存；`api/market_recap.py` 的 GET 只读，页面在 `pages/Review.tsx`、`AuctionBoard.tsx`、`Dashboard.tsx` | `test_dragon_tiger.py`、`test_auction_benchmark.py` |
 | 财务与个股分析 | 数据页 `FinancialSyncPanel.tsx` 展示覆盖并导航至财务页，`pages/Financials.tsx` 即使财务库全空也允许搜索、按股按表获取和浏览历史报告；`api/financials.py` 的 `/status` 在 web 读取本地覆盖画像，`/execution-status` 转交 collector 查询任务状态；`api/stock_analysis.py`、`services/financial_sync.py`、分析服务沿用原链路，本地读取不受供应商能力门控 | `test_financials_local_api.py`、`test_financial_review_regressions.py`、`test_financial_shares.py`、`test_fuyao_financial.py`、`test_stock_analyzer_index.py` |
-| 账号、权限与个人归属 | `services/auth_access.py` → `auth.py`、`user_context.py`；`api/users.py` 管理账号与永久 Pro；`services/user_deletion.py` 编排彻底删除、跨进程操作排空及个人缓存清理；`user_runtime.py`、`private_storage.py`、`user_migration.py` 管用户运行时、路径和旧数据归属；`business_access.py` 管业务权限 | `test_user_deletion.py`、`test_multiuser_auth.py`、`test_multiuser_ai.py`、`test_user_private_stores.py`、`test_user_runtime_boundaries.py`、`test_research_ownership.py` |
+| 账号、权限与个人归属 | `services/auth_access.py` → `auth.py`、`user_context.py`；`api/users.py` 管理账号与永久 Pro；`services/user_deletion.py` 编排彻底删除、跨进程操作排空及个人缓存清理；`user_runtime.py`、`private_storage.py`、`user_migration.py` 管用户运行时、路径和旧数据归属；`business_access.py` 管业务权限 | `test_user_deletion.py`、`test_multiuser_auth.py`、`test_multiuser_ai.py`、`test_user_private_stores.py`、`test_user_runtime_boundaries.py` |
 | AI 助手工具权限与动作反馈 | `custom/assistant/catalog/` 按行情、晚报、结构、板块、策略因子与工作区注册 ToolSpec 和 SkillSpec；`permissions.py` 读取角色配置；`routes.py` 提供管理员配置 API；`tools.py`、`chat_service.py`、`prompt.py` 共用策略过滤模型工具并在确认和执行时重验；前端 `components/settings/AssistantToolPermissions.tsx` 挂载于设置 AI 页，`custom/assistant/AssistantLauncher.tsx` 订阅成功添加自选事件并刷新页面缓存 | `test_assistant_tool_permissions.py`、`test_assistant_tool_access.py`、`test_assistant_actions.py`、`test_assistant_domain_tools.py`、`test_assistant_skills.py`、`AssistantToolPermissions.test.tsx`、`AssistantLauncher.test.tsx` |
 | AI 点数与用量统计 | `api/ai_credits.py` → `services/ai_credit_policy.py`、`ai_credits.py` 保存运行规则与事务账本；六类生成和连接测试由 `ai_credit_stream.py` 包装，`ai_metering.py` 在核心 provider 与助手流逐次采集 usage，默认仅点数限制使用；`api/users.py` 批量返回各用户当月点数、tokens 与金额估算，前端 `pages/settings/Users.tsx` 展示；`ai_prompt_data.py` 无损压缩个股/财务输入；前端 `lib/aiGeneration.ts`、`useAiCredits.ts` 与 `components/AiCreditHint.tsx` 共用价格/余额；[规则说明](ai-credits.md) | `test_ai_credits.py`、`test_ai_credit_routes.py`、`test_ai_metering.py`、`test_ai_provider_metering.py`、`test_ai_prompt_budget.py`、`test_user_ai_usage.py`；前端 `aiGeneration.test.ts`、`AiCreditHint.test.tsx`、`pages/settings/Users.test.tsx` |
 | 页面、请求或扩展 | 前端 `router.tsx`、`lib/api.ts`、`lib/queryKeys.ts`、`extensions/`；后端 `extensions/` 和 `custom/` | 前端相邻 `*.test.*`；后端 `test_extensions.py`、`test_custom_assistant.py`、`test_assistant_actions.py` |
@@ -149,18 +147,18 @@ AI报告：显式分析请求 → collector analysis_archive → 报告保存 �
           → 派生因子和缓存失效 → 分析接口 / 声明式页面
 ```
 
-`api/backtest.py` 还保留 `services/backtest.py::BacktestService` 的信号回测路径，不应把所有回测入口都认作同一个策略 worker 流程。数据源同样有两条解析入口：`data_providers/registry.py::get_provider` 当前处理 TickFlow，YAML 源和插件由 `data_providers/custom/loader.py` 管理。
+数据源有两条解析入口：`data_providers/registry.py::get_provider` 当前处理 TickFlow，YAML 源和插件由 `data_providers/custom/loader.py` 管理。
 
 ## 契约与扩展入口
 
 | 契约 | 定义位置 |
 | --- | --- |
-| Provider 方法与字段 | [base.py](../backend/app/data_providers/base.py)、[schemas.py](../backend/app/data_providers/schemas.py)、[自定义数据源文档](custom-data-source.md)、[插件文档](plugin-development.md) |
+| Provider 方法与字段 | [base.py](../backend/app/data_providers/base.py)、[自定义数据源文档](custom-data-source.md)、[插件文档](plugin-development.md) |
 | 能力路由 | [capabilities.py](../backend/app/data_providers/capabilities.py) 的 `CAPABILITY_REGISTRY` 与 `build_capability_matrix`；偏好由 settings API 注入 |
 | 原始与 enriched 存储字段 | [parquet.py](../backend/app/parquet.py)、[pipeline.py](../backend/app/indicators/pipeline.py) 的 `ENRICHED_STORAGE_COLS` |
-| 策略静态校验 | `strategy/code_validator.py` 校验 AST 与 META，供引擎加载与因子候选发布共用 |
+| 策略静态校验 | `strategy/code_validator.py` 校验 AST 与 META，供引擎加载使用 |
 | 策略文件与执行上下文 | [engine.py](../backend/app/strategy/engine.py)、[market_data.py](../backend/app/strategy/market_data.py)、[策略开发规范](../backend/app/strategy/prompts/strategy-guide.md) |
-| 前后端请求与类型 | `backend/app/api/` 的路由及请求模型、[frontend/src/lib/api.ts](../frontend/src/lib/api.ts)；类型在两端分别维护 |
+| 前后端请求与类型 | `backend/app/api/` 的路由及请求模型、[frontend/src/lib/api.ts](../frontend/src/lib/api.ts) 与 [frontend/src/lib/api/](../frontend/src/lib/api/)；类型在两端分别维护 |
 | 前端扩展 | [extensions/types.ts](../frontend/src/extensions/types.ts)、[registry.ts](../frontend/src/extensions/registry.ts)、[前端模板](../frontend/src/custom/_template/extension.tsx.example) |
 | 后端扩展 | [extensions/contracts.py](../backend/app/extensions/contracts.py)、[registry.py](../backend/app/extensions/registry.py)、[后端模板](../backend/app/custom/_template.py.example) |
 

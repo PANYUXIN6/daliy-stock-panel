@@ -130,7 +130,7 @@ export function Financials() {
             {/* 个股详情 / 空引导 */}
             <div className="pb-4">
               {selected ? (
-                <StockFinancialDetail symbol={selected.symbol} name={selected.name} />
+                <StockFinancialDetail key={selected.symbol} symbol={selected.symbol} name={selected.name} />
               ) : (
                 <EmptyState
                   icon={Search}

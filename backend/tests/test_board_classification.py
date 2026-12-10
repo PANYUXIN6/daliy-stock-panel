@@ -4,10 +4,9 @@ from __future__ import annotations
 import polars as pl
 import pytest
 
-from app.api.overview import _board as api_board
-from app.backtest.matrix import _symbol_in_boards
 from app.services.market_overview_builder import _board as overview_board
 from app.strategy.engine import StrategyEngine
+from app.strategy.matrix import _symbol_in_boards
 
 
 @pytest.mark.parametrize(
@@ -29,5 +28,4 @@ def test_board_filter_and_market_overview_agree(board, expected):
     selected = StrategyEngine._apply_basic_filter(frame, {"boards": [board]})
     assert selected["symbol"].to_list() == expected
     assert [s for s in symbols if _symbol_in_boards(s, [board])] == expected
-    assert [s for s in symbols if api_board(s) == board] == expected
     assert [s for s in symbols if overview_board(s) == board] == expected

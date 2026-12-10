@@ -1,7 +1,6 @@
 """Screener API。"""
 from __future__ import annotations
 
-import contextlib
 import glob as _glob
 import logging
 import math
@@ -17,8 +16,10 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.config import settings
-from app.db_safe import is_valid_ext_ident, quote_ident
+from app.db_safe import quote_ident
 from app.services import strategy_cache, strategy_run_queue
+from app.services.limit_ladder import _one_word_limit_expr as _one_word_limit_expr
+from app.services.limit_ladder import parse_ext_columns
 from app.services.screener import ScreenerService
 from app.services.screener_quotes import with_live_quotes
 from app.services.user_runtime import runtime_for
@@ -217,22 +218,6 @@ def _coverage_warnings(
     except Exception:  # noqa: BLE001 -- 覆盖提醒是可选附加信息，失败已有debug traceback
         logger.debug("coverage warnings unavailable", exc_info=True)
     return []
-
-
-def _one_word_limit_expr(status_main: str, columns: list[str]) -> Any:
-    required = {"open", "high", "low", "close", "status"}
-    if not required.issubset(columns):
-        import polars as pl
-        return pl.lit(False)
-
-    import polars as pl
-    return (
-        (pl.col("status") == status_main)
-        & (pl.col("close") > 0)
-        & (pl.col("open") == pl.col("high"))
-        & (pl.col("high") == pl.col("low"))
-        & (pl.col("low") == pl.col("close"))
-    ).fill_null(False)
 
 
 def _safe_ext_value(value: Any) -> Any:
@@ -766,6 +751,10 @@ def _run_all_progressive(
         )
         # 逐策略 run_all 不会把矩阵回写 context.market → 每个矩阵策略都会重建
         # 全市场矩阵 (小服务器上单次数秒到十余秒)。这里按字段并集一次建好复用;
+        # 外层单次注入用户自定义信号，避免逐策略 28 次重复执行 apply_user_context
+        if hasattr(context, "timeframe") and not getattr(context, "user_context_applied", False):
+            from app.strategy.custom_signals import apply_user_context
+            context = replace(apply_user_context(context), user_context_applied=True)
         # FakeEngine 等无该方法的实现跳过 (保持旧行为)。
         if getattr(context, "market", None) is None:
             build_matrix = getattr(engine, "build_shared_matrix", None)
@@ -780,7 +769,33 @@ def _run_all_progressive(
                     context = replace(context, market=matrix)
         all_results: dict[str, dict] = {}
         elapsed_map: dict[str, float] = {}
-        for sid in ordered_ids:
+        pending_flush: dict[str, dict] = {}
+        job_started = time.monotonic()
+        last_flush = job_started
+        flush_batch_size = 6
+        flush_interval_s = 1.5
+
+        def _flush_pending() -> None:
+            nonlocal last_flush
+            if not pending_flush:
+                return
+            batch = dict(pending_flush)
+            pending_flush.clear()
+            handle.checkpoint()
+            try:
+                strategy_cache.write_cache(data_dir, str(as_of), batch)
+            except Exception:  # noqa: BLE001 -- 单策略及缓存写入失败已记录warning并按既有任务契约反馈
+                logger.warning("run_all 渐进写入缓存失败: %s", list(batch), exc_info=True)
+                for failed_sid in batch:
+                    handle.fail_one(failed_sid, "策略结果保存失败，请重试")
+                return
+            for ok_sid, ok_payload in batch.items():
+                all_results[ok_sid] = ok_payload
+                handle.complete(ok_sid, {k: v for k, v in ok_payload.items() if k != "rows"})
+            last_flush = time.monotonic()
+
+        total_count = len(ordered_ids)
+        for idx, sid in enumerate(ordered_ids):
             handle.checkpoint()
             t0 = time.perf_counter()
             # 逐策略隔离: 单个策略崩溃 (如自定义代码的数据类型错误) 只记
@@ -819,20 +834,18 @@ def _run_all_progressive(
                 if w:
                     payload["warnings"] = w
             elapsed_map[sid] = (time.perf_counter() - t0) * 1000
-            # 逐策略增量落盘 (write_cache 同日按 sid 合并), 前端轮询即可逐个看到
-            handle.checkpoint()
-            try:
-                strategy_cache.write_cache(data_dir, str(as_of), {sid: payload})
-            except Exception:  # noqa: BLE001 -- 单策略及缓存写入失败已记录warning并按既有任务契约反馈
-                logger.warning("run_all 渐进写入缓存失败: %s", sid, exc_info=True)
-                handle.fail_one(sid, "策略结果保存失败，请重试")
-                continue
-            all_results[sid] = payload
-            handle.complete(sid, {k: v for k, v in payload.items() if k != "rows"})
-        # 收尾: 与旧版口径一致的整体重写 + 耗时落盘供下次排序
-        if all_results:
-            with contextlib.suppress(Exception):
-                strategy_cache.write_cache(data_dir, str(as_of), all_results)
+            pending_flush[sid] = payload
+            now_mono = time.monotonic()
+            in_first_return = first_return_s > 0 and idx < 2 and (now_mono - job_started) < first_return_s
+            if (
+                in_first_return
+                or len(pending_flush) >= flush_batch_size
+                or (now_mono - last_flush) >= flush_interval_s
+                or idx == total_count - 1
+            ):
+                _flush_pending()
+        # 刷出末尾剩余（若最后一个策略失败导致前面尚有未落盘批次），不再重复全量覆写
+        _flush_pending()
         strategy_run_queue.record_run_timings(data_dir, elapsed_map)
 
     handle = strategy_run_queue.MANAGER.get_or_submit(key, ordered_ids, job)
@@ -1033,279 +1046,42 @@ def limit_ladder(
     direction: str = Query("up", description="up=涨停梯队 | down=跌停梯队"),
     ext_columns: str | None = Query(None, description="逗号分隔: config_id.field_name"),
 ):
-    """连板/连跌梯队 — 按连板数分组, 含三状态。
-    返回: tiers = [{ boards, count, stocks: [{symbol,name,change_pct,status,...}] }]
+    """连板/连跌梯队 — 仅覆盖沪深主板与创业板非 ST，附主驱动板块归因与异动空间徽章。"""
+    from app.services.limit_ladder import build_limit_ladder
 
-    direction=up (默认):
-      status: limit_up=涨停 | broken=炸板(摸板未封) | failed=断板(晋级失败)
-    direction=down:
-      status: limit_down=跌停 | recovery=翘板(跌停后回升,含收阳条件) | failed=止跌(昨日跌停今日未跌停也未翘板)
-
-    ext_columns: 动态 JOIN 扩展数据, 如 "concept.concept,industry.industry"
-    """
-    import polars as pl
-
-    is_down = direction == "down"
-
-    # 按 direction 参数化字段映射
-    if is_down:
-        sig_col = "signal_limit_down"
-        consec_col = "consecutive_limit_downs"
-        broken_col = "signal_limit_down_recovery"
-        status_main, status_broken, status_failed = "limit_down", "recovery", "failed"
-    else:
-        sig_col = "signal_limit_up"
-        consec_col = "consecutive_limit_ups"
-        broken_col = "signal_broken_limit_up"
-        status_main, status_broken, status_failed = "limit_up", "broken", "failed"
-
-    repo = request.app.state.repo
-    svc = ScreenerService(repo)
-    as_of = as_of or svc.latest_date()
-    if not as_of:
+    payload = build_limit_ladder(
+        request.app.state.repo,
+        as_of=as_of,
+        direction=direction,
+        ext_columns=ext_columns,
+        depth_service=getattr(request.app.state, "depth_service", None),
+        quote_service=getattr(request.app.state, "quote_service", None),
+    )
+    if payload is None:
         raise HTTPException(status_code=400, detail="无可用数据日期")
+    return payload
 
-    df = svc._load_enriched_for_date(as_of)
-    if df.is_empty():
-        return {"as_of": str(as_of), "tiers": [], "counts": {"up": 0, "down": 0}}
 
-    # 双方向涨跌停计数(不论当前 direction, 前端始终同时显示)
-    count_up_raw = int(df.filter(pl.col("signal_limit_up").fill_null(False)).height) if "signal_limit_up" in df.columns else 0
-    count_down_raw = int(df.filter(pl.col("signal_limit_down").fill_null(False)).height) if "signal_limit_down" in df.columns else 0
+@router.get("/high-board-emotion")
+def high_board_emotion(request: Request, as_of: date | None = None):
+    """高标情绪 — 沪深主板+创业板非 ST 三档异动全景(严重异动 / 异动 / 即将异动)。"""
+    from app.services.limit_ladder import build_high_board_emotion
 
-    # 双方向 sealed 修正: 减去各自的假涨停(假涨停已归炸板, 不计入涨停数)
-    depth_svc_global = getattr(request.app.state, "depth_service", None)
-    fake_up = 0
-    fake_down = 0
-    sealed_up_ready = False
-    sealed_down_ready = False
-    if depth_svc_global:
-        up_map = depth_svc_global.get_sealed_map(as_of, is_down=False)
-        down_map = depth_svc_global.get_sealed_map(as_of, is_down=True)
-        sealed_up_ready = bool(up_map) and depth_svc_global.is_sealed_ready(as_of)
-        sealed_down_ready = bool(down_map) and depth_svc_global.is_sealed_ready(as_of)
-        if up_map:
-            fake_up = sum(1 for v in up_map.values() if v.get("sealed") is False)
-        if down_map:
-            fake_down = sum(1 for v in down_map.values() if v.get("sealed") is False)
-    count_up = count_up_raw - fake_up if sealed_up_ready else count_up_raw
-    count_down = count_down_raw - fake_down if sealed_down_ready else count_down_raw
+    return build_high_board_emotion(
+        request.app.state.repo,
+        as_of=as_of,
+        quote_service=getattr(request.app.state, "quote_service", None),
+    )
 
-    # 双方向 sealed 明细(供前端弹窗同时显示涨跌停)
-    def _count_sealed(m: dict, ready: bool):
-        if not m or not ready:
-            return {"real": 0, "fake": 0, "pending": 0}
-        real = sum(1 for v in m.values() if v.get("sealed") is True)
-        fake = sum(1 for v in m.values() if v.get("sealed") is False)
-        pending = sum(1 for v in m.values() if v.get("sealed") is None)
-        return {"real": real, "fake": fake, "pending": pending}
-    sealed_counts_up = _count_sealed(up_map, sealed_up_ready)
-    sealed_counts_down = _count_sealed(down_map, sealed_down_ready)
 
-    # 加载前一日的 prev consecutive_limit_ups/downs
-    # 窄读: 仅取前一交易日的 [symbol, consec_col] 两列 (存储列, 直接谓词下推读 parquet),
-    # 替代旧的 range(1,10) 循环逐日 _load_enriched_for_date 全量指标重算 (最坏 9× 全市场重算)。
-    prev_consec: pl.DataFrame = svc.load_prior_consecutive(as_of, consec_col)
+@router.get("/regulatory-stance")
+def regulatory_stance(request: Request, as_of: date | None = None):
+    """近10日监管尺度(偏紧/常规/偏松)与战法模式 T+1 赚钱效应及客观证据链。"""
+    from app.services.regulatory_stance import get_regulatory_stance
 
-    if not prev_consec.is_empty():
-        df = df.join(prev_consec, on="symbol", how="left")
-    else:
-        df = df.with_columns(pl.lit(0).cast(pl.UInt32).alias("prev_consec"))
-
-    # 表达式
-    is_limit = pl.col(sig_col).fill_null(False) if sig_col in df.columns else pl.lit(False)
-    is_broken = pl.col(broken_col).fill_null(False) if broken_col in df.columns else pl.lit(False)
-    consec = pl.col(consec_col).fill_null(0) if consec_col in df.columns else pl.lit(0)
-    prev_c = pl.col("prev_consec").fill_null(0)
-
-    # 计算 status + boards (结构涨跌停对称, 仅字段与字面量不同)
-    is_failed = ~is_limit & ~is_broken & (prev_c > 0)
-    df = df.with_columns([
-        pl.when(is_limit).then(pl.lit(status_main))
-        .when(is_broken).then(pl.lit(status_broken))
-        .when(is_failed).then(pl.lit(status_failed))
-        .otherwise(None).alias("status"),
-        pl.when(is_limit).then(consec)
-        .when(is_broken | is_failed).then(prev_c + 1)
-        .otherwise(0).cast(pl.UInt32).alias("boards"),
-    ])
-
-    df = df.filter(pl.col("status").is_not_null() & (pl.col("boards") > 0))
-
-    # ── 五档 sealed 叠加(独立旁路, 不改 signal_limit_up) ──
-    # 假涨停(收盘价=涨停价但卖一有量)从 limit 降级为 broken(归炸板视图)
-    # 真涨停保留 + 附封单量; sealed=null(待确认/降级)保持原状
-    depth_svc = getattr(request.app.state, "depth_service", None)
-    sealed_ready = False
-    sealed_age: float | None = None
-    if depth_svc:
-        # 复用上方双方向计数已读取的 sealed map: 同一请求、同一 as_of、同一对象,
-        # 不再第三次读取 (内存路径含全量浅拷贝, parquet 路径含整文件读)。
-        sealed_map = down_map if is_down else up_map
-        sealed_ready = bool(sealed_map) and depth_svc.is_sealed_ready(as_of)
-        sealed_age = depth_svc.get_sealed_age(as_of) if sealed_ready else None
-
-        if sealed_map:
-            # 构建 sealed 列(symbol → sealed bool, vol)
-            sym_sealed = {s: v.get("sealed") for s, v in sealed_map.items()}
-            sym_vol = {s: v.get("vol") for s, v in sealed_map.items()}
-
-            # JOIN sealed: 对每只 status=main 的票, 看 sealed 值
-            sealed_rows = pl.DataFrame({
-                "symbol": list(sym_sealed.keys()),
-                "_sealed": list(sym_sealed.values()),
-                "_sealed_vol": list(sym_vol.values()),
-            }) if sym_sealed else pl.DataFrame()
-
-            if not sealed_rows.is_empty():
-                df = df.join(sealed_rows, on="symbol", how="left")
-                # 假涨停(main 状态但 sealed=False)→ 降级为 broken
-                df = df.with_columns(
-                    pl.when(
-                        (pl.col("status") == status_main)
-                        & pl.col("_sealed").is_not_null()
-                        & (pl.col("_sealed") == False)  # noqa: E712
-                    ).then(pl.lit(status_broken))
-                    .otherwise(pl.col("status")).alias("status"),
-                    # sealed_status: real/fake/pending/null
-                    pl.when(
-                        (pl.col("status") == status_main)
-                        & (pl.col("_sealed") == True)  # noqa: E712
-                    ).then(pl.lit("real"))
-                    .when(
-                        pl.col("_sealed") == False  # noqa: E712
-                    ).then(pl.lit("fake"))
-                    .when(
-                        (pl.col("status") == status_main)
-                        & pl.col("_sealed").is_null()
-                    ).then(pl.lit("pending"))
-                    .otherwise(None).alias("sealed_status"),
-                    pl.col("_sealed_vol").alias("sealed_vol"),
-                ).drop(["_sealed", "_sealed_vol"])
-            else:
-                df = df.with_columns(
-                    pl.lit(None).alias("sealed_status"),
-                    pl.lit(None).alias("sealed_vol"),
-                )
-        else:
-            df = df.with_columns(
-                pl.lit(None).alias("sealed_status"),
-                pl.lit(None).alias("sealed_vol"),
-            )
-    else:
-        df = df.with_columns(
-            pl.lit(None).alias("sealed_status"),
-            pl.lit(None).alias("sealed_vol"),
-        )
-
-    df = df.with_columns(_one_word_limit_expr(status_main, df.columns).alias("is_one_word"))
-
-    # 动态 JOIN 扩展数据
-    ext_specs = _parse_ext_columns(ext_columns) if ext_columns else []
-    ext_col_names: list[str] = []
-    if ext_specs:
-        db = repo.store.db
-        data_dir = repo.store.data_dir
-        from app.api.ext_data import _read_ext_dataframe
-        from app.services.ext_data import ExtConfigStore
-
-        ext_store = ExtConfigStore(data_dir)
-        configs = {c.id: c for c in ext_store.load_all()}
-
-        def _dedup_ext(frame: pl.DataFrame, field: str, out_col: str) -> pl.DataFrame | None:
-            """(symbol, 字段) 两列并按 symbol 去重; 缺列时返回 None。"""
-            if frame.is_empty() or "symbol" not in frame.columns or field not in frame.columns:
-                return None
-            return (
-                frame
-                .select(["symbol", field])
-                .unique(subset=["symbol"], keep="last")
-                .rename({field: out_col})
-            )
-
-        for config_id, field_name in ext_specs:
-            view_name = f"ext_{config_id}"
-            ext_col_name = f"{config_id}__{field_name}"
-            try:
-                # 扩展时序数据必须只取最新分区; 否则一个 symbol 会按历史分区数被 JOIN 放大
-                # (ext_{id} 视图覆盖 timeseries/**), 与自选股列表同口径。
-                cfg = configs.get(config_id)
-                if cfg:
-                    ext_df, _ = _read_ext_dataframe(cfg, data_dir)
-                else:
-                    ext_df = pl.from_arrow(db.query(
-                        f"SELECT symbol, {quote_ident(field_name)} FROM {view_name}"
-                    ).arrow())
-                joined = _dedup_ext(ext_df, field_name, ext_col_name)
-                if joined is not None:
-                    df = df.join(joined, on="symbol", how="left")
-                    ext_col_names.append(ext_col_name)
-            except Exception:  # noqa: BLE001 -- 可选扩展列失败不能阻断基础梯队读取
-                cfg = configs.get(config_id)
-                if cfg:
-                    with suppress(Exception):
-                        ext_df, _ = _read_ext_dataframe(cfg, data_dir)
-                        joined = _dedup_ext(ext_df, field_name, ext_col_name)
-                        if joined is not None:
-                            df = df.join(joined, on="symbol", how="left")
-                            ext_col_names.append(ext_col_name)
-
-    # 选择输出列
-    cols = ["symbol", "name", "close", "change_pct", "boards", "status", consec_col, "sealed_status", "sealed_vol", "is_one_word", *ext_col_names]
-    df = df.select([c for c in cols if c in df.columns])
-    # 排序: boards 降序, status 按主状态→炸/翘→断/止
-    status_order = pl.when(pl.col("status") == status_main).then(0)
-    status_order = status_order.when(pl.col("status") == status_broken).then(1)
-    status_order = status_order.otherwise(2).alias("_status_order")
-    df = df.with_columns(status_order).sort(["boards", "_status_order"], descending=[True, False]).drop("_status_order")
-
-    rows = df.to_dicts()
-    for r in rows:
-        for k, v in list(r.items()):
-            if isinstance(v, float) and not math.isfinite(v):
-                r[k] = None
-
-    # 按 boards 分组
-    tiers: dict[int, list] = {}
-    for r in rows:
-        n = int(r.get("boards") or 0)
-        tiers.setdefault(n, []).append(r)
-
-    tier_list = [
-        {"boards": n, "count": len(stocks), "stocks": stocks}
-        for n, stocks in sorted(tiers.items(), key=lambda x: -x[0])
-    ]
-
-    return {
-        "as_of": str(as_of),
-        "tiers": tier_list,
-        "counts": {"up": count_up, "down": count_down},
-        "counts_raw": {"up": count_up_raw, "down": count_down_raw},
-        "sealed_ready": sealed_ready,
-        "sealed_age": round(sealed_age, 0) if sealed_age is not None else None,
-        "sealed_counts": {
-            "real": sum(1 for t in tier_list for s in t.get("stocks", []) if s.get("sealed_status") == "real"),
-            "fake": sum(1 for t in tier_list for s in t.get("stocks", []) if s.get("sealed_status") == "fake"),
-            "pending": sum(1 for t in tier_list for s in t.get("stocks", []) if s.get("sealed_status") == "pending"),
-        },
-        "sealed_counts_up": sealed_counts_up,
-        "sealed_counts_down": sealed_counts_down,
-    }
+    return get_regulatory_stance(request.app.state.repo, as_of=as_of)
 
 
 def _parse_ext_columns(ext_columns: str) -> list[tuple[str, str]]:
     """解析 'config_id1.field1,config_id2.field2' 为 [(config_id, field_name), ...]。"""
-    result = []
-    for part in ext_columns.split(","):
-        part = part.strip()
-        if "." not in part:
-            continue
-        config_id, field_name = part.split(".", 1)
-        config_id = config_id.strip()
-        field_name = field_name.strip()
-        if not config_id or not field_name:
-            continue
-        if not is_valid_ext_ident(config_id) or "\x00" in field_name:
-            continue
-        result.append((config_id, field_name))
-    return result
+    return parse_ext_columns(ext_columns)

@@ -54,11 +54,6 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 3018
     log_level: str = "INFO"
-    backtest_range_guard: bool = False
-    backtest_matrix_disk_cache_enabled: bool = True
-    backtest_matrix_cache_max_mb: int = 512
-    backtest_matrix_cache_prewarm: bool = True
-    backtest_matrix_cache_prewarm_years: int = 5
 
     # polars collect 并发闸 — polars 共享执行器在多线程并发 collect 下存在死锁
     # (上游 #24448/#25754 同族), 限流并发是社区验证的缓解手段。background 限额
@@ -105,10 +100,6 @@ class Settings(BaseSettings):
         if not self.data_dir.is_absolute():
             # 相对路径基于项目根目录解析，而非 CWD
             self.data_dir = (_PROJECT_ROOT / self.data_dir).resolve()
-        if self.backtest_matrix_cache_max_mb <= 0:
-            raise ValueError("backtest_matrix_cache_max_mb must be positive")
-        if self.backtest_matrix_cache_prewarm_years <= 0:
-            raise ValueError("backtest_matrix_cache_prewarm_years must be positive")
         if self.ai_max_output_tokens <= 0:
             raise ValueError("ai_max_output_tokens must be positive")
         if self.ai_context_window <= 0:

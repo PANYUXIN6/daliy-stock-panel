@@ -2,7 +2,7 @@ import { useState, type FormEvent } from 'react'
 import { api, type AuthStatus } from '@/lib/api'
 import { Modal } from '@/components/Modal'
 import { Logo } from '@/components/Logo'
-import { announceSessionChange } from '@/lib/sessionRuntime'
+import { announceSessionChange, lockSession } from '@/lib/sessionRuntime'
 
 export function Auth({ status, error, retry, onAuthenticated }: {
   status: AuthStatus | null; error: string; retry: () => void; onAuthenticated: (status: AuthStatus) => void
@@ -41,7 +41,25 @@ export function Auth({ status, error, retry, onAuthenticated }: {
           {change && <><label className="block text-xs text-secondary">新密码<input aria-label="新密码" type="password" autoComplete="new-password" required minLength={8} value={newPassword} onChange={e => setNewPassword(e.target.value)} className={inputClass} /></label><label className="block text-xs text-secondary">确认新密码<input aria-label="确认新密码" type="password" autoComplete="new-password" required value={confirm} onChange={e => setConfirm(e.target.value)} className={inputClass} /></label></>}
           {localError && <p role="alert" className="text-xs text-danger">{localError}</p>}
           <button disabled={pending} className="h-10 w-full rounded-btn bg-accent text-sm font-medium text-white disabled:opacity-50">{pending ? '处理中…' : change ? '更改密码并继续' : '登录'}</button>
-          {change && <button type="button" className="w-full text-xs text-muted" onClick={async () => { await api.authLogout(); announceSessionChange(); window.location.reload() }}>退出当前账号</button>}
+          {change && (
+            <button
+              type="button"
+              className="w-full text-xs text-muted"
+              onClick={async () => {
+                try {
+                  await api.authLogout()
+                } catch {
+                  // 后端离线或会话已过期时仍执行本地退出与会话锁定，避免阻塞登出
+                } finally {
+                  announceSessionChange()
+                  lockSession()
+                  window.location.reload()
+                }
+              }}
+            >
+              退出当前账号
+            </button>
+          )}
         </form>}
     </Modal>
   </div>

@@ -18,6 +18,7 @@ from pathlib import Path
 import polars as pl
 
 from app.data_providers.base import ProviderFinancialDataUnavailableError, ProviderRateLimitError
+from app.services.financial_snapshot import read_table
 from app.services.financial_versions import read_versions, record_versions
 from app.services.fs_utils import atomic_write_parquet, atomic_write_text
 from app.tickflow.capabilities import Cap, CapabilitySet
@@ -208,7 +209,7 @@ def _fetch_table(
             raise errors[0]
         return pl.DataFrame()
 
-    df = pl.DataFrame(all_records)
+    df = pl.DataFrame(all_records, infer_schema_length=None)
     if df.is_empty() or "symbol" not in df.columns:
         return pl.DataFrame()
     return df.with_columns(pl.lit("tickflow").alias("source"))
@@ -245,8 +246,18 @@ def _sync_table(
     fetched = _fetch_table(table, symbols, capset, latest_only=latest_only,
                            **({"on_progress": on_progress} if on_progress else {}),
                            **({"cancel_event": cancel_event} if cancel_event is not None else {}))
-    captured = _record_table(table, fetched, data_dir)
-    return _write_table(table, captured, data_dir)
+    if fetched.is_empty():
+        return 0
+    path = data_dir / "financials" / table / "part.parquet"
+    with financial_write_lock:
+        existing = read_table(path)
+        captured = _record_table(table, fetched, data_dir)
+        to_write = (
+            _merge_report_history(existing, captured)
+            if not existing.is_empty() and {"symbol", "period_end"} <= set(captured.columns)
+            else captured
+        )
+        return _write_table(table, to_write, data_dir)
 
 
 def _record_table(table: str, frame: pl.DataFrame, data_dir: Path) -> pl.DataFrame:
@@ -301,22 +312,6 @@ def _financial_batch_policy() -> tuple[str, int, int] | None:
     size = getattr(provider, "financial_sync_batch_size", 0)
     periods = getattr(provider, "financial_history_periods", 0)
     return (source, int(size), int(periods)) if size > 0 else None
-
-
-def unfinished_financial_tables(data_dir: Path) -> list[str]:
-    """恢复同源同窗口的未完成财报与指标，完整结束的表不重新观察。"""
-    policy = _financial_batch_policy()
-    if policy is None:
-        raise ValueError("当前财务数据源不支持断点续采，请使用全部同步")
-    source, _size, periods = policy
-    tables = []
-    for table in FINANCIAL_SYNC_TABLES:
-        path = data_dir / "financials" / "sync_progress" / f"{table}.json"
-        state = json.loads(path.read_text()) if path.exists() else {}
-        if (state.get("status") != "completed" or state.get("source") != source
-                or state.get("history_periods") != periods):
-            tables.append(table)
-    return tables
 
 
 def wait_financial_rate_limit(attempt: int, on_wait, cancel_event=None) -> bool:
@@ -464,9 +459,12 @@ def _sync_financial_batches(table, symbols, data_dir, capset, existing, policy,
                     or (not fetched.is_empty() and set(fetched["symbol"]) & set(missing_symbols))):
                 raise ValueError("财务缺数记录与本批次成功数据不一致") from exc
         if not fetched.is_empty():
-            captured = _record_table(table, fetched, data_dir)
-            existing = _merge_report_history(existing, captured)
-            _write_table(table, existing, data_dir)
+            table_path = data_dir / "financials" / table / "part.parquet"
+            with financial_write_lock:
+                existing = read_table(table_path)
+                captured = _record_table(table, fetched, data_dir)
+                existing = _merge_report_history(existing, captured)
+                _write_table(table, existing, data_dir)
             checkpoint["rows_captured"] += captured.height
         skipped.update(missing_symbols)
         completed.update(symbol for symbol in chunk if symbol not in missing_symbols)
@@ -488,7 +486,9 @@ def _sync_history_table_for_symbols(
     *, cancel_event: threading.Event | None = None,
 ) -> int:
     """财报每轮重新观察源可返回的历史窗口，以捕获旧期更新；股本沿用增量。"""
-    existing = get_financial_df(data_dir, table)
+    table_path = data_dir / "financials" / table / "part.parquet"
+    with financial_write_lock:
+        existing = read_table(table_path)
     policy = _financial_batch_policy() if table != "shares" else None
     if policy is not None:
         return _sync_financial_batches(table, symbols, data_dir, capset, existing, policy,
@@ -500,8 +500,10 @@ def _sync_history_table_for_symbols(
         fetched = _fetch_table(table, symbols, capset, latest_only=False, **fetch_kwargs)
         if fetched.is_empty():
             return 0
-        captured = _record_table(table, fetched, data_dir)
-        return _write_table(table, _merge_report_history(existing, captured), data_dir)
+        with financial_write_lock:
+            existing = read_table(table_path)
+            captured = _record_table(table, fetched, data_dir)
+            return _write_table(table, _merge_report_history(existing, captured), data_dir)
     if existing.is_empty() or not {"symbol", "period_end"} <= set(existing.columns):
         return _sync_table(table, symbols, data_dir, capset, latest_only=False, **fetch_kwargs)
 
@@ -517,80 +519,18 @@ def _sync_history_table_for_symbols(
     # 历史行只用于合并，不能充当本次成功取数的证据或改写旧文件时间。
     if missing_history.is_empty() and latest.is_empty():
         return 0
-    captured = _record_table(table, pl.concat([missing_history, latest], how="diagonal_relaxed"), data_dir)
-    merged = _merge_report_history(existing, captured)
-    return _write_table(table, merged, data_dir)
-
-
-def sync_metrics(data_dir: Path, capset: CapabilitySet) -> int:
-    """同步核心财务指标 (metrics), 历史各期累积保留。"""
-    symbols = _get_symbols(data_dir)
-    return _sync_history_table_for_symbols("metrics", symbols, data_dir, capset)
+    combined = pl.concat([missing_history, latest], how="diagonal_relaxed")
+    with financial_write_lock:
+        existing = read_table(table_path)
+        captured = _record_table(table, combined, data_dir)
+        merged = _merge_report_history(existing, captured)
+        return _write_table(table, merged, data_dir)
 
 
 def sync_income(data_dir: Path, capset: CapabilitySet) -> int:
     """同步利润表, 历史各期累积保留。"""
     symbols = _get_symbols(data_dir)
     return _sync_history_table_for_symbols("income", symbols, data_dir, capset)
-
-
-def sync_balance_sheet(data_dir: Path, capset: CapabilitySet) -> int:
-    """同步资产负债表, 历史各期累积保留。"""
-    symbols = _get_symbols(data_dir)
-    return _sync_history_table_for_symbols("balance_sheet", symbols, data_dir, capset)
-
-
-def sync_cash_flow(data_dir: Path, capset: CapabilitySet) -> int:
-    """同步现金流量表, 历史各期累积保留。"""
-    symbols = _get_symbols(data_dir)
-    return _sync_history_table_for_symbols("cash_flow", symbols, data_dir, capset)
-
-
-def sync_shares(data_dir: Path, capset: CapabilitySet) -> int:
-    """同步历史股本表。"""
-    symbols = _get_symbols(data_dir)
-    return _sync_history_table_for_symbols("shares", symbols, data_dir, capset)
-
-
-def sync_all(data_dir: Path, capset: CapabilitySet) -> dict[str, int]:
-    """同步所有财务表。返回 {table: rows}。"""
-    if not capset.has(Cap.FINANCIAL) and not _financial_is_custom():
-        logger.info("sync_all financials skipped: no FINANCIAL capability")
-        return {}
-
-    symbols = _get_symbols(data_dir)
-    results: dict[str, int] = {}
-    for table in FINANCIAL_SYNC_TABLES:
-        results[table] = _sync_history_table_for_symbols(
-            table, symbols, data_dir, capset
-        )
-
-    # 同步完成后注册 DuckDB 视图
-    _refresh_financials_views(data_dir)
-
-    return results
-
-
-# ================================================================
-# DuckDB 视图
-# ================================================================
-
-def _refresh_financials_views(data_dir: Path) -> None:
-    """刷新财务表 DuckDB 视图 (在 DataStore.db 上注册)。"""
-    d = data_dir.as_posix()
-    views = {
-        "financials_metrics": f"{d}/financials/metrics/*.parquet",
-        "financials_income": f"{d}/financials/income/*.parquet",
-        "financials_balance_sheet": f"{d}/financials/balance_sheet/*.parquet",
-        "financials_cash_flow": f"{d}/financials/cash_flow/*.parquet",
-        "financials_shares": f"{d}/financials/shares/*.parquet",
-    }
-    for name in views:
-        out = data_dir / "financials" / name.replace("financials_", "") / "part.parquet"
-        if not out.exists():
-            continue
-        # 视图注册需要由 DataStore 完成,这里只做日志
-        logger.debug("financial parquet ready: %s (%d rows)", name, out.stat().st_size)
 
 
 def get_financial_df(data_dir: Path, table: str) -> pl.DataFrame:
@@ -706,9 +646,9 @@ class FinancialScheduler:
                 if not self._running:
                     break
 
-                # 沿用可选调度的周期，但只同步当前启用的利润表。
+                # 沿用可选调度的周期，但只同步当前启用的利润表（放入线程池避免阻塞事件循环）。
                 try:
-                    rows = sync_income(self._data_dir, self._capset)
+                    rows = await asyncio.to_thread(sync_income, self._data_dir, self._capset)
                     if rows > 0:
                         self._record_sync("income")
                     logger.info("FinancialScheduler: income synced, %d rows", rows)
@@ -733,24 +673,14 @@ class FinancialScheduler:
         """
         if table is not None and table not in FINANCIAL_SYNC_TABLES:
             raise ValueError("当前财务采集仅支持利润表")
-        if table and on_progress:
+        if table and (on_progress or cancel_event is not None):
             rows = _sync_history_table_for_symbols(table, _get_symbols(self._data_dir), self._data_dir,
                                                    self._capset, on_progress, cancel_event=cancel_event)
             if rows > 0:
                 self._record_sync(table)
-            _refresh_financials_views(self._data_dir)
             return {table: rows}
         if table:
-            fn = {
-                "metrics": sync_metrics,
-                "income": sync_income,
-                "balance_sheet": sync_balance_sheet,
-                "cash_flow": sync_cash_flow,
-                "shares": sync_shares,
-            }.get(table)
-            if not fn:
-                return {}
-            rows = fn(self._data_dir, self._capset)
+            rows = sync_income(self._data_dir, self._capset)
             if rows > 0:
                 self._record_sync(table)
             return {table: rows}
@@ -763,7 +693,6 @@ class FinancialScheduler:
             )
             if result[t] > 0:
                 self._record_sync(t)
-        _refresh_financials_views(self._data_dir)
         return result
 
     def run_now(self, table: str | None = None, on_progress=None,

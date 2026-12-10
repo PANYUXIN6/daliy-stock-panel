@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -390,6 +391,26 @@ def _day_partition(data_dir, config_id: str, day: date) -> Path:
     return Path(data_dir) / "ext_data" / config_id / "timeseries" / f"date={day.isoformat()}" / "part.parquet"
 
 
+_DATE_DIR_RE = re.compile(r"^date=(\d{4}-\d{2}-\d{2})$")
+
+
+def _local_trading_days(data_dir: Path | str) -> list[date]:
+    """本地日K分区日期 = 已知交易日集合 (升序)。扫描失败返回空。"""
+    root = Path(data_dir) / "kline_daily"
+    out: list[date] = []
+    try:
+        for d in root.iterdir():
+            m = _DATE_DIR_RE.match(d.name)
+            if d.is_dir() and m:
+                try:
+                    out.append(date.fromisoformat(m.group(1)))
+                except ValueError:
+                    continue
+    except OSError:
+        return []
+    return sorted(out)
+
+
 async def backfill_history(
     config: ExtConfig,
     data_dir,
@@ -413,8 +434,6 @@ async def backfill_history(
         raise ValueError("开始日期不能晚于结束日期")
     if (end - start).days + 1 > MAX_BACKFILL_DAYS:
         raise ValueError(f"单次回补上限 {MAX_BACKFILL_DAYS} 天, 请分段执行")
-
-    from app.services.dragon_tiger import _local_trading_days
 
     days = [d for d in _local_trading_days(data_dir) if start <= d <= end]
     if not days:

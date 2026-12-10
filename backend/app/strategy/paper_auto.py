@@ -23,6 +23,7 @@ from pathlib import Path
 
 from app.market_time import cn_now
 from app.services.fs_utils import atomic_write_text
+from app.services.private_storage import identifier
 from app.strategy import paper
 
 logger = logging.getLogger(__name__)
@@ -108,9 +109,13 @@ def load_auto_rules(data_dir: Path, account_id: str = paper.DEFAULT_ACCOUNT_ID, 
     return out
 
 
+def _rule_path(data_dir: Path, account_id: str, rule_id: str) -> Path:
+    return _dir(data_dir, account_id) / f"{identifier(rule_id)}.json"
+
+
 def save_auto_rule(data_dir: Path, rule: dict, account_id: str = paper.DEFAULT_ACCOUNT_ID) -> dict:
     validate_rule(rule)
-    atomic_write_text(_dir(data_dir, account_id) / f"{rule['id']}.json", json.dumps(rule, ensure_ascii=False, indent=2))
+    atomic_write_text(_rule_path(data_dir, account_id, str(rule["id"])), json.dumps(rule, ensure_ascii=False, indent=2))
     return rule
 
 
@@ -121,7 +126,7 @@ def create_auto_rule(data_dir: Path, rule: dict, account_id: str = paper.DEFAULT
 
 
 def delete_auto_rule(data_dir: Path, rule_id: str, account_id: str = paper.DEFAULT_ACCOUNT_ID) -> bool:
-    p = _dir(data_dir, account_id) / f"{rule_id}.json"
+    p = _rule_path(data_dir, account_id, rule_id)
     if p.exists():
         p.unlink()
         return True
@@ -129,7 +134,7 @@ def delete_auto_rule(data_dir: Path, rule_id: str, account_id: str = paper.DEFAU
 
 
 def set_enabled(data_dir: Path, rule_id: str, enabled: bool, account_id: str = paper.DEFAULT_ACCOUNT_ID) -> dict | None:
-    p = _dir(data_dir, account_id) / f"{rule_id}.json"
+    p = _rule_path(data_dir, account_id, rule_id)
     if not p.exists():
         return None
     rule = normalize_rule(json.loads(p.read_text(encoding="utf-8")))
@@ -167,13 +172,24 @@ def strategy_monitor_rules(data_dir: Path) -> list[dict]:
     } for strategy_id in sorted(strategy_ids)]
 
 
-def _in_cooldown(data_dir: Path, rule: dict, symbol: str, cooldown_days: int, account_id: str) -> bool:
-    """同规则同 symbol 最近一次自动下单是否仍在冷却期 (按日历日, 含当日)。"""
+def _in_cooldown(
+    data_dir: Path,
+    rule: dict,
+    symbol: str,
+    cooldown_days: int,
+    account_id: str,
+    *,
+    orders: list[dict] | None = None,
+) -> bool:
+    """同规则同 symbol 最近一次有效自动下单是否仍在冷却期 (排除 cancelled/expired)。"""
     if cooldown_days <= 0:
         return False
     prefix = f"auto:{rule['id']}"
     today = cn_now().date()
-    for order in paper.load_orders(data_dir, account_id):
+    source_orders = orders if orders is not None else paper.load_orders(data_dir, account_id)
+    for order in source_orders:
+        if order.get("status") in ("cancelled", "expired"):
+            continue
         if order.get("source") != prefix or order.get("symbol") != symbol:
             continue
         try:
@@ -185,32 +201,65 @@ def _in_cooldown(data_dir: Path, rule: dict, symbol: str, cooldown_days: int, ac
     return False
 
 
-def _sizing_qty(data_dir: Path, rule: dict, ref_price: float, account_id: str) -> int:
+def _sizing_qty(
+    data_dir: Path,
+    rule: dict,
+    ref_price: float,
+    account_id: str,
+    *,
+    account: dict | None = None,
+    nav_rows: list[dict] | None = None,
+) -> int:
     if ref_price <= 0:
         return 0
     if rule["size_mode"] == "fixed_amount":
         amount = float(rule["size_value"])
     else:  # pct_equity: 按账户总权益 (现金 + 最新定版持仓市值)
-        acc = paper.get_account(data_dir, account_id)
+        acc = account if account is not None else paper.get_account(data_dir, account_id)
         if acc is None:
             return 0
-        nav_rows = paper.load_nav(data_dir, account_id)
-        equity = nav_rows[-1]["nav"] if nav_rows else float(acc["cash"])
+        rows = nav_rows if nav_rows is not None else paper.load_nav(data_dir, account_id)
+        equity = rows[-1]["nav"] if rows else float(acc["cash"])
         amount = equity * float(rule["size_value"]) / 100.0
     return paper.qty_from_amount(amount, ref_price)
 
 
-def _position_slots_used(data_dir: Path, account_id: str) -> set[str]:
+def _position_slots_used(
+    data_dir: Path,
+    account_id: str,
+    *,
+    positions: dict[str, dict] | None = None,
+    orders: list[dict] | None = None,
+) -> set[str]:
     """已占用的持仓槽: 当前持仓标的 + 待成交买单标的 (去重)。
     模拟盘 next_open 单未成交也占槽, 防同日多信号重复开仓超限。"""
     used: set[str] = set()
-    for symbol, p in paper.load_positions(data_dir, account_id).items():
+    pos_map = positions if positions is not None else paper.load_positions(data_dir, account_id)
+    for symbol, p in pos_map.items():
         if p["qty"] > 0:
             used.add(symbol)
-    for o in paper.load_orders(data_dir, account_id):
+    order_list = orders if orders is not None else paper.load_orders(data_dir, account_id)
+    for o in order_list:
         if o.get("status") == "pending" and o["side"] == "buy":
             used.add(o["symbol"])
     return used
+
+
+def _sell_capacity_from_snapshot(
+    positions: dict[str, dict],
+    orders: list[dict],
+    symbol: str,
+    today_iso: str,
+) -> tuple[int, int] | None:
+    pos = positions.get(symbol)
+    if pos is None or pos["qty"] <= 0:
+        return None
+    available = paper._available_of(pos, today_iso)
+    pending_sell = sum(
+        int(o["qty"]) for o in orders
+        if o.get("status") == "pending" and o.get("side") == "sell" and o.get("symbol") == symbol
+    )
+    return available, pending_sell
 
 
 _AUTO_BUY_TYPES = {"buy_signal", "pool_entry"}
@@ -258,7 +307,12 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
         batches.append((strategy_events, True))
     ordered: set[tuple[str, str, str]] = set()
     with paper.PAPER_LOCK:
-        # 同一批事件内复用快照, 由 create_order 后的持仓变化反映 (循环内重取)
+        # 锁内单次预加载订单/持仓/账户/净值快照，避免事件×规则循环重复全目录读盘
+        orders_snap = paper.load_orders(data_dir, account_id)
+        positions_snap = paper.load_positions(data_dir, account_id)
+        acc_snap = paper.get_account(data_dir, account_id)
+        nav_snap = paper.load_nav(data_dir, account_id)
+        today_iso = paper.cn_today().isoformat()
         for ev, internal in ((ev, internal) for batch, internal in batches for ev in batch):
             symbol = (ev.get("symbol") or "").strip()
             price = ev.get("price")
@@ -279,33 +333,42 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
                 # 自动出场不受入场冷却限制，否则默认五天冷却会吞掉退出信号。
                 if not (rule.get("side") == "auto" and side == "sell") and _in_cooldown(
                     data_dir, rule, symbol, int(rule.get("cooldown_days", 0)), account_id,
+                    orders=orders_snap,
                 ):
                     continue
                 if side == "buy":
                     max_positions = int(rule.get("max_positions", 0))
                     if max_positions > 0:
-                        used = _position_slots_used(data_dir, account_id)
+                        used = _position_slots_used(
+                            data_dir, account_id, positions=positions_snap, orders=orders_snap,
+                        )
                         if len(used) >= max_positions and symbol not in used:
                             logger.info(
                                 "paper auto %s: %s 跳过开仓 — 已达最大持仓 %d (%s)",
                                 rule["name"], symbol, max_positions, ", ".join(sorted(used)) or "空",
                             )
                             continue
-                    qty = _sizing_qty(data_dir, rule, float(price), account_id)
+                    qty = _sizing_qty(
+                        data_dir, rule, float(price), account_id,
+                        account=acc_snap, nav_rows=nav_snap,
+                    )
                 else:
-                    # auto 的出场卖出 = 全平该标的 (策略出场语义); 固定 sell 规则仍按 sizing。
+                    # 统一复用 T+1 与 pending 卖出额度，避免 auto 卖出无视 T+1 或挂单超卖
+                    held = _sell_capacity_from_snapshot(positions_snap, orders_snap, symbol, today_iso)
+                    if held is None:
+                        continue
+                    available, pending_sell = held
+                    sellable = paper.normalize_qty(available - pending_sell)
                     if rule.get("side") == "auto":
-                        qty = _held_qty(data_dir, symbol, account_id)
+                        qty = sellable
                         if qty <= 0:
-                            continue  # 未持仓, 出场信号无意义
-                    else:
-                        qty = _sizing_qty(data_dir, rule, float(price), account_id)
-                        # 金额换算的股数与实际持仓对不上: 以可卖余量封顶, 金额设足够大即清仓
-                        held = paper.sell_capacity(data_dir, symbol, account_id)
-                        if held is None:
                             continue
-                        available, pending_sell = held
-                        qty = min(qty, paper.normalize_qty(available - pending_sell))
+                    else:
+                        qty = _sizing_qty(
+                            data_dir, rule, float(price), account_id,
+                            account=acc_snap, nav_rows=nav_snap,
+                        )
+                        qty = min(qty, sellable)
                 if qty <= 0:
                     logger.info("paper auto %s: %s 金额不足以一手 (价 %s)", rule["name"], symbol, price)
                     continue
@@ -321,6 +384,7 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
                     logger.info("paper auto %s: %s 下单被拒: %s", rule["name"], symbol, err)
                     continue
                 created.append(order)
+                orders_snap.append(order)
                 ordered.add(order_key)
                 logger.info("paper auto %s: %s 触发 %s %d 股 (%s)", rule["name"], symbol, side, qty, order["id"])
     return created

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -131,45 +130,9 @@ def test_cache_refresh_queues_and_can_nest_in_pipeline(capacity, monkeypatch):
     assert limiter.in_use == 0
 
 
-@pytest.mark.parametrize("kind", ["signal", "factor", "factor_batch"])
-def test_in_process_backtests_share_capacity(capacity, monkeypatch, kind):
-    from app.backtest.factor import FactorBacktestService
-    from app.services.backtest import BacktestService
-
-    _, limiter = capacity
-    cls = BacktestService if kind == "signal" else FactorBacktestService
-    service = object.__new__(cls)
-    method = "run_batch" if kind == "factor_batch" else "run"
-    received = []
-    config = object()
-
-    def compute(actual, **kwargs):
-        assert actual is config
-        assert limiter.in_use == 2
-        received.append(True)
-        return "unchanged result"
-
-    monkeypatch.setattr(service, "_" + method, compute)
-    assert limiter.acquire("normal", timeout=0)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(getattr(service, method), config)
-        try:
-            wait_for(lambda: bool(limiter._waiters))
-            assert received == []
-        finally:
-            limiter.release("normal")
-        assert future.result(timeout=1) == "unchanged result"
-    # Auto-mining evaluates factors within its existing two-slot reservation.
-    with limiter.slot("mining"):
-        assert getattr(service, method)(config) == "unchanged result"
-    assert limiter.in_use == 0
-
-
 @pytest.mark.parametrize("endpoint,body,module_name,function_name,result", [
     ("/api/pipeline/run", {}, "app.jobs.daily_pipeline", "run_now", {}),
     ("/api/pipeline/adj-factor/run", {}, "app.jobs.daily_pipeline", "run_adj_factor_sync", {}),
-    ("/api/kline/extend_history", {"value": 1, "unit": "month"},
-     "app.services.extend_history", "run_extend_history", {}),
     ("/api/kline/repair_daily", {"start_date": "2026-01-01"},
      "app.services.repair_daily", "run_repair_daily", {}),
     ("/api/kline/rebuild_enriched", {}, "app.indicators.pipeline", "run_pipeline", 3),
@@ -268,33 +231,6 @@ def test_manual_pipeline_holds_capacity_through_refresh_off_event_loop(capacity,
         finally:
             finish.set()
     assert limiter.in_use == 0
-
-
-@pytest.mark.parametrize("request_key,fail", [("pipeline", False), ("pipeline", True), ("postmarket:2026-10-16", False)])
-def test_sync_does_not_schedule_weekly_mining(capacity, monkeypatch, tmp_path, request_key, fail):
-    from app.api import pipeline
-
-    store, _ = capacity
-    monkeypatch.setattr(pipeline, "job_store", store)
-    refreshed = threading.Event()
-    mined = threading.Event()
-
-    def compute():
-        if fail:
-            raise ValueError("partial pipeline failure")
-        return {"rows": 3}
-
-    monkeypatch.setattr("app.services.mining_schedule.run_weekly_mining", lambda *args: mined.set())
-    repo = SimpleNamespace(refresh_cache=refreshed.set, store=SimpleNamespace(data_dir=tmp_path), earliest_daily_date=lambda: None)
-
-    async def run():
-        response = await pipeline._submit_job(repo, None, lambda progress: compute, request_key=request_key)
-        await asyncio.gather(*pipeline._tasks)
-        return response["job_id"]
-
-    job_id = asyncio.run(run())
-    assert refreshed.is_set() and not mined.is_set()
-    assert store.get(job_id)["status"] == ("failed" if fail else "succeeded")
 
 
 def test_scheduled_pipeline_shares_capacity(capacity, monkeypatch):

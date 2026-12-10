@@ -42,17 +42,17 @@ class _FakeClient:
         if self.error:
             raise self.error
         if not self.pages:
-            return [], self.count
+            return [], self.count, self.server_ts
         # 按调用次数取页(provider 每轮 offset += len(rows), 页序与调用序一致)
         idx = min(len(self.calls) - 1, len(self.pages) - 1)
-        return list(self.pages[idx]), self.count
+        return list(self.pages[idx]), self.count, self.server_ts
 
     def snapshot_all(self):
         """与真实客户端同语义的分页循环 (无页间隔, 测试用)。返回 (rows, server_ts)。"""
         out: list[dict] = []
         offset = 0
         for _ in range(50):
-            rows, count = self.snapshot_page(offset=offset)
+            rows, count, _ts = self.snapshot_page(offset=offset)
             if not rows:
                 break
             out.extend(rows)
@@ -176,9 +176,9 @@ def test_client_parses_real_world_envelope(monkeypatch):
         },
     )
     c = fc.FuyaoClient(api_key="k")
-    rows, total = c.snapshot_page()
+    rows, total, server_ts = c.snapshot_page()
     assert total == 2 and len(rows) == 2
-    assert c.last_server_ts == 1787542612000
+    assert server_ts == 1787542612000
 
 
 def test_client_parses_documented_envelope(monkeypatch):
@@ -192,8 +192,9 @@ def test_client_parses_documented_envelope(monkeypatch):
         },
     )
     c = fc.FuyaoClient(api_key="k")
-    rows, total = c.snapshot_page()
+    rows, total, server_ts = c.snapshot_page()
     assert total == 3 and len(rows) == 1
+    assert server_ts == 0
 
 
 def test_client_raises_on_error_code(monkeypatch):

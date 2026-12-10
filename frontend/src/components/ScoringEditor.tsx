@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, Pencil, Plus, Save, Trash2, X } from 'lucide-react'
 import { api, type FactorColumn, type ScoringDirection } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
+import { normalizeWeights, toPercentages } from '@/lib/weights'
 
 interface Props {
   value: Record<string, number>
@@ -11,36 +12,17 @@ interface Props {
   fallbackLabels?: Record<string, string>
 }
 
-function weightsToPercentages(values: Record<string, number>) {
-  const entries = Object.entries(values).map(([name, value]) => [
-    name,
-    Math.max(0, Number(value) || 0),
-  ] as const)
-  const total = entries.reduce((sum, [, value]) => sum + value, 0)
-  if (total <= 0) {
-    return Object.fromEntries(entries.map(([name]) => [name, 0])) as Record<string, number>
-  }
-
-  const shares = entries.map(([name, value], index) => {
-    const exact = value / total * 100
-    return { name, index, value: Math.floor(exact), remainder: exact - Math.floor(exact) }
-  })
-  let remaining = 100 - shares.reduce((sum, item) => sum + item.value, 0)
-  for (const item of [...shares].sort((a, b) => b.remainder - a.remainder || a.index - b.index)) {
-    if (remaining <= 0) break
-    item.value += 1
-    remaining -= 1
-  }
-  return Object.fromEntries(shares.map(item => [item.name, item.value])) as Record<string, number>
+function weightsToPercentages(values: Record<string, number>): Record<string, number> {
+  const entries = Object.entries(values)
+  const pcts = toPercentages(entries.map(([, v]) => v))
+  return Object.fromEntries(entries.map(([name], i) => [name, pcts[i]]))
 }
 
-function normalizePercentages(values: Record<string, number>) {
+function normalizePercentages(values: Record<string, number>): Record<string, number> {
   const active = Object.entries(values).filter(([, value]) => Number(value) > 0)
-  const total = active.reduce((sum, [, value]) => sum + Number(value), 0)
-  if (total <= 0) return {}
-  return Object.fromEntries(
-    active.map(([name, value]) => [name, +(Number(value) / total).toFixed(6)]),
-  ) as Record<string, number>
+  if (active.length === 0) return {}
+  const weights = normalizeWeights(active.map(([, value]) => value))
+  return Object.fromEntries(active.map(([name], i) => [name, weights[i]]))
 }
 
 function ScoringRow({ name, label, weight, direction, editing, onWeightChange, onDirectionChange, onRemove }: {

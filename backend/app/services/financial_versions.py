@@ -70,9 +70,16 @@ def record_versions(
     history = read_versions(data_dir, table)
     latest = {}
     seen = set()
-    for row in history.iter_rows(named=True):
-        latest[tuple(row[k] for k in _KEY)] = row
-        seen.add((row["source"], row["symbol"]))
+    if not history.is_empty():
+        batch_symbols = frame["symbol"].drop_nulls().unique().to_list()
+        scoped_history = (
+            history.filter(pl.col("symbol").is_in(batch_symbols))
+            if batch_symbols and "symbol" in history.columns
+            else history.head(0)
+        )
+        for row in scoped_history.iter_rows(named=True):
+            latest[tuple(row[k] for k in _KEY)] = row
+            seen.add((row["source"], row["symbol"]))
     if observed_at.tzinfo is None:
         raise ValueError("财务版本观察时间必须包含时区")
     observed_day = observed_at.astimezone(_CHINA).date().isoformat()

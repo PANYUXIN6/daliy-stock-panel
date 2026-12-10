@@ -211,6 +211,42 @@ def test_browser_serves_the_same_original_by_date_or_version(tmp_path, monkeypat
     assert store.get(day)['version'] == original['version']
 
 
+def test_default_status_and_report_fallback_to_latest_published_before_today_ready(tmp_path, monkeypatch):
+    from app.services import evening_report_store
+
+    store = EveningReportStore(tmp_path)
+    atomic_json(tmp_path / 'calendar' / 'trading_days.json', {'days': ['2026-10-15', '2026-10-16', '2026-10-19']})
+    monkeypatch.setattr(evening_report_store, 'cn_now', lambda: datetime(2026, 10, 16, 18, tzinfo=CN_TZ))
+    prev = store.save('2026-10-16', {'audit': {}, 'rule_version': 'r1', 'summary': '上一份晚报'}, {'stock_generation': 'g1'})
+    # 下一交易日盘中（2026-10-19 11:00）尚未出当日晚报
+    monkeypatch.setattr(jobs, 'cn_now', lambda: datetime(2026, 10, 19, 11, tzinfo=CN_TZ))
+    app = FastAPI()
+    app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    app.include_router(evening_report.router)
+    with TestClient(app) as client:
+        st = client.get('/api/evening-report/status').json()
+        assert st['date'] == '2026-10-19'
+        assert st['status'] == 'waiting'
+        assert st['latest_published_date'] == '2026-10-16'
+        # 默认不带 date 时返回上一份已发布定稿
+        latest_report = client.get('/api/evening-report').json()
+        assert latest_report['date'] == '2026-10-16'
+        assert latest_report['version'] == prev['version']
+        # 显式指定当日时严格返回当日未发布状态，不附带或串用上一份
+        explicit_status = client.get('/api/evening-report/status?date=2026-10-19').json()
+        assert explicit_status['date'] == '2026-10-19'
+        assert 'latest_published_date' not in explicit_status
+        explicit_report = client.get('/api/evening-report?date=2026-10-19').json()
+        assert explicit_report['date'] == '2026-10-19'
+        assert explicit_report['status'] == 'waiting'
+        # 当日发布后默认接口自动切换为当日定稿
+        monkeypatch.setattr(evening_report_store, 'cn_now', lambda: datetime(2026, 10, 19, 18, tzinfo=CN_TZ))
+        today_rep = store.save('2026-10-19', {'audit': {}, 'rule_version': 'r1', 'summary': '今日晚报'}, {'stock_generation': 'g2'})
+        st_after = client.get('/api/evening-report/status').json()
+        assert st_after['date'] == '2026-10-19' and st_after['status'] == 'published'
+        assert client.get('/api/evening-report').json()['version'] == today_rep['version']
+
+
 def test_browser_read_is_available_to_guest_but_shared_write_is_admin_only(tmp_path, monkeypatch):
     from app.api import auth
     from app.services.auth import AuthStore
@@ -291,8 +327,10 @@ def test_manual_generation_prepares_only_when_needed_then_publishes(manual_runti
         store.save_readiness(str(state.day), {'complete': False})
     if initial == 'changed':
         bump_enriched_generation(state.root, 'stock')
+    from app.services import job_runner
+
     refreshed = Mock()
-    monkeypatch.setattr(pipeline, 'finalize_market_data', refreshed)
+    monkeypatch.setattr(job_runner, 'finalize_market_data', refreshed)
     caps = object()
     quote_service = SimpleNamespace(paused=nullcontext)
 
@@ -331,8 +369,10 @@ def test_manual_preparation_failure_never_publishes_and_refreshes_partial_data(m
     state, registry, _, _ = manual_runtime
     store = EveningReportStore(state.root)
     store.save_readiness(str(state.day), {'complete': False})
+    from app.services import job_runner
+
     refreshed = Mock()
-    monkeypatch.setattr(pipeline, 'finalize_market_data', refreshed)
+    monkeypatch.setattr(job_runner, 'finalize_market_data', refreshed)
 
     def prepare(*args, on_progress, **kwargs):
         on_progress('sync_daily', 45, '准备正式行情')
@@ -397,7 +437,9 @@ def test_manual_preparation_requires_confirmed_calendar_after_refresh(manual_run
     prepared = Mock(side_effect=prepare)
     monkeypatch.setattr(trading_day, 'sync_calendar', refreshed)
     monkeypatch.setattr(daily_pipeline, 'run_now', prepared)
-    monkeypatch.setattr(pipeline, 'finalize_market_data', lambda *a: None)
+    from app.services import job_runner
+
+    monkeypatch.setattr(job_runner, 'finalize_market_data', lambda *a: None)
     async def run():
         result = await jobs.trigger(state.repo, day=state.day, capset=object())
         await drain_tasks()
@@ -600,8 +642,10 @@ def test_capacity_queued_evening_can_cancel_without_computing(task_runtime, monk
 def test_historical_request_returns_existing_original_or_unpublished_without_submitting(manual_runtime, monkeypatch):
     state, _, _, _ = manual_runtime
     store = EveningReportStore(state.root)
+    from app.services import job_runner
+
     submit = AsyncMock()
-    monkeypatch.setattr(pipeline, '_submit_job', submit)
+    monkeypatch.setattr(job_runner, 'submit_job', submit)
     monkeypatch.setattr(jobs, 'cn_now', lambda: state.now + timedelta(days=1))
     date_key = str(state.day)
     missing = asyncio.run(jobs.trigger(state.repo, day=state.day))
@@ -852,3 +896,47 @@ def test_wave_adjustment_requires_a_formal_bar_of_the_selected_index(tmp_path):
         rows = client.get(path, params={'start': days[0], 'end': days[-1]}).json()['000001.SH']
         assert len(rows) == 4
         assert all(r['retrospective']['manual'] and r['retrospective']['wave'] == 'B' for r in rows)
+
+
+def test_admin_force_regenerate_only_allowed_same_day_after_1600(manual_runtime, monkeypatch):
+    state, _, _, _ = manual_runtime
+    store = EveningReportStore(state.root)
+    date_key = str(state.day)
+    first = store.save(date_key, {'audit': {}, 'records': [], 'summary': '初版晚报'}, {'stock_generation': 'g1'})
+
+    # 当日 16:00 后状态允许重新生成
+    monkeypatch.setattr(jobs, 'cn_now', lambda: state.now.replace(hour=17, minute=30))
+    st_allowed = jobs.status(state.root, date_key)
+    assert st_allowed['status'] == 'published'
+    assert st_allowed['can_regenerate'] is True
+
+    # 常规默认触发仍幂等复用旧版
+    reused = asyncio.run(jobs.trigger(state.repo, day=state.day))
+    assert reused == {'date': date_key, 'status': 'published', 'version': first['version'], 'reused': True}
+
+    # automatic=True 即使传 force=True 也绝不覆写
+    auto_reused = asyncio.run(jobs.trigger(state.repo, day=state.day, automatic=True, force=True))
+    assert auto_reused['reused'] is True and auto_reused['version'] == first['version']
+
+    # 当日 16:00 前拒绝重新生成
+    monkeypatch.setattr(jobs, 'cn_now', lambda: state.now.replace(hour=15, minute=59))
+    assert jobs.status(state.root, date_key)['can_regenerate'] is False
+    with pytest.raises(HTTPException) as before_close:
+        asyncio.run(jobs.trigger(state.repo, day=state.day, force=True))
+    assert before_close.value.status_code == 409
+
+    # 跨日（历史日期）拒绝重新生成
+    monkeypatch.setattr(jobs, 'cn_now', lambda: state.now + timedelta(days=1))
+    assert jobs.status(state.root, date_key)['can_regenerate'] is False
+    with pytest.raises(HTTPException) as historical:
+        asyncio.run(jobs.trigger(state.repo, day=state.day, force=True))
+    assert historical.value.status_code == 409
+
+    # 回到当日 16:00-24:00 执行 force=True 重新生成，原子切向新版本且旧归档文件保留
+    monkeypatch.setattr(jobs, 'cn_now', lambda: state.now.replace(hour=20, minute=0))
+    res = jobs.generate(state.repo, state.day, progress=lambda *a, **k: None, force=True)
+    assert res['status'] == 'published' and res['reused'] is False
+    assert res['version'] != first['version']
+    assert store.get(date_key)['version'] == res['version']
+    assert (store.root / 'archive' / f'{first["version"]}.json.gz').exists()
+    assert (store.root / 'archive' / f'{res["version"]}.json.gz').exists()

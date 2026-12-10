@@ -15,7 +15,7 @@ export function EditExtDialog({ config, onClose }: { config: ExtDataConfig; onCl
   const [error, setError] = useState('')
   const detectFileRef = useRef<HTMLInputElement>(null)
   const [detecting, setDetecting] = useState(false)
-  const [symbolMapping, setSymbolMapping] = useState<{ candidates: string[]; file: File } | null>(null)
+  const [symbolMapping, setSymbolMapping] = useState<{ candidates: string[]; file: File; detectedFields: ExtDataField[] } | null>(null)
 
   const update = useMutation({
     mutationFn: () =>
@@ -63,17 +63,17 @@ export function EditExtDialog({ config, onClose }: { config: ExtDataConfig; onCl
           applyDetectedFields(res.fields)
         } else {
           const candidates = res.fields.map(f => f.name)
-          setSymbolMapping({ candidates, file })
+          setSymbolMapping({ candidates, file, detectedFields: res.fields })
         }
       })
       .catch((err) => setError(String(err)))
       .finally(() => setDetecting(false))
   }
 
-  const handleSymbolMap = (_col: string) => {
+  const handleSymbolMap = (col: string) => {
     if (!symbolMapping) return
     setDetecting(true); setError('')
-    const rest = fields.filter(f => f.name !== 'symbol')
+    const rest = symbolMapping.detectedFields.filter(f => f.name !== col && f.name !== 'symbol')
     setFields([{ name: 'symbol', dtype: 'string', label: '标的代码' }, ...rest])
     setSymbolMapping(null)
     setDetecting(false)

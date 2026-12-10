@@ -3,7 +3,7 @@ from datetime import time
 
 import polars as pl
 
-from app.services.evening_report_rules import compare, finite, ratio
+from app.services.evening_report_rules import compare, dip_stop_price, finite, ratio
 
 VERSION = "attack-rule-v3"
 REASONS = {
@@ -163,6 +163,11 @@ def next_day_plan(record):
         floor_label = "4.5%兜底" if obs.get("board") == "chinext" else "4%兜底"
         ceiling = close * 0.985
         trigger = "竞价无大幅低开，5分钟放量并站上分时均价"
+        basis, stop = max(((k, price) for k, price in candidates.items() if price is not None and price <= ceiling),
+                          key=lambda pair: pair[1], default=(floor_label, 0.))
+        stop_price = max(stop, floor)
+        stop_basis = floor_label if stop < floor else basis
+        floor_applied = stop < floor
     else:
         lines = [v[k] * factor for k in ("ma10", "ma20", "bull_bear_line") if v.get(k)]
         if not lines:
@@ -171,13 +176,11 @@ def next_day_plan(record):
         low = (wave.get("first_pullback_low") or {}).get("price") if wave.get("first_pullback_active") else None
         low = low or v.get("low_5d") or v.get("low")
         candidates = {"多空线下方3%": bull * .97 * factor if bull else None, "回调最低价": low * factor if low else None}
-        reference, floor, floor_label, trigger = support, support * .93, "7%兜底", "回踩支撑价附近且未破止损"
-        ceiling = close
-    basis, stop = max(((k, price) for k, price in candidates.items() if price is not None and price <= ceiling),
-                      key=lambda pair: pair[1], default=(floor_label, 0.))
+        reference, trigger = support, "回踩支撑价附近且未破止损"
+        stop_price, stop_basis, floor_applied = dip_stop_price(support, candidates, ceiling=close)
     return {"track": pool, "reference_prices": {"reference": reference, "close": close}, "basis_close": close,
-            "support_price": support, "stop_price": max(stop, floor), "stop_basis": floor_label if stop < floor else basis,
-            "floor_applied": stop < floor, "trigger": trigger}
+            "support_price": support, "stop_price": stop_price, "stop_basis": stop_basis,
+            "floor_applied": floor_applied, "trigger": trigger}
 
 
 def dragon_watch(record):

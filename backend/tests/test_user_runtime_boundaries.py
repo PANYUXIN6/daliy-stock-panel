@@ -57,6 +57,7 @@ def runtime_client(tmp_path, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
+    from app.api import screener as screener_api
     from app.api import settings as settings_api
     from app.api import strategy as strategy_api
     from app.config import settings
@@ -79,6 +80,7 @@ def runtime_client(tmp_path, monkeypatch):
     app.state.auth_store = store
     app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
     app.state.user_runtimes = UserRuntimeRegistry(app.state)
+    app.include_router(screener_api.router)
     app.include_router(settings_api.router)
     app.include_router(strategy_api.router)
     install_auth_middleware(app)
@@ -210,7 +212,7 @@ def test_web_cannot_load_or_run_archived_personal_python(runtime_client, tmp_pat
         asset_type='stock', timeframe='1d', as_of=date(2026, 10, 13),
         current=pl.DataFrame({'symbol': ['X'], 'close': [10.0]}),
     ))
-    response = client.post('/api/strategies/run', json={'strategy_id': sid, 'as_of': '2026-10-13'})
+    response = client.post('/api/screener/run_preset', json={'strategy_id': sid, 'as_of': '2026-10-13'})
     assert response.status_code == 404, response.text
     assert imported == []
     listing = client.get('/api/strategies')
@@ -261,7 +263,7 @@ def test_web_composite_still_saves_and_runs_trusted_children(runtime_client, tmp
     reloaded = client.post('/api/strategies/reload')
     assert reloaded.status_code == 200, reloaded.text
     for sid in ('trusted_one', 'composite_private'):
-        result = client.post('/api/strategies/run', json={'strategy_id': sid, 'as_of': '2026-10-13'})
+        result = client.post('/api/screener/run_preset', json={'strategy_id': sid, 'as_of': '2026-10-13'})
         assert result.status_code == 200, result.text
         assert [row['symbol'] for row in result.json()['rows']] == ['X']
     updated = client.post('/api/strategies/composite/save', json={
@@ -272,10 +274,10 @@ def test_web_composite_still_saves_and_runs_trusted_children(runtime_client, tmp
     reloaded = client.post('/api/strategies/reload')
     assert reloaded.status_code == 200, reloaded.text
     assert client.get('/api/strategies/composite_private').json()['name'] == '更新叠加'
-    result = client.post('/api/strategies/run', json={'strategy_id': 'composite_private', 'as_of': '2026-10-13'})
+    result = client.post('/api/screener/run_preset', json={'strategy_id': 'composite_private', 'as_of': '2026-10-13'})
     assert result.status_code == 200, result.text
     assert result.json()['rows'] == []
-    assert client.post('/api/strategies/run', json={
+    assert client.post('/api/screener/run_preset', json={
         'strategy_id': 'archived_runtime', 'as_of': '2026-10-13',
     }).status_code == 404
     assert imported == []
@@ -336,7 +338,7 @@ def filter_minute_history(df, params):
     monkeypatch.setattr(ScreenerService, 'build_strategy_context', lambda *args, **kwargs: StrategyDataContext(
         asset_type='stock', timeframe='1m', as_of=date(2026, 10, 13), history=bars,
     ))
-    result = client.post('/api/strategies/run', json={
+    result = client.post('/api/screener/run_preset', json={
         'strategy_id': 'trusted_minute', 'as_of': '2026-10-13', 'timeframe': '1m',
     })
     assert result.status_code == 200, result.text
@@ -533,7 +535,7 @@ def test_signal_edits_do_not_clear_shared_repository(tmp_path):
     repo.clear_cache.assert_not_called()
 
 
-def test_runtime_managers_are_owner_bound_and_recover_only_explicitly(tmp_path, monkeypatch):
+def test_runtime_managers_are_owner_bound_and_invalidate_shared_state(tmp_path, monkeypatch):
     from app.config import settings
     from app.services.auth import AuthStore
     from app.services.user_runtime import UserRuntimeRegistry
@@ -545,13 +547,12 @@ def test_runtime_managers_are_owner_bound_and_recover_only_explicitly(tmp_path, 
     registry = UserRuntimeRegistry(state)
     for row in (admin, guest):
         runtime = registry.get(UserContext(row['id'], row['role'], tmp_path))
-        assert runtime.mining_manager._owner.id == row['id']
-        runtime.mining_manager.store.create({}, {}, run_id='same')
-        assert runtime.mining_manager.store.get('same')['status'] == 'queued'
+        assert runtime.user.id == row['id']
+        assert not hasattr(runtime, 'mining_manager')
     web_registry = UserRuntimeRegistry(SimpleNamespace(repo=state.repo, service_role='web'))
     for row in (admin, guest):
         runtime = web_registry.get(UserContext(row['id'], row['role'], tmp_path))
-        assert runtime.mining_manager.store.get('same')['status'] == 'queued'
+        assert runtime.user.id == row['id']
     for runtime in registry.active():
         runtime.strategy_engine._realtime_matrices['old'] = object()
         runtime.monitor_engine._latest_strategy_results['old'] = {'rows': []}
@@ -559,9 +560,6 @@ def test_runtime_managers_are_owner_bound_and_recover_only_explicitly(tmp_path, 
     for runtime in registry.active():
         assert runtime.strategy_engine._realtime_matrices == {}
         assert runtime.monitor_engine.latest_strategy_results() == {}
-    registry.recover_interrupted()
-    for runtime in registry.active():
-        assert runtime.mining_manager.store.get('same')['status'] == 'interrupted'
     registry.shutdown()
     web_registry.shutdown()
     assert current_user(required=False) is None

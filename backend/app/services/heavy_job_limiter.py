@@ -82,6 +82,7 @@ class HeavyJobLimiter:
             raise ValueError("timeout must be non-negative")
 
         deadline = None if timeout is None else time.monotonic() + timeout
+        next_mem_check = 0.0
         with self._condition:
             ticket = object()
             self._waiters.append(ticket)
@@ -89,11 +90,28 @@ class HeavyJobLimiter:
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
                         return False
-                    if (self._waiters[0] is ticket and self._used + weight <= self.capacity
-                            and _memory_admission_ok()):
-                        self._used += weight
-                        self._acquired[kind] += 1
-                        return True
+                    can_check_mem = (
+                        self._waiters[0] is ticket
+                        and self._used + weight <= self.capacity
+                        and time.monotonic() >= next_mem_check
+                    )
+                    if can_check_mem:
+                        # 内存采样移出条件锁，避免持锁解析 /proc 文件阻塞其它线程；
+                        # 按 _MEMORY_POLL_S 独立节流，防止 cancel_event 高频轮询触发高频采样。
+                        self._condition.release()
+                        try:
+                            mem_ok = _memory_admission_ok()
+                        finally:
+                            self._condition.acquire()
+                        if cancel_event is not None and cancel_event.is_set():
+                            return False
+                        if mem_ok:
+                            if self._waiters[0] is ticket and self._used + weight <= self.capacity:
+                                self._used += weight
+                                self._acquired[kind] += 1
+                                return True
+                            continue
+                        next_mem_check = time.monotonic() + _MEMORY_POLL_S
 
                     remaining = None if deadline is None else deadline - time.monotonic()
                     if remaining is not None and remaining <= 0:
@@ -103,7 +121,10 @@ class HeavyJobLimiter:
                         wait_for = self._cancel_poll_interval
                         if remaining is not None:
                             wait_for = min(wait_for, remaining)
-                    if wait_for is None or wait_for > _MEMORY_POLL_S:
+                    if self._waiters[0] is ticket and self._used + weight <= self.capacity:
+                        mem_wait = max(0.0, next_mem_check - time.monotonic())
+                        wait_for = mem_wait if wait_for is None else min(wait_for, mem_wait)
+                    elif wait_for is None or wait_for > _MEMORY_POLL_S:
                         wait_for = _MEMORY_POLL_S
                     self._condition.wait(wait_for)
             finally:

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from datetime import date
+from datetime import date, timedelta
 
 import polars as pl
 
@@ -27,12 +27,28 @@ def find_gap_candidates(repo, frame: pl.DataFrame, as_of: date,
         current = current.filter(pl.col("symbol").is_in(pool))
     if current.is_empty():
         return current
-    prices = repo.get_daily_batch(current["symbol"].unique().to_list(), date(1990, 1, 1),
-                                  as_of, columns=PRICE_COLUMNS)
+    symbols = current["symbol"].unique().to_list()
+    recent_start = as_of - timedelta(days=90)
+    prices = repo.get_daily_batch(symbols, recent_start, as_of, columns=PRICE_COLUMNS)
     live = current.select([c for c in PRICE_COLUMNS if c in current.columns])
     if not prices.is_empty():
         prices = prices.join(live.select("symbol", "date"), on=["symbol", "date"], how="anti")
     prices = filter_halt_days(pl.concat([prices, live], how="diagonal_relaxed"))
+    has_prior = set(
+        prices.filter(pl.col("date") < as_of)["symbol"].unique().to_list()
+    ) if not prices.is_empty() else set()
+    need_fallback = [sym for sym in symbols if sym not in has_prior]
+    if need_fallback:
+        fb_prices = repo.get_daily_batch(need_fallback, date(1990, 1, 1), as_of, columns=PRICE_COLUMNS)
+        fb_live = live.filter(pl.col("symbol").is_in(need_fallback))
+        if not fb_prices.is_empty():
+            fb_prices = fb_prices.join(fb_live.select("symbol", "date"), on=["symbol", "date"], how="anti")
+        fb_valid = filter_halt_days(pl.concat([fb_prices, fb_live], how="diagonal_relaxed"))
+        if not fb_valid.is_empty():
+            prices = pl.concat(
+                [prices.filter(~pl.col("symbol").is_in(need_fallback)), fb_valid],
+                how="diagonal_relaxed",
+            )
     if prices.is_empty():
         return current.head(0)
     gaps = prices.sort(["symbol", "date"]).with_columns(

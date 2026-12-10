@@ -753,6 +753,7 @@ it('环境计算随日常更新和历史补齐自动执行，并保留单项维�
 })
 
 it('盘口配置保留盘中轮询间隔，说明盘后自动更新与手动补采', async () => {
+  mocks.capabilityMatrix.mockResolvedValue({ capabilities: [{ id: 'depth5', usable: true, effective: 'tickflow' }] })
   mocks.capabilities.mockResolvedValue({ capabilities: { 'depth5.batch': true } })
   mocks.preferences.mockResolvedValue({ depth_polling_interval: 10, depth_finalize_time: { hour: 15, minute: 2 } })
   await render(<DepthConfigContent />)

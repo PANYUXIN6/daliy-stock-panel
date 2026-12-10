@@ -125,6 +125,7 @@ _LARGE_TABLES = {"minute"}
 
 _storage_cache: dict[str, Any] | None = None
 _storage_cache_ts: float = 0.0
+_storage_epoch: int = 0
 _storage_lock = threading.Lock()
 
 _table_cache: dict[str, dict | None] = {
@@ -142,9 +143,11 @@ _table_cache: dict[str, dict | None] = {
     "financials": None,
 }
 _table_cache_ts: dict[str, float] = {k: 0.0 for k in _table_cache}
+_table_cache_epoch: dict[str, int] = {k: 0 for k in _table_cache}
 _table_cache_lock = threading.Lock()
 
 _last_finished_cache: dict[str, str | None] | None = None
+_last_finished_epoch: int = 0
 _last_finished_lock = threading.Lock()
 
 
@@ -154,21 +157,27 @@ def invalidate_data_cache(table: str | None = None, *, storage: bool = False) ->
     table=None 时清所有表 cache + storage(粗粒度,用于 pipeline 完成/clear);
     指定 table 时只清那张表；storage=True 同时刷新容量统计。
     """
+    global _storage_cache, _storage_cache_ts, _storage_epoch
+    global _last_finished_cache, _last_finished_epoch
     with _table_cache_lock:
         if table is None:
-            global _storage_cache, _storage_cache_ts, _last_finished_cache
-            _storage_cache = None
-            _storage_cache_ts = 0.0
-            _last_finished_cache = None
             for k in _table_cache:
                 _table_cache[k] = None
                 _table_cache_ts[k] = 0.0
+                _table_cache_epoch[k] = _table_cache_epoch.get(k, 0) + 1
         elif table in _table_cache:
             _table_cache[table] = None
             _table_cache_ts[table] = 0.0
-        if storage:
+            _table_cache_epoch[table] = _table_cache_epoch.get(table, 0) + 1
+    if table is None or storage:
+        with _storage_lock:
             _storage_cache = None
             _storage_cache_ts = 0.0
+            _storage_epoch += 1
+    if table is None:
+        with _last_finished_lock:
+            _last_finished_cache = None
+            _last_finished_epoch += 1
 
 
 def invalidate_storage_cache() -> None:
@@ -177,7 +186,7 @@ def invalidate_storage_cache() -> None:
 
 
 def _get_table_stats(name: str, fetch: Callable[[], dict | None]) -> dict | None:
-    """走 TTL+事件 双重缓存。fetch 在锁外执行避免阻塞别的请求。"""
+    """走 TTL+事件 双重缓存。fetch 在锁外执行避免阻塞别的请求；epoch 防止并发失效后回填旧值。"""
     ttl = _TABLE_TTL_LARGE if name in _LARGE_TABLES else _TABLE_TTL
     now = time.time()
     with _table_cache_lock:
@@ -185,12 +194,14 @@ def _get_table_stats(name: str, fetch: Callable[[], dict | None]) -> dict | None
         cached_ts = _table_cache_ts.get(name, 0.0)
         if cached is not None and (now - cached_ts) < ttl:
             return cached
+        epoch = _table_cache_epoch.get(name, 0)
 
     fresh = fetch()
 
     with _table_cache_lock:
-        _table_cache[name] = fresh
-        _table_cache_ts[name] = now
+        if _table_cache_epoch.get(name, 0) == epoch:
+            _table_cache[name] = fresh
+            _table_cache_ts[name] = time.time()
     return fresh
 
 
@@ -625,16 +636,18 @@ def _next_cron_run(scheduler, job_id: str) -> str | None:
 
 
 def _get_storage(data_dir: Path) -> dict:
-    """返回缓存的 storage 统计；走独立 TTL，stage 写完不触发重算。"""
+    """返回缓存的 storage 统计；走独立 TTL，epoch 防止并发失效后回填旧值。"""
     global _storage_cache, _storage_cache_ts
     now = time.time()
     with _storage_lock:
         if _storage_cache is not None and (now - _storage_cache_ts) < _STORAGE_TTL:
             return _storage_cache
+        epoch = _storage_epoch
     fresh = _compute_storage(data_dir)
     with _storage_lock:
-        _storage_cache = fresh
-        _storage_cache_ts = now
+        if _storage_epoch == epoch:
+            _storage_cache = fresh
+            _storage_cache_ts = time.time()
     return fresh
 
 
@@ -644,6 +657,7 @@ def _last_finished(job_label: str) -> str | None:
     with _last_finished_lock:
         if _last_finished_cache is not None:
             return _last_finished_cache.get(job_label)
+        epoch = _last_finished_epoch
 
     from app.services.pipeline_jobs import job_store
     jobs = job_store.list_recent(limit=50)
@@ -656,7 +670,8 @@ def _last_finished(job_label: str) -> str | None:
         if "daily_days" in (j.get("result") or {}) and "pipeline" not in cache:
             cache["pipeline"] = j["finished_at"]
     with _last_finished_lock:
-        _last_finished_cache = cache
+        if _last_finished_epoch == epoch:
+            _last_finished_cache = cache
     return cache.get(job_label)
 
 
@@ -728,96 +743,106 @@ def sync_check(scope: CollectionSyncRequest, request: Request) -> dict:
 @router.post("/clear")
 def clear_data(request: Request):
     """清除所有本地 Parquet 数据（保留 capabilities.json 和目录结构）。"""
+    import inspect
     import shutil
+    import uuid
+    from contextlib import nullcontext
+
+    from app.services.pipeline_jobs import (
+        JobBusyError,
+        job_store,
+        release_run_slot,
+        try_acquire_run_slot,
+    )
+
+    slot_id = f"clear:{uuid.uuid4().hex[:8]}"
+    if not try_acquire_run_slot(slot_id):
+        raise JobBusyError("已有数据任务在运行，请等待完成后再清除数据")
 
     repo = request.app.state.repo
     data_dir = repo.store.data_dir
-    deleted = 0
-    # recover=True: 清空语义就是接管一切 — 外部进程(崩掉的脚本/中断的管道)
-    # 残留的 publishing 标记(owner pid 已死)不应永久阻塞清空; 活进程的发布
-    # 仍会被拦(another publication is active), 写盘竞态保护不受影响。
-    publications = {
-        "kline_daily_enriched": EnrichedPublication(data_dir, "stock", recover=True, full_rebuild=True),
-        "kline_etf_enriched": EnrichedPublication(data_dir, "etf", recover=True, full_rebuild=True),
-    }
-
-    for sub in (
-        "kline_daily", "kline_daily_enriched", "kline_index_daily", "kline_index_enriched",
-        "kline_etf_daily", "kline_etf_enriched", "kline_etf_minute", "kline_minute",
-        "adj_factor", "adj_factor_etf", "instruments", "instruments_index", "instruments_etf", "pools", "financials",
-        "backtest_results", "screener_results", "ai_cache",
-    ):
-        d = data_dir / sub
-        publication = publications.get(sub)
-        if not d.exists() and publication is None:
-            continue
-        parquet_files = list(d.rglob("*.parquet"))
-        if publication is not None:
-            publication.begin()
-        try:
-            if publication is not None:
-                # 即使上次恰在删完最后一个文件后中断，本次完整清空也可发布空数据集。
-                publication.mark_changed()
-            for f in parquet_files:
-                f.unlink()
-                deleted += 1
-            for child in list(d.iterdir()) if d.exists() else []:
-                if child.is_dir():
-                    shutil.rmtree(child, ignore_errors=True)
-            if publication is not None:
-                publication.commit()
-        except BaseException:
-            if publication is not None:
-                publication.abandon()
-            raise
-
-    from app.services.daily_health import clear_assets
-    clear_assets(data_dir, {"stock", "etf", "index"})
-    (data_dir / "user_data" / "integrity_report.json").unlink(missing_ok=True)
-
-    # 清除同步历史（内存 + 磁盘 job_store/ 文件夹）
-    from app.services.pipeline_jobs import job_store
-    job_store.clear()
-
-    # 清除财务数据
-    fin_dir = data_dir / "financials"
-    for sub in ("metrics", "income", "balance_sheet", "cash_flow"):
-        fp = fin_dir / sub / "part.parquet"
-        if fp.exists():
-            fp.unlink()
-            deleted += 1
-
-    # 清除监控运行数据 (user_data 下仅清运行产物, 不动 monitor_rules/preferences/secrets 等用户配置)
-    # - 触发记录 alerts.jsonl
-    from app.services import alert_store
-    alert_store.clear(data_dir)
-    # - 待推送的实时通知队列 (进程内存)
     qs = getattr(request.app.state, "quote_service", None)
-    if qs is not None:
-        qs.clear_pending_alerts()
+    pause_ctx = qs.paused() if qs is not None and hasattr(qs, "paused") else nullcontext()
+    deleted = 0
+    try:
+        with pause_ctx:
+            # recover=True: 清空语义就是接管一切 — 外部进程(崩掉的脚本/中断的管道)
+            # 残留的 publishing 标记(owner pid 已死)不应永久阻塞清空; 活进程的发布
+            # 仍会被拦(another publication is active), 写盘竞态保护不受影响。
+            publications = {
+                "kline_daily_enriched": EnrichedPublication(data_dir, "stock", recover=True, full_rebuild=True),
+                "kline_etf_enriched": EnrichedPublication(data_dir, "etf", recover=True, full_rebuild=True),
+            }
 
-    # 清除 Polars 缓存
-    # 先 clear_cache 无条件清空内存 (refresh_cache 在磁盘无数据时会提前 return,
-    # 导致 _enriched_cache 等旧数据残留 —— 清数据后看板仍显示旧数据的根因),
-    # 再 refresh_cache 尝试重载 (磁盘有数据则重建缓存)。
-    repo.clear_cache()
-    repo.refresh_cache()
+            for sub in (
+                "kline_daily", "kline_daily_enriched", "kline_index_daily", "kline_index_enriched",
+                "kline_etf_daily", "kline_etf_enriched", "kline_etf_minute", "kline_index_minute",
+                "kline_minute", "depth5", "adj_factor", "adj_factor_etf",
+                "instruments", "instruments_index", "instruments_etf", "pools", "financials",
+                "backtest_results", "screener_results", "ai_cache",
+            ):
+                d = data_dir / sub
+                publication = publications.get(sub)
+                if not d.exists() and publication is None:
+                    continue
+                parquet_files = list(d.rglob("*.parquet"))
+                if publication is not None:
+                    publication.begin()
+                try:
+                    if publication is not None:
+                        # 即使上次恰在删完最后一个文件后中断，本次完整清空也可发布空数据集。
+                        publication.mark_changed()
+                    for f in parquet_files:
+                        f.unlink()
+                        deleted += 1
+                    for child in list(d.iterdir()) if d.exists() else []:
+                        if child.is_dir():
+                            shutil.rmtree(child, ignore_errors=True)
+                    if publication is not None:
+                        publication.commit()
+                except BaseException:
+                    if publication is not None:
+                        publication.abandon()
+                    raise
 
-    # 清除 Screener 进程级 _history_cache (TTL 缓存)
-    from app.services.screener import ScreenerService
-    ScreenerService.clear_history_cache()
+            from app.services.daily_health import clear_assets
+            clear_assets(data_dir, {"stock", "etf", "index"})
+            (data_dir / "user_data" / "integrity_report.json").unlink(missing_ok=True)
 
-    # 清除 Overview 总览聚合结果缓存 (5s TTL)
-    from app.api.overview import invalidate_overview_cache
-    invalidate_overview_cache()
+            # 清除同步历史（内存 + 磁盘 job_store/ 文件夹）
+            job_store.clear()
 
-    # 刷新 DuckDB 视图（空 parquet 目录也需要重新挂载）——
-    # 委托给 repository 的唯一权威实现, 覆盖全部视图 (此前这里内联的副本漏了几张)。
-    repo.rebuild_views()
+            # 清除监控运行数据 (user_data 下仅清运行产物, 不动 monitor_rules/preferences/secrets 等用户配置)
+            from app.services import alert_store
+            alert_store.clear(data_dir)
+            if qs is not None and hasattr(qs, "clear_pending_alerts"):
+                qs.clear_pending_alerts()
 
-    logger.info("数据已清除: 删除 %d 个 parquet 文件", deleted)
-    invalidate_data_cache(None)
-    return {"deleted_files": deleted}
+            # 清除 Polars 缓存: refresh_cache 抑制提前回调, 待视图与全部缓存失效后统一发布空快照和 ['all']
+            repo.clear_cache()
+            if "notify" in inspect.signature(repo.refresh_cache).parameters:
+                repo.refresh_cache(notify=False)
+            else:
+                repo.refresh_cache()
+
+            from app.services.screener import ScreenerService
+            ScreenerService.clear_history_cache()
+
+            from app.api.overview import invalidate_overview_cache
+            invalidate_overview_cache()
+
+            repo.rebuild_views()
+
+            logger.info("数据已清除: 删除 %d 个 parquet 文件", deleted)
+            invalidate_data_cache(None)
+
+            from app.services.shared_runtime import publish_data_update, publish_quotes
+            if qs is not None:
+                publish_quotes(qs)
+            publish_data_update(data_dir, ["all"])
+            return {"deleted_files": deleted}
+    finally:
+        release_run_slot(slot_id)
 
 
 # 各表字段说明

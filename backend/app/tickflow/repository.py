@@ -16,6 +16,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
@@ -46,12 +47,69 @@ _ENRICHED_WARMUP_MAX_ATTEMPTS = 3
 _ENRICHED_WARMUP_PUBLISH_WAIT_SECONDS = 5.0
 
 
+_LEGACY_FLAT_CACHE_LOCK = threading.Lock()
+_LEGACY_FLAT_CACHE: dict[str, tuple[tuple[int, int, int], tuple[Path, ...]]] = {}
+
+
+def _flat_parquet_files(root: Path) -> list[Path]:
+    """返回根目录直属旧平铺 *.parquet；按目录 stat 缓存避免热路径全目录扫描。"""
+    try:
+        st = root.stat()
+    except OSError:
+        return []
+    key = str(root)
+    sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    with _LEGACY_FLAT_CACHE_LOCK:
+        cached = _LEGACY_FLAT_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return list(cached[1])
+    found: list[Path] = []
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.name.endswith(".parquet"):
+                    found.append(Path(entry.path))
+    except OSError:
+        return []
+    found.sort()
+    with _LEGACY_FLAT_CACHE_LOCK:
+        if len(_LEGACY_FLAT_CACHE) > 256:
+            _LEGACY_FLAT_CACHE.clear()
+        _LEGACY_FLAT_CACHE[key] = (sig, tuple(found))
+    return found
+
+
 def _partition_files_in_range(
     root: Path, start: date, end: date, *, symbols: list[str] | None = None, dates: list[date] | None = None,
 ) -> list[Path]:
     """按目录名裁剪日期分区，保留无法从文件名判断日期的旧平铺和标的归档。"""
-    first, last = f"date={start}", f"date={end}"
     selected_dates = {f"date={day}" for day in dates} if dates is not None else None
+    # 单日热路径 (start == end) 或显式稀疏日期列表: 直接定位 date={day} 与 symbol={sym},
+    # 避免对上千个日期分区目录执行全目录 glob("*")。
+    if start == end or dates is not None:
+        if not root.is_dir():
+            return []
+        legacy = _flat_parquet_files(root)
+        for symbol in symbols or ():
+            sym_dir = root / f"symbol={symbol}"
+            if sym_dir.is_dir():
+                legacy.extend(sym_dir.glob("*.parquet"))
+        dated: list[Path] = []
+        if start == end:
+            day_name = f"date={start}"
+            if selected_dates is None or day_name in selected_dates:
+                day_dir = root / day_name
+                if day_dir.is_dir():
+                    dated.extend(day_dir.glob("*.parquet"))
+        else:
+            for day in sorted(set(dates or ())):
+                if start <= day <= end:
+                    day_dir = root / f"date={day}"
+                    if day_dir.is_dir():
+                        dated.extend(day_dir.glob("*.parquet"))
+        return sorted(legacy) + sorted(dated)
+
+    first, last = f"date={start}", f"date={end}"
     selected_symbols = {f"symbol={symbol}" for symbol in symbols or []}
     legacy, dated = [], []
     for entry in root.glob("*"):
@@ -59,7 +117,7 @@ def _partition_files_in_range(
             legacy.append(entry)
         elif entry.name in selected_symbols:
             legacy.extend(entry.glob("*.parquet"))
-        elif first <= entry.name <= last and (selected_dates is None or entry.name in selected_dates):
+        elif first <= entry.name <= last:
             dated.extend(entry.glob("*.parquet"))
     return sorted(legacy) + sorted(dated)
 
@@ -129,15 +187,29 @@ def _live_agg_window_start(dates: pl.Series, latest: date, calendar_start: date)
     return calendar_start
 
 
-def _last_available_rows(df: pl.DataFrame, cutoff: date) -> pl.DataFrame:
-    """从已按 symbol/date 排序的数据中取每只标的最后一条有效状态。"""
+def _last_available_rows(
+    df: pl.DataFrame,
+    cutoff: date,
+    *,
+    non_null_cols: tuple[str, ...] = (),
+) -> pl.DataFrame:
+    """从已按 symbol/date 排序的数据中取每只标的最后一条有效状态。
+
+    `non_null_cols` 中指定的列取 `<= cutoff` 的最近非空值，避免 KDJ 零振幅日
+    产出 null 后丢失前序 EWM 状态。
+    """
     if df.is_empty():
         return df
-    return (
-        df.filter(pl.col("date") <= cutoff)
-        .group_by("symbol", maintain_order=True)
-        .last()
-    )
+    filtered = df.filter(pl.col("date") <= cutoff)
+    if not non_null_cols:
+        return filtered.group_by("symbol", maintain_order=True).last()
+    non_null_set = set(non_null_cols)
+    exprs = [
+        (pl.col(c).drop_nulls().last().alias(c) if c in non_null_set else pl.col(c).last())
+        for c in filtered.columns
+        if c != "symbol"
+    ]
+    return filtered.group_by("symbol", maintain_order=True).agg(exprs)
 
 
 class DataStore:
@@ -183,76 +255,80 @@ class DataStore:
         self.db = duckdb.connect(database=":memory:")
         self._register_views()
 
+    # 唯一权威的基础 DuckDB 视图注册表: (视图名, 相对目录, parquet glob)
+    BASE_VIEW_SPECS: tuple[tuple[str, str, str], ...] = (
+        ("kline_daily", "kline_daily", "kline_daily/**/*.parquet"),
+        ("kline_enriched", "kline_daily_enriched", "kline_daily_enriched/**/*.parquet"),
+        ("kline_index_daily", "kline_index_daily", "kline_index_daily/**/*.parquet"),
+        ("kline_index_enriched", "kline_index_enriched", "kline_index_enriched/**/*.parquet"),
+        ("kline_etf_daily", "kline_etf_daily", "kline_etf_daily/**/*.parquet"),
+        ("kline_etf_enriched", "kline_etf_enriched", "kline_etf_enriched/**/*.parquet"),
+        ("kline_etf_minute", "kline_etf_minute", "kline_etf_minute/**/*.parquet"),
+        ("kline_index_minute", "kline_index_minute", "kline_index_minute/**/*.parquet"),
+        ("kline_minute", "kline_minute", "kline_minute/**/*.parquet"),
+        ("adj_factor", "adj_factor", "adj_factor/**/*.parquet"),
+        ("adj_factor_etf", "adj_factor_etf", "adj_factor_etf/**/*.parquet"),
+        ("instruments", "instruments", "instruments/**/*.parquet"),
+        ("instruments_index", "instruments_index", "instruments_index/**/*.parquet"),
+        ("instruments_etf", "instruments_etf", "instruments_etf/**/*.parquet"),
+        ("instruments_ext", "instruments_ext", "instruments_ext/**/*.parquet"),
+        ("kline_ext", "kline_ext", "kline_ext/**/*.parquet"),
+        ("financials_metrics", "financials/metrics", "financials/metrics/*.parquet"),
+        ("financials_income", "financials/income", "financials/income/*.parquet"),
+        ("financials_balance_sheet", "financials/balance_sheet", "financials/balance_sheet/*.parquet"),
+        ("financials_cash_flow", "financials/cash_flow", "financials/cash_flow/*.parquet"),
+        ("financials_shares", "financials/shares", "financials/shares/*.parquet"),
+        ("depth5", "depth5", "depth5/**/*.parquet"),
+    )
+
+    def _plan_base_view_statements(
+        self, names: set[str] | None = None,
+    ) -> list[tuple[str, str]]:
+        """在锁外扫描磁盘并生成基础视图的 CREATE / DROP 语句列表。"""
+        d = self.data_dir.as_posix()
+        planned: list[tuple[str, str]] = []
+        for view_name, subdir, glob_rel in self.BASE_VIEW_SPECS:
+            if names is not None and view_name not in names:
+                continue
+            if self._has_parquet(subdir):
+                sql = (
+                    f"CREATE OR REPLACE VIEW {view_name} AS "
+                    f"SELECT * FROM read_parquet('{d}/{glob_rel}', union_by_name=true)"
+                )
+            else:
+                sql = f"DROP VIEW IF EXISTS {view_name}"
+            planned.append((view_name, sql))
+        return planned
+
     def _register_views(self) -> None:
         """把 Parquet 目录挂载为 DuckDB 视图(§7.3)。"""
-        d = self.data_dir.as_posix()
-        statements = [
-            f"""CREATE OR REPLACE VIEW kline_daily AS
-                SELECT * FROM read_parquet('{d}/kline_daily/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_enriched AS
-                SELECT * FROM read_parquet('{d}/kline_daily_enriched/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_index_daily AS
-                SELECT * FROM read_parquet('{d}/kline_index_daily/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_index_enriched AS
-                SELECT * FROM read_parquet('{d}/kline_index_enriched/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_daily AS
-                SELECT * FROM read_parquet('{d}/kline_etf_daily/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_enriched AS
-                SELECT * FROM read_parquet('{d}/kline_etf_enriched/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_minute AS
-                SELECT * FROM read_parquet('{d}/kline_etf_minute/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_index_minute AS
-                SELECT * FROM read_parquet('{d}/kline_index_minute/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_minute AS
-                SELECT * FROM read_parquet('{d}/kline_minute/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW adj_factor AS
-                SELECT * FROM read_parquet('{d}/adj_factor/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW adj_factor_etf AS
-                SELECT * FROM read_parquet('{d}/adj_factor_etf/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments AS
-                SELECT * FROM read_parquet('{d}/instruments/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments_index AS
-                SELECT * FROM read_parquet('{d}/instruments_index/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments_etf AS
-                SELECT * FROM read_parquet('{d}/instruments_etf/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments_ext AS
-                SELECT * FROM read_parquet('{d}/instruments_ext/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_ext AS
-                SELECT * FROM read_parquet('{d}/kline_ext/**/*.parquet', union_by_name=true)""",
-            # 财务数据视图
-            f"""CREATE OR REPLACE VIEW financials_metrics AS
-                SELECT * FROM read_parquet('{d}/financials/metrics/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW financials_income AS
-                SELECT * FROM read_parquet('{d}/financials/income/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW financials_balance_sheet AS
-                SELECT * FROM read_parquet('{d}/financials/balance_sheet/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW financials_cash_flow AS
-                SELECT * FROM read_parquet('{d}/financials/cash_flow/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW financials_shares AS
-                SELECT * FROM read_parquet('{d}/financials/shares/*.parquet', union_by_name=true)""",
-            # 五档盘口 sealed 真假涨停(独立旁路存储,不进 enriched)
-            f"""CREATE OR REPLACE VIEW depth5 AS
-                SELECT * FROM read_parquet('{d}/depth5/**/*.parquet', union_by_name=true)""",
-        ]
-        for sql in statements:
+        for name, sql in self._plan_base_view_statements():
             try:
                 self.db.execute(sql)
             except Exception:  # noqa: BLE001
-                # 空数据目录(首次启动)或权限问题时 DuckDB 会抛 IOException;
-                # 跨版本/平台也可能抛 CatalogException 等。空目录缺视图不影响启动
-                # (后续同步写入数据后会重新刷新视图),这里一律降级为 debug 日志。
-                logger.debug("view registration skipped (no parquet yet): %s", sql[:60])
+                logger.debug("view registration skipped: %s", name)
         self._register_unified_views()
 
     def _has_parquet(self, subdir: str) -> bool:
-        return any((self.data_dir / subdir).rglob("*.parquet"))
+        root = self.data_dir / subdir
+        if not root.is_dir():
+            return False
+        stack = [root]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if entry.name.endswith(".parquet") and entry.is_file():
+                            return True
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+            except OSError:
+                continue
+        return False
 
-    def _register_unified_views(self) -> None:
-        """Register optional all-asset views when their backing parquet exists.
-
-        Physical storage remains split for performance and compatibility. These
-        views are convenience read models for new APIs/features.
-        """
+    def _plan_unified_view_statements(self) -> list[tuple[str, str]]:
+        """在锁外构建 all-asset 聚合视图的 CREATE / DROP 语句列表。"""
         daily_parts: list[str] = []
         enriched_parts: list[str] = []
         minute_parts: list[str] = []
@@ -296,7 +372,6 @@ class DataStore:
                        'etf' AS asset_type, 'tickflow' AS source
                 FROM kline_etf_minute
             """)
-
         if self._has_parquet("kline_index_minute"):
             minute_parts.append("""
                 SELECT symbol, datetime, open, high, low, close, volume, amount,
@@ -327,11 +402,20 @@ class DataStore:
             "kline_minute_all": minute_parts,
             "instruments_all": inst_parts,
         }
+        planned: list[tuple[str, str]] = []
         for name, parts in unions.items():
-            if not parts:
-                continue
+            if parts:
+                sql = f"CREATE OR REPLACE VIEW {name} AS " + " UNION ALL BY NAME ".join(parts)
+            else:
+                sql = f"DROP VIEW IF EXISTS {name}"
+            planned.append((name, sql))
+        return planned
+
+    def _register_unified_views(self) -> None:
+        """Register optional all-asset views when their backing parquet exists."""
+        for name, sql in self._plan_unified_view_statements():
             try:
-                self.db.execute(f"CREATE OR REPLACE VIEW {name} AS " + " UNION ALL BY NAME ".join(parts))
+                self.db.execute(sql)
             except Exception as e:  # noqa: BLE001
                 logger.debug("unified view %s skipped: %s", name, e)
 
@@ -346,6 +430,8 @@ class KlineRepository:
         # 序列化 parquet 分区的读-改-写: 实时轮询线程、手动 refresh、盘后管道
         # 可能并发 merge/flush 同一分区文件, 无锁会互相覆盖丢数据
         self._write_lock = threading.Lock()
+        # 序列化 DuckDB 视图 DDL, 避免长时间占用 _lock 阻塞热点读
+        self._view_lock = threading.Lock()
 
         # ---- Polars 缓存 ----
         self._enriched_cache: pl.DataFrame | None = None       # 最新一天 (~5500行)
@@ -370,6 +456,7 @@ class KlineRepository:
         # symbol 集合 memo (随对应 instruments 缓存失效): 供每请求资产分流用
         self._index_symbol_set_cache: set[str] | None = None
         self._etf_symbol_set_cache: set[str] | None = None
+        self._name_map_cache: dict[str, str] | None = None
         self._index_enriched_cache: pl.DataFrame | None = None
         self._index_enriched_cache_date: date | None = None
 
@@ -435,13 +522,14 @@ class KlineRepository:
     # Polars 缓存管理
     # ================================================================
 
-    def refresh_cache(self, background: bool = False) -> None:
+    def refresh_cache(self, background: bool = False, *, notify: bool = True) -> None:
         """刷新 Polars 缓存。在 pipeline 完成后、服务启动时调用。
 
         background=True (启动时): instruments/index/ETF 同步刷新 (毫秒级),
         enriched 的重计算 (compute_indicators, 107万行) 推到 daemon 线程,
         不阻塞 FastAPI lifespan。预热期间上层走空表降级。
         background=False (盘后管道/手动刷新): 全部同步, 保证数据即时一致。
+        notify=False 可抑制 _on_refresh_done 回调, 避免调用方随后再次发布快照导致双写双广播。
         """
         started = time.perf_counter()
         logger.info("cache refresh start (background=%s)", background)
@@ -477,7 +565,8 @@ class KlineRepository:
             logger.info("cache refresh step start: enriched")
             self._refresh_enriched()
             logger.info("cache refresh step done: enriched (%.2fs)", time.perf_counter() - step)
-            self._notify_refresh_done()
+            if notify:
+                self._notify_refresh_done()
 
         logger.info("cache refresh done (%.2fs)", time.perf_counter() - started)
 
@@ -861,7 +950,9 @@ class KlineRepository:
                 ]
                 existing_state = [c for c in state_cols if c in hist_all.columns]
                 state_source = _last_available_rows(
-                    hist_all.select("date", *existing_state), latest,
+                    hist_all.select("date", *existing_state),
+                    latest,
+                    non_null_cols=("kdj_k", "kdj_d"),
                 )
                 agg_a = state_source.select(existing_state)
                 # ema5~ema60 / macd_dea 等状态取自完整历史缓存; _ema12/_ema26 与 RSI 也必须
@@ -1091,7 +1182,9 @@ class KlineRepository:
         ]
         existing_state = [c for c in state_cols if c in df_with_indicators.columns]
         agg_a = _last_available_rows(
-            df_with_indicators.select("date", *existing_state), latest,
+            df_with_indicators.select("date", *existing_state),
+            latest,
+            non_null_cols=("kdj_k", "kdj_d"),
         ).select(existing_state)
 
         return df_hist, agg_a
@@ -1292,6 +1385,12 @@ class KlineRepository:
         """
         self._assert_daily_usable(end=target_date)
         cache = self._enriched_history_cache
+        try:
+            current_generation = self.get_matrix_data_generation("stock")
+        except EnrichedGenerationUnavailableError:
+            return None
+        if self._enriched_history_generation != current_generation:
+            return None
         if cache is None or cache.is_empty():
             return None
         if "date" not in cache.columns:
@@ -1605,35 +1704,61 @@ class KlineRepository:
 
         # 复用 300 天预计算 enriched 历史缓存 (与单股 get_daily 同源同判据):
         # 自选迷你蜡烛窗口 (days≤60) 完全落在缓存内, 免整树 glob 扫描;
-        # 覆盖不足 (窗口早于缓存起点 / symbol 不在缓存) 时回退扫描路径。
+        # (hist_max, end] 无更新磁盘分区时 (如周末/节假日或盘中未落盘) 仍命中内存缓存;
+        # 覆盖不足 (窗口早于缓存起点 / (hist_max, end] 存在更新分区 / 世代变更 / symbol 不在缓存)
+        # 时回退扫描路径, 两条路径统一后置合并 cached 实时快照。
         df = pl.DataFrame()
         hist = self._enriched_history_cache
+        generation_valid = False
         if hist is not None and not hist.is_empty() and "date" in hist.columns:
+            try:
+                generation_valid = (
+                    self._enriched_history_generation == self.get_matrix_data_generation("stock")
+                )
+            except EnrichedGenerationUnavailableError:
+                generation_valid = False
+        if generation_valid and hist is not None:
             hist_min = self._enriched_history_start
             hist_max = hist["date"].max()
-            if hist_min is not None and hist_min <= start and hist_max >= start:
+            hist_covers_end = hist_max is not None and (
+                hist_max >= end
+                or not _partition_files_in_range(
+                    self.store.data_dir / "kline_daily_enriched",
+                    hist_max + timedelta(days=1),
+                    end,
+                )
+            )
+            if hist_min is not None and hist_min <= start and hist_covers_end:
                 df = hist.filter(
                     pl.col("symbol").is_in(symbols)
                     & (pl.col("date") >= start)
                     & (pl.col("date") <= end)
                 )
 
-        if not df.is_empty():
-            # 用实时缓存覆盖最新日 (与单股 get_daily 的覆盖逻辑同口径)
-            if cached is not None and not cached.is_empty() and cache_date and start <= cache_date <= end:
-                cached_part = self._filter_cached_batch(cached, symbols, None)
-                if not cached_part.is_empty():
-                    df = df.filter(pl.col("date") != cache_date)
-                    common_cols = [c for c in df.columns if c in cached_part.columns]
-                    df = pl.concat([df.select(common_cols), cached_part.select(common_cols)])
-            if columns and not df.is_empty():
-                existing = [c for c in columns if c in df.columns]
-                df = df.select(existing)
-            if not df.is_empty():
-                return df.sort(["symbol", "date"])
+        if df.is_empty():
+            # 回退 scan_parquet: 保留 symbol/date 供后续与实时快照对齐合并
+            scan_cols = list(dict.fromkeys(["symbol", "date", *columns])) if columns else None
+            df = self._scan_daily_batch(symbols, start, end, scan_cols)
 
-        # 回退 scan_parquet
-        return self._scan_daily_batch(symbols, start, end, columns)
+        # 内存命中与磁盘回退两条路径统一后置合并实时快照 (与单股 get_daily 同口径)
+        if cached is not None and not cached.is_empty() and cache_date and start <= cache_date <= end:
+            cached_part = self._filter_cached_batch(cached, symbols, None)
+            if not cached_part.is_empty():
+                if df.is_empty():
+                    df = cached_part
+                else:
+                    df = df.filter(pl.col("date") != cache_date)
+                    cached_aligned = cached_part.select([c for c in df.columns if c in cached_part.columns])
+                    df = pl.concat([df, cached_aligned], how="diagonal_relaxed")
+
+        if df.is_empty():
+            return df
+        if "symbol" in df.columns and "date" in df.columns:
+            df = df.sort(["symbol", "date"])
+        if columns:
+            existing = [c for c in columns if c in df.columns]
+            df = df.select(existing)
+        return df
 
     def get_index_daily(
         self,
@@ -2123,12 +2248,11 @@ class KlineRepository:
         from datetime import timedelta
         try:
             cutoff = reference_date - timedelta(days=min_gap_days)
-            with self._lock:
-                rows = self.db.execute(
-                    "SELECT symbol, max(date) AS mx FROM kline_daily "
-                    "GROUP BY symbol HAVING max(date) < ? ORDER BY mx",
-                    [cutoff],
-                ).fetchall()
+            rows = self.execute_all(
+                "SELECT symbol, max(date) AS mx FROM kline_daily "
+                "GROUP BY symbol HAVING max(date) < ? ORDER BY mx",
+                [cutoff],
+            )
             return [r[0] for r in rows if r and r[0]]
         except (duckdb.Error, TypeError, ValueError, OverflowError):
             return []
@@ -2446,80 +2570,58 @@ class KlineRepository:
         self._name_map_cache = None
         self._refresh_etf_instruments()
 
-    def refresh_index_views(self) -> None:
-        """刷新指数相关 DuckDB 视图。"""
-        d = self.store.data_dir.as_posix()
-        statements = [
-            f"""CREATE OR REPLACE VIEW kline_index_daily AS
-                SELECT * FROM read_parquet('{d}/kline_index_daily/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_index_enriched AS
-                SELECT * FROM read_parquet('{d}/kline_index_enriched/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_daily AS
-                SELECT * FROM read_parquet('{d}/kline_etf_daily/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_enriched AS
-                SELECT * FROM read_parquet('{d}/kline_etf_enriched/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments_index AS
-                SELECT * FROM read_parquet('{d}/instruments_index/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments_etf AS
-                SELECT * FROM read_parquet('{d}/instruments_etf/**/*.parquet', union_by_name=true)""",
-        ]
-        for sql in statements:
-            try:
+    def _exec_view_statements(self, statements: list[tuple[str, str]], *, log_level: str = "debug") -> None:
+        """使用独立 cursor 执行视图 DDL, 避免 Parquet footer 绑定长时间阻塞 self._lock 热点读。"""
+        with self._view_lock:
+            for name, sql in statements:
                 with self._lock:
-                    self.db.execute(sql)
-            except Exception as e:  # noqa: BLE001
-                logger.debug("index/etf view refresh skipped: %s", e)
-        with self._lock:
-            self.store._register_unified_views()
+                    cursor = self.db.cursor()
+                try:
+                    cursor.execute(sql)
+                except Exception as e:  # noqa: BLE001
+                    if log_level == "warning":
+                        logger.warning("rebuild view %s failed: %s", name, e)
+                    else:
+                        logger.debug("view refresh %s skipped: %s", name, e)
+                finally:
+                    cursor.close()
+
+    def refresh_index_views(self) -> None:
+        """刷新指数/ETF 相关 DuckDB 视图。"""
+        names = {
+            "kline_index_daily",
+            "kline_index_enriched",
+            "kline_etf_daily",
+            "kline_etf_enriched",
+            "instruments_index",
+            "instruments_etf",
+        }
+        base_stmts = self.store._plan_base_view_statements(names)
+        unified_stmts = self.store._plan_unified_view_statements()
+        self._exec_view_statements(base_stmts, log_level="debug")
+        self._exec_view_statements(unified_stmts, log_level="debug")
 
     def rebuild_views(self) -> None:
-        """重建全部 13 张 parquet 视图并重挂 unified 视图 —— 唯一权威实现。
+        """重建全部 DataStore 注册的基础视图与 unified 视图 —— 唯一权威实现。
 
-        原先 daily_pipeline._refresh_views(盘后管道) 与 /api/data/clear(清库) 各自
-        内联了同一份视图重建 SQL, 清库那份还漏了几张视图导致漂移。此处收敛为单一入口:
-        覆盖全部 13 张视图 (二者的超集), 空目录 (清库后) 也能安全重挂。
+        磁盘扫描在锁外完成；无 parquet 的空目录显式 DROP VIEW IF EXISTS，
+        避免清库后残留失效视图。
         """
-        d = self.store.data_dir.as_posix()
-        views = {
-            "kline_daily": f"{d}/kline_daily/**/*.parquet",
-            "kline_enriched": f"{d}/kline_daily_enriched/**/*.parquet",
-            "kline_index_daily": f"{d}/kline_index_daily/**/*.parquet",
-            "kline_index_enriched": f"{d}/kline_index_enriched/**/*.parquet",
-            "kline_etf_daily": f"{d}/kline_etf_daily/**/*.parquet",
-            "kline_etf_enriched": f"{d}/kline_etf_enriched/**/*.parquet",
-            "kline_etf_minute": f"{d}/kline_etf_minute/**/*.parquet",
-            "kline_index_minute": f"{d}/kline_index_minute/**/*.parquet",
-            "kline_minute": f"{d}/kline_minute/**/*.parquet",
-            "adj_factor": f"{d}/adj_factor/**/*.parquet",
-            "adj_factor_etf": f"{d}/adj_factor_etf/**/*.parquet",
-            "instruments": f"{d}/instruments/**/*.parquet",
-            "instruments_index": f"{d}/instruments_index/**/*.parquet",
-            "instruments_etf": f"{d}/instruments_etf/**/*.parquet",
-        }
-        for name, path in views.items():
-            try:
-                with self._lock:
-                    self.db.execute(
-                        f"CREATE OR REPLACE VIEW {name} AS "
-                        f"SELECT * FROM read_parquet('{path}', union_by_name=true)"
-                    )
-            except Exception as e:  # noqa: BLE001
-                logger.warning("rebuild view %s failed: %s", name, e)
-        with self._lock:
-            self.store._register_unified_views()
+        base_stmts = self.store._plan_base_view_statements()
+        unified_stmts = self.store._plan_unified_view_statements()
+        self._exec_view_statements(base_stmts, log_level="warning")
+        self._exec_view_statements(unified_stmts, log_level="debug")
 
     @staticmethod
     def _atomic_write_parquet(df: pl.DataFrame, out: Path) -> None:
-        """先写临时文件再原子替换, 避免进程中断留下损坏的 parquet。
-
-        直接 write_parquet(out) 在进程被 kill (dev.sh 清端口用 kill -9)
-        或断电时会留下半截文件, 之后 scan_parquet glob 整条链路报错。
-        临时文件后缀 .tmp 不匹配 *.parquet glob, 不会被扫描误读。
-        Windows 下目标正被并发读取时由 replace_with_retry 短退避穿过。
-        """
-        tmp = out.with_name(out.name + ".tmp")
-        df.write_parquet(tmp)
-        replace_with_retry(tmp, out)
+        """先写独立临时文件再原子替换, 避免进程中断或并发写入互相损坏 parquet。"""
+        tmp = out.with_name(f".{out.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        try:
+            df.write_parquet(tmp)
+            replace_with_retry(tmp, out)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def _write_daily_partition(self, df: pl.DataFrame, table: str) -> None:
         """按 date 分区写入 parquet，每个日期一个文件，支持 merge-upsert。"""

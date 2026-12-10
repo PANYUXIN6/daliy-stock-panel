@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as _dt
+import json
 import logging
 import math
 import threading
@@ -173,6 +174,7 @@ class MonitorRuleEngine:
                  rule_filter: Callable[[dict], bool] | None = None):
         self._alert_handler = alert_handler
         self._rule_filter = rule_filter
+        self._state_lock = threading.RLock()
         self._rules: dict[str, dict] = {}  # rule_id → rule
         # (rule_id, symbol, event_type) → 上次触发时间戳(秒)。用于 cooldown 去重。
         self._last_fire: dict[tuple[str, str, str], float] = {}
@@ -183,6 +185,7 @@ class MonitorRuleEngine:
         self._strategy_engine = None  # 延迟注入, type=strategy 规则用它跑选股
         # symbol → 股票名 (enriched DataFrame 已 drop name 列, 触发时从此映射回填)
         self._name_map: dict[str, str] = {}
+        self._st_symbols: list[str] = []
         # 策略选股池状态: (rule_id, strategy_id, asset_type) → 上期选股符号集合
         self._strategy_pools: dict[tuple[str, str, str], set[str]] = {}
         # 策略信号状态: (rule_id, strategy_id, asset_type, event_type) → (K线日期, 命中集合)
@@ -210,6 +213,7 @@ class MonitorRuleEngine:
         self._latest_strategy_result_ids: set[str] = set()
         self._sector_monitor_service = None
         self._sector_condition_state: dict[tuple[str, str], bool] = {}
+        self._sector_eval_day: str | None = None
         # 记录规则下各窗口最近一次确定的观测。未见过与已观测到低于阈值必须区分。
         self._abnormal_condition_state: dict[tuple[str, str], dict[str, bool]] = {}
 
@@ -286,6 +290,10 @@ class MonitorRuleEngine:
         触发时从 instruments 表预构建此映射, 保证 AlertEvent.name 有值。
         """
         self._name_map = name_map or {}
+        self._st_symbols = [
+            sym for sym, name in self._name_map.items()
+            if name and "ST" in str(name).upper()
+        ]
 
     # ── 规则管理 ───────────────────────────────────────
     @staticmethod
@@ -293,25 +301,40 @@ class MonitorRuleEngine:
         return (
             rule.get("type"),
             rule.get("strategy_id"),
-            rule.get("conditions"),
+            json.dumps(rule.get("conditions") or [], sort_keys=True, default=str),
             rule.get("logic", "and"),
             rule.get("source"),
             rule.get("score_min"),
             rule.get("score_max"),
             rule.get("asset_type", "stock"),
             rule.get("scope", "symbols"),
+            rule.get("group_id"),
             tuple(sorted(str(symbol) for symbol in rule.get("symbols", []))),
+            tuple(sorted(str(ev) for ev in (rule.get("notify_events") or ()))),
             rule.get("sector"),
             rule.get("sector_kind"),
             tuple(sorted(str(target.get("key")) for target in rule.get("sector_targets", []))),
             rule.get("sector_trigger"),
             rule.get("direction"),
+            rule.get("metric"),
+            rule.get("threshold"),
+            rule.get("threshold_volume"),
+            rule.get("threshold_amount"),
             rule.get("threshold_pct"),
             rule.get("window_minutes"),
             rule.get("abnormal_window"),
             rule.get("remind_date"),
             rule.get("lead_days"),
+            json.dumps(rule.get("basic_filter") or {}, sort_keys=True, default=str),
         )
+
+    def _clear_rule_state_locked(self, rule_id: str) -> None:
+        self._last_fire = {k: v for k, v in list(self._last_fire.items()) if k[0] != rule_id}
+        self._strategy_pools = {k: v for k, v in list(self._strategy_pools.items()) if k[0] != rule_id}
+        self._strategy_signal_state = {k: v for k, v in list(self._strategy_signal_state.items()) if k[0] != rule_id}
+        self._strategy_signal_seen = {k: v for k, v in list(self._strategy_signal_seen.items()) if k[0] != rule_id}
+        self._sector_condition_state = {k: v for k, v in list(self._sector_condition_state.items()) if k[0] != rule_id}
+        self._abnormal_condition_state = {k: v for k, v in list(self._abnormal_condition_state.items()) if k[0] != rule_id}
 
     def set_rules(self, rules: list[dict]) -> None:
         """批量设置规则 (覆盖)。用于启动时 reload。
@@ -323,79 +346,79 @@ class MonitorRuleEngine:
         for r in rules:
             if r.get("enabled") is not False and (self._rule_filter is None or self._rule_filter(r)):
                 new_rules[r["id"]] = r
-        changed_ids = {
-            rule_id
-            for rule_id, rule in new_rules.items()
-            if rule_id in self._rules
-            and self._rule_state_signature(self._rules[rule_id])
-            != self._rule_state_signature(rule)
-        }
-        self._rules = new_rules
-        active_ids = set(new_rules) - changed_ids
-        self._last_fire = {
-            key: value for key, value in list(self._last_fire.items()) if key[0] in active_ids
-        }
-        self._strategy_pools = {
-            key: value for key, value in list(self._strategy_pools.items()) if key[0] in active_ids
-        }
-        self._strategy_signal_state = {
-            key: value
-            for key, value in list(self._strategy_signal_state.items())
-            if key[0] in active_ids
-        }
-        self._strategy_signal_seen = {
-            key: value
-            for key, value in list(self._strategy_signal_seen.items())
-            if key[0] in active_ids
-        }
-        self._sector_condition_state = {
-            key: value
-            for key, value in list(self._sector_condition_state.items())
-            if key[0] in active_ids
-        }
-        self._abnormal_condition_state = {
-            key: value
-            for key, value in list(self._abnormal_condition_state.items())
-            if key[0] in active_ids
-        }
-        active_strategies = {rule.get("strategy_id") for rule in new_rules.values() if rule.get("type") == "strategy"}
-        for strategy_id in set(self._latest_strategy_results) - active_strategies:
-            self.invalidate_strategy_state(strategy_id)
-        logger.info("MonitorRuleEngine: 装载 %d 条规则", len(self._rules))
-        self._rules_version += 1
+        with self._state_lock:
+            changed_ids = {
+                rule_id
+                for rule_id, rule in new_rules.items()
+                if rule_id in self._rules
+                and self._rule_state_signature(self._rules[rule_id])
+                != self._rule_state_signature(rule)
+            }
+            self._rules = new_rules
+            active_ids = set(new_rules) - changed_ids
+            self._last_fire = {
+                key: value for key, value in list(self._last_fire.items()) if key[0] in active_ids
+            }
+            self._strategy_pools = {
+                key: value for key, value in list(self._strategy_pools.items()) if key[0] in active_ids
+            }
+            self._strategy_signal_state = {
+                key: value
+                for key, value in list(self._strategy_signal_state.items())
+                if key[0] in active_ids
+            }
+            self._strategy_signal_seen = {
+                key: value
+                for key, value in list(self._strategy_signal_seen.items())
+                if key[0] in active_ids
+            }
+            self._sector_condition_state = {
+                key: value
+                for key, value in list(self._sector_condition_state.items())
+                if key[0] in active_ids
+            }
+            self._abnormal_condition_state = {
+                key: value
+                for key, value in list(self._abnormal_condition_state.items())
+                if key[0] in active_ids
+            }
+            active_strategies = {rule.get("strategy_id") for rule in new_rules.values() if rule.get("type") == "strategy"}
+            for strategy_id in set(self._latest_strategy_results) - active_strategies:
+                self.invalidate_strategy_state(strategy_id)
+            self._rules_version += 1
+        logger.info("MonitorRuleEngine: 装载 %d 条规则", len(new_rules))
 
     def add_rule(self, rule: dict) -> None:
-        if rule.get("enabled") is not False and (self._rule_filter is None or self._rule_filter(rule)):
-            self._rules[rule["id"]] = rule
-        else:
-            self._rules.pop(rule["id"], None)
-        self._rules_version += 1
+        with self._state_lock:
+            rule_id = rule["id"]
+            old = self._rules.get(rule_id)
+            enabled = rule.get("enabled") is not False and (self._rule_filter is None or self._rule_filter(rule))
+            if enabled:
+                if old is not None and self._rule_state_signature(old) != self._rule_state_signature(rule):
+                    self._clear_rule_state_locked(rule_id)
+                self._rules = {**self._rules, rule_id: rule}
+            else:
+                self._rules = {k: v for k, v in self._rules.items() if k != rule_id}
+                self._clear_rule_state_locked(rule_id)
+            self._rules_version += 1
 
     def remove_rule(self, rule_id: str) -> None:
-        self._rules.pop(rule_id, None)
-        self._last_fire = {k: v for k, v in list(self._last_fire.items()) if k[0] != rule_id}
-        self._strategy_pools = {
-            k: v for k, v in list(self._strategy_pools.items()) if k[0] != rule_id
-        }
-        self._strategy_signal_state = {
-            k: v for k, v in list(self._strategy_signal_state.items()) if k[0] != rule_id
-        }
-        self._strategy_signal_seen = {
-            k: v for k, v in list(self._strategy_signal_seen.items()) if k[0] != rule_id
-        }
-        self._sector_condition_state = {
-            k: v for k, v in self._sector_condition_state.items() if k[0] != rule_id
-        }
-        self._rules_version += 1
+        with self._state_lock:
+            self._rules = {k: v for k, v in self._rules.items() if k != rule_id}
+            self._clear_rule_state_locked(rule_id)
+            self._rules_version += 1
 
     def clear(self) -> None:
-        self._rules.clear()
-        self._last_fire.clear()
-        self._strategy_pools.clear()
-        self._strategy_signal_state.clear()
-        self._strategy_signal_seen.clear()
-        self._sector_condition_state.clear()
-        self._rules_version += 1
+        with self._state_lock:
+            self._rules = {}
+            self._last_fire = {}
+            self._strategy_pools = {}
+            self._strategy_signal_state = {}
+            self._strategy_signal_seen = {}
+            self._sector_condition_state = {}
+            self._abnormal_condition_state = {}
+            self._sector_eval_day = None
+            self._rules_version += 1
 
     @property
     def rules(self) -> dict[str, dict]:
@@ -598,18 +621,21 @@ class MonitorRuleEngine:
         """
         now = now if now is not None else time.time()
         today_iso = cn_today().isoformat()
-        if self._date_eval_day == today_iso and self._date_eval_rules_version == self._rules_version:
-            return []
-        # 跨天首轮清掉已过期日期的按天 cooldown 键, 避免 _last_fire 无限累积
-        self._last_fire = {
-            key: value
-            for key, value in self._last_fire.items()
-            if not (key[1].startswith("_date_") and key[1] != f"_date_{today_iso}")
-        }
+        with self._state_lock:
+            if self._date_eval_day == today_iso and self._date_eval_rules_version == self._rules_version:
+                return []
+            # 跨天首轮清掉已过期日期的按天 cooldown 键, 避免 _last_fire 无限累积
+            self._last_fire = {
+                key: value
+                for key, value in list(self._last_fire.items())
+                if not (key[1].startswith("_date_") and key[1] != f"_date_{today_iso}")
+            }
+            rules_snapshot = list(self._rules.values())
+            rules_version = self._rules_version
 
         today_d = _dt.date.fromisoformat(today_iso)
         events: list[dict] = []
-        for rule in list(self._rules.values()):
+        for rule in rules_snapshot:
             if rule.get("type") != "date" or rule.get("enabled") is False:
                 continue
             remind = rule.get("remind_date") or ""
@@ -618,10 +644,11 @@ class MonitorRuleEngine:
             # 按天隔离: 窗口内每天最多触发一次
             key = (rule["id"], f"_date_{today_iso}", "date")
             cooldown = int(rule.get("cooldown_seconds") or 86400)
-            last = self._last_fire.get(key)
-            if last is not None and (now - last) < cooldown:
-                continue
-            self._last_fire[key] = now
+            with self._state_lock:
+                last = self._last_fire.get(key)
+                if last is not None and (now - last) < cooldown:
+                    continue
+                self._last_fire[key] = now
 
             symbols = [s for s in rule.get("symbols", []) if s]
             single_symbol = symbols[0] if len(symbols) == 1 else None
@@ -659,8 +686,9 @@ class MonitorRuleEngine:
                     self._alert_handler(ev)
                 except Exception as e:  # noqa: BLE001
                     logger.warning("alert handler failed: %s", e)
-        self._date_eval_day = today_iso
-        self._date_eval_rules_version = self._rules_version
+        with self._state_lock:
+            self._date_eval_day = today_iso
+            self._date_eval_rules_version = rules_version
         return events
 
     def evaluate_sectors(
@@ -673,10 +701,15 @@ class MonitorRuleEngine:
         """按板块聚合快照评估 type=sector 规则。"""
         if self._sector_monitor_service is None:
             return []
-        rules = [
-            rule for rule in list(self._rules.values())
-            if rule.get("enabled", True) and rule.get("type") == "sector"
-        ]
+        today_iso = cn_today().isoformat()
+        with self._state_lock:
+            if self._sector_eval_day != today_iso:
+                self._sector_condition_state = {}
+                self._sector_eval_day = today_iso
+            rules = [
+                rule for rule in list(self._rules.values())
+                if rule.get("enabled", True) and rule.get("type") == "sector"
+            ]
         if not rules:
             return []
 
@@ -961,11 +994,25 @@ class MonitorRuleEngine:
             # 策略类型: 跑策略选股, 同时产出所选的信号和结果池变更事件
             hit_rows = [(*row, []) for row in self._match_strategy(scoped, rule)]
         elif rtype == "ladder":
-            # 连板梯队封单监控: 独立处理 (需带预警封单值, 走专属 message)
-            return self._evaluate_ladder(scoped, rule, now)
+            # 连板梯队封单监控: 独立处理 (需带预警封单值, 走专属 message, 补齐 _alert_handler 回调)
+            ladder_events = self._evaluate_ladder(scoped, rule, now)
+            if self._alert_handler:
+                for ev in ladder_events:
+                    try:
+                        self._alert_handler(ev)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("alert handler failed: %s", exc)
+            return ladder_events
         elif rtype == "volume_delta":
-            # 轮询放量监控: 相邻两次全市场快照的成交量差值, 独立处理走专属 message
-            return self._evaluate_volume_delta(scoped, rule, now)
+            # 轮询放量监控: 相邻两次全市场快照的成交量差值, 独立处理走专属 message, 补齐 _alert_handler 回调
+            vd_events = self._evaluate_volume_delta(scoped, rule, now)
+            if self._alert_handler:
+                for ev in vd_events:
+                    try:
+                        self._alert_handler(ev)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("alert handler failed: %s", exc)
+            return vd_events
         else:
             # signal / price / market: 通用条件匹配
             for sym, name, price, pct, hit_sigs, matched in self._match_conditions(scoped, rule):
@@ -1222,11 +1269,6 @@ class MonitorRuleEngine:
         notify_events = set(rule.get("notify_events") or ("pool_entry", "pool_exit"))
         sname = s.meta.get("name", "") or s.meta.get("id", sid)
         row_map: dict[str, dict] = {r["symbol"]: r for r in result.rows}
-        try:
-            for row in df.iter_rows(named=True):
-                row_map.setdefault(str(row.get("symbol", "")), row)
-        except Exception:  # noqa: BLE001 - 可选告警明细补充失败保留已完成的策略结果。
-            logger.debug("strategy monitor row details unavailable", exc_info=True)
 
         entry_signal_hits = result.entry_signal_hits
         if score_filter_enabled:
@@ -1244,6 +1286,20 @@ class MonitorRuleEngine:
             "pool_entry": set() if prev_pool is None else current_pool - prev_pool,
             "pool_exit": set() if prev_pool is None else prev_pool - current_pool,
         }
+        # 仅对实际变动且不在 result.rows 中的标的过滤 df 后转 dict，避免每轮全市场 iter_rows
+        needed_symbols = {
+            sym
+            for ev_type, syms in changes.items()
+            if ev_type in notify_events
+            for sym in syms
+            if sym not in row_map
+        }
+        if needed_symbols and "symbol" in df.columns:
+            try:
+                for row in df.filter(pl.col("symbol").is_in(list(needed_symbols))).iter_rows(named=True):
+                    row_map.setdefault(str(row.get("symbol", "")), row)
+            except Exception:  # noqa: BLE001 - 可选告警明细补充失败保留已完成的策略结果。
+                logger.debug("strategy monitor row details unavailable", exc_info=True)
 
         results: list[tuple[str, str, Any, Any, Any, list[str]]] = []
         signal_map = {
@@ -1348,7 +1404,13 @@ class MonitorRuleEngine:
         return results
 
     @staticmethod
-    def _volume_delta_basic_mask(df: pl.DataFrame, bf: dict, name_map: dict[str, str]) -> pl.Expr | None:
+    def _volume_delta_basic_mask(
+        df: pl.DataFrame,
+        bf: dict,
+        name_map: dict[str, str],
+        *,
+        st_symbols: list[str] | None = None,
+    ) -> pl.Expr | None:
         """轮询放量基础过滤掩码 (与策略 basic_filter 语义对齐, 字段缺失时该项跳过)。
 
         支持: price_min/max (收盘价), market_cap_min (总市值=close x total_shares),
@@ -1368,13 +1430,13 @@ class MonitorRuleEngine:
             masks.append((cap_price * pl.col("float_shares")) >= float(bf["float_cap_min"]))
         if bf.get("float_cap_max") is not None and "float_shares" in df.columns:
             masks.append((cap_price * pl.col("float_shares")) <= float(bf["float_cap_max"]))
-        if bf.get("exclude_st") and name_map:
-            st_symbols = [
+        if bf.get("exclude_st") and (st_symbols or name_map):
+            st_list = st_symbols if st_symbols is not None else [
                 sym for sym, name in name_map.items()
                 if name and "ST" in str(name).upper()
             ]
-            if st_symbols:
-                masks.append(~pl.col("symbol").is_in(st_symbols))
+            if st_list:
+                masks.append(~pl.col("symbol").is_in(st_list))
         if not masks:
             return None
         return pl.all_horizontal(masks)
@@ -1384,17 +1446,17 @@ class MonitorRuleEngine:
 
         差值列 _volume_delta(手)/_volume_delta_amount(元)/间隔列 _volume_delta_span
         由 quote_service 评估前注入。metric=volume 按手数、amount 按金额比较阈值;
-        basic_filter 先行过滤 (股价/市值/成交额/ST, 与策略 basic_filter 语义对齐)。
-        命中 >5 只时合并为一条批量事件防刷屏。
+        amount 缺列时 fail-closed 返回空，绝不回退手数列错配单位。
         """
-        if "_volume_delta" not in scoped.columns:
-            return []  # 无差值数据 (首轮/开盘保护/非全市场轮询), 安全降级
-
         metric = rule.get("metric", "volume")
-        if metric == "amount" and "_volume_delta_amount" in scoped.columns:
+        if metric == "amount":
+            if "_volume_delta_amount" not in scoped.columns:
+                return []
             cmp_col, threshold = "_volume_delta_amount", rule.get("threshold_amount", 1e6)
             th_text = f"{threshold / 1e4:,.0f} 万元"
         else:
+            if "_volume_delta" not in scoped.columns:
+                return []  # 无差值数据 (首轮/开盘保护/非全市场轮询), 安全降级
             cmp_col, threshold = "_volume_delta", rule.get("threshold_volume", 9000)
             th_text = f"{threshold:,.0f} 手"
 
@@ -1409,7 +1471,9 @@ class MonitorRuleEngine:
         candidate = scoped
         bf = rule.get("basic_filter") or {}
         if bf:
-            mask = self._volume_delta_basic_mask(candidate, bf, self._name_map)
+            mask = self._volume_delta_basic_mask(
+                candidate, bf, self._name_map, st_symbols=self._st_symbols,
+            )
             if mask is not None:
                 candidate = candidate.filter(mask)
 
@@ -1494,19 +1558,10 @@ class MonitorRuleEngine:
 
         metric = rule.get("metric", "sealed_vol")
         threshold = rule.get("threshold", 0)
-        direction = rule.get("direction", "up")
         cooldown = rule.get("cooldown_seconds", 600)
-        severity = rule.get("severity", "warn")
 
-        # 比较值: sealed_vol 直接用 (手), sealed_amount = 手 × 100股 × close
-        if metric == "sealed_amount":
-            cmp_expr = pl.col("_sealed_vol") * 100 * pl.col("close")
-            unit = "元"
-        else:
-            cmp_expr = pl.col("_sealed_vol")
-            unit = "手"
-
-        # 命中: 封单 > 0 (有数据) 且 比较值 <= 阈值
+        # 向量化预筛: 仅将候选命中行送入共享 evaluate_ladder_entry
+        cmp_expr = pl.col("_sealed_vol") * 100 * pl.col("close") if metric == "sealed_amount" else pl.col("_sealed_vol")
         hit = scoped.filter(
             pl.col("_sealed_vol").is_not_null()
             & (pl.col("_sealed_vol") > 0)
@@ -1515,7 +1570,6 @@ class MonitorRuleEngine:
         if hit.is_empty():
             return []
 
-        warn_label = "炸板预警" if direction == "up" else "翘板预警"
         events: list[dict] = []
         for row in hit.iter_rows(named=True):
             sym = row.get("symbol", "")
@@ -1523,42 +1577,19 @@ class MonitorRuleEngine:
             last = self._last_fire.get(key)
             if last is not None and (now - last) < cooldown:
                 continue
+            event, _ = evaluate_ladder_entry(
+                rule,
+                symbol=sym,
+                sealed_vol=row.get("_sealed_vol"),
+                price=row.get("close"),
+                change_pct=row.get("change_pct"),
+                name=row.get("name") or self._name_map.get(sym) or sym,
+                now=now,
+            )
+            if event is None:
+                continue
             self._last_fire[key] = now
-
-            name = row.get("name") or self._name_map.get(sym) or sym
-            price = row.get("close")
-            pct = row.get("change_pct")
-            sealed_vol = row.get("_sealed_vol")
-            # 预警封单值 (展示用)
-            sealed_value = sealed_vol * 100 * (price or 0) if metric == "sealed_amount" else sealed_vol
-
-            # message 体现预警封单量 + 阈值
-            if metric == "sealed_amount":
-                sv_text = f"{sealed_value / 1e4:.0f}万{unit}"
-                th_text = f"{threshold / 1e4:.0f}万{unit}"
-            else:
-                sv_text = f"{sealed_value:,.0f} {unit}"
-                th_text = f"{threshold:,.0f} {unit}"
-            message = f"{warn_label} · 封单 {sv_text} ≤ {th_text}"
-
-            events.append({
-                "ts": int(now * 1000),
-                "rule_id": rule["id"],
-                "rule_name": rule.get("name", ""),
-                "source": "ladder",
-                "type": warn_label,
-                "symbol": sym,
-                "name": name,
-                "message": message,
-                "price": price,
-                "change_pct": pct,
-                "signals": [],
-                "severity": severity,
-                "conditions": [],
-                "logic": "and",
-                "sealed_value": sealed_value,   # 预警封单量/额 (飞书+记录展示)
-                "sealed_metric": metric,
-            })
+            events.append(event)
         return events
 
     def _default_message(self, rule: dict, ev_type: str = "", sym: str = "",
@@ -1650,3 +1681,69 @@ class MonitorRuleEngine:
                 op_map = {"gte": "≥", "lte": "≤", "gt": ">", "lt": "<", "eq": "="}
                 parts.append(f"{label}{op_map.get(op, op)}{value}")
         return f" {logic_word} ".join(parts)
+
+
+def evaluate_ladder_entry(
+    rule: dict,
+    *,
+    symbol: str,
+    sealed_vol: float | int | None,
+    price: float | None,
+    change_pct: float | None = None,
+    name: str | None = None,
+    now: float | None = None,
+) -> tuple[dict | None, dict[str, Any]]:
+    """评估单条连板梯队封单规则（实时引擎、模拟测试与手动触发的单一权威实现）。"""
+    metric = rule.get("metric", "sealed_vol")
+    threshold = rule.get("threshold", 0)
+    direction = rule.get("direction", "up")
+    warn_label = "炸板预警" if direction == "up" else "翘板预警"
+
+    cur_amt = (sealed_vol * 100 * price) if (sealed_vol and price) else None
+    cur_val = cur_amt if metric == "sealed_amount" else sealed_vol
+    diagnostics: dict[str, Any] = {
+        "metric": metric,
+        "threshold": threshold,
+        "current_value": cur_val,
+        "current_sealed_vol": sealed_vol,
+        "current_sealed_amount": cur_amt,
+    }
+    if cur_val is None or cur_val <= 0 or cur_val > threshold:
+        diagnostics["reason"] = (
+            "封单数据缺失"
+            if cur_val is None
+            else (
+                f"封单 {cur_val:,.0f} > 阈值 {threshold:,.0f}"
+                if cur_val > threshold
+                else "封单为 0"
+            )
+        )
+        return None, diagnostics
+
+    if metric == "sealed_amount":
+        sv_text = f"{cur_val / 1e4:.0f}万元"
+        th_text = f"{threshold / 1e4:.0f}万元"
+    else:
+        sv_text = f"{cur_val:,.0f} 手"
+        th_text = f"{threshold:,.0f} 手"
+
+    event = {
+        "ts": int((time.time() if now is None else now) * 1000),
+        "rule_id": rule["id"],
+        "rule_name": rule.get("name", ""),
+        "source": "ladder",
+        "type": warn_label,
+        "symbol": symbol,
+        "name": name or symbol,
+        "message": f"{warn_label} · 封单 {sv_text} ≤ {th_text}",
+        "price": price,
+        "change_pct": change_pct,
+        "signals": [],
+        "severity": rule.get("severity", "warn"),
+        "conditions": [],
+        "logic": "and",
+        "sealed_value": cur_val,
+        "sealed_metric": metric,
+    }
+    diagnostics["reason"] = ""
+    return event, diagnostics

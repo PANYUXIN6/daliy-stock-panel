@@ -138,9 +138,71 @@ def prepare_index_daily(
     return PreparedIndexDaily(tuple(frames), coverage)
 
 
+def _load_local_index_daily_window(
+    repo: KlineRepository,
+    symbols: list[str],
+    target_dates: list[date],
+    *,
+    warmup_partitions: int = 120,
+) -> pl.DataFrame:
+    """回读受影响指数的本地历史日K（含预热窗口）供增量 enriched 计算。"""
+    if not symbols or not target_dates:
+        return pl.DataFrame()
+    store = getattr(repo, "store", None)
+    if store is None or getattr(store, "data_dir", None) is None:
+        return pl.DataFrame()
+    daily_dir = store.data_dir / "kline_index_daily"
+    if not daily_dir.exists():
+        return pl.DataFrame()
+    min_target = min(target_dates)
+    max_target = max(target_dates)
+    dated_files: list[tuple[date, Path]] = []
+    for part_dir in daily_dir.iterdir():
+        if not part_dir.is_dir() or not part_dir.name.startswith("date="):
+            continue
+        part_file = part_dir / "part.parquet"
+        if not part_file.exists():
+            continue
+        try:
+            part_day = date.fromisoformat(part_dir.name[5:])
+        except ValueError:
+            continue
+        if part_day <= max_target:
+            dated_files.append((part_day, part_file))
+    if not dated_files:
+        return pl.DataFrame()
+    dated_files.sort(key=lambda item: item[0])
+    before = [f for d, f in dated_files if d < min_target][-warmup_partitions:]
+    in_range = [f for d, f in dated_files if min_target <= d <= max_target]
+    files = before + in_range
+    if not files:
+        return pl.DataFrame()
+    from app.parquet import scan_daily_parquet
+    try:
+        return (
+            scan_daily_parquet(files)
+            .filter(pl.col("symbol").is_in(symbols))
+            .collect()
+        )
+    except (OSError, pl.exceptions.PolarsError) as e:
+        logger.warning("读取本地指数历史日K失败，回退当前批次: %s", e, exc_info=True)
+        return pl.DataFrame()
+
+
 def _commit_index_daily_batch(raw: pl.DataFrame, repo: KlineRepository) -> int:
+    if raw.is_empty():
+        return 0
     repo.append_index_daily(raw)
-    enriched = compute_enriched(raw, factors=None, instruments=None)
+    symbols = raw["symbol"].drop_nulls().unique().to_list() if "symbol" in raw.columns else []
+    target_dates = (
+        raw["date"].cast(pl.Date, strict=False).drop_nulls().unique().to_list()
+        if "date" in raw.columns
+        else []
+    )
+    history = _load_local_index_daily_window(repo, symbols, target_dates)
+    enriched = compute_enriched(history if not history.is_empty() else raw, factors=None, instruments=None)
+    if target_dates and "date" in enriched.columns and not enriched.is_empty():
+        enriched = enriched.filter(pl.col("date").cast(pl.Date, strict=False).is_in(target_dates))
     repo.append_index_enriched(enriched)
     return raw.height
 
@@ -201,10 +263,7 @@ def _quotes_to_index_instruments(resp) -> pl.DataFrame:
     df = df.rename({k: v for k, v in rename.items() if k in df.columns})
 
     if "name" not in df.columns:
-        if "ext" in df.columns:
-            df = df.with_columns(pl.col("symbol").cast(pl.Utf8).alias("name"))
-        else:
-            df = df.with_columns(pl.col("symbol").cast(pl.Utf8).alias("name"))
+        df = df.with_columns(pl.col("symbol").cast(pl.Utf8).alias("name"))
 
     result = df.select([
         pl.col("symbol").cast(pl.Utf8),
@@ -393,6 +452,8 @@ def sync_and_persist_index_daily(
             **({"coverage": coverage} if coverage is not None else {}),
         )
         if raw.is_empty():
+            if on_chunk_done:
+                on_chunk_done(i + 1, len(chunks))
             continue
 
         total_rows += _commit_index_daily_batch(raw, repo)
@@ -480,12 +541,13 @@ def etf_adj_factor_window_start(adj_path, history_start: datetime) -> datetime:
         return history_start
     if max_date is None:
         return history_start
+    tz = history_start.tzinfo
     if isinstance(max_date, str):
-        stored = datetime.combine(datetime.fromisoformat(max_date).date(), datetime.min.time())
+        stored = datetime.combine(datetime.fromisoformat(max_date).date(), datetime.min.time(), tzinfo=tz)
     elif isinstance(max_date, datetime):
-        stored = datetime.combine(max_date.date(), datetime.min.time())
+        stored = datetime.combine(max_date.date(), datetime.min.time(), tzinfo=tz)
     else:
-        stored = datetime.combine(max_date, datetime.min.time())
+        stored = datetime.combine(max_date, datetime.min.time(), tzinfo=tz)
     return stored
 
 
@@ -660,6 +722,8 @@ def sync_and_persist_etf_daily(
             end_time=end_time,
         )
         if raw.is_empty():
+            if on_chunk_done:
+                on_chunk_done(i + 1, len(chunks))
             continue
 
         persist_etf_daily(raw, repo, factors=factors)

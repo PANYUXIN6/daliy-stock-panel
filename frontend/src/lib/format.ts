@@ -81,6 +81,10 @@ const CN_DATE = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Shanghai',
   year: 'numeric', month: '2-digit', day: '2-digit',
 })
+const CN_WEEKDAY = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Asia/Shanghai',
+  weekday: 'short',
+})
 
 /** naive UTC 串 → Date; 空/非法返回 null。naive 串按 UTC 解析, 已带偏移的保持原样。 */
 function parseUtcNaive(utcIso: string | null | undefined): Date | null {
@@ -88,6 +92,72 @@ function parseUtcNaive(utcIso: string | null | undefined): Date | null {
   if (!raw) return null
   const d = new Date(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw) ? raw : `${raw}Z`)
   return isNaN(d.getTime()) ? null : d
+}
+
+/** 北京时间今日 'YYYY-MM-DD'（固定 Asia/Shanghai，不受浏览器本地时区或 UTC 截断影响）。 */
+export function cnToday(now: Date = new Date()): string {
+  return CN_DATE.format(now)
+}
+
+export interface CnDateParts {
+  year: number
+  month: number
+  day: number
+  hour: number
+  minute: number
+  second: number
+  date: string
+}
+
+/** 将任意时刻转为北京时间各组成字段与 'YYYY-MM-DD'。 */
+export function cnNowParts(now: Date = new Date()): CnDateParts {
+  const parts = CN_DATE_TIME.formatToParts(now)
+  const pick = (type: string) => parts.find(p => p.type === type)?.value ?? '00'
+  const y = pick('year')
+  const m = pick('month')
+  const d = pick('day')
+  const hh = pick('hour')
+  const mm = pick('minute')
+  const ss = pick('second')
+  return {
+    year: Number(y),
+    month: Number(m),
+    day: Number(d),
+    hour: Number(hh) % 24,
+    minute: Number(mm),
+    second: Number(ss),
+    date: `${y}-${m}-${d}`,
+  }
+}
+
+/** 按北京自然日偏移 'YYYY-MM-DD'（按月/年偏移时钳位到目标月最后一天，避免 10-31 减 6 个月溢出到 05-01）。 */
+export function shiftCnDate(
+  baseDate: string,
+  delta: { years?: number; months?: number; days?: number },
+): string {
+  const [y, m, d] = baseDate.split('-').map(Number)
+  let year = y + (delta.years ?? 0)
+  let monthIndex = (m - 1) + (delta.months ?? 0)
+  if (delta.months) {
+    year += Math.floor(monthIndex / 12)
+    monthIndex = ((monthIndex % 12) + 12) % 12
+  }
+  const maxDay = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate()
+  const clampedDay = Math.min(d, maxDay)
+  const target = new Date(Date.UTC(year, monthIndex, clampedDay + (delta.days ?? 0)))
+  const ty = target.getUTCFullYear()
+  const tm = String(target.getUTCMonth() + 1).padStart(2, '0')
+  const td = String(target.getUTCDate()).padStart(2, '0')
+  return `${ty}-${tm}-${td}`
+}
+
+/** 判断时刻是否处于 A 股交易时段（北京时间工作日 09:15-11:30、13:00-15:05；优先以服务端 quoteStatus.is_trading_hours 为准）。 */
+export function isCnTradingHours(now: Date = new Date()): boolean {
+  const wd = CN_WEEKDAY.format(now)
+  if (wd === 'Sat' || wd === 'Sun') return false
+  const { hour, minute } = cnNowParts(now)
+  const hhmm = hour * 100 + minute
+  return (hhmm >= 915 && hhmm <= 1130) || (hhmm >= 1300 && hhmm <= 1505)
 }
 
 /** naive UTC ISO 串 → 北京日期 'YYYY-MM-DD'; 空/非法返回 ''。 */

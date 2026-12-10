@@ -23,45 +23,6 @@ from app.market_time import cn_today
 logger = logging.getLogger(__name__)
 
 _BOARDS = ("all", "org", "hot_money")
-_DATE_DIR_RE = re.compile(r"^date=(\d{4}-\d{2}-\d{2})$")
-
-
-def _local_trading_days(data_dir: Path) -> list[date_cls]:
-    """本地日K分区日期 = 已知交易日集合 (升序)。扫描失败返回空。"""
-    root = data_dir / "kline_daily"
-    out: list[date_cls] = []
-    try:
-        for d in root.iterdir():
-            m = _DATE_DIR_RE.match(d.name)
-            if d.is_dir() and m:
-                try:
-                    out.append(date_cls.fromisoformat(m.group(1)))
-                except ValueError:
-                    continue
-    except OSError:
-        return []
-    return sorted(out)
-
-
-def resolve_trade_date(data_dir: Path, target: date_cls | None) -> date_cls | None:
-    """目标日 → ≤目标日的最近本地交易日。None 或本地无更早分区 → None (由 fuyao 默认)。
-
-    目标日早于全部本地分区 (极老的历史复盘) → 原样返回, 由调用方试显式日期,
-    失败如实报 no_data, 不静默给错日期的数据。
-    """
-    if target is None:
-        return None
-    days = _local_trading_days(data_dir)
-    if not days:
-        return target
-    candidates = [d for d in days if d <= target]
-    return max(candidates) if candidates else target
-
-
-def _prev_trading_day(data_dir: Path, d: date_cls) -> date_cls | None:
-    days = _local_trading_days(data_dir)
-    earlier = [x for x in days if x < d]
-    return max(earlier) if earlier else None
 
 
 def _provider():
@@ -235,11 +196,12 @@ def sync_dragon_tiger(data_dir: Path, target: date_cls | None = None) -> dict:
     return commit_dragon_tiger(prepare_dragon_tiger(data_dir, target), data_dir)
 
 
-def build_recap_context(data_dir: Path) -> str:
+def build_recap_context(data_dir: Path, as_of: date_cls | str | None = None) -> str:
     """AI 复盘的龙虎榜摘要段 (纯文本, 失败返回空串不影响复盘)。"""
     try:
-        payload = get_dragon_tiger(data_dir, None)
-        if payload.get("state") not in ("ok", "fallback_prev"):
+        target = date_cls.fromisoformat(as_of) if isinstance(as_of, str) else as_of
+        payload = get_dragon_tiger(data_dir, target)
+        if payload.get("state") != "ok":
             return ""
         items = payload.get("all", {}).get("stock_items") or []
         org_items = payload.get("org", {}).get("stock_items") or []

@@ -84,15 +84,18 @@ def test_load_returns_deep_copy_not_cached_object(tmp_path):
     assert "extra" not in again
 
 
-def test_basic_filter_cleaning_preserved(tmp_path):
+def test_basic_filter_explicit_none_preserved_consistently(tmp_path):
+    """load_override 与 list_overrides 对显式 None 保持一致语义（清空默认值生效）。"""
     strat_config.save_override(
-        tmp_path, "s1", {"basic_filter": {"keep": 1, "drop": None}},
+        tmp_path, "s1", {"basic_filter": {"keep": 1, "price_min": None}},
     )
-    data = strat_config.load_override(tmp_path, "s1")
-    assert data["basic_filter"] == {"keep": 1}
+    loaded = strat_config.load_override(tmp_path, "s1")
+    listed = strat_config.list_overrides(tmp_path)
+    assert loaded["basic_filter"] == {"keep": 1, "price_min": None}
+    assert listed["s1"]["basic_filter"] == loaded["basic_filter"]
 
-    strat_config.save_override(tmp_path, "s2", {"basic_filter": {"drop": None}})
-    assert "basic_filter" not in strat_config.load_override(tmp_path, "s2")
+    strat_config.save_override(tmp_path, "s2", {"basic_filter": {"price_min": None}})
+    assert strat_config.load_override(tmp_path, "s2")["basic_filter"] == {"price_min": None}
 
 
 def test_load_missing_override_returns_empty(tmp_path):

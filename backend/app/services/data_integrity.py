@@ -223,19 +223,34 @@ def _quote_ts_max_ms(part_dir: Path) -> int | None:
                 continue
             idx = names.index("quote_ts")
             file_max: int | None = None
+            needs_scan = False
             for rg in range(meta.num_row_groups):
-                stats = meta.row_group(rg).column(idx).statistics
-                if stats is not None and stats.max is not None:
+                rg_meta = meta.row_group(rg)
+                if rg_meta.num_rows == 0:
+                    continue
+                stats = rg_meta.column(idx).statistics
+                if stats is None:
+                    needs_scan = True
+                    break
+                if stats.null_count == rg_meta.num_rows:
+                    # 全 NULL row-group 无非空 quote_ts，跳过列扫描
+                    continue
+                if stats.has_min_max and stats.max is not None:
                     value = stats.max
                     file_max = int(value) if file_max is None else max(file_max, int(value))
-            if file_max is None and meta.num_rows > 0:
-                # statistics 未写入 → 回退列扫描
-                file_max = (
+                else:
+                    needs_scan = True
+                    break
+            if needs_scan and meta.num_rows > 0:
+                # 仅在非全 NULL 且 statistics 缺失时回退列扫描
+                scanned = (
                     pl.scan_parquet(path)
                     .select(pl.col("quote_ts").max())
                     .collect()
                     .item()
                 )
+                if scanned is not None:
+                    file_max = int(scanned) if file_max is None else max(file_max, int(scanned))
             candidates.append(file_max)
         except Exception as e:  # noqa: BLE001
             logger.debug("quote_ts scan skipped %s: %s", path, e)

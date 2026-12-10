@@ -71,16 +71,44 @@ def status(data_dir: Path, day: str | None = None) -> dict:
     from app.services.trading_day import calendar_status
 
     store = EveningReportStore(data_dir)
+    default_query = not day
     if not day:
         today = cn_now().date().isoformat()
         day = max((value for value in calendar_status(data_dir).get('days', []) if value <= today), default='')
         if not day:
-            day = max((entry['date'] for entry in store.dates() if entry['date'] <= today), default='')
+            day = store.latest_published_date(today) or ''
         if not day:
             return {'date': '', 'status': 'waiting', 'reason': '交易日历尚未就绪，暂时无法确定最近交易日'}
     original = store.original_metadata(day)
     if original:
-        return {'date': day, 'status': 'published', 'version': original['version'], 'has_report': True}
+        now = cn_now()
+        can_regenerate = _generation_blocker(date.fromisoformat(day), now, data_dir) is None
+        result = {
+            'date': day,
+            'status': 'published',
+            'version': original['version'],
+            'has_report': True,
+            'can_regenerate': can_regenerate,
+        }
+        attempt = _read_attempt(data_dir, day)
+        job = job_store.get(attempt['job_id']) if attempt.get('job_id') else None
+        if job and job['status'] in ('pending', 'running'):
+            message = next((entry['msg'] for entry in reversed(job.get('log', [])) if not entry.get('task_id')), None)
+            result.update({
+                'regenerating': True,
+                'job_id': attempt['job_id'],
+                'progress': job.get('progress', 0),
+                'reason': message or '正在重新生成每日晚报',
+            })
+        return result
+
+    def _with_fallback(payload: dict) -> dict:
+        if default_query:
+            latest_pub = store.latest_published_date(day)
+            if latest_pub:
+                return {**payload, 'latest_published_date': latest_pub}
+        return payload
+
     now = cn_now()
     blocker = _generation_blocker(date.fromisoformat(day), now, data_dir)
     can_generate = blocker is None
@@ -88,31 +116,86 @@ def status(data_dir: Path, day: str | None = None) -> dict:
     job = job_store.get(attempt['job_id']) if attempt.get('job_id') else None
     if job and job['status'] in ('pending', 'running'):
         message = next((entry['msg'] for entry in reversed(job.get('log', [])) if not entry.get('task_id')), None)
-        return {**attempt, 'date': day, 'status': 'generating', 'reason': message or '正在核验输入并计算每日晚报',
-                'progress': job.get('progress', 0)}
+        return _with_fallback({
+            **attempt, 'date': day, 'status': 'generating',
+            'reason': message or '正在核验输入并计算每日晚报', 'progress': job.get('progress', 0),
+        })
     if day != now.date().isoformat():
-        return {'date': day, 'status': 'unpublished', 'reason': '该日无正式晚报'}
+        return _with_fallback({'date': day, 'status': 'unpublished', 'reason': '该日无正式晚报'})
     if attempt.get('status') in ('failed', 'cancelled'):
-        return {**attempt, 'date': day, 'has_report': store.has_original(day)}
+        return _with_fallback({**attempt, 'date': day, 'has_report': store.has_original(day)})
     if job and job['status'] == 'failed':
         # JobStore startup recovery also covers a process dying before our callback.
-        return {**attempt, 'date': day, 'status': 'cancelled' if job.get('outcome') == 'cancelled' else 'failed',
-                'reason': job.get('error')}
+        return _with_fallback({
+            **attempt, 'date': day,
+            'status': 'cancelled' if job.get('outcome') == 'cancelled' else 'failed',
+            'reason': job.get('error'),
+        })
     ready = store.readiness(day)
     complete = bool(ready and ready.get('complete'))
-    return {'date': day, 'can_generate': can_generate, 'status': 'ready' if complete else 'waiting',
-            'reason': blocker or ('输入已验收，等待执行槽' if complete else
-                      (ready or {}).get('reason', '等待正式行情、分类与市场环境完成本轮验收'))}
+    return _with_fallback({
+        'date': day, 'can_generate': can_generate, 'status': 'ready' if complete else 'waiting',
+        'reason': blocker or ('输入已验收，等待执行槽' if complete else
+                              (ready or {}).get('reason', '等待正式行情、分类与市场环境完成本轮验收')),
+    })
 
 
-def generate(repo, day: date, *, progress, diagnostics: bool = False) -> dict:
+def _refresh_selected_financials(repo, capset, inputs, payload: dict, progress, check, *, max_rounds: int = 2) -> dict:
+    """对入选股中财务仍待核验的标的按需补拉利润表与资产负债表并重算，失败软降级不阻塞发布。"""
+    if capset is None:
+        return payload
+    from app.services.evening_report_engine import build_report
+    from app.services.evening_report_risk_screen import (
+        prewarm_missing_financials,
+        screen_financial_risks,
+    )
+
+    data_dir = repo.store.data_dir
+    attempted: set[str] = set()
+    scoped_secs = [
+        {'symbol': r['symbol'], 'name': r.get('name'), 'board': r.get('board')}
+        for r in inputs.metadata.iter_rows(named=True)
+        if r.get('in_scope') is True
+    ]
+    for _ in range(max_rounds):
+        selected_syms = list(dict.fromkeys(payload.get('selected') or []))
+        unverified = [
+            sym for sym in selected_syms
+            if sym not in attempted
+            and (inputs.financial_risks.get(sym) or {}).get('status', 'unverified') == 'unverified'
+        ]
+        if not unverified:
+            break
+        attempted.update(unverified)
+        warm_msg = f'补采 {len(unverified)} 只入选股财务排雷数据…'
+
+        def warm_check(msg: str = warm_msg) -> None:
+            progress('evening_report', 65, msg, skip_log=True)
+
+        warm_check()
+        try:
+            res = prewarm_missing_financials(
+                repo, capset, unverified, max_batch=len(unverified), cancel_check=warm_check,
+            )
+        except Exception as exc:  # noqa: BLE001 - 补拉异常只记日志软降级，不阻塞晚报发布
+            logger.warning('晚报入选股财报补拉跳过(%s): %s', inputs.trade_date, exc)
+            break
+        if not res.get('warmed'):
+            break
+        inputs.financial_risks = screen_financial_risks(data_dir, inputs.trade_date, scoped_secs)
+        payload = build_report(inputs, cancel_check=check)
+    return payload
+
+
+def generate(repo, day: date, *, progress, diagnostics: bool = False, capset=None,
+             force: bool = False) -> dict:
     from app.services.evening_report_engine import build_report
 
     data_dir = repo.store.data_dir
     store = EveningReportStore(data_dir)
     report_date = day.isoformat()
     original = store.original_metadata(report_date)
-    if original:
+    if original and not force:
         changed = _sync_monitor(store, report_date)
         _notify_final(data_dir, report_date, original['version'], force_publish=changed)
         return {'date': report_date, 'status': 'published', 'version': original['version'], 'reused': True}
@@ -124,12 +207,13 @@ def generate(repo, day: date, *, progress, diagnostics: bool = False) -> dict:
     evidence = require_ready(data_dir, day)
     inputs = load_inputs(repo, day, evidence, check)
     payload = build_report(inputs, cancel_check=check)
+    payload = _refresh_selected_financials(repo, capset, inputs, payload, progress, check)
     if diagnostics:
         store.save_diagnostic(payload, reason='administrator_requested')
     reference = {key: evidence[key] for key in ('stock_generation', 'cutoff')}
-    report = store.save(report_date, payload, reference, before_publish=check)
+    report = store.save(report_date, payload, reference, before_publish=check, overwrite=force)
     changed = _sync_monitor(store, report_date, report)
-    _notify_final(data_dir, report_date, report['version'], force_publish=changed)
+    _notify_final(data_dir, report_date, report['version'], force_publish=changed or force)
     return {'date': report_date, 'status': 'published', 'version': report['version'], 'reused': False}
 
 
@@ -151,13 +235,13 @@ def _require_preparation_time(day: date) -> None:
 
 
 def _prepare_and_generate(repo, quote_service, capset, day: date, *,
-                          progress, automatic: bool, diagnostics: bool) -> dict:
-    from app.api.pipeline import finalize_market_data
+                          progress, automatic: bool, diagnostics: bool,
+                          force: bool = False) -> dict:
     from app.jobs import daily_pipeline
-    from app.services import trading_day
+    from app.services import job_runner, trading_day
 
     data_dir = repo.store.data_dir
-    if EveningReportStore(data_dir).has_original(day.isoformat()):
+    if not force and EveningReportStore(data_dir).has_original(day.isoformat()):
         return generate(repo, day, progress=progress)
     progress('evening_report', 0, '核验每日晚报输入…')
     try:
@@ -185,18 +269,19 @@ def _prepare_and_generate(repo, quote_service, capset, day: date, *,
                                    postmarket=True, target_date=day, evening_only=True)
         finally:
             # Preparation may have written data even when acceptance or cancellation fails.
-            finalize_market_data(repo, quote_service)
+            job_runner.finalize_market_data(repo, quote_service)
         progress('evening_report', 75, '必要数据验收完成，开始生成每日晚报…')
         require_ready(data_dir, day)
-    return generate(repo, day, progress=progress, diagnostics=diagnostics)
+    return generate(repo, day, progress=progress, diagnostics=diagnostics, capset=capset, force=force)
 
 
 async def trigger(repo, quote_service=None, *, day: date, revision: bool = False, automatic: bool = False,
-                  diagnostics: bool = False, capset=None) -> dict:
-    from app.api.pipeline import _submit_job
+                  diagnostics: bool = False, capset=None, force: bool = False) -> dict:
+    from app.services import job_runner
 
     data_dir = repo.store.data_dir
     store = EveningReportStore(data_dir)
+    force = bool(force) and not automatic
     if not automatic:
         from app.services.auth import AuthError, require_current_session
 
@@ -206,7 +291,7 @@ async def trigger(repo, quote_service=None, *, day: date, revision: bool = False
         raise HTTPException(status_code=409, detail='每日晚报发布即定稿，修订写入口已关闭')
     report_date = day.isoformat()
     original = store.original_metadata(report_date)
-    if original:
+    if original and not force:
         changed = await asyncio.to_thread(_sync_monitor, store, report_date)
         try:
             _notify_final(data_dir, report_date, original['version'], force_publish=changed)
@@ -215,6 +300,8 @@ async def trigger(repo, quote_service=None, *, day: date, revision: bool = False
         return {'date': report_date, 'status': 'published', 'version': original['version'], 'reused': True}
     now = cn_now()
     if day != now.date():
+        if force:
+            raise HTTPException(status_code=409, detail='仅允许在北京时间当日16:00后重新生成当日晚报，历史定稿不可覆写')
         return {'date': report_date, 'status': 'unpublished', 'reason': '该日无正式晚报'}
     if blocker := _generation_blocker(day, now, data_dir):
         raise HTTPException(status_code=409, detail=blocker)
@@ -225,11 +312,11 @@ async def trigger(repo, quote_service=None, *, day: date, revision: bool = False
             raise HTTPException(status_code=409, detail=str(exc)) from exc
     context = copy_context()
     key = f'evening_report:{day}:live'
-    result = await _submit_job(
+    result = await job_runner.submit_job(
         repo, quote_service,
         lambda progress: lambda: context.run(_prepare_and_generate, repo, quote_service, capset, day,
                                              progress=progress,
-                                             automatic=automatic, diagnostics=diagnostics),
+                                             automatic=automatic, diagnostics=diagnostics, force=force),
         request_key=key, datasets=['evening_report'], finalize=lambda: None,
     )
     prior_attempt = _read_attempt(data_dir, report_date)
@@ -276,7 +363,7 @@ async def after_job(repo, job: dict) -> None:
 
 
 async def _queue_tracking(repo, day: str) -> dict | None:
-    from app.api.pipeline import _submit_job
+    from app.services import job_runner
     from app.services.evening_report_tracking import refresh_after_publication, refresh_completed
     from app.services.pipeline_jobs import job_store
 
@@ -315,9 +402,9 @@ async def _queue_tracking(repo, day: str) -> dict | None:
         return lambda: refresh_after_publication(data_dir, day, cancel_check=check, request_key=key)
 
     try:
-        return await _submit_job(repo, None, make_run, request_key=key,
-                                 datasets=['evening_report_tracking'], finalize=lambda: None,
-                                 pause_quotes=False)
+        return await job_runner.submit_job(repo, None, make_run, request_key=key,
+                                           datasets=['evening_report_tracking'], finalize=lambda: None,
+                                           pause_quotes=False)
     except HTTPException:
         logger.exception('晚报已保留，观察历史派生任务暂未取得执行槽，后续盘后任务将重试')
         return None
@@ -331,7 +418,7 @@ def _later(first: str | None, second: str | None) -> bool:
 
 async def run_retention(repo) -> dict | None:
     """Daily bounded maintenance, serialized with collection and publication."""
-    from app.api.pipeline import _submit_job
+    from app.services import job_runner
     from app.services.evening_report_tracking import prune_tracking
     from app.services.pipeline_jobs import job_store
 
@@ -357,8 +444,8 @@ async def run_retention(repo) -> dict | None:
         return run
 
     try:
-        return await _submit_job(repo, None, make_run, request_key=key, datasets=[],
-                                 finalize=lambda: None, pause_quotes=False)
+        return await job_runner.submit_job(repo, None, make_run, request_key=key, datasets=[],
+                                           finalize=lambda: None, pause_quotes=False)
     except HTTPException as exc:
         if exc.status_code != 409:
             raise
@@ -399,7 +486,10 @@ async def run_scheduled(repo) -> dict | None:
     if app_state is None:
         return None
     try:
-        return await trigger(repo, getattr(app_state, 'quote_service', None), day=day, automatic=True)
+        return await trigger(
+            repo, getattr(app_state, 'quote_service', None),
+            day=day, automatic=True, capset=getattr(app_state, 'capabilities', None),
+        )
     except HTTPException as exc:
         if exc.status_code != 409:
             raise

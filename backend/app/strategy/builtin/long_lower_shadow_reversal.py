@@ -2,11 +2,11 @@
 
 import numpy as np
 
-from app.backtest.matrix import (
+from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
-    make_signal_matrix,
     matrix_feature,
+    single_signal_matrix,
 )
 
 META = {
@@ -73,14 +73,12 @@ class LongLowerShadowReversalMatrixStrategy:
 
         ma5 = matrix_feature(market, "ma5")
         exit_ = market.close < ma5
-        return make_signal_matrix(
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=exit_.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_long_lower_shadow",),
-            exit_signal_ids=("signal_ma5_lose_after_shadow",),
+            entry,
+            exit_,
+            entry_id="signal_long_lower_shadow",
+            exit_id="signal_ma5_lose_after_shadow",
         )
 
 

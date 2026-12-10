@@ -13,10 +13,9 @@ from datetime import date, timedelta
 import polars as pl
 import pytest
 
-from app.backtest.factor import FactorBacktestService
-from app.backtest.matrix import build_market_data_matrix
 from app.indicators.pipeline import compute_limit_signals
 from app.strategy.builtin.near_limit_up import MATRIX_STRATEGY
+from app.strategy.matrix import build_market_data_matrix
 
 
 def test_near_limit_pct_st_only_on_main_board():
@@ -127,20 +126,3 @@ def test_near_limit_up_accepts_stocks_inside_configured_gap():
         "limit_gap": 3.0,
     })
     assert signals.entry[-1, 0] == 1
-
-
-def test_sharpe_annualization_matches_rebalance_frequency():
-    nav = [
-        {"date": "2024-01-31", "Q1": 1.00},
-        {"date": "2024-02-29", "Q1": 1.02},
-        {"date": "2024-03-29", "Q1": 1.01},
-        {"date": "2024-04-30", "Q1": 1.05},
-        {"date": "2024-05-31", "Q1": 1.04},
-        {"date": "2024-06-28", "Q1": 1.08},
-    ]
-    start, end = date(2024, 1, 1), date(2024, 6, 30)
-    m = FactorBacktestService._calc_group_stats(nav, start, end, "monthly")[0]["sharpe"]
-    d = FactorBacktestService._calc_group_stats(nav, start, end, "daily")[0]["sharpe"]
-    assert m != 0.0 and d != 0.0
-    # 同一净值曲线, daily(√252) / monthly(√12) 的比值应为 √21 ≈ 4.58
-    assert abs((d / m) - (252 / 12) ** 0.5) < 0.05

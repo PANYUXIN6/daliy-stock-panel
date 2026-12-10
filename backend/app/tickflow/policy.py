@@ -585,8 +585,21 @@ def _persist(
         "extras_caps": extras or [],     # 超出本档的额外能力
         "invalid_key": invalid_key,      # 探测出的 key 无效(连单只日K都拿不到)
     }
-    with cache_path.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+    from app.services.fs_utils import atomic_write_text
+
+    atomic_write_text(cache_path, json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _read_cache_json() -> dict[str, Any]:
+    cache_path = settings.data_dir / _CAPSET_CACHE_FILE
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError, json.JSONDecodeError) as e:
+        logger.warning("capabilities.json 读取失败, 降级空缓存: %s", e)
+        return {}
 
 
 def _capset_from_json(data: dict[str, Any]) -> CapabilitySet:
@@ -605,36 +618,20 @@ def _capset_from_json(data: dict[str, Any]) -> CapabilitySet:
 
 
 def tier_label() -> str:
-    cache_path = settings.data_dir / _CAPSET_CACHE_FILE
-    if cache_path.exists():
-        with cache_path.open(encoding="utf-8") as f:
-            return json.load(f).get("label", "Unknown")
-    return "Unknown"
+    return str(_read_cache_json().get("label", "Unknown"))
 
 
 def probe_log() -> list[str]:
-    cache_path = settings.data_dir / _CAPSET_CACHE_FILE
-    if cache_path.exists():
-        with cache_path.open(encoding="utf-8") as f:
-            return json.load(f).get("probe_log", [])
-    return []
+    return list(_read_cache_json().get("probe_log", []))
 
 
 def missing_caps() -> list[str]:
     """本档应有但未探测到的 capability — 通常意味着探测有 bug 或权限边界。"""
-    cache_path = settings.data_dir / _CAPSET_CACHE_FILE
-    if cache_path.exists():
-        with cache_path.open(encoding="utf-8") as f:
-            return json.load(f).get("missing_caps", [])
-    return []
+    return list(_read_cache_json().get("missing_caps", []))
 
 
 def extras_caps() -> list[str]:
-    cache_path = settings.data_dir / _CAPSET_CACHE_FILE
-    if cache_path.exists():
-        with cache_path.open(encoding="utf-8") as f:
-            return json.load(f).get("extras_caps", [])
-    return []
+    return list(_read_cache_json().get("extras_caps", []))
 
 
 def is_invalid_key() -> bool:
@@ -642,11 +639,7 @@ def is_invalid_key() -> bool:
 
     settings 层据此清除已存的 key,避免乱填的 key 被持久化。
     """
-    cache_path = settings.data_dir / _CAPSET_CACHE_FILE
-    if cache_path.exists():
-        with cache_path.open(encoding="utf-8") as f:
-            return bool(json.load(f).get("invalid_key", False))
-    return False
+    return bool(_read_cache_json().get("invalid_key", False))
 
 
 def base_tier_name() -> str:

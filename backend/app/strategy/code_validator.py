@@ -334,7 +334,7 @@ def _extract_code_block(content: str) -> str:
 _ALLOWED_IMPORT_MODULES = frozenset({
     "polars",
     "numpy",
-    "app.backtest.matrix",
+    "app.strategy.matrix",
     "app.strategy.builtin.factor_rank_research",
     "app.strategy.market_data",   # 新增: 策略可读取指数/ETF 日K
     "datetime",

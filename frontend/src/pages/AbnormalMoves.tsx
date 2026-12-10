@@ -1,4 +1,5 @@
 import { MonitoringPeriod, windowText } from '@/components/AbnormalMove'
+import { fmtSignedPct, formatAbnormalRule } from '@/components/limit-ladder/abnormalFormat'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useCurrentUser } from '@/lib/auth'
 import { Link, Navigate, useSearchParams } from 'react-router-dom'
@@ -703,6 +704,13 @@ function DeviationView({ onPreview }: {
                     </th>
                   ))}
                   <th
+                    className="px-2 py-2 text-right"
+                    title="相对基准价不触发严重异动的最大涨幅及对应触发规则（盘中为今日、盘后为明日）"
+                  >
+                    安全涨幅
+                    <span className="ml-1 normal-case text-muted/60">(规则)</span>
+                  </th>
+                  <th
                     className="w-36 px-2 py-2 text-left"
                     title="取五项指标中的最高接近度。盘中触线以盘后收盘与交易所通知为准"
                   >
@@ -715,13 +723,13 @@ function DeviationView({ onPreview }: {
               <tbody>
                 {overview.isLoading ? (
                   <tr>
-                    <td colSpan={11} className="px-3 py-10 text-center text-muted">
+                    <td colSpan={12} className="px-3 py-10 text-center text-muted">
                       正在计算沪深主板与创业板异动…
                     </td>
                   </tr>
                 ) : enabled && overview.isError ? (
                   <tr>
-                    <td colSpan={11} className="px-3 py-10 text-center">
+                    <td colSpan={12} className="px-3 py-10 text-center">
                       <div className="flex flex-col items-center gap-2">
                         <span className="text-xs text-secondary">偏离计算请求失败，请重试</span>
                         <button
@@ -738,7 +746,7 @@ function DeviationView({ onPreview }: {
                   </tr>
                 ) : rows.length === 0 ? (
                   <tr>
-                    <td colSpan={11} className="px-3 py-10 text-center text-muted">
+                    <td colSpan={12} className="px-3 py-10 text-center text-muted">
                       {view ? '当前没有满足条件的标的' : '暂无数据'}
                     </td>
                   </tr>
@@ -748,6 +756,7 @@ function DeviationView({ onPreview }: {
                       key={r.symbol}
                       row={r}
                       rank={i + 1}
+                      direction={direction}
                       onPreview={handlePreviewRow}
                     />
                   ))
@@ -803,9 +812,42 @@ function dominantWindow(r: AbnormalRow): { key: WindowKey; value: number; thresh
   return best
 }
 
-const AbnormalRowView = memo(function AbnormalRowView({ row, rank, onPreview }: {
+const PRICE_WINDOW_KEYS = ['3d', '10d', '30d', 'same_dir_10d'] as const
+
+/** 仅基于价格窗口判定是否应隐藏正向安全涨幅（含数据缺口与负向主导守卫） */
+function shouldHidePositiveHeadroom(row: AbnormalRow, direction: 'both' | 'up' | 'down'): boolean {
+  if (row.price_gap || row.status === 'pending_benchmark' || row.status === 'data_gap') {
+    return true
+  }
+  if (direction === 'down') {
+    return true
+  }
+  let maxPosCloseness = 0
+  let dominantPrice: { key: (typeof PRICE_WINDOW_KEYS)[number]; info: NonNullable<AbnormalRow['windows'][string]> } | undefined
+  for (const key of PRICE_WINDOW_KEYS) {
+    const info = row.windows[key]
+    if (!info) continue
+    if (!dominantPrice || info.closeness > dominantPrice.info.closeness) {
+      dominantPrice = { key, info }
+    }
+    const posCloseness = key === 'same_dir_10d'
+      ? (info.threshold > 0 ? (info.up ?? 0) / info.threshold : 0)
+      : (info.value > 0 ? info.closeness : 0)
+    if (posCloseness > maxPosCloseness) {
+      maxPosCloseness = posCloseness
+    }
+  }
+  if (!dominantPrice) return false
+  const isPriceDominantNegative = dominantPrice.key === 'same_dir_10d'
+    ? (dominantPrice.info.down ?? 0) > (dominantPrice.info.up ?? 0)
+    : dominantPrice.info.value < 0
+  return maxPosCloseness < 0.5 && isPriceDominantNegative
+}
+
+const AbnormalRowView = memo(function AbnormalRowView({ row, rank, direction, onPreview }: {
   row: AbnormalRow
   rank: number
+  direction: 'both' | 'up' | 'down'
   onPreview: (row: AbnormalRow) => void
 }) {
   const board = boardTag(row.symbol)
@@ -851,11 +893,12 @@ const AbnormalRowView = memo(function AbnormalRowView({ row, rank, onPreview }: 
           </td>
         )
         const sign = info && info.value >= 0 ? '+' : '−'
+        const keepClear = w === '10d' || w === '30d'
         return (
           <td key={w} className="px-2 py-1.5 text-right">
             {info ? (
               <span
-                className={`font-mono text-xs tabular-nums ${priceColorClass(info.value)} ${isDominant ? 'font-semibold' : 'opacity-45'}`}
+                className={`font-mono text-xs tabular-nums ${priceColorClass(info.value)} ${isDominant ? 'font-semibold' : keepClear ? 'opacity-85' : 'opacity-50'}`}
                 title={`阈值 ${sign}${fmtThreshold(info.threshold)} · 接近度 ${(info.closeness * 100).toFixed(0)}%${isDominant ? ' · 本行接近度来源' : ''}`}
               >
                 {fmtPct(info.value)}
@@ -867,6 +910,33 @@ const AbnormalRowView = memo(function AbnormalRowView({ row, rank, onPreview }: 
           </td>
         )
       })}
+      <td className="whitespace-nowrap px-2 py-1.5 text-right">
+        {(() => {
+          const hr = row.headroom
+          if (!hr || hr.severe_cap_pct == null || shouldHidePositiveHeadroom(row, direction)) {
+            return <span className="font-mono text-xs text-muted/40">—</span>
+          }
+          const ruleText = formatAbnormalRule(hr.binding_window ?? '10d', row.board, hr.same_dir_threshold)
+          const dayLabel = hr.mode === 'today' ? '今日安全涨幅' : '明日安全涨幅'
+          const triggerPriceText = hr.severe_trigger_price != null && hr.severe_trigger_price > 0
+            ? ` · 触线 ${hr.severe_trigger_price.toFixed(2)}元`
+            : ''
+          const ordText = hr.ordinary_cap_pct != null
+            ? ` ｜ 一般异动(${formatAbnormalRule('3d', row.board)}) ${fmtSignedPct(hr.ordinary_cap_pct)}`
+            : ''
+          return (
+            <div
+              className="flex flex-col items-end leading-tight"
+              title={`${dayLabel} ${fmtSignedPct(hr.severe_cap_pct)}${triggerPriceText} · 规则 ${ruleText}${ordText}`}
+            >
+              <span className={`font-mono text-xs tabular-nums ${hr.limit_triggers_severe ? 'font-semibold text-danger' : 'text-foreground'}`}>
+                {fmtSignedPct(hr.severe_cap_pct)}
+              </span>
+              <span className="text-[10px] text-muted">{ruleText}</span>
+            </div>
+          )
+        })()}
+      </td>
       <td className="px-2 py-1.5">
         <div
           className="flex items-center gap-1.5"

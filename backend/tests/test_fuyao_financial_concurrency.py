@@ -318,7 +318,7 @@ def test_worker_rate_limit_preserves_history_and_stops_following_tables(monkeypa
     path, old_bytes = _old_table(tmp_path, "metrics")
     try:
         with pytest.raises(fc.FuyaoError) as caught:
-            financial_sync.sync_all(tmp_path, CapabilitySet())
+            financial_sync.sync_income(tmp_path, CapabilitySet())
     finally:
         client.close()
 
@@ -381,3 +381,89 @@ def test_stop_during_request_gate_prevents_new_http_and_keeps_old_table(
     assert len(wire) == 1
     assert wire[0][0] in _SYMBOLS and wire[0][1] is False
     assert path.read_bytes() == old_bytes
+
+
+def test_slow_requests_release_still_enforces_spacing_without_burst(monkeypatch):
+    """慢请求同时释放后，排队中的后续普通请求仍严守最小发包间隔，不得同毫秒突发。"""
+    interval = 0.05
+    monkeypatch.setattr(fc, "_REQUEST_INTERVAL_S", interval)
+    monkeypatch.setattr(fc, "_next_request_at", 0.0)
+    lock = Lock()
+    starts: list[float] = []
+    two_in_flight = Event()
+    release_slow = Event()
+    slow_count = 0
+
+    def respond(request):
+        nonlocal slow_count
+        with lock:
+            starts.append(time.monotonic())
+            idx = len(starts)
+            if idx <= 2:
+                slow_count += 1
+                if slow_count == 2:
+                    two_in_flight.set()
+        if idx <= 2:
+            assert release_slow.wait(2)
+        return httpx.Response(200, json={"code": 0, "data": {"ok": idx}})
+
+    client = _http_client(respond)
+    try:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futs = [executor.submit(client._get, "/api/a-share/prices/historical", {"i": i}) for i in range(4)]
+            assert two_in_flight.wait(2)
+            # 等待远超 2*interval，使旧实现里槽外等待的 3/4 号请求早已睡完并挤在信号量门口
+            time.sleep(interval * 2.5)
+            release_slow.set()
+            results = [f.result(2) for f in futs]
+    finally:
+        client.close()
+
+    assert len(results) == 4
+    starts.sort()
+    # 3 号与 4 号在慢请求同时释放后启动，间隔仍不得击穿 interval
+    assert starts[3] - starts[2] >= interval * 0.75
+    assert all(b - a >= interval * 0.75 for a, b in pairwise(starts))
+
+
+def test_realtime_throttle_isolated_from_batch_and_cancel_reclaims_hole(monkeypatch):
+    """实时快照使用独立节流预约，不受普通路径取消空洞阻塞；同组取消也不留额外空洞。"""
+    from concurrent.futures import CancelledError
+
+    interval = 0.25
+    monkeypatch.setattr(fc, "_REQUEST_INTERVAL_S", interval)
+    monkeypatch.setattr(fc, "_next_request_at", 0.0)
+    monkeypatch.setattr(fc, "_next_realtime_request_at", 0.0)
+
+    def respond(request):
+        return httpx.Response(200, json={"code": 0, "data": {"item": [], "timestamp": 1}})
+
+    client = _http_client(respond)
+    try:
+        # 1. 普通请求先发一包，将 _next_request_at 推进 +interval
+        t0 = time.monotonic()
+        client._get("/api/a-share/prices/historical", {})
+        # 2. 第二个普通请求进入短间隔等待后立即取消，应回收其预约避免把 _next_request_at 推到 +2*interval
+        cancel = Event()
+
+        def trigger_cancel():
+            time.sleep(0.03)
+            cancel.set()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pool.submit(trigger_cancel)
+            with pytest.raises(CancelledError):
+                client._get("/api/a-share/prices/historical", {}, cancel_event=cancel)
+            # 3. 实时快照路径完全隔离，无需等待普通路径的 interval，应几乎立即完成
+            rt_start = time.monotonic()
+            client._get("/api/a-share/prices/snapshot", {"limit": 10})
+            rt_elapsed = time.monotonic() - rt_start
+            assert rt_elapsed < interval * 0.5
+
+        # 4. 回收取消空洞后，第三个普通请求只需等到 t0 + interval（而非 t0 + 2*interval）
+        client._get("/api/a-share/prices/historical", {})
+        total_elapsed = time.monotonic() - t0
+        assert total_elapsed >= interval * 0.75
+        assert total_elapsed < interval * 1.6
+    finally:
+        client.close()

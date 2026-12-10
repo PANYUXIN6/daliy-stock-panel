@@ -2,14 +2,13 @@
 
 import numpy as np
 
-from app.backtest.matrix import (
+from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
-    make_signal_matrix,
+    cross_above,
+    cross_below,
     matrix_feature,
-)
-from app.backtest.matrix import (
-    valid_shift as shift,
+    single_signal_matrix,
 )
 
 META = {
@@ -62,8 +61,8 @@ class MAGoldenCrossMatrixStrategy:
     def compute_signals(self, market: MarketDataMatrix, params: dict) -> SignalMatrix:
         ma5 = matrix_feature(market, "ma5")
         ma20 = matrix_feature(market, "ma20")
-        golden = (ma5 > ma20) & (shift(ma5, 1) <= shift(ma20, 1))
-        dead = (ma5 < ma20) & (shift(ma5, 1) >= shift(ma20, 1))
+        golden = cross_above(ma5, ma20)
+        dead = cross_below(ma5, ma20)
         entry = np.ones(market.shape, dtype=bool)
         if params.get("require_ma_golden", True):
             entry &= golden
@@ -73,14 +72,12 @@ class MAGoldenCrossMatrixStrategy:
             )
         if params.get("require_above_ma60", True):
             entry &= market.close > matrix_feature(market, "ma60")
-        return make_signal_matrix(
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=dead.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(dead, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_ma_golden_5_20",),
-            exit_signal_ids=("signal_ma_dead_5_20",),
+            entry,
+            dead,
+            entry_id="signal_ma_golden_5_20",
+            exit_id="signal_ma_dead_5_20",
         )
 
 

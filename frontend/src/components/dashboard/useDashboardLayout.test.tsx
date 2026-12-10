@@ -1,15 +1,25 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { QK } from '@/lib/queryKeys'
 import { useDashboardLayout } from './useDashboardLayout'
 import { DEFAULT_LAYOUT } from './registry'
 import type { DashboardItem } from './layout'
 
 // api.saveDashboardLayout 打桩捕获 PUT 载荷
-const saveMock = vi.fn((_layout: unknown) => Promise.resolve({ dashboard_layout: null }))
-vi.mock('@/lib/api', () => ({
-  api: { saveDashboardLayout: (layout: unknown) => saveMock(layout) },
+const saveMock = vi.fn((_layout: unknown) => Promise.resolve({ dashboard_layout: _layout }))
+const toastMock = vi.fn()
+vi.mock('@/lib/api', async importOriginal => {
+  const actual = await importOriginal<typeof import('@/lib/api')>()
+  return {
+    ...actual,
+    api: { ...actual.api, saveDashboardLayout: (layout: unknown) => saveMock(layout) },
+  }
+})
+vi.mock('@/components/Toast', () => ({
+  toast: (...args: unknown[]) => toastMock(...args),
 }))
 
 // usePreferences: 返回可控的 prefs 数据
@@ -28,23 +38,28 @@ function Harness() {
 
 let root: Root | null = null
 let host: HTMLDivElement | null = null
+let qc: QueryClient
 
 function mountHarness() {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  qc.setQueryData(QK.preferences, { dashboard_layout: prefsData?.dashboard_layout ?? null })
   host = document.createElement('div')
   document.body.appendChild(host)
   root = createRoot(host)
-  act(() => root!.render(<Harness />))
+  act(() => root!.render(<QueryClientProvider client={qc}><Harness /></QueryClientProvider>))
 }
 
 beforeEach(() => {
   saveMock.mockClear()
+  toastMock.mockClear()
   prefsData = undefined
   vi.useFakeTimers()
 })
 afterEach(() => {
   vi.useRealTimers()
   act(() => root?.unmount())
+  qc?.clear()
   host?.remove()
   latest = null
 })
@@ -112,15 +127,25 @@ describe('useDashboardLayout', () => {
     expect((saveMock.mock.calls[0][0] as { items: DashboardItem[] }).items[0].w).toBe(6)
   })
 
-  it('keeps local layout when save fails (silent)', async () => {
+  it('syncs QK.preferences cache after save succeeds', async () => {
+    prefsData = { dashboard_layout: null }
+    mountHarness()
+    act(() => latest!.setItems(CUSTOM))
+    act(() => vi.advanceTimersByTime(1000))
+    await act(async () => { await Promise.resolve() })
+    const cached = qc.getQueryData<{ dashboard_layout?: { v: number; items: DashboardItem[] } | null }>(QK.preferences)
+    expect(cached?.dashboard_layout?.items).toHaveLength(2)
+  })
+
+  it('keeps local layout and surfaces toast when save fails', async () => {
     saveMock.mockRejectedValueOnce(new Error('network down'))
     prefsData = { dashboard_layout: null }
     mountHarness()
     act(() => latest!.setItems(CUSTOM))
     act(() => vi.advanceTimersByTime(1000))
-    // 微任务冲刷(rejection 被 catch 吞掉, 不应有未处理拒绝)
     await act(async () => { await Promise.resolve() })
     expect(saveMock).toHaveBeenCalledTimes(1)
     expect(latest!.items).toEqual(CUSTOM)
+    expect(toastMock).toHaveBeenCalledWith(expect.stringContaining('看板布局保存失败'), 'error')
   })
 })

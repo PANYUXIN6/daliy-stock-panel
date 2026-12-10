@@ -13,6 +13,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from app.config import settings
 from app.strategy.engine import StrategyDataContext, StrategyEngine
 
 _FILTER_TEMPLATE = '''
@@ -72,7 +73,8 @@ def _signature(results: dict) -> dict:
     }
 
 
-def test_parallel_run_all_matches_sequential_results(tmp_path: Path) -> None:
+def test_parallel_run_all_matches_sequential_results(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(settings, "strategy_run_all_workers", 2)
     engine = _make_engine(tmp_path)
     context = _context()
     # 关闭默认基础过滤, 让结果只取决于策略谓词本身
@@ -92,7 +94,8 @@ def test_parallel_run_all_matches_sequential_results(tmp_path: Path) -> None:
     assert sequential["cheap_c"].total == 14
 
 
-def test_parallel_run_all_preserves_failure_semantics(tmp_path: Path) -> None:
+def test_parallel_run_all_preserves_failure_semantics(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(settings, "strategy_run_all_workers", 2)
     d = tmp_path / "strategies"
     _write_strategy(d, _FILTER_TEMPLATE.format(sid="ok_first", threshold=10.0))
     _write_strategy(
@@ -110,3 +113,24 @@ def filter(df, params):
     for parallel in (False, True):
         with pytest.raises(ValueError, match="injected strategy failure"):
             engine.run_all(context, parallel=parallel)
+
+
+def test_parallel_run_all_with_non_empty_pool_preserves_pool_arg(tmp_path: Path, monkeypatch) -> None:
+    """回归 [P2 #6]: parallel=True 且 workers>=2 时 ThreadPoolExecutor 不得遮蔽 pool 参数。"""
+    monkeypatch.setattr(settings, "strategy_run_all_workers", 2)
+    engine = _make_engine(tmp_path)
+    context = _context()
+    overrides = {
+        meta["id"]: {"basic_filter": {"enabled": False}}
+        for meta in engine.list_strategies()
+    }
+    # _context 中 close = 5 + i: 000007=12, 000012=17, 000018=23
+    subset_pool = ["000007.SZ", "000012.SZ", "000018.SZ"]
+
+    sequential = engine.run_all(context, overrides_map=overrides, parallel=False, pool=subset_pool)
+    parallel = engine.run_all(context, overrides_map=overrides, parallel=True, pool=subset_pool)
+
+    assert _signature(parallel) == _signature(sequential)
+    assert [row["symbol"] for row in parallel["cheap_a"].rows] == subset_pool
+    assert [row["symbol"] for row in parallel["cheap_b"].rows] == ["000012.SZ", "000018.SZ"]
+    assert [row["symbol"] for row in parallel["cheap_c"].rows] == ["000018.SZ"]

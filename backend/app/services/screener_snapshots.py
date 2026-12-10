@@ -2,22 +2,43 @@
 from __future__ import annotations
 
 import json
+import threading
+from collections import OrderedDict
 from copy import deepcopy
-from functools import lru_cache
 from pathlib import Path
 
 from app.services.fs_utils import atomic_write_text
 from app.services.path_locks import path_lock
 from app.services.private_storage import private_path
 
+_CACHE_LOCK = threading.RLock()
+_CACHE_MAX_SIZE = 64
+# 按用户文件路径缓存: filename -> (stat_signature, parsed_records)
+_SNAPSHOT_CACHE: OrderedDict[str, tuple[tuple, dict]] = OrderedDict()
+
 
 def path(data_dir: Path) -> Path:
     return private_path(data_dir, 'user_data', 'screener_snapshots.json')
 
 
-@lru_cache(maxsize=4)
 def _read_cached(filename: str, signature: tuple) -> dict:
-    return json.loads(Path(filename).read_text(encoding='utf-8'))
+    with _CACHE_LOCK:
+        cached = _SNAPSHOT_CACHE.get(filename)
+        if cached is not None and cached[0] == signature:
+            _SNAPSHOT_CACHE.move_to_end(filename)
+            return cached[1]
+    data = json.loads(Path(filename).read_text(encoding='utf-8'))
+    with _CACHE_LOCK:
+        _SNAPSHOT_CACHE[filename] = (signature, data)
+        _SNAPSHOT_CACHE.move_to_end(filename)
+        while len(_SNAPSHOT_CACHE) > _CACHE_MAX_SIZE:
+            _SNAPSHOT_CACHE.popitem(last=False)
+    return data
+
+
+def _invalidate_key(filename: Path) -> None:
+    with _CACHE_LOCK:
+        _SNAPSHOT_CACHE.pop(str(filename), None)
 
 
 def read(data_dir: Path, *, summary_only: bool = False) -> dict:
@@ -41,7 +62,7 @@ def write(data_dir: Path, records: dict) -> None:
     filename = path(data_dir)
     filename.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(filename, json.dumps(records, ensure_ascii=False, allow_nan=False, default=str))
-    _read_cached.cache_clear()
+    _invalidate_key(filename)
 
 
 def invalidate(data_dir: Path, strategy_id: str | None = None) -> None:
@@ -57,7 +78,10 @@ def invalidate(data_dir: Path, strategy_id: str | None = None) -> None:
 
 
 def forget_user_cache(data_dir: Path, uid: str) -> None:
-    _read_cached.cache_clear()
+    from app.services.user_context import user_data_dir
+
+    filename = user_data_dir(data_dir, uid) / 'user_data' / 'screener_snapshots.json'
+    _invalidate_key(filename)
 
 
 def save_result(data_dir: Path, asset: str, timeframe: str, day: str, sid: str, result: dict) -> None:

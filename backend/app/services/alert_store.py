@@ -17,6 +17,7 @@ import logging
 import threading
 from pathlib import Path
 
+from app.services.fs_utils import atomic_write_text
 from app.services.private_storage import private_path
 
 logger = logging.getLogger(__name__)
@@ -135,7 +136,7 @@ def clear(data_dir: Path) -> int:
                 count = sum(1 for line in f if line.strip())
         except (OSError, UnicodeError):
             logger.debug("alert_store clear count unavailable", exc_info=True)
-        p.write_text("", encoding="utf-8")
+        atomic_write_text(p, "")
         return count
 
 
@@ -171,9 +172,8 @@ def delete_one(data_dir: Path, ts: int) -> bool:
         if not deleted:
             return False
         try:
-            with p.open("w", encoding="utf-8") as f:
-                for ev in kept:
-                    f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+            content = "".join(json.dumps(ev, ensure_ascii=False) + "\n" for ev in kept)
+            atomic_write_text(p, content)
         except (OSError, UnicodeError, TypeError, ValueError) as e:
             logger.warning("alert_store delete_one write failed: %s", e, exc_info=True)
             return False
@@ -218,10 +218,9 @@ def _prune_locked(p: Path) -> None:
     if len(kept) > MAX_RECORDS:
         kept.sort(key=lambda x: x.get("ts", 0))
         kept = kept[-MAX_RECORDS:]
-    # 重写文件
+    # 原子重写文件
     try:
-        with p.open("w", encoding="utf-8") as f:
-            for ev in kept:
-                f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        content = "".join(json.dumps(ev, ensure_ascii=False) + "\n" for ev in kept)
+        atomic_write_text(p, content)
     except (OSError, UnicodeError, TypeError, ValueError) as e:
         logger.warning("alert_store prune write failed: %s", e, exc_info=True)

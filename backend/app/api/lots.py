@@ -52,9 +52,14 @@ class LotModel(BaseModel):
 
 
 def _reload_engine(request: Request) -> None:
-    """批次规则保存/删除后重载引擎 — 复用监控规则 API 的共享重载 (含指数纠正)。"""
+    """批次规则保存/删除后重载引擎并失效后台活跃缓存 — 复用监控规则 API 的共享重载 (含指数纠正)。"""
     from app.api.monitor_rules import _sync_engine
+    from app.services.user_runtime import invalidate_background_active_cache
 
+    invalidate_background_active_cache()
+    user_runtimes = getattr(request.app.state, "user_runtimes", None)
+    if user_runtimes is not None and hasattr(user_runtimes, "invalidate_background_active"):
+        user_runtimes.invalidate_background_active()
     _sync_engine(request)
 
 

@@ -1,8 +1,8 @@
-import { pricePrecision } from '@/lib/format'
+import { fmtBigNum, pricePrecision } from '@/lib/format'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import * as echarts from 'echarts'
-import type { ECharts, EChartsOption } from 'echarts'
+import type { EChartsOption } from 'echarts'
 import type { MinuteKlineRow, MinuteKlineSession } from '@/lib/api'
+import { useEChartsInstance } from '@/lib/useEChartsInstance'
 import { computeIntradayAverage, formatMinuteTime, FULL_DAY_TIMES } from '@/lib/intraday-chart'
 import { useChartTheme } from '@/lib/theme'
 
@@ -29,13 +29,6 @@ interface InfoPoint {
   row: MinuteKlineRow
   average: number | null
   prevClose: number | null
-}
-
-function formatAmount(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) return '—'
-  if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}亿`
-  if (value >= 10_000) return `${(value / 10_000).toFixed(0)}万`
-  return value.toFixed(0)
 }
 
 function priceColor(close: number, prevClose: number | null): string {
@@ -151,33 +144,16 @@ export function EChartsMultiDayIntraday({
   priceLines = [],
 }: Props) {
   const digits = pricePrecision(assetType)
-  const containerRef = useRef<HTMLDivElement>(null)
-  const chartRef = useRef<ECharts | null>(null)
-  const resizeObserverRef = useRef<ResizeObserver | null>(null)
-  const priceDoubleClickHandlerRef = useRef<((event: { offsetX: number; offsetY: number }) => void) | null>(null)
-  const onPriceDoubleClickRef = useRef(onPriceDoubleClick)
-  onPriceDoubleClickRef.current = onPriceDoubleClick
   const model = useMemo(() => buildModel(sessions), [sessions])
   const modelRef = useRef(model)
   modelRef.current = model
   const [info, setInfo] = useState<InfoPoint | null>(model.latest)
   const theme = useChartTheme()
 
-  useEffect(() => {
-    setInfo(model.latest)
-  }, [model])
-
-  useEffect(() => {
-    const container = containerRef.current
-    if (!container) return
-
-    let chart = chartRef.current
-    if (!chart) {
-      chart = echarts.init(container, undefined, { renderer: 'canvas' })
-      chartRef.current = chart
-      resizeObserverRef.current = new ResizeObserver(() => chart?.resize())
-      resizeObserverRef.current.observe(container)
-
+  const { containerRef, chartRef } = useEChartsInstance({
+    onPriceDoubleClick,
+    getCurrentPrice: () => modelRef.current.latest?.row.close,
+    onInit: (chart) => {
       chart.on('updateAxisPointer', (event: any) => {
         const axisInfo = event.axesInfo?.find((item: any) => item.axisDim === 'x' && item.axisIndex === 0)
           ?? event.axesInfo?.[0]
@@ -191,25 +167,20 @@ export function EChartsMultiDayIntraday({
       })
       chart.on('globalout', () => setInfo(modelRef.current.latest))
 
-      const handlePriceDoubleClick = (event: { offsetX: number; offsetY: number }) => {
-        const pixel: [number, number] = [event.offsetX, event.offsetY]
-        if (!chart!.containPixel({ gridIndex: 0 }, pixel)) return
-        const coordinate = chart!.convertFromPixel({ xAxisIndex: 0, yAxisIndex: 0 }, pixel)
-        const price = Array.isArray(coordinate) ? Number(coordinate[1]) : NaN
-        const currentPrice = modelRef.current.latest?.row.close
-        if (
-          Number.isFinite(price)
-          && price > 0
-          && typeof currentPrice === 'number'
-          && Number.isFinite(currentPrice)
-          && currentPrice > 0
-        ) {
-          onPriceDoubleClickRef.current?.(price, currentPrice)
-        }
+      return () => {
+        chart.off('updateAxisPointer')
+        chart.off('globalout')
       }
-      priceDoubleClickHandlerRef.current = handlePriceDoubleClick
-      chart.getZr().on('dblclick', handlePriceDoubleClick)
-    }
+    },
+  })
+
+  useEffect(() => {
+    setInfo(model.latest)
+  }, [model])
+
+  useEffect(() => {
+    const chart = chartRef.current
+    if (!chart) return
 
     const monitoredPrices = priceLines
       .map(line => line.value)
@@ -393,18 +364,7 @@ export function EChartsMultiDayIntraday({
       ],
     }
     chart.setOption(option, true)
-  }, [height, model, priceLines, theme, digits])
-
-  useEffect(() => () => {
-    chartRef.current?.off('updateAxisPointer')
-    chartRef.current?.off('globalout')
-    if (priceDoubleClickHandlerRef.current) {
-      chartRef.current?.getZr().off('dblclick', priceDoubleClickHandlerRef.current)
-    }
-    resizeObserverRef.current?.disconnect()
-    chartRef.current?.dispose()
-    chartRef.current = null
-  }, [])
+  }, [height, model, priceLines, theme, digits, chartRef])
 
   const changePct = info?.prevClose
     ? (info.row.close - info.prevClose) / info.prevClose * 100
@@ -428,13 +388,13 @@ export function EChartsMultiDayIntraday({
               )}
               <span className="text-muted">均价</span><span style={{ color: COLORS.average }}>{info.average != null ? info.average.toFixed(digits) : '—'}</span>
               <span className="text-muted">量</span><span className="text-secondary">{info.row.volume.toFixed(0)}</span>
-              <span className="text-muted">额</span><span className="text-secondary">{formatAmount(info.row.amount)}</span>
+              <span className="text-muted">额</span><span className="text-secondary">{fmtBigNum(info.row.amount)}</span>
             </>
           ) : <span className="text-muted">—</span>}
         </div>
         <div className="shrink-0 text-[10px] text-muted">{sessions.length} 个交易日 · {rowCount} 分钟</div>
       </div>
-      <div ref={containerRef} className="w-full" style={{ height: height - 40, cursor: 'crosshair' }} />
+      <div ref={containerRef} className="w-full [&_canvas]:!cursor-crosshair" style={{ height: height - 40, cursor: 'crosshair' }} />
     </div>
   )
 }

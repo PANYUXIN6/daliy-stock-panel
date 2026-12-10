@@ -2,14 +2,12 @@
 
 import numpy as np
 
-from app.backtest.matrix import (
+from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
-    make_signal_matrix,
     matrix_feature,
-)
-from app.backtest.matrix import (
-    valid_shift as shift,
+    prior_all_true,
+    single_signal_matrix,
 )
 
 META = {
@@ -79,10 +77,9 @@ class MAConvergenceBreakoutMatrixStrategy:
 
         # 粘合: 近 squeeze_days 日 (含昨日, 不含今日) 带宽持续低于阈值
         days = max(2, int(params.get("squeeze_days", 5)))
-        tight = spread <= float(params.get("spread_pct_max", 2.5))
-        squeeze = shift(tight, 1).astype(bool)
-        for k in range(2, days + 1):
-            squeeze &= shift(tight, k).astype(bool)
+        valid_close = np.isfinite(market.close)
+        tight = np.isfinite(spread) & (spread <= float(params.get("spread_pct_max", 2.5)))
+        squeeze = prior_all_true(tight, days, valid_close)
 
         # 今日变盘: 放量阳线脱离粘合带, 收盘站上三线上方
         entry = squeeze & (market.close > band_top)
@@ -91,14 +88,12 @@ class MAConvergenceBreakoutMatrixStrategy:
             entry &= matrix_feature(market, "vol_ratio_5d") >= 1.2
 
         exit_ = market.close < ma10
-        return make_signal_matrix(
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=exit_.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_ma_convergence_breakout",),
-            exit_signal_ids=("signal_ma10_lose",),
+            entry,
+            exit_,
+            entry_id="signal_ma_convergence_breakout",
+            exit_id="signal_ma10_lose",
         )
 
 

@@ -13,6 +13,7 @@ from app.indicators.earnings_breakout import (
     compute_earnings_breakout,
     compute_prepared_earnings_breakout,
     pullback_price_candidates,
+    upward_gap_expr,
 )
 from app.indicators.pipeline import filter_halt_days
 from app.services import preferences
@@ -225,23 +226,37 @@ def _filter_earnings_signals(repo, frame: pl.DataFrame, *, gap: bool,
     )
     prices = _overlay_prices(prices, live)
     hits = []
-    for (symbol,), bars in prices.partition_by("symbol", as_dict=True).items():
-        prepared = reused.pullback.get(symbol) if reused is not None else None
-        # The final history window can override more than the current candle.
-        # Reuse only identical OHLCV; changed callers retain the normal calculation.
-        valid_bars = filter_halt_days(bars).sort("date")
-        if (prepared is not None and set(PRICE_COLUMNS) <= set(valid_bars.columns)
-                and prepared.select(PRICE_COLUMNS).equals(valid_bars.select(PRICE_COLUMNS))):
-            calculated = compute_prepared_earnings_breakout(prepared, events_by_symbol[symbol])
-        else:
-            calculated = compute_earnings_breakout(bars, events_by_symbol[symbol])
-        if calculated.is_empty():
-            continue
-        condition = (pl.col("earnings_gap") if gap else
-                     pl.col("signal_earnings_9") | pl.col("signal_earnings_42"))
-        selected = calculated.filter(condition)
-        if not selected.is_empty():
-            hits.append(selected.select("symbol", "date", *output_columns))
+    if gap:
+        valid_prices = filter_halt_days(prices)
+        if not valid_prices.is_empty():
+            gapped = valid_prices.sort(["symbol", "date"]).with_columns(
+                upward_gap_expr().alias("earnings_gap"),
+            ).filter(pl.col("earnings_gap"))
+            if not gapped.is_empty():
+                event_pairs = pl.DataFrame(
+                    [(sym, dt) for sym, dts in events_by_symbol.items() for dt in dts],
+                    schema=["symbol", "date"],
+                    orient="row",
+                )
+                matched = gapped.join(event_pairs, on=["symbol", "date"], how="semi")
+                if not matched.is_empty():
+                    hits.append(matched.select("symbol", "date", *output_columns))
+    else:
+        for (symbol,), bars in prices.partition_by("symbol", as_dict=True).items():
+            prepared = reused.pullback.get(symbol) if reused is not None else None
+            # The final history window can override more than the current candle.
+            # Reuse only identical OHLCV; changed callers retain the normal calculation.
+            valid_bars = filter_halt_days(bars).sort("date")
+            if (prepared is not None and set(PRICE_COLUMNS) <= set(valid_bars.columns)
+                    and prepared.select(PRICE_COLUMNS).equals(valid_bars.select(PRICE_COLUMNS))):
+                calculated = compute_prepared_earnings_breakout(prepared, events_by_symbol[symbol])
+            else:
+                calculated = compute_earnings_breakout(bars, events_by_symbol[symbol])
+            if calculated.is_empty():
+                continue
+            selected = calculated.filter(pl.col("signal_earnings_9") | pl.col("signal_earnings_42"))
+            if not selected.is_empty():
+                hits.append(selected.select("symbol", "date", *output_columns))
     if not hits:
         return frame.head(0)
     signals = pl.concat(hits).unique(subset=["symbol", "date"])
@@ -273,9 +288,10 @@ def get_earnings_breakout(repo, symbol: str, start: date, end: date, live_row=No
     bars = repo.get_daily_asset("stock", symbol, date(1990, 1, 1), end,
                                 columns=["symbol", "date", "open", "high", "low", "close", "volume", "amount"])
     if live_row is not None:
-        live = pl.DataFrame([live_row]).with_columns(pl.col("date").str.to_date())
-        bars = pl.concat([bars.filter(pl.col("date") != live["date"][0]), live],
-                         how="diagonal_relaxed") if not bars.is_empty() else live
+        live = pl.DataFrame([live_row]).with_columns(pl.col("date").str.to_date()).filter(pl.col("date") <= end)
+        if not live.is_empty():
+            bars = pl.concat([bars.filter(pl.col("date") != live["date"][0]), live],
+                             how="diagonal_relaxed") if not bars.is_empty() else live
     frame = compute_earnings_breakout(bars, {_day(e["date"]) for e in candidates})
     if frame.is_empty():
         result["status"] = "no_prices"

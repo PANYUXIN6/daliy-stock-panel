@@ -74,61 +74,6 @@ def test_load_returns_copy_not_cached_object(_isolated):
     assert again == {"k": [1, 2]}
 
 
-def test_mining_schedule_defaults_are_disabled(_isolated):
-    assert preferences.get_mining_schedule() == {
-        "mining_schedule_enabled": False,
-        "mining_schedule_weekday": 4,
-        "mining_budget_profile": "balanced",
-        "mining_schedule_owner_id": None,
-    }
-
-
-def test_mining_schedule_invalid_stored_values_fail_closed(_isolated):
-    _isolated.write_text(
-        json.dumps(
-            {
-                "mining_schedule_enabled": "false",
-                "mining_schedule_weekday": True,
-                "mining_budget_profile": None,
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    assert preferences.get_mining_schedule() == {
-        "mining_schedule_enabled": False,
-        "mining_schedule_weekday": 4,
-        "mining_budget_profile": "balanced",
-        "mining_schedule_owner_id": None,
-    }
-
-
-def test_mining_schedule_setter_saves_group_once(monkeypatch):
-    calls = []
-    monkeypatch.setattr(preferences, "save", lambda updates: calls.append(updates) or updates)
-
-    result = preferences.set_mining_schedule(True, 2, "strict")
-
-    assert result == {
-        "mining_schedule_enabled": True,
-        "mining_schedule_weekday": 2,
-        "mining_budget_profile": "strict",
-        "mining_schedule_owner_id": "a" * 32,
-    }
-    assert calls == [result]
-
-
-@pytest.mark.parametrize("weekday", [-1, 5, True])
-def test_mining_schedule_setter_rejects_invalid_weekday(weekday):
-    with pytest.raises(ValueError, match="weekday"):
-        preferences.set_mining_schedule(True, weekday, "balanced")
-
-
-def test_mining_schedule_setter_rejects_invalid_profile():
-    with pytest.raises(ValueError, match="profile"):
-        preferences.set_mining_schedule(True, 4, "exploratory")
-
-
 def test_external_push_channel_whitelists_include_custom_and_email(_isolated):
     assert preferences.set_webhook_default_channels([
         "custom", "email", "custom", "unsupported",
@@ -156,12 +101,3 @@ def test_email_smtp_config_falls_back_from_malformed_stored_values(_isolated):
         "from_address": "",
         "to_addresses": [],
     }
-
-
-def test_mining_schedule_preserves_owner_without_actor(private_owner):
-    from app.services.user_context import user_scope
-    saved = preferences.set_mining_schedule(True, 4, 'balanced')
-    assert saved['mining_schedule_owner_id'] == private_owner.id
-    with user_scope(None):
-        updated = preferences.set_mining_schedule(True, 2, 'strict')
-    assert updated['mining_schedule_owner_id'] == private_owner.id

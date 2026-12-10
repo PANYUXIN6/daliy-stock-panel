@@ -547,3 +547,109 @@ def test_missing_price_window_cannot_rearm_an_active_price_alert():
     unknown = {**_row("600000.SH"), "status": "pending_benchmark"}
     assert engine.evaluate_abnormal([unknown]) == []
     assert engine.evaluate_abnormal([high]) == []
+
+
+def test_build_overview_headroom_gating_and_include_flag(tmp_path, monkeypatch) -> None:
+    """验证 build_overview 的 headroom 精确计算、盘中缺口门控及 include_headroom=False 开关。"""
+    import json
+    from types import SimpleNamespace
+
+    from app.services import abnormal_moves
+
+    # 构造 12 个连续交易日，使 10d 窗口完整可用；前 11 日收盘价：10 -> ... -> 19.0（前复权=19.0, 原始价=38.0）
+    base_day = date(2026, 10, 12)
+    days = []
+    cur = base_day
+    while len(days) < 12:
+        if cur.weekday() < 5:
+            days.append(cur)
+        cur += timedelta(days=1)
+    today = days[-1]
+    monkeypatch.setattr(abnormal_moves, "cn_today", lambda: today)
+    cal_dir = tmp_path / "calendar"
+    cal_dir.mkdir(parents=True, exist_ok=True)
+    (cal_dir / "trading_days.json").write_text(
+        json.dumps({"days": [d.isoformat() for d in days]}), encoding="utf-8",
+    )
+
+    # 前复权价格曲线（第 2、3 日均为 10.0，末日 19.0；无论盘中推演当日还是盘后推演次日，10d 基期均为 10.0）
+    closes = [10.0, 10.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.5, 19.0]
+    for i, d in enumerate(days):
+        d_str = d.isoformat()
+        p_stock = tmp_path / "kline_daily_enriched" / f"date={d_str}"
+        p_stock.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({
+            "symbol": ["600001.SH", "600002.SH"],
+            "date": [d, d],
+            "close": [closes[i], closes[i]],
+            "raw_close": [closes[i] * 2.0, closes[i] * 2.0],
+            "turnover_rate": [3.0, 3.0],
+            "quote_ts": pl.Series([None, None], dtype=pl.Int64),
+        }).write_parquet(p_stock / "part.parquet")
+        p_idx = tmp_path / "kline_index_daily" / f"date={d_str}"
+        p_idx.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({
+            "symbol": ["000002.SH"],
+            "date": [d],
+            "close": [100.0],
+            "quote_ts": pl.Series([None], dtype=pl.Int64),
+        }).write_parquet(p_idx / "part.parquet")
+
+    ts = int(datetime.combine(today, datetime.min.time(), CN_TZ).timestamp() * 1000)
+
+    # 1) 盘后正式收盘：有效 raw_close 时返回精确 next_day headroom；缺 raw_close 时不混用前复权价
+    closed_df = pl.DataFrame({
+        "symbol": ["600001.SH", "600002.SH"],
+        "name": ["有效原始价", "缺原始价"],
+        "close": [19.0, 19.0],
+        "raw_close": [38.0, None],
+        "change_pct": [19.0 / 18.5 - 1.0, 19.0 / 18.5 - 1.0],
+        "quote_ts": pl.Series([None, None], dtype=pl.Int64),
+        "turnover_rate": [3.0, 3.0],
+    })
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), get_enriched_latest=lambda: (closed_df, today))
+    res_closed = abnormal_moves.build_overview(repo, min_closeness=0)
+    by_sym_closed = {r["symbol"]: r for r in res_closed["rows"]}
+    hr_closed = by_sym_closed["600001.SH"]["headroom"]
+    assert hr_closed["mode"] == "next_day"
+    assert hr_closed["binding_window"] == "10d"
+    assert hr_closed["limit_triggers_severe"] is True
+    # 10d 期初为 10.0，100% 触线前复权价=20.0，安全涨幅=20/19-1，原始触发价=20*(38/19)=40.0
+    assert hr_closed["severe_cap_pct"] == pytest.approx(20.0 / 19.0 - 1.0, abs=1e-6)
+    assert hr_closed["severe_trigger_price"] == pytest.approx(40.0, abs=0.01)
+    assert "headroom" not in by_sym_closed["600002.SH"]
+
+    # 2) include_headroom=False 时不计算、不附带 headroom
+    res_no_hr = abnormal_moves.build_overview(repo, min_closeness=0, include_headroom=False)
+    assert all("headroom" not in r for r in res_no_hr["rows"])
+
+    # 3) 盘中有效报价：返回准确 today 模式 headroom；缺 change_pct (data_gap) 行不附带 headroom
+    live_df = pl.DataFrame({
+        "symbol": ["600001.SH", "600002.SH"],
+        "name": ["盘中正常", "盘中缺涨跌幅"],
+        "close": [18.5 * 1.05, 18.5],
+        "raw_close": [37.0 * 1.05, 37.0],
+        "change_pct": [0.05, None],
+        "quote_ts": pl.Series([ts, ts], dtype=pl.Int64),
+        "turnover_rate": [3.0, 3.0],
+    })
+    repo_live = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), get_enriched_latest=lambda: (live_df, today))
+    quotes_ok = SimpleNamespace(get_index_quotes=lambda: _current_quote("000002.SH", 0.0, today))
+    res_live = abnormal_moves.build_overview(repo_live, quotes_ok, min_closeness=0)
+    by_sym_live = {r["symbol"]: r for r in res_live["rows"]}
+    hr_live = by_sym_live["600001.SH"]["headroom"]
+    assert hr_live["mode"] == "today"
+    assert hr_live["binding_window"] == "10d"
+    assert hr_live["severe_cap_pct"] == pytest.approx(20.0 / 18.5 - 1.0, abs=1e-6)
+    assert hr_live["severe_trigger_price"] == pytest.approx(40.0, abs=0.01)
+    assert by_sym_live["600002.SH"]["status"] == "data_gap"
+    assert "headroom" not in by_sym_live["600002.SH"]
+
+    # 4) 盘中缺当日基准指数 (pending_benchmark)：不得按指数平盘假设下发 headroom
+    quotes_missing = SimpleNamespace(get_index_quotes=lambda: pl.DataFrame())
+    res_pending = abnormal_moves.build_overview(repo_live, quotes_missing, min_closeness=0)
+    by_sym_pending = {r["symbol"]: r for r in res_pending["rows"]}
+    assert by_sym_pending["600001.SH"]["status"] == "pending_benchmark"
+    assert by_sym_pending["600001.SH"]["price_gap"] == "pending_benchmark"
+    assert "headroom" not in by_sym_pending["600001.SH"]
+    assert "headroom" not in by_sym_pending["600002.SH"]

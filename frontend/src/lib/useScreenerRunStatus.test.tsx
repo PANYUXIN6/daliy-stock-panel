@@ -110,3 +110,13 @@ it('切换资产期间的迟发响应不污染当前标签，返回原资产可�
   expect(current.pendingIds).toEqual(['a'])
   expect(mocks.submit).toHaveBeenCalledTimes(1)
 })
+
+it('提交或取消任务只更新当前 asOf 缓存，不污染其他历史日期缓存', async () => {
+  const historicalKey = QK.screenerTasks('stock', '2026-11-10')
+  qc.setQueryData(historicalKey, { ...blank, as_of: '2026-11-10', tasks: {} })
+  mocks.submit.mockResolvedValue({ task: task('a'), notice: null })
+  await render()
+  await act(async () => current.submit('a'))
+  await settle()
+  expect((qc.getQueryData(historicalKey) as any)?.tasks).toEqual({})
+})

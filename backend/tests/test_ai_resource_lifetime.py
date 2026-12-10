@@ -43,7 +43,6 @@ async def test_sdk_stream_is_closed(monkeypatch, assistant, ending):
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=stream))))
     monkeypatch.setattr(ai_provider.secrets_store, 'get_ai_key', lambda: 'fake')
     monkeypatch.setattr(ai_provider, '_openai_client', lambda *args: client)
-    monkeypatch.setattr(streaming, '_client', lambda *args: client)
     generator = (streaming.stream_openai_round([], []) if assistant else ai_provider._stream_openai(
         [], temperature=None, max_tokens=None, timeout=1, prefer_final_answer=False,
     ))

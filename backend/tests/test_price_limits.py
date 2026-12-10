@@ -7,7 +7,6 @@ import polars as pl
 import pytest
 
 from app.api import kline
-from app.backtest.matrix import load_market_data_matrix_from_parquet
 from app.indicators import pipeline
 from app.price_limits import (
     is_no_limit_day,
@@ -70,28 +69,6 @@ def test_chinext_302_registration_window_uses_growth_board_date():
     assert not is_no_limit_day("302001.SZ", listing, date(2021, 6, 8), day_rank=6)
 
 
-@pytest.mark.parametrize("symbol", ["302132.SZ", "689009.SH"])
-def test_matrix_growth_board_locks_at_twenty_percent(tmp_path, symbol):
-    root = tmp_path / "market"
-    days = [date(2026, 10, 19), date(2026, 10, 20), date(2026, 10, 21)]
-    for day, price in zip(days, [10.0, 11.0, 13.2], strict=True):
-        partition = root / f"date={day.isoformat()}"
-        partition.mkdir(parents=True)
-        pl.DataFrame({
-            "symbol": [symbol], "date": [day],
-            "open": [price], "high": [price], "low": [price], "close": [price],
-            "raw_close": [price], "volume": [1000.0],
-        }).write_parquet(partition / "part.parquet")
-
-    market = load_market_data_matrix_from_parquet(
-        root, days[0], days[-1],
-        field_columns={"raw_close", "price_limit_pct"},
-        cache_root=tmp_path / "cache",
-    )
-    np.testing.assert_allclose(market.field("price_limit_pct")[:, 0], [0.2, 0.2, 0.2])
-    assert market.limit_up_locked[:, 0].tolist() == [0, 0, 1]
-
-
 def test_polars_and_numpy_limit_prices_use_identical_half_up_rounding():
     previous = np.array([18.90, 10.00], dtype=np.float64)
     limits = np.array([0.05, 0.10], dtype=np.float64)
@@ -106,45 +83,6 @@ def test_polars_and_numpy_limit_prices_use_identical_half_up_rounding():
         numpy_values = numpy_limit_price(previous, limits, up=up)
         np.testing.assert_allclose(polars_values, numpy_values)
     assert numpy_limit_price(previous, limits, up=False)[0] == pytest.approx(17.96)
-
-
-def test_matrix_uses_date_specific_st_limits_across_change(tmp_path):
-    root = tmp_path / "market"
-    rows = [
-        (date(2026, 7, 2), 10.0),
-        (date(2026, 7, 3), 10.5),
-        (date(2026, 7, 6), 11.03),
-    ]
-    for trade_date, close in rows:
-        partition = root / f"date={trade_date.isoformat()}"
-        partition.mkdir(parents=True)
-        pl.DataFrame({
-            "symbol": ["600001.SH"],
-            "date": [trade_date],
-            "open": [close],
-            "high": [close],
-            "low": [close],
-            "close": [close],
-            "raw_close": [close],
-            "volume": [1000.0],
-        }).write_parquet(partition / "part.parquet")
-
-    market = load_market_data_matrix_from_parquet(
-        root,
-        rows[0][0],
-        rows[-1][0],
-        field_columns={"raw_close", "price_limit_pct"},
-        instruments=pl.DataFrame({
-            "symbol": ["600001.SH"],
-            "name": ["*ST主板"],
-        }),
-        cache_root=tmp_path / "cache",
-    )
-    np.testing.assert_allclose(
-        market.field("price_limit_pct")[:, 0],
-        np.array([0.05, 0.05, 0.10], dtype=np.float32),
-    )
-    assert market.limit_up_locked[:, 0].tolist() == [0, 1, 0]
 
 
 class _InstrumentRepo:
@@ -389,49 +327,6 @@ def test_limit_down_recovery_uses_raw_low_under_later_ex_div():
     assert day2["signal_limit_down_recovery"][0] is False
     day3 = df.filter(pl.col("date") == date(2024, 1, 4))
     assert day3["signal_limit_down_recovery"][0] is True
-
-
-def test_matrix_limit_lock_uses_exchange_reference_on_ex_div_with_later_event(tmp_path):
-    """除权日涨跌停判定价必须用交易所除权参考价, 不能直接用前复权昨收。
-
-    事件: d3 除权 (ex_factor=1.25), d6 再除权 (ex_factor=1.25)。
-    d3 的交易所参考价 = raw昨收/ex_factor = 10/1.25 = 8.00, 涨停价 8.80;
-    前复权昨收 = 10/1.5625 = 6.40 (被 d6 事件额外缩放)。旧口径拿 6.40 当参考
-    → 限价 7.04, raw 8.79 被误标"涨停锁死"。
-    """
-    root = tmp_path / "market"
-    spec = [
-        # (date, raw_close, F(d) = 该日之后所有事件因子乘积)
-        (date(2024, 1, 2), 10.00, 1.5625),
-        (date(2024, 1, 3), 10.00, 1.5625),
-        (date(2024, 1, 4), 8.79, 1.25),   # ex1 除权日: 真涨停价 8.80, 未触及
-        (date(2024, 1, 5), 8.70, 1.25),
-        (date(2024, 1, 8), 8.70, 1.25),
-        (date(2024, 1, 9), 7.00, 1.0),    # ex2 除权日 (窗口末日)
-    ]
-    for trade_date, raw, f in spec:
-        partition = root / f"date={trade_date.isoformat()}"
-        partition.mkdir(parents=True)
-        pl.DataFrame({
-            "symbol": ["600001.SH"],
-            "date": [trade_date],
-            "open": [raw], "high": [raw], "low": [raw],
-            "close": [raw / f], "raw_close": [raw], "volume": [1000.0],
-        }).write_parquet(partition / "part.parquet")
-
-    market = load_market_data_matrix_from_parquet(
-        root, spec[0][0], spec[-1][0],
-        field_columns={"raw_close"},
-        instruments=pl.DataFrame({"symbol": ["600001.SH"], "name": ["普通股"]}),
-        cache_root=tmp_path / "cache",
-    )
-    # d3 除权日: 参考价 8.00 → 涨停 8.80 / 跌停 7.20, raw 8.79 均未触及
-    assert market.limit_up_locked[2, 0] == 0
-    assert market.limit_down_locked[2, 0] == 0
-    # d6 第二次除权日 (窗口末日, F=1): 参考价 8.70/1.25 = 6.96,
-    # 涨停 7.66 / 跌停 6.26, raw 7.00 未封板
-    assert market.limit_up_locked[5, 0] == 0
-    assert market.limit_down_locked[5, 0] == 0
 
 
 def test_limit_price_on_ex_div_with_later_event_uses_exchange_reference():

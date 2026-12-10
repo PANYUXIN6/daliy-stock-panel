@@ -50,9 +50,50 @@ class DailyState:
     session: int = 0
     events: tuple = ()
     last_severe: str | None = None
+    last_severe_direction: str | None = None
     monitoring_age: int = 0
     monitoring_start: str | None = None
     last_price_gap: str | None = None
+
+
+def _is_positive_severe_window(key: str, window: dict | None) -> bool:
+    if not window or float(window.get("closeness") or 0.0) < 1.0:
+        return False
+    if key == "same_dir_10d":
+        return int(window.get("up") or 0) >= int(window.get("threshold") or 1)
+    return float(window.get("value") or 0.0) > 0.0
+
+
+def positive_severe_reasons(result: dict | None) -> list[str]:
+    """返回当日正向(上涨方向)触发严重异动的窗口列表。"""
+    if not result:
+        return []
+    windows = result.get("windows") or {}
+    return [
+        key for key in ("same_dir_10d", "10d", "30d")
+        if _is_positive_severe_window(key, windows.get(key))
+    ]
+
+
+def is_positive_key_monitoring(result: dict | None) -> bool:
+    """判断当前是否处于正向(上涨方向)严重异动触发的 10 日重点监控期内。"""
+    if not result:
+        return False
+    km = result.get("key_monitoring")
+    if not (km and km.get("active")):
+        return False
+    direction = result.get("key_monitoring_direction") or km.get("direction")
+    if direction is not None:
+        return direction == "up"
+    triggered_on = km.get("triggered_on")
+    if triggered_on:
+        for ev in reversed(result.get("recent_events") or ()):
+            if ev.get("level") == "severe" and ev.get("date") == triggered_on:
+                ev_dir = ev.get("direction")
+                if ev_dir is not None:
+                    return ev_dir == "up"
+                break
+    return True
 
 
 def _price(bases, close, index, limit, up, down):
@@ -108,6 +149,7 @@ def advance(
     windows = {}
     turn_status = "not_applicable"
     monitoring = None
+    monitoring_direction = None
     price_gap = None
     status = "normal"
     prev_stock, prev_index = state.prev_stock, state.prev_index
@@ -140,6 +182,7 @@ def advance(
                     day_count=state.monitoring_age,
                     total_days=10,
                 )
+                monitoring_direction = state.last_severe_direction
         if not positive(index) or not positive(prev_index):
             state.last_price_gap = "pending_benchmark"
             state.bases = ()
@@ -204,11 +247,21 @@ def advance(
             key for key in ("same_dir_10d", "10d", "30d") if key in windows and windows[key]["closeness"] >= 1
         ]
         if severe:
+            severe_direction = (
+                "up" if any(_is_positive_severe_window(key, windows.get(key)) for key in severe) else "down"
+            )
             state.events += (
-                dict(date=day, session=state.session, level="severe", reasons=severe),
+                dict(
+                    date=day,
+                    session=state.session,
+                    level="severe",
+                    reasons=severe,
+                    direction=severe_direction,
+                ),
             )
             state.severe_age = state.monitoring_age = 0
             state.last_severe = day
+            state.last_severe_direction = severe_direction
             state.monitoring_start = None
         if severe or reasons:
             status = (
@@ -233,6 +286,7 @@ def advance(
         price_gap=price_gap,
         turnover_status=turn_status,
         key_monitoring=monitoring,
+        key_monitoring_direction=monitoring_direction,
         as_of=day,
         is_intraday_estimate=estimate,
         max_closeness=max((w["closeness"] for w in windows.values()), default=0.0),
@@ -244,8 +298,17 @@ def advance(
     )
 
 
-def replay(symbol, calendar, bars, indices, halted, listing=None):
-    """The first session supplies the previous close for the bounded replay."""
+def _replay_loop(
+    symbol,
+    calendar,
+    bars,
+    indices,
+    halted,
+    listing=None,
+    *,
+    trace_days: int | None = None,
+):
+    """共享状态机回放内核；trace_days=None 时跳过快照复制。"""
     state = DailyState(BENCHMARKS[benchmark_key(symbol)])
     listing = parse_listing_date(listing)
     first = bisect_left(calendar, listing.isoformat()) if listing else 0
@@ -255,6 +318,12 @@ def replay(symbol, calendar, bars, indices, halted, listing=None):
     history_complete = len(calendar) >= LOOKBACK + 1 or bool(
         calendar and listing and listing.isoformat() >= calendar[0]
     )
+    trace_start = (
+        max(start, len(calendar) - max(1, trace_days))
+        if trace_days is not None
+        else len(calendar)
+    )
+    traces: list[tuple[str, DailyState, DailyState, dict]] = []
     for i in range(start, len(calendar)):
         day = calendar[i]
         price, turnover = bars.get(day, (None, None))
@@ -264,6 +333,7 @@ def replay(symbol, calendar, bars, indices, halted, listing=None):
             state.prev_index = index
             if i < len(calendar) - 1:
                 continue
+        prev_snapshot = copy(state) if i >= trace_start else None
         free = bool(
             listing
             and is_no_limit_day(symbol, listing, date.fromisoformat(day), day_rank=i - first + 1)
@@ -273,45 +343,75 @@ def replay(symbol, calendar, bars, indices, halted, listing=None):
         )
         if result["price_gap"] or result["turnover_status"] == "data_gap":
             history_complete = False
+        if prev_snapshot is not None:
+            result_copy = dict(result, history_complete=history_complete)
+            traces.append((day, prev_snapshot, copy(state), result_copy))
     if result is not None:
         result["history_complete"] = history_complete
+    return state, result, traces
+
+
+def replay(symbol, calendar, bars, indices, halted, listing=None):
+    """The first session supplies the previous close for the bounded replay."""
+    state, result, _ = _replay_loop(
+        symbol, calendar, bars, indices, halted, listing, trace_days=None
+    )
     return state, result
 
 
-def project_next_day_headroom(
+def project_headroom(
     state: DailyState,
-    next_day: str | None,
-    qfq_close: float | None,
-    raw_close: float | None,
+    target_day: str | None,
+    qfq_base: float | None,
+    raw_base: float | None,
     limit_up_price: float | None = None,
     *,
     symbol: str | None = None,
     est_index: float | None = None,
+    current_qfq: float | None = None,
+    mode: str = "next_day",
     is_risk_warning: bool = False,
 ) -> dict:
-    """无副作用推演次日(D+1)涨停是否触发严重异动，并反解精确安全涨幅空间。"""
+    """无副作用反解目标交易日的一般异动(3d)与严重异动(10d/30d/同向)安全涨幅及原始触发价。
+
+    mode="next_day": 基于截至 T 日收盘的 state 推演 T+1 日安全涨幅上限。
+    mode="today":    基于截至 T-1 日收盘的 state + 当日基准指数点位推演当日上限及距现价剩余空间。
+    """
     gem = state.benchmark == BENCHMARKS["GEM"]
-    if limit_up_price is None and positive(raw_close):
-        if symbol and next_day:
-            pct = price_limit_pct(symbol, date.fromisoformat(next_day), is_risk_warning=is_risk_warning)
+    if limit_up_price is None and positive(raw_base):
+        if symbol and target_day:
+            pct = price_limit_pct(symbol, date.fromisoformat(target_day), is_risk_warning=is_risk_warning)
         else:
             pct = GROWTH_BOARD_LIMIT if gem else MAIN_BOARD_LIMIT
-        limit_up_price = limit_price(raw_close, pct, up=True)
+        limit_up_price = limit_price(raw_base, pct, up=True)
     index_target = est_index if est_index is not None else state.prev_index
     unknown = {
         "status": "unknown",
+        "mode": mode,
         "d1_limit_triggers_severe": None,
+        "limit_triggers_severe": None,
+        "limit_triggers_ordinary": None,
         "severe_headroom_pct": None,
+        "severe_cap_pct": None,
+        "severe_trigger_price": None,
+        "ordinary_cap_pct": None,
+        "ordinary_trigger_price": None,
+        "ordinary_binding_span": None,
+        "remaining_severe_from_last_pct": None,
+        "remaining_ordinary_from_last_pct": None,
         "binding_window": None,
         "severe_reasons": [],
         "est_limit_up_price": limit_up_price if positive(limit_up_price) else None,
+        "prior_same_dir_up": None,
+        "same_dir_threshold": 3 if gem else 4,
     }
     if not all(
-        positive(v) for v in (state.prev_stock, state.prev_index, index_target, qfq_close, raw_close, limit_up_price)
+        positive(v) for v in (state.prev_stock, state.prev_index, index_target, qfq_base, raw_base, limit_up_price)
     ):
         return unknown
-    est_limit_qfq = limit_up_price * (qfq_close / raw_close)
-    projected = advance(state, next_day or "", est_limit_qfq, index_target, turnover=None, estimate=True)
+    raw_scale = raw_base / qfq_base
+    est_limit_qfq = limit_up_price * (qfq_base / raw_base)
+    projected = advance(state, target_day or "", est_limit_qfq, index_target, turnover=None, estimate=True)
     windows = projected["windows"]
     next_bases = (*state.bases[-29:], (state.prev_stock, state.prev_index))
     next_session = state.session + 1
@@ -329,9 +429,29 @@ def project_next_day_headroom(
     need_3d = prior_up == same_dir_threshold - 1
     if "10d" not in windows or "30d" not in windows or (need_3d and "3d" not in windows):
         return unknown
-    severe_reasons = [
-        key for key in ("same_dir_10d", "10d", "30d") if key in windows and windows[key]["closeness"] >= 1
-    ]
+
+    # 1. 一般异动红线 (3d 正向价格偏离)
+    ordinary_up = 0.30 if gem else 0.20
+    ordinary_cap_pct: float | None = None
+    ordinary_trigger_price: float | None = None
+    ordinary_binding_span: int | None = None
+    limit_triggers_ordinary: bool | None = None
+    remaining_ord_pct: float | None = None
+    if "3d" in windows:
+        ord_candidates: list[tuple[float, int]] = []
+        for span in range(1, min(3, next_ordinary_age, len(next_bases)) + 1):
+            sb, ib = next_bases[-span]
+            ord_candidates.append((sb * (index_target / ib + ordinary_up), span))
+        if ord_candidates:
+            best_ord_qfq, ordinary_binding_span = min(ord_candidates, key=lambda pair: pair[0])
+            ordinary_cap_pct = round(best_ord_qfq / qfq_base - 1.0, 12)
+            ordinary_trigger_price = round(best_ord_qfq * raw_scale, 2)
+            limit_triggers_ordinary = bool(windows["3d"]["value"] > 0 and windows["3d"]["closeness"] >= 1)
+            if positive(current_qfq):
+                remaining_ord_pct = round(best_ord_qfq / current_qfq - 1.0, 12)
+
+    # 2. 严重异动红线 (10d / 30d / 同向一般异动连环升级，仅统计正向多头触发)
+    severe_reasons = positive_severe_reasons(projected)
     candidates: list[tuple[float, str]] = []
     for key, span_limit, up_dev in (
         ("10d", min(10, next_severe_age, len(next_bases)), 1.0),
@@ -343,20 +463,151 @@ def project_next_day_headroom(
     if prior_up >= same_dir_threshold:
         candidates.append((0.0, "same_dir_10d"))
     elif need_3d:
-        ordinary_up = 0.30 if gem else 0.20
         for span in range(1, min(3, next_ordinary_age, len(next_bases)) + 1):
             sb, ib = next_bases[-span]
             candidates.append((sb * (index_target / ib + ordinary_up), "same_dir_10d"))
     if not candidates:
         return unknown
     best_qfq, binding = min(candidates, key=lambda pair: pair[0])
+    severe_cap_pct = round(best_qfq / qfq_base - 1.0, 12)
+    severe_trigger_price = round(best_qfq * raw_scale, 2) if best_qfq > 0 else 0.0
+    remaining_sev_pct = round(best_qfq / current_qfq - 1.0, 12) if positive(current_qfq) else None
+    triggers_severe = bool(severe_reasons)
     return {
         "status": "known",
-        "d1_limit_triggers_severe": bool(severe_reasons),
-        "severe_headroom_pct": round(best_qfq / qfq_close - 1.0, 12),
+        "mode": mode,
+        "d1_limit_triggers_severe": triggers_severe,
+        "limit_triggers_severe": triggers_severe,
+        "limit_triggers_ordinary": limit_triggers_ordinary,
+        "severe_headroom_pct": severe_cap_pct,
+        "severe_cap_pct": severe_cap_pct,
+        "severe_trigger_price": severe_trigger_price,
+        "ordinary_cap_pct": ordinary_cap_pct,
+        "ordinary_trigger_price": ordinary_trigger_price,
+        "ordinary_binding_span": ordinary_binding_span,
+        "remaining_severe_from_last_pct": remaining_sev_pct,
+        "remaining_ordinary_from_last_pct": remaining_ord_pct,
         "binding_window": binding,
         "severe_reasons": severe_reasons,
         "est_limit_up_price": limit_up_price,
         "prior_same_dir_up": prior_up,
         "same_dir_threshold": same_dir_threshold,
     }
+
+
+def project_next_day_headroom(
+    state: DailyState,
+    next_day: str | None,
+    qfq_close: float | None,
+    raw_close: float | None,
+    limit_up_price: float | None = None,
+    *,
+    symbol: str | None = None,
+    est_index: float | None = None,
+    is_risk_warning: bool = False,
+) -> dict:
+    """无副作用推演次日(D+1)涨停是否触发严重异动，并反解精确安全涨幅空间。"""
+    return project_headroom(
+        state,
+        next_day,
+        qfq_close,
+        raw_close,
+        limit_up_price,
+        symbol=symbol,
+        est_index=est_index,
+        mode="next_day",
+        is_risk_warning=is_risk_warning,
+    )
+
+
+def replay_recent(symbol, calendar, bars, indices, halted, listing=None, *, trace_days: int = 1):
+    """回放状态机并保留末尾 trace_days 个交易日的 (day, prev_state, state, result) 快照。"""
+    return _replay_loop(
+        symbol, calendar, bars, indices, halted, listing, trace_days=max(1, trace_days)
+    )
+
+
+def classify_abnormal_badges(
+    result: dict | None,
+    *,
+    today_headroom: dict | None = None,
+    next_day_headroom: dict | None = None,
+    is_limit_up: bool = False,
+    close_pct: float | None = None,
+    high_pct: float | None = None,
+) -> list[dict]:
+    """严格仅用截至当日 T 的数据判定个股异动博弈行为徽章。"""
+    if not result:
+        return []
+    windows = result.get("windows") or {}
+    triggered_severe = bool(positive_severe_reasons(result))
+    triggered_ordinary = any(
+        key in windows and windows[key].get("closeness", 0.0) >= 1.0
+        for key in ("3d", "turnover_3d")
+    )
+    in_monitoring = is_positive_key_monitoring(result)
+    today_known = bool(today_headroom and today_headroom.get("status") == "known")
+    today_sev_tight = today_known and today_headroom.get("limit_triggers_severe") is True
+    today_ord_tight = today_known and today_headroom.get("limit_triggers_ordinary") is True
+
+    badges: list[dict] = []
+    if is_limit_up and ((today_sev_tight and triggered_severe) or in_monitoring):
+        badges.append({"code": "breakthrough", "label": "无惧异动破局", "tone": "danger"})
+    elif (not is_limit_up) and triggered_severe:
+        badges.append({"code": "tripped_severe", "label": "踩线触发", "tone": "warning"})
+
+    dodged_severe = False
+    if today_sev_tight and not triggered_severe:
+        binding = today_headroom.get("binding_window")
+        sev_cap = today_headroom.get("severe_cap_pct")
+        sev_closeness_vals = [
+            windows[k]["closeness"]
+            for k in ("10d", "30d")
+            if k in windows and windows[k].get("value", 0.0) > 0
+        ]
+        if binding == "same_dir_10d" and "3d" in windows and windows["3d"].get("value", 0.0) > 0:
+            sev_closeness_vals.append(windows["3d"]["closeness"])
+        sev_closeness = max(sev_closeness_vals, default=0.0)
+        intraday_pressed = (
+            high_pct is not None
+            and close_pct is not None
+            and sev_cap is not None
+            and high_pct > sev_cap > close_pct
+        )
+        if 0.88 <= sev_closeness < 1.0 or intraday_pressed:
+            dodged_severe = True
+            if binding == "same_dir_10d":
+                badges.append({"code": "dodge_same_dir", "label": "绕同向", "tone": "accent"})
+            else:
+                badges.append({"code": "dodge_severe", "label": "绕严异", "tone": "accent"})
+
+    if not dodged_severe and today_ord_tight and not triggered_ordinary:
+        ord_cap = today_headroom.get("ordinary_cap_pct")
+        w3 = windows.get("3d")
+        c3 = w3["closeness"] if w3 and w3.get("value", 0.0) > 0 else 0.0
+        intraday_ord_pressed = (
+            high_pct is not None
+            and close_pct is not None
+            and ord_cap is not None
+            and high_pct > ord_cap > close_pct
+            and c3 > 0
+        )
+        if 0.90 <= c3 < 1.0 or intraday_ord_pressed:
+            badges.append({"code": "dodge_ordinary", "label": "绕一般异动", "tone": "info"})
+
+    if (
+        not result.get("is_intraday_estimate")
+        and next_day_headroom
+        and next_day_headroom.get("status") == "known"
+        and next_day_headroom.get("d1_limit_triggers_severe") is True
+    ):
+        badges.append({
+            "code": "next_day_warning",
+            "label": "明日触线预警",
+            "tone": "warning",
+            "cap_pct": next_day_headroom.get("severe_cap_pct"),
+            "trigger_price": next_day_headroom.get("severe_trigger_price"),
+            "binding_window": next_day_headroom.get("binding_window"),
+        })
+
+    return badges

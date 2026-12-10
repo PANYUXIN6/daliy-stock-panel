@@ -8,11 +8,11 @@ import numpy as np
 import polars as pl
 import pytest
 
-from app.backtest.matrix import build_market_data_matrix, make_signal_matrix
 from app.services import alert_store, quote_service
 from app.services.quote_service import QuoteService
 from app.strategy import monitor_rules
 from app.strategy.engine import StrategyDataContext, StrategyDef, StrategyEngine, StrategyResult
+from app.strategy.matrix import build_market_data_matrix, make_signal_matrix
 from app.strategy.monitor import MonitorRuleEngine
 
 pytestmark = pytest.mark.usefixtures("private_owner")

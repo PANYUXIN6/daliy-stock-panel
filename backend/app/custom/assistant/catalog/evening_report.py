@@ -14,14 +14,16 @@ SKILLS = (
     SkillSpec(
         "evening_report",
         "晚报名单、波次与低吸",
-        "查阅盘后分支、生态位、配额、三池与次日预案。",
-        "周期路由决定开放的池。按宽度、梯队、6日持续性和容量选四维强度前五分支。证券唯一归属排名最高的分支，按流动性、五个生态位和配额筛选。"
-        "每分支最多一只容量中军，20日涨幅至少15%或10日涨幅至少8%。A 池关注总龙、接力及活跃期20cm情绪，按板块核对放量、驻留及分钟证据。B 池核对多波回撤、趋势、缩量与支撑，C 池记录观察原因。引用归档中的参考价和止损价。",
+        "查阅盘后盘眼心法决策、主线分支、生态位、五池（A/B/C/W/S）与次日预案。",
+        "心法网关（mindset_decision）输出 6 档周期路由、pre_ok 开仓闸门、position_cap 仓位上限与开放轨道。"
+        "主线按宽度、梯队、6日持续性（含逆势率）和容量（含龙虎榜）选前五分支，唯一归属后按流动性、五生态位与配额入 A/B/C 池；"
+        "横向两轨包含 W 创业板首板次日洗盘轨与 S 趋势慢爬轨（T0/T1/T2，仅 T0 给低吸预案）。"
+        "A/B/W/S(T0) 均引用归档中的参考价、支撑价与止损价；C 池记录观察原因及符合条件的总龙 dragon_watch，并核对财报硬排雷 financial_risk 与异动状态 abnormal_move。",
     ),
 )
 
 
-def _report(args, ctx):
+def _report(args, ctx, *, view: bool = False):
     store = EveningReportStore(ctx.data_dir)
     today = cn_today().isoformat()
     current = evening_report_jobs.status(ctx.data_dir, today)
@@ -30,10 +32,7 @@ def _report(args, ctx):
         dates = store.dates()
         day = next((entry["date"] for entry in dates if entry["date"] <= today), today)
     day = date.fromisoformat(day).isoformat()
-    report = store.get(day)
-    if report:
-        from app.services.abnormal_moves import refresh_report_moves
-        refresh_report_moves(ctx.data_dir, day, report.get("records", []))
+    report = store.get(day, view=view)
     status = current if day == today else evening_report_jobs.status(ctx.data_dir, day)
     meta = {
         "requested_date": day,
@@ -57,34 +56,41 @@ def _pick(row, keys):
 def _candidate(row):
     obs = row.get("observation", {})
     return {**_pick(row, ("symbol", "name", "selected")), **_pick(obs, (
-        "primary_branch", "niche", "pool", "quota", "attack", "dip", "next_day_plan", "risks"))}
+        "track", "primary_branch", "niche", "pool", "quota", "attack", "dip",
+        "gem_washout", "slow_climb", "dragon_watch", "financial_risk",
+        "abnormal_move", "next_day_plan", "risks"))}
 
 
 def get_evening_report(args, ctx):
-    _, report, meta = _report(args, ctx)
+    _, report, meta = _report(args, ctx, view=True)
     if report is None:
         return meta
     return {
         **meta,
         **_pick(report, ("summary", "market", "wave_starts", "version", "rule_version")),
-        **_pick(report, ("branches", "regime_route", "statistics")),
+        **_pick(report, ("branches", "regime_route", "mindset_decision", "market_eye_ref", "statistics")),
         "records": [_candidate(row) for row in report["records"] if row.get("selected")],
     }
 
 
 def explain_evening_stock(args, ctx):
     symbol = _validate_symbol(args.get("symbol"))
-    store, report, meta = _report(args, ctx)
+    store, report, meta = _report(args, ctx, view=False)
     if report is None:
         return meta
     row = next((r for r in report["records"] if r["symbol"] == symbol), None)
     if row is not None:
+        from app.services.abnormal_moves import refresh_report_moves
+        refresh_report_moves(ctx.data_dir, report["date"], [row])
         obs = row.get("observation", {})
         decision = obs.get("decision", {})
         group = decision.get("competition_group") or decision.get("comparison_group")
-        peers = [_candidate(other) for other in report["records"] if group and other["symbol"] != symbol
-                 and other["observation"]["decision"]["comparison_group"] == group]
-        peers.sort(key=lambda r: r["niche"]["rank"])
+        peers = [
+            _candidate(other) for other in report["records"]
+            if group and other["symbol"] != symbol
+            and ((other.get("observation") or {}).get("decision") or {}).get("comparison_group") == group
+        ]
+        peers.sort(key=lambda r: (r.get("niche") or {}).get("rank", 999))
         quota_holders = [r for r in peers if r["selected"]]
         return {
             **meta,

@@ -11,12 +11,13 @@ quote_service,depth_service}` 的依赖改为显式参数。
 """
 from __future__ import annotations
 
-import copy
 import json
 import math
 import os
 import re
+import threading
 from datetime import date
+from types import MappingProxyType
 from typing import Any
 
 import polars as pl
@@ -183,14 +184,15 @@ def _ext_files(data_dir, config: ExtConfig) -> list[str]:
 
 # (文件集+mtime 签名, 维度字段) → 解析结果缓存 — 总览每次重建都重读 ext parquet,
 # 与 api/screener._load_ext_value_maps 同模式; 新导入/覆盖文件因 mtime 变化自动失效
-_EXT_ROWS_CACHE: dict[tuple, list[dict]] = {}
+_EXT_ROWS_CACHE: dict[tuple, tuple[MappingProxyType, ...]] = {}
+_EXT_ROWS_CACHE_LOCK = threading.Lock()
 _EXT_ROWS_CACHE_MAX = 64
 
 
-def _read_ext_rows(data_dir, config: ExtConfig, dimension_field: str) -> list[dict]:
+def _read_ext_rows(data_dir, config: ExtConfig, dimension_field: str) -> tuple[MappingProxyType, ...]:
     files = _ext_files(data_dir, config)
     if not files:
-        return []
+        return ()
     try:
         sig = (
             tuple((f, os.stat(f).st_mtime_ns) for f in files),
@@ -202,20 +204,21 @@ def _read_ext_rows(data_dir, config: ExtConfig, dimension_field: str) -> list[di
     except OSError:
         sig = None
     if sig is not None:
-        cached = _EXT_ROWS_CACHE.get(sig)
+        with _EXT_ROWS_CACHE_LOCK:
+            cached = _EXT_ROWS_CACHE.get(sig)
         if cached is not None:
-            return copy.deepcopy(cached)
+            return cached
     try:
         df = pl.read_parquet(files, hive_partitioning=True)
     except TypeError:
         try:
             df = pl.read_parquet(files)
         except Exception:  # noqa: BLE001
-            return []
+            return ()
     except Exception:  # noqa: BLE001
-        return []
+        return ()
     if df.is_empty() or dimension_field not in df.columns:
-        return []
+        return ()
 
     if config.mode == "timeseries" and "date" in df.columns:
         latest = df.get_column("date").max()
@@ -230,12 +233,13 @@ def _read_ext_rows(data_dir, config: ExtConfig, dimension_field: str) -> list[di
     for col in [dimension_field, *symbol_cols]:
         if col in df.columns and col not in cols:
             cols.append(col)
-    rows = df.select(cols).to_dicts()
+    rows = tuple(MappingProxyType(r) for r in df.select(cols).to_dicts())
     if sig is not None:
-        if len(_EXT_ROWS_CACHE) >= _EXT_ROWS_CACHE_MAX:
-            _EXT_ROWS_CACHE.clear()
-        _EXT_ROWS_CACHE[sig] = rows
-    return copy.deepcopy(rows)
+        with _EXT_ROWS_CACHE_LOCK:
+            if len(_EXT_ROWS_CACHE) >= _EXT_ROWS_CACHE_MAX:
+                _EXT_ROWS_CACHE.clear()
+            _EXT_ROWS_CACHE[sig] = rows
+    return rows
 
 
 def _dimension_values(raw: Any) -> list[str]:
@@ -440,16 +444,13 @@ def build_market_overview(
         }
 
     df = svc._load_enriched_for_date(as_of)
-    if df.is_empty():
-        rows: list[dict] = []
-    else:
+    if not df.is_empty():
         cols = [
             "symbol", "name", "close", "change_pct", "amount", "turnover_rate", "volume",
             "vol_ratio_5d", "consecutive_limit_ups", "signal_limit_up", "signal_broken_limit_up", "signal_limit_down",
             "ma5", "ma20", "ma60", "high_60d", "low_60d", "signal_n_day_high", "signal_n_day_low",
         ]
         df = df.select([c for c in cols if c in df.columns])
-        rows = df.to_dicts()
 
     from app.services import preferences, regime_builder
     from app.services.market_mainline import load_risk_warning_symbols
@@ -464,28 +465,9 @@ def build_market_overview(
     if not df.is_empty():
         df = filter_universe(df, excluded)
         rows = df.to_dicts()
+    else:
+        rows = []
     total = len(rows)
-    up = sum(1 for r in rows if (_finite(r.get("change_pct")) or 0) > 0)
-    down = sum(1 for r in rows if (_finite(r.get("change_pct")) or 0) < 0)
-    flat = max(0, total - up - down)
-    up_pct = up / total * 100 if total else 0
-    down_pct = down / total * 100 if total else 0
-
-    amounts = [_finite(r.get("amount")) or 0 for r in rows]
-    total_amount = sum(amounts)
-    avg_amount = total_amount / total if total else 0
-
-    pct_values = [_finite(r.get("change_pct")) for r in rows]
-    pct_values = [v for v in pct_values if v is not None]
-    avg_pct = sum(pct_values) / len(pct_values) if pct_values else 0
-    median_pct = sorted(pct_values)[len(pct_values) // 2] if pct_values else 0
-    strong_up = sum(1 for v in pct_values if v >= 0.03)
-    strong_down = sum(1 for v in pct_values if v <= -0.03)
-
-    limit_up = sum(1 for r in rows if bool(r.get("signal_limit_up")) or (_finite(r.get("consecutive_limit_ups")) or 0) > 0)
-    broken = sum(1 for r in rows if bool(r.get("signal_broken_limit_up")))
-    limit_down = sum(1 for r in rows if bool(r.get("signal_limit_down")))
-    max_boards = max([int(_finite(r.get("consecutive_limit_ups")) or 0) for r in rows], default=0)
 
     # 五档 sealed 修正: 假涨停/假跌停不计入(需 Pro+ depth5.batch 能力)
     sealed_ready = False
@@ -499,55 +481,114 @@ def build_market_overview(
             fake_up = sum(1 for v in up_map.values() if v.get("sealed") is False)
         if down_map:
             fake_down = sum(1 for v in down_map.values() if v.get("sealed") is False)
+
+    # 单次遍历汇总 regime_builder._aggregate_daily 未覆盖的总览明细字段，消除 20+ 轮冗余循环
+    pct_values: list[float] = []
+    strong_up = strong_down = 0
+    above_ma5 = above_ma20 = above_ma60 = 0
+    new_high = new_low = 0
+    turnover_sum = 0.0
+    turnover_cnt = high_turnover = 0
+    vol_ratio_sum = 0.0
+    vol_ratio_cnt = high_vol_cnt = 0
+    limit_up = broken = limit_down = 0
+    boards_map: dict[str, dict] = {}
+    tiers_map: dict[int, int] = {}
+    tiers_stocks: dict[int, list] = {}
+
+    for r in rows:
+        pct = _finite(r.get("change_pct"))
+        if pct is not None:
+            pct_values.append(pct)
+            if pct >= 0.03:
+                strong_up += 1
+            elif pct <= -0.03:
+                strong_down += 1
+
+        close = _finite(r.get("close"))
+        if close is not None:
+            m5 = _finite(r.get("ma5"))
+            if m5 is not None and m5 > 0 and close > m5:
+                above_ma5 += 1
+            m20 = _finite(r.get("ma20"))
+            if m20 is not None and m20 > 0 and close > m20:
+                above_ma20 += 1
+            m60 = _finite(r.get("ma60"))
+            if m60 is not None and m60 > 0 and close > m60:
+                above_ma60 += 1
+            h60 = _finite(r.get("high_60d"))
+            if bool(r.get("signal_n_day_high")) or (h60 is not None and close >= h60):
+                new_high += 1
+            l60 = _finite(r.get("low_60d"))
+            if bool(r.get("signal_n_day_low")) or (l60 is not None and close <= l60):
+                new_low += 1
+        else:
+            if bool(r.get("signal_n_day_high")):
+                new_high += 1
+            if bool(r.get("signal_n_day_low")):
+                new_low += 1
+
+        tr = _finite(r.get("turnover_rate"))
+        if tr is not None:
+            turnover_sum += tr
+            turnover_cnt += 1
+            if tr >= 5:
+                high_turnover += 1
+
+        vr = _finite(r.get("vol_ratio_5d"))
+        if vr is not None:
+            vol_ratio_sum += vr
+            vol_ratio_cnt += 1
+            if vr >= 1.5:
+                high_vol_cnt += 1
+
+        sym = str(r.get("symbol") or "")
+        amt = _finite(r.get("amount")) or 0.0
+        b = _board(sym)
+        b_item = boards_map.get(b)
+        if b_item is None:
+            b_item = {"board": b, "count": 0, "up": 0, "down": 0, "amount": 0.0}
+            boards_map[b] = b_item
+        b_item["count"] += 1
+        if pct is not None:
+            if pct > 0:
+                b_item["up"] += 1
+            elif pct < 0:
+                b_item["down"] += 1
+        b_item["amount"] += amt
+
+        n = int(_finite(r.get("consecutive_limit_ups")) or 0)
+        if n > 0:
+            tiers_map[n] = tiers_map.get(n, 0) + 1
+            if sym:
+                tiers_stocks.setdefault(n, []).append({
+                    "symbol": sym,
+                    "name": r.get("name") or "",
+                    "amount": amt,
+                })
+
+        if sealed_ready:
+            if bool(r.get("signal_limit_up")) or n > 0:
+                limit_up += 1
+            if bool(r.get("signal_broken_limit_up")):
+                broken += 1
+            if bool(r.get("signal_limit_down")):
+                limit_down += 1
+
     if sealed_ready:
         limit_up = max(0, limit_up - fake_up)
         limit_down = max(0, limit_down - fake_down)
-
     seal_rate = limit_up / (limit_up + broken) * 100 if (limit_up + broken) > 0 else 0
 
-    def above_ma_count(ma_key: str) -> int:
-        return sum(1 for r in rows if (_finite(r.get("close")) is not None and _finite(r.get(ma_key)) is not None and (_finite(r.get(ma_key)) or 0) > 0 and (_finite(r.get("close")) or 0) > (_finite(r.get(ma_key)) or 0)))
+    avg_turnover = turnover_sum / turnover_cnt if turnover_cnt else 0
+    avg_vol_ratio = vol_ratio_sum / vol_ratio_cnt if vol_ratio_cnt else 1
+    high_vol_pct = high_vol_cnt / vol_ratio_cnt * 100 if vol_ratio_cnt else None
 
-    above_ma5 = above_ma_count("ma5")
-    above_ma20 = above_ma_count("ma20")
-    above_ma60 = above_ma_count("ma60")
-    new_high = sum(1 for r in rows if bool(r.get("signal_n_day_high")) or (_finite(r.get("close")) is not None and _finite(r.get("high_60d")) is not None and (_finite(r.get("close")) or 0) >= (_finite(r.get("high_60d")) or 0)))
-    new_low = sum(1 for r in rows if bool(r.get("signal_n_day_low")) or (_finite(r.get("close")) is not None and _finite(r.get("low_60d")) is not None and (_finite(r.get("close")) or 0) <= (_finite(r.get("low_60d")) or 0)))
-
-    turnovers = [_finite(r.get("turnover_rate")) for r in rows]
-    turnovers = [v for v in turnovers if v is not None]
-    avg_turnover = sum(turnovers) / len(turnovers) if turnovers else 0
-    high_turnover = sum(1 for v in turnovers if v >= 5)
-
-    boards_map: dict[str, dict] = {}
-    for r in rows:
-        b = _board(str(r.get("symbol") or ""))
-        item = boards_map.setdefault(b, {"board": b, "count": 0, "up": 0, "down": 0, "amount": 0.0})
-        item["count"] += 1
-        change = _finite(r.get("change_pct")) or 0
-        if change > 0:
-            item["up"] += 1
-        elif change < 0:
-            item["down"] += 1
-        item["amount"] += _finite(r.get("amount")) or 0
     boards = sorted(boards_map.values(), key=lambda x: x["amount"], reverse=True)
     for b in boards:
         count = b["count"] or 1
         b["up_pct"] = b["up"] / count * 100
 
-    tiers_map: dict[int, int] = {}
-    tiers_stocks: dict[int, list] = {}
-    for r in rows:
-        n = int(_finite(r.get("consecutive_limit_ups")) or 0)
-        if n > 0:
-            tiers_map[n] = tiers_map.get(n, 0) + 1
-            sym = str(r.get("symbol") or "")
-            if sym:
-                tiers_stocks.setdefault(n, []).append({
-                    "symbol": sym,
-                    "name": r.get("name") or "",
-                    "amount": _finite(r.get("amount")) or 0.0,
-                })
     tiers = [
         {
             "boards": k,
@@ -556,13 +597,6 @@ def build_market_overview(
         }
         for k, v in sorted(tiers_map.items(), key=lambda item: -item[0])
     ]
-
-    index_changes = [_finite(r.get("change_pct")) for r in indices]
-    index_changes = [v for v in index_changes if v is not None]
-    vol_ratios = [_finite(r.get("vol_ratio_5d")) for r in rows]
-    vol_ratios = [v for v in vol_ratios if v is not None]
-    avg_vol_ratio = sum(vol_ratios) / len(vol_ratios) if vol_ratios else 1
-    high_vol_pct = sum(1 for v in vol_ratios if v >= 1.5) / len(vol_ratios) * 100 if vol_ratios else None
 
     concept_rank = _dimension_rank(rows, repo, "concept")
     industry_rank = _dimension_rank(rows, repo, "industry", level=2)

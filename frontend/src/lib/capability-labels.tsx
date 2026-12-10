@@ -14,6 +14,8 @@ export const CAP_LABELS: Record<string, { name: string; hint: string }> = {
 
   'depth5':                  { name: '五档盘口',          hint: '买卖五档报价' },
   'depth5.batch':            { name: '五档盘口(批量)',   hint: '批量买卖五档快照' },
+  'full_minute':             { name: '全量分钟',          hint: '盘中全市场当日分钟落盘' },
+  'fund_nav':                { name: '基金净值',          hint: 'ETF历史单位净值' },
   'websocket':               { name: '实时推送(WS)',    hint: '免轮询的实时行情订阅' },
   'financial':               { name: '财务数据',          hint: '利润表 / 资负表 / 现金流 / 关键指标' },
   'adj_factor':              { name: '复权因子',          hint: '让 MA/MACD 等指标在分红送转日不失真' },
@@ -66,7 +68,7 @@ export function MissingCapChip({ capKey, label, to = '/settings?tab=data-sources
 // 矩阵未加载时返回 undefined, 调用方回退 TickFlow 套餐视角, 避免首屏闪烁。
 // 数据来自 useCapabilityMatrix (设置页与其他页面共享同一缓存)。
 
-export type RouteCapId = 'realtime' | 'daily' | 'minute' | 'adj_factor' | 'financial'
+export type RouteCapId = 'realtime' | 'daily' | 'minute' | 'full_minute' | 'depth5' | 'adj_factor' | 'financial' | 'fund_nav'
 
 export function routeCap(matrix: CapabilityMatrix | undefined, id: RouteCapId): CapabilityRoute | undefined {
   return matrix?.capabilities.find(c => c.id === id)

@@ -3,12 +3,12 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useCurrentUser } from '@/lib/auth'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
-import { ScanSearch, Clock, TrendingUp, Star, Filter, Layers, Network, Sparkles, RefreshCw, Settings2, Store, RotateCcw, X, SlidersHorizontal } from 'lucide-react'
+import { ScanSearch, Clock, TrendingUp, Star, Filter, Layers, Network, Sparkles, RefreshCw, Settings2, RotateCcw, X, SlidersHorizontal } from 'lucide-react'
 import { api, genRuleId, type ScreenerStrategy, type ScreenerResult } from '@/lib/api'
 import { fetchMinuteBatchIncremental } from '@/lib/minuteBatchIncremental'
 import { DEFAULT_STRATEGY_NOTIFY_EVENTS } from '@/lib/strategyMonitorEvents'
 import { toast } from '@/components/Toast'
-import { useDataStatus, usePreferences, useCapabilities, useQuoteStatus } from '@/lib/useSharedQueries'
+import { useDataStatus, usePreferences, useQuoteStatus } from '@/lib/useSharedQueries'
 import { useWatchlistBatchAdd } from '@/lib/useSharedMutations'
 import { QK } from '@/lib/queryKeys'
 import { useScreenerRunStatus } from '@/lib/useScreenerRunStatus'
@@ -26,8 +26,6 @@ import { ScreenerFilter as ScreenerFilterType, defaultFilter, filterActive, coun
 import { StrategySettingsDialog } from '@/components/screener/StrategySettingsDialog'
 import { DefaultStrategyParamsDialog } from '@/components/screener/DefaultStrategyParamsDialog'
 import { StrategyPoolDialog } from '@/components/screener/StrategyPoolDialog'
-import { StrategyBuilderDialog } from '@/components/screener/StrategyBuilderDialog'
-import { StrategyStoreDialog } from '@/components/screener/StrategyStoreDialog'
 import { CompositeStrategyDialog } from '@/components/screener/CompositeStrategyDialog'
 import { EarningsGapVerification, EARNINGS_GAP_STRATEGY_ID, useEarningsGapVerification } from '@/components/screener/EarningsGapVerification'
 import { ListColumnCustomizer } from '@/components/ListColumnCustomizer'
@@ -41,9 +39,6 @@ import {
   saveScreenerColumnConfig,
   type ColumnConfig,
 } from '@/lib/screener-columns'
-
-// 获取策略为占位功能, 暂时隐藏入口; 恢复时改回 true
-const SHOW_STRATEGY_STORE = false
 
 export function Screener() {
   const isAdmin = useCurrentUser()?.role === 'admin'
@@ -65,9 +60,6 @@ export function Screener() {
   }, [])
   const [settingsStrategyId, setSettingsStrategyId] = useState<string | null>(null)
   const [showPoolDialog, setShowPoolDialog] = useState(false)
-  const [showBuilder, setShowBuilder] = useState(false)
-  const [builderMode, setBuilderMode] = useState<'create' | 'modify'>('create')
-  const [showStore, setShowStore] = useState(false)
   const [showDefaultParams, setShowDefaultParams] = useState(false)
   const [showComposite, setShowComposite] = useState(false)
   const { pool, addToPool, removeFromPool, reorderPool, prune } = useStrategyPool()
@@ -155,7 +147,7 @@ export function Screener() {
 
   // 统一列表: 不按周期过滤, 日线+分钟策略合并返回, 分钟策略带 timeframes 标识
   const strategies = useQuery({
-    queryKey: [...QK.screenerStrategies('all'), 'all'],
+    queryKey: QK.screenerStrategies('any', 'all'),
     queryFn: () => api.screenerStrategies(undefined, 'all'),
     staleTime: 60_000,  // 策略池清单慢变 (与 Paper 同款), 减少切页重拉
   })
@@ -370,34 +362,29 @@ export function Screener() {
   })
   const klineData = dailyKVisible ? (klineBatch.data?.data ?? {}) : {}
 
-  // 分时列是否启用 → 决定是否加载批量分时数据 (需 kline.minute.batch 能力)
+  // 分时列纯读本地已落盘分钟K，不受在线数据源能力门控
   const intradayColumn = useMemo(() =>
     columns.find(c => c.source.type === 'builtin' && c.source.key === 'intraday' && c.visible),
     [columns],
   )
-  // 分时图依赖分钟K批量数据 (kline.minute.batch), 无数据时开了列也不拉
-  const caps = useCapabilities()
-  // 全量分钟服务健康 (freshness 契约): 健康时本地分区按配置间隔持续落盘,
-  // 分时读本地不受批量上限约束 → 不截断; 与监控设置页共享缓存
-  const refreshStatus = useQuery({
-    queryKey: ['minute-refresh-status'],
-    queryFn: api.minuteRefreshStatus,
-    refetchInterval: 15000,
-  })
-  const fullMinuteHealthy = !!refreshStatus.data?.healthy
-  const hasMinuteBatch = !!caps.data?.capabilities?.['kline.minute.batch']
-  const intradayVisible = !!intradayColumn && hasMinuteBatch && intradayChartVisible
-
-  // 分时数据加载策略 (与自选页一致, 简洁优先):
-  //  - 全量加载当前列表 symbol, 但按数据源 batch 上限截断,
-  //    超出时只取前 batch 只并提示用户, 避免一次性发太多请求打爆 rpm 配额
-  //  - 刷新: minute_intraday_refresh 偏好开启时按用户设定间隔轮询; 否则仅首次加载,
-  //    用户可点表头刷新按钮手动更新
-  const minuteBatchCap = caps.data?.capabilities?.['kline.minute.batch']?.batch ?? 100
+  const intradayVisible = !!intradayColumn && intradayChartVisible
   const quoteStatus = useQuoteStatus()
   const realtimeRunning = quoteStatus.data?.running ?? false
   const intradayRefreshEnabled = prefs?.minute_intraday_refresh ?? false
   const intradayRefreshInterval = prefs?.minute_intraday_refresh_interval ?? 6
+
+  // 全量分钟服务健康 (freshness 契约): 健康时本地分区按配置间隔持续落盘,
+  // 仅开启分时列时查询状态，且仅盘中实时行情运行时按 15s 轮询
+  const refreshStatus = useQuery({
+    queryKey: ['minute-refresh-status'],
+    queryFn: api.minuteRefreshStatus,
+    enabled: intradayVisible,
+    refetchInterval: intradayVisible && realtimeRunning ? 15000 : false,
+  })
+  const fullMinuteHealthy = !!refreshStatus.data?.healthy
+
+  // 分时数据加载策略: 纯读本地分区，全量分钟未就绪时默认按 100 只上限避免单屏过大请求
+  const minuteBatchCap = 100
 
   const allIntradaySymbols = useMemo(
     () => displayRows.map((r: any) => r.symbol),
@@ -661,7 +648,7 @@ export function Screener() {
             </button>
             {/* 创建策略 */}
             <button
-              disabled title="Python 策略由服务器维护者部署" onClick={() => { setBuilderMode('create'); setShowBuilder(true) }}
+              disabled title="Python 策略由服务器维护者部署"
               className="inline-flex items-center gap-1.5 h-7 px-3 rounded-btn
                 text-xs font-medium text-amber-400 border border-amber-400/20 bg-amber-400/5
                 hover:bg-amber-400/15 transition-colors cursor-pointer"
@@ -669,18 +656,6 @@ export function Screener() {
               <Sparkles className="h-3.5 w-3.5" />
               Python 策略仅服务器部署
             </button>
-            {/* 获取策略（占位，敬请期待）— 暂时隐藏 */}
-            {SHOW_STRATEGY_STORE && (
-              <button
-                onClick={() => setShowStore(true)}
-                className="inline-flex items-center gap-1.5 h-7 px-3 rounded-btn
-                  border border-border bg-surface text-xs font-medium text-secondary
-                  hover:text-accent hover:border-accent/50 transition-colors cursor-pointer"
-              >
-                <Store className="h-3.5 w-3.5" />
-                获取策略
-              </button>
-            )}
             {/* 默认基础参数: 之后新建策略默认使用的基础过滤配置 */}
             <button
               onClick={() => setShowDefaultParams(true)}
@@ -1022,25 +997,6 @@ export function Screener() {
           onClose={() => setShowPoolDialog(false)}
         />
       )}
-      <StrategyBuilderDialog
-        open={showBuilder}
-        onClose={() => setShowBuilder(false)}
-        mode={builderMode}
-        existingStrategyIds={allStrategyIds}
-        onSavedId={async (id, researchOnly) => {
-          if (researchOnly) {
-            // AI 策略保存为 research_only 草稿, 不进入策略池, 提示用户去策略池发布
-            toast('AI 策略已保存为草稿，请在策略池「AI」标签发布后使用', 'success')
-            return
-          }
-          const data = await qc.fetchQuery({ queryKey: QK.screenerStrategies('all'), queryFn: () => api.screenerStrategies(), staleTime: 0 })
-          if (!data.presets.some(s => s.id === id)) {
-            throw new Error(`策略 ${id} 已保存但未加载，请检查策略代码`)
-          }
-          addToPool(id)
-
-        }}
-      />
 
       <CompositeStrategyDialog
         open={showComposite}
@@ -1050,11 +1006,6 @@ export function Screener() {
           addToPool(id)
 
         }}
-      />
-
-      <StrategyStoreDialog
-        open={showStore}
-        onClose={() => setShowStore(false)}
       />
     </>
   )

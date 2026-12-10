@@ -142,9 +142,8 @@ async def run_scheduled(repo) -> dict | None:
     """16:00 起每 15 分钟检查一次；只在本地日历确认的交易日运行。"""
     from fastapi import HTTPException
 
-    from app.api.pipeline import trigger_pipeline_job
     from app.jobs.daily_pipeline import _get_app_state
-    from app.services import preferences, trading_day
+    from app.services import job_runner, preferences, trading_day
     from app.services.pipeline_jobs import job_store
 
     now = cn_now()
@@ -160,17 +159,19 @@ async def run_scheduled(repo) -> dict | None:
     if evening_job is not None:
         return evening_job
     key = f"postmarket:{now.date()}"
-    # 既有任务终态已落盘，重启仍能去重；失败或取消不视为完成。
-    if any(job.get("request_key") == key and (job["status"] == "succeeded"
-           or job.get("error") == "用户手动取消")
+    # 既有任务终态已落盘，重启仍能去重；失败不视为完成，手动取消当天不再自动重试。
+    if any(job.get("request_key") == key and (
+            job["status"] == "succeeded"
+            or job.get("outcome") == "cancelled"
+            or job.get("error") == "用户手动取消")
            for job in job_store.list_recent(limit=200)):
         return None
     state = _get_app_state()
     if state is None or not getattr(state, "capabilities", None):
         return None
     try:
-        return await trigger_pipeline_job(repo, state.capabilities,
-                                          getattr(state, "quote_service", None), postmarket=True)
+        return await job_runner.trigger_pipeline_job(repo, state.capabilities,
+                                                     getattr(state, "quote_service", None), postmarket=True)
     except HTTPException as exc:
         if exc.status_code != 409:
             raise

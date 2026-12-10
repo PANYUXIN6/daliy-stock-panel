@@ -457,3 +457,156 @@ def test_assign_pools_blocks_tight_headroom_from_a_but_allows_b_dip():
     assert a_blocked["observation"]["pool"]["reason_code"] == "abnormal_headroom_tight"
     assert b_allowed["observation"]["pool"]["id"] == "B"
     assert b_allowed["observation"]["pool"]["reason_code"] == "dip_full"
+
+
+def test_project_headroom_dual_level_and_intraday_remaining():
+    from app.indicators.abnormal_rules import project_headroom
+
+    # 2 连涨后: 基准 10 -> 10.6 -> 11.25 (2日累计 +12.5%)
+    # 次日(第3日)一般异动 3d (+20%) 红线 = 12.0, 涨幅上限 = 12.0/11.25 - 1 = 6.6667%
+    state = DailyState(INDEX, prev_stock=10.0, prev_index=100.0)
+    advance(state, DAYS[0], 10.6, 100.0, 1.0)
+    advance(state, DAYS[1], 11.25, 100.0, 1.0)
+    before = deepcopy(state)
+
+    # 盘后视角: 基准平盘
+    post = project_headroom(state, DAYS[2], qfq_base=11.25, raw_base=22.5, symbol=SH, mode="next_day")
+    assert state == before
+    assert post["status"] == "known"
+    assert post["mode"] == "next_day"
+    assert post["ordinary_cap_pct"] == pytest.approx(12.0 / 11.25 - 1.0)
+    assert post["ordinary_trigger_price"] == pytest.approx(24.0)
+    assert post["limit_triggers_ordinary"] is True
+    assert post["limit_triggers_severe"] is False
+    assert post["severe_cap_pct"] == pytest.approx(20.0 / 11.25 - 1.0)
+    assert post["severe_trigger_price"] == pytest.approx(40.0)
+
+    # 盘中视角: 基准涨 +1% (101.0), 现价 11.8 (qfq)
+    live = project_headroom(
+        state, DAYS[2], qfq_base=11.25, raw_base=22.5, symbol=SH,
+        est_index=101.0, current_qfq=11.8, mode="today",
+    )
+    assert live["mode"] == "today"
+    # 3d 触线 qfq = 10.0 * (101/100 + 0.20) = 12.1
+    assert live["ordinary_cap_pct"] == pytest.approx(12.1 / 11.25 - 1.0)
+    assert live["ordinary_trigger_price"] == pytest.approx(24.2)
+    assert live["remaining_ordinary_from_last_pct"] == pytest.approx(12.1 / 11.8 - 1.0)
+    # 10d 触线 qfq = 10.0 * (101/100 + 1.0) = 20.1
+    assert live["remaining_severe_from_last_pct"] == pytest.approx(20.1 / 11.8 - 1.0)
+
+
+def test_classify_abnormal_badges_all_five_behaviors():
+    from app.indicators.abnormal_rules import classify_abnormal_badges, project_headroom
+
+    # 1) 绕一般异动: 3d 压线收 +6.28% < +6.67% (closeness ≈ 0.98)
+    s_ord = DailyState(INDEX, prev_stock=10.0, prev_index=100.0)
+    advance(s_ord, DAYS[0], 10.6, 100.0, 1.0)
+    advance(s_ord, DAYS[1], 11.25, 100.0, 1.0)
+    today_hr = project_headroom(s_ord, DAYS[2], 11.25, 11.25, symbol=SH, est_index=100.0, mode="today")
+    res_ord = advance(s_ord, DAYS[2], 11.95, 100.0, 1.0)
+    badges = classify_abnormal_badges(res_ord, today_headroom=today_hr, is_limit_up=False, close_pct=11.95 / 11.25 - 1)
+    assert [b["code"] for b in badges] == ["dodge_ordinary"]
+
+    # 2) 绕严异 + 明日触线预警: 10d 压在 99.5% 线下方
+    s_sev = DailyState(INDEX, prev_stock=10.0, prev_index=100.0)
+    for d, c in zip(DAYS[:4], [11.0, 12.1, 15.0, 19.0], strict=True):
+        advance(s_sev, d, c, 100.0, 1.0)
+    hr_today = project_headroom(s_sev, DAYS[4], 19.0, 19.0, symbol=SH, est_index=100.0, mode="today")
+    res_dodge = advance(s_sev, DAYS[4], 19.95, 100.0, 1.0)
+    hr_next = project_headroom(s_sev, DAYS[5], 19.95, 19.95, symbol=SH, mode="next_day")
+    badges_dodge = classify_abnormal_badges(
+        res_dodge, today_headroom=hr_today, next_day_headroom=hr_next,
+        is_limit_up=False, close_pct=19.95 / 19.0 - 1, high_pct=20.2 / 19.0 - 1,
+    )
+    assert [b["code"] for b in badges_dodge] == ["dodge_severe", "next_day_warning"]
+
+    # 3) 踩线触发 (非涨停却越过严异线) vs 无惧异动破局 (封板触发严异)
+    s_base = DailyState(INDEX, prev_stock=10.0, prev_index=100.0)
+    for d, c in zip(DAYS[:4], [11.0, 12.1, 15.0, 19.0], strict=True):
+        advance(s_base, d, c, 100.0, 1.0)
+    hr_t = project_headroom(s_base, DAYS[4], 19.0, 19.0, symbol=SH, est_index=100.0, mode="today")
+    res_hit = advance(deepcopy(s_base), DAYS[4], 20.05, 100.0, 1.0)
+    assert [b["code"] for b in classify_abnormal_badges(res_hit, today_headroom=hr_t, is_limit_up=False)] == ["tripped_severe"]
+    assert [b["code"] for b in classify_abnormal_badges(res_hit, today_headroom=hr_t, is_limit_up=True)] == ["breakthrough"]
+
+
+def test_negative_severe_and_monitoring_excluded_from_bullish_badges_and_headroom():
+    from app.indicators.abnormal_rules import (
+        classify_abnormal_badges,
+        is_positive_key_monitoring,
+        positive_severe_reasons,
+        project_headroom,
+    )
+
+    # 1) 主板 7 连 -10% 跌停触 -50% 负向严重异动 + 第 8 日反弹涨停（处于负向重点监控期）
+    s_main = DailyState(INDEX, prev_stock=10.0, prev_index=100.0)
+    price = 10.0
+    for i in range(7):
+        prev_p = price
+        price = round(price * 0.9, 4)
+        hr_i = project_headroom(s_main, DAYS[i], prev_p, prev_p, symbol=SH, est_index=100.0, mode="today")
+        res_i = advance(s_main, DAYS[i], price, 100.0, 1.0)
+    assert res_i["status"] == "severe_triggered"
+    assert res_i["recent_events"][-1]["direction"] == "down"
+    assert positive_severe_reasons(res_i) == []
+    assert classify_abnormal_badges(res_i, today_headroom=hr_i, is_limit_up=False) == []
+
+    # 连续第 8 日若再跌后次日涨停仍低于 -50%，project_headroom 不得把负向 10d 误判为涨停触严异
+    s_deep = deepcopy(s_main)
+    deep_p = round(price * 0.9, 4)
+    advance(s_deep, DAYS[7], deep_p, 100.0, 1.0)
+    hr_deep = project_headroom(s_deep, DAYS[8], deep_p, deep_p, symbol=SH, mode="next_day")
+    assert hr_deep["status"] == "known"
+    assert hr_deep["d1_limit_triggers_severe"] is False
+
+    # 第 8 日反弹涨停：处于负向重点监控期，不得贴 breakthrough 也不算正向监控
+    hr_reb = project_headroom(s_main, DAYS[7], price, price, symbol=SH, est_index=100.0, mode="today")
+    res_reb = advance(s_main, DAYS[7], round(price * 1.1, 4), 100.0, 1.0)
+    assert res_reb["key_monitoring"]["active"] is True
+    assert res_reb["key_monitoring_direction"] == "down"
+    assert is_positive_key_monitoring(res_reb) is False
+    assert classify_abnormal_badges(res_reb, today_headroom=hr_reb, is_limit_up=True) == []
+
+    # 2) 创业板 4 连 -20% 跌停触负向 10d 严异 + 次日反弹 +20% 涨停
+    s_gem = DailyState("399102.SZ", prev_stock=10.0, prev_index=100.0)
+    gp = 10.0
+    for i in range(4):
+        prev_gp = gp
+        gp = round(gp * 0.8, 4)
+        hr_g = project_headroom(s_gem, DAYS[i], prev_gp, prev_gp, symbol="300001.SZ", est_index=100.0, mode="today")
+        res_g = advance(s_gem, DAYS[i], gp, 100.0, 1.0)
+    assert res_g["status"] == "severe_triggered"
+    assert positive_severe_reasons(res_g) == []
+    assert classify_abnormal_badges(res_g, today_headroom=hr_g, is_limit_up=False) == []
+    res_g_reb = advance(s_gem, DAYS[4], round(gp * 1.2, 4), 100.0, 1.0)
+    assert res_g_reb["key_monitoring"]["active"] is True
+    assert is_positive_key_monitoring(res_g_reb) is False
+    assert classify_abnormal_badges(res_g_reb, is_limit_up=True) == []
+
+    # 3) 负向 same_dir_10d（创业板 3 次向下一般异动，10d 跌幅控制在 > -50%）
+    s_sd = DailyState("399102.SZ", prev_stock=10.0, prev_index=100.0)
+    sp = 10.0
+    idx = 0
+    for n in range(3):
+        for _ in range(2):
+            sp *= 0.82  # 2日累计 -32.76% <= -30%
+            res_sd = advance(s_sd, DAYS[idx], sp, 100.0, 1.0)
+            idx += 1
+        if n < 2:
+            sp *= 1.18  # 中途反弹，避免 10d 先触 -50%
+            advance(s_sd, DAYS[idx], sp, 100.0, 1.0)
+            idx += 1
+    assert res_sd["status"] == "severe_triggered"
+    assert res_sd["windows"]["same_dir_10d"]["down"] == 3
+    assert positive_severe_reasons(res_sd) == []
+    assert classify_abnormal_badges(res_sd, is_limit_up=False) == []
+
+    # 4) 正向严重异动 + 正向重点监控期内涨停：仍正常贴 breakthrough
+    s_bull = DailyState(INDEX, prev_stock=10.0, prev_index=100.0)
+    for d, c in zip(DAYS[:5], [11.0, 12.1, 15.0, 19.0, 20.9], strict=True):
+        res_b = advance(s_bull, d, c, 100.0, 1.0)
+    assert positive_severe_reasons(res_b) == ["10d"]
+    assert res_b["recent_events"][-1]["direction"] == "up"
+    res_b_next = advance(s_bull, DAYS[5], 22.99, 100.0, 1.0)
+    assert is_positive_key_monitoring(res_b_next) is True
+    assert [b["code"] for b in classify_abnormal_badges(res_b_next, is_limit_up=True)] == ["breakthrough"]

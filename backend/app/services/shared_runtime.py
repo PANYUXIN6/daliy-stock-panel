@@ -10,6 +10,7 @@ import os
 import queue
 import threading
 import time
+import uuid
 import zipfile
 from datetime import date
 from pathlib import Path
@@ -67,14 +68,30 @@ def publish_quotes(quote_service) -> None:
         frames = {key: value if (value := getattr(repo, key, None)) is not None else pl.DataFrame()
                   for key in _FRAME_FIELDS}
         frames['indices'] = quote_service.get_index_quotes()
-        temporary = target / 'quotes.zip.tmp'
-        with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_STORED) as archive:
-            archive.writestr('metadata.json', json.dumps(metadata))
-            for key, frame in frames.items():
-                output = io.BytesIO()
-                frame.write_ipc(output)
-                archive.writestr(key + '.arrow', output.getvalue())
-        os.replace(temporary, target / 'quotes.zip')
+        temporary = target / f'quotes.{os.getpid()}.{uuid.uuid4().hex}.zip.tmp'
+        try:
+            with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_STORED) as archive:
+                archive.writestr('metadata.json', json.dumps(metadata))
+                for key, frame in frames.items():
+                    output = io.BytesIO()
+                    frame.write_ipc(output)
+                    archive.writestr(key + '.arrow', output.getvalue())
+            os.replace(temporary, target / 'quotes.zip')
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+
+
+def publish_runtime_status(app_state) -> None:
+    """轻量推送 capabilities 与行情状态元信息，不打包全市场 quotes.zip。"""
+    qs = getattr(app_state, 'quote_service', None)
+    capset = getattr(app_state, 'capabilities', CapabilitySet())
+    if qs is None:
+        return
+    runtime_bus.publish('runtime_status', {
+        'quotes': qs.status(),
+        'capabilities': capset.to_dict(),
+    }, '*')
 
 
 def publish_data_update(data_dir: Path, datasets: list[str], *, private: bool = False) -> None:
@@ -86,7 +103,8 @@ def publish_data_update(data_dir: Path, datasets: list[str], *, private: bool = 
         from app.services.user_context import current_user
         payload['owner_id'] = current_user().id
     else:
-        atomic_write_text(target / 'data_update.json', json.dumps(payload))
+        with _publish_lock:
+            atomic_write_text(target / 'data_update.json', json.dumps(payload))
     runtime_bus.publish('data_updated', payload, '*')
 
 
@@ -167,8 +185,11 @@ class QuoteMirror:
             for key, value in metadata['dates'].items()
         )
         if dates_changed:
-            with self._repo._lock:
-                self._repo.store._register_views()
+            if hasattr(self._repo, 'rebuild_views'):
+                self._repo.rebuild_views()
+            else:
+                with self._repo._lock:
+                    self._repo.store._register_views()
         self._repo.install_shared_snapshot(frames, metadata['dates'])
         depth = getattr(state, 'depth_service', None)
         saved_depth = metadata.get('depth')
@@ -190,8 +211,8 @@ class QuoteMirror:
 
 def refresh_web_data(state, datasets: list[str]) -> None:
     """刷新文件视图和相关缓存；行情热路径只安装已经计算好的最新日快照。"""
-    if datasets and set(datasets) <= {"evening_report", "evening_report_tracking"}:
-        # Evening GETs read atomic archives directly; no market cache changed.
+    if datasets and set(datasets) <= {"evening_report", "evening_report_tracking", "config"}:
+        # 晚报直读原子归档；config/个人写操作不改变行情 parquet 与 DuckDB 视图。
         return
     from app.api.data import invalidate_data_cache
     from app.api.ext_data import invalidate_dimension_intraday_cache
@@ -200,8 +221,11 @@ def refresh_web_data(state, datasets: list[str]) -> None:
     from app.services.screener import ScreenerService
 
     repo = state.repo
-    with repo._lock:
-        repo.store._register_views()
+    if hasattr(repo, 'rebuild_views'):
+        repo.rebuild_views()
+    else:
+        with repo._lock:
+            repo.store._register_views()
     if any(name in {'daily', 'enriched', 'pipeline', 'all'} for name in datasets):
         repo._enriched_history_cache = None
         repo._enriched_history_start = None

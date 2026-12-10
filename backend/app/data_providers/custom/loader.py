@@ -33,7 +33,7 @@ _LOAD_ERRORS: list[dict] = []
 # available=False 的插件不注册进 _PROVIDERS (不可切换), 但记录状态供 UI 显示安装提示。
 _PLUGIN_STATUS: dict[str, dict] = {}
 
-_NAME_RE = re.compile(r"^[a-z0-9_]+$")
+_NAME_RE = re.compile(r"^[a-z0-9_]+\Z")
 
 
 def plugins_dir() -> Path:
@@ -106,17 +106,28 @@ def _plugin_key_masked(name: str, api_key_env: str) -> str:
 
 
 def plugin_manifest(name: str) -> dict | None:
-    """读取指定插件的 plugin.yaml 清单。"""
-    plugin_dir = plugins_dir() / (name or "")
-    manifest_path = plugin_dir / "plugin.yaml"
-    if not manifest_path.exists():
+    """读取指定插件的 plugin.yaml 清单（fail-closed 校验名称与目录边界）。"""
+    if not name or not _NAME_RE.match(name):
+        return None
+    base = plugins_dir().resolve()
+    plugin_dir = (base / name).resolve()
+    if not plugin_dir.is_relative_to(base):
+        return None
+    manifest_path = (plugin_dir / "plugin.yaml").resolve()
+    if not manifest_path.is_relative_to(plugin_dir) or not manifest_path.is_file():
         return None
     return yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
 
 
 def plugin_dir_of(name: str) -> Path:
-    """返回插件目录路径。"""
-    return plugins_dir() / (name or "")
+    """返回插件目录路径（fail-closed 校验名称与目录边界）。"""
+    if not name or not _NAME_RE.match(name):
+        raise ValueError(f"invalid plugin name: {name!r}")
+    base = plugins_dir().resolve()
+    target = (base / name).resolve()
+    if not target.is_relative_to(base):
+        raise ValueError(f"invalid plugin name: path escape detected ({name!r})")
+    return target
 
 
 def probe_plugin_key(name: str, api_key: str) -> tuple[bool, str]:
@@ -364,13 +375,15 @@ def _config_to_dict(config: CustomSourceConfig) -> dict:
             "response_path": ds.response_path,
             "field_map": dict(ds.field_map),
             **({"transforms": dict(ds.transforms)} if ds.transforms else {}),
+            **({"params": dict(ds.params)} if ds.params else {}),
+            **({"body": dict(ds.body)} if ds.body else {}),
             **({
                 "symbols_param": ds.symbols_param,
                 "start_param": ds.start_param,
                 "end_param": ds.end_param,
             } if ds_name != "realtime" else {}),
-            **({"asset_type_param": ds.asset_type_param} if ds_name == "minute" and ds.asset_type_param else {}),
-            **({"freq_param": ds.freq_param} if ds_name == "minute" and ds.freq_param else {}),
+            **({"asset_type_param": ds.asset_type_param} if ds_name in {"minute", "full_minute"} and ds.asset_type_param else {}),
+            **({"freq_param": ds.freq_param} if ds_name in {"minute", "full_minute"} and ds.freq_param else {}),
             **({"pct_unit": ds.pct_unit} if ds_name == "realtime" and ds.pct_unit else {}),
         }
     return out
@@ -481,6 +494,14 @@ def _sanitize_dataset(ds_name: str, ds_cfg: dict) -> dict:
     }
     if transforms:
         out["transforms"] = transforms
+    if isinstance(ds_cfg.get("params"), dict):
+        params = {str(k): v for k, v in ds_cfg["params"].items() if str(k).strip()}
+        if params:
+            out["params"] = params
+    if isinstance(ds_cfg.get("body"), dict):
+        body = {str(k): v for k, v in ds_cfg["body"].items() if str(k).strip()}
+        if body:
+            out["body"] = body
     if ds_name != "realtime":
         symbols_param = str(ds_cfg.get("symbols_param") or "").strip()
         start_param = str(ds_cfg.get("start_param") or "").strip()
@@ -498,7 +519,7 @@ def _sanitize_dataset(ds_name: str, ds_cfg: dict) -> dict:
         if pct_unit not in ("percent", "decimal"):
             raise ValueError(f"{ds_name}: pct_unit 必须是 percent 或 decimal")
         out["pct_unit"] = pct_unit
-    if ds_name == "minute":
+    if ds_name in {"minute", "full_minute"}:
         asset_type_param = str(ds_cfg.get("asset_type_param") or "").strip()
         freq_param = str(ds_cfg.get("freq_param") or "").strip()
         if asset_type_param:
@@ -510,7 +531,7 @@ def _sanitize_dataset(ds_name: str, ds_cfg: dict) -> dict:
         out.get("start_param", "start_time"),
         out.get("end_param", "end_time"),
     ]
-    if ds_name == "minute":
+    if ds_name in {"minute", "full_minute"}:
         request_params.extend(
             name for name in (out.get("asset_type_param"), out.get("freq_param")) if name
         )

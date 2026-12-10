@@ -52,7 +52,13 @@ def _reconcile_index_asset_type(rule: dict, repo) -> dict:
 
 
 def _sync_engine(request: Request) -> None:
-    """保存/删除后,把最新规则集 reload 到引擎内存态。"""
+    """保存/删除后,把最新规则集 reload 到引擎内存态并失效后台活跃缓存。"""
+    from app.services.user_runtime import invalidate_background_active_cache
+
+    invalidate_background_active_cache()
+    user_runtimes = getattr(request.app.state, "user_runtimes", None)
+    if user_runtimes is not None and hasattr(user_runtimes, "invalidate_background_active"):
+        user_runtimes.invalidate_background_active()
     engine = getattr(runtime_for(request), "monitor_engine", None)
     if engine is not None:
         repo = request.app.state.repo
@@ -157,13 +163,16 @@ def get_options(request: Request):
         {"key": key, "label": label}
         for key, label in INTRADAY_SIGNAL_LABELS.items()
     )
-    # 自定义信号列 (csg_)
+    # 自定义信号列 (日线 csg_ / 盘中 csgi_)
     custom_sigs = []
     try:
+        from app.strategy.custom_signals import INTRADAY_PREFIX, PREFIX, TIMEFRAME_INTRADAY
+
         for cs in load_csg(_data_dir(request)):
             if cs.get("enabled") is not False:
+                prefix = INTRADAY_PREFIX if cs.get("timeframe") == TIMEFRAME_INTRADAY else PREFIX
                 custom_sigs.append({
-                    "key": f"csg_{cs['id']}",
+                    "key": f"{prefix}{cs['id']}",
                     "label": cs.get("name", cs["id"]),
                 })
     except Exception:
@@ -306,15 +315,21 @@ def save_rule(req: RuleModel, request: Request):
     else:
         rule = monitor_rules.normalize(req.model_dump(exclude={"managed_by"}))
         rule = _reconcile_index_asset_type(rule, request.app.state.repo)
-        # 连板梯队封单监控 (type=ladder) 依赖五档盘口数据, 需 Pro+ (DEPTH5_BATCH 能力)。
-        # 无能力时拒绝创建, 避免规则存了却永远无法触发。
+        # 连板梯队封单监控 (type=ladder) 依赖五档盘口能力, 统一按能力矩阵 depth5.usable 门控
         if rule.get("type") == "ladder":
-            from app.tickflow.capabilities import Cap
-            capset = getattr(request.app.state, "capabilities", None)
-            if capset is None or not capset.has(Cap.DEPTH5_BATCH):
+            from app.data_providers.capabilities import build_capability_matrix
+            from app.services import preferences as _prefs
+            from app.tickflow.policy import base_tier_name
+
+            matrix = build_capability_matrix(
+                {"depth5_data_provider": _prefs.get_depth5_data_provider()},
+                tickflow_tier=base_tier_name(),
+            )
+            depth5_cap = next((cap for cap in matrix["capabilities"] if cap["id"] == "depth5"), None)
+            if not depth5_cap or not depth5_cap.get("usable"):
                 raise HTTPException(
                     status_code=403,
-                    detail="封单监控需要 Pro+ 套餐 (批量五档能力),请升级后在「设置」页配置",
+                    detail="封单监控需要五档盘口能力，请在「设置 → 数据源」配置支持五档盘口的数据源",
                 )
         if rule.get("type") == "strategy":
             from app.strategy.engine import StrategyDataContext
@@ -441,15 +456,15 @@ _DEMO_RULES_TEMPLATE = [
     ("个股信号 · 宁德金叉", "signal", "symbols", ["300750.SZ"],
      [{"field": "signal_ma_golden_5_20", "op": "truth"}], "or", "info"),
     ("价格 · 平安跌幅监控", "price", "symbols", ["000001.SZ"],
-     [{"field": "change_pct", "op": "<", "value": -0.03}], "or", "warn", "warn"),
+     [{"field": "change_pct", "op": "<", "value": -0.03}], "or", "warn"),
     ("价格 · 比亚迪RSI超卖", "price", "symbols", ["002594.SZ"],
-     [{"field": "rsi_14", "op": "<", "value": 30}], "and", "warn", "warn"),
+     [{"field": "rsi_14", "op": "<", "value": 30}], "and", "warn"),
     ("市场异动 · 全市场涨停", "market", "all", [],
-     [{"field": "signal_limit_up", "op": "truth"}], "or", "critical", "critical"),
+     [{"field": "signal_limit_up", "op": "truth"}], "or", "critical"),
     ("市场异动 · 全市场炸板", "market", "all", [],
-     [{"field": "signal_broken_limit_up", "op": "truth"}], "or", "warn", "warn"),
+     [{"field": "signal_broken_limit_up", "op": "truth"}], "or", "warn"),
     ("市场异动 · 跌幅超5%", "market", "all", [],
-     [{"field": "change_pct", "op": "<", "value": -0.05}], "or", "warn", "warn"),
+     [{"field": "change_pct", "op": "<", "value": -0.05}], "or", "warn"),
     ("个股信号 · 茅台跌破MA20", "signal", "symbols", ["600519.SH"],
      [{"field": "signal_ma20_breakdown", "op": "truth"}], "or", "info"),
 ]
@@ -467,7 +482,7 @@ def seed_demo_rules(request: Request):
     ts = int(_time.time() * 1000)
     created = []
     i = 0
-    for (name, rtype, scope, symbols, conditions, logic, _severity, sev) in _DEMO_RULES_TEMPLATE:
+    for (name, rtype, scope, symbols, conditions, logic, sev) in _DEMO_RULES_TEMPLATE:
         rule_id = f"demo_{ts}_{i}"
         rule = _demo_rule(rule_id, name, rtype, scope, symbols, conditions, logic, 3600, sev)
         monitor_rules.save_one(_data_dir(request), rule)
@@ -488,13 +503,8 @@ def seed_demo_rules(request: Request):
 
 
 # ── 封单监控模拟触发 (Dev 调试用) ─────────────────────
-@router.post("/test-ladder")
-def test_ladder(request: Request):
-    """模拟触发所有 ladder 规则, 返回命中结果 (不落盘、不推送飞书)。
-
-    用当前 depth_service 的封单数据 + enriched 最新日 close 构造 mock DataFrame,
-    跑 _evaluate_ladder 判断哪些规则会触发。供 Dev 页面调试验证。
-    """
+def _load_ladder_context(request: Request, *, empty_sealed_detail: str):
+    """读取 ladder 调试端点共用的封单映射与最新日行情行。"""
     import polars as pl
 
     repo = request.app.state.repo
@@ -506,12 +516,10 @@ def test_ladder(request: Request):
     if not engine or not engine.has_rule_type("ladder"):
         raise HTTPException(status_code=400, detail="无 ladder 类型监控规则")
 
-    # 最新交易日
     latest = repo.enriched_latest_date()
     if not latest:
         raise HTTPException(status_code=400, detail="无 enriched 数据")
 
-    # 取涨停+跌停封单 {symbol: vol}
     sealed: dict[str, int] = {}
     for is_down in (False, True):
         m = depth_svc.get_sealed_map(latest, is_down=is_down)
@@ -519,78 +527,68 @@ def test_ladder(request: Request):
             vol = (info or {}).get("vol")
             if vol and vol > 0:
                 sealed[sym] = vol
-
     if not sealed:
-        raise HTTPException(status_code=400, detail="无封单数据 (depth 未拉取或无涨停/跌停股)")
+        raise HTTPException(status_code=400, detail=empty_sealed_detail)
 
-    # 取这些 symbol 的 close (算封单额用)
     enriched_today, _ = repo.get_enriched_latest()
-    cols = ["symbol", "close", "change_pct"]
-    avail = [c for c in cols if c in enriched_today.columns]
-    mock = enriched_today.select(avail).filter(pl.col("symbol").is_in(list(sealed.keys())))
+    cols = [c for c in ["symbol", "close", "change_pct"] if c in enriched_today.columns]
+    mock = enriched_today.select(cols).filter(pl.col("symbol").is_in(list(sealed.keys())))
+    row_by_sym = {row["symbol"]: row for row in mock.iter_rows(named=True)}
+    ladder_rules = [
+        r for r in engine.rules.values() if r.get("type") == "ladder" and r.get("enabled", True)
+    ]
+    return repo, engine, latest, sealed, row_by_sym, ladder_rules
 
-    # 注入 _sealed_vol
-    sealed_df = pl.DataFrame({
-        "symbol": list(sealed.keys()),
-        "_sealed_vol": list(sealed.values()),
-    })
-    mock = mock.join(sealed_df, on="symbol", how="inner")
 
-    # 取所有 ladder 规则, 逐条纯条件判断 (绕过引擎 cooldown, 不污染 _last_fire)
-    ladder_rules = [r for r in engine.rules.values() if r.get("type") == "ladder" and r.get("enabled", True)]
+@router.post("/test-ladder")
+def test_ladder(request: Request):
+    """模拟触发所有 ladder 规则, 返回命中结果 (不落盘、不推送飞书)。"""
+    from app.strategy.monitor import evaluate_ladder_entry
+
+    _, _, latest, sealed, row_by_sym, ladder_rules = _load_ladder_context(
+        request,
+        empty_sealed_detail="无封单数据 (depth 未拉取或无涨停/跌停股)",
+    )
+
     all_events = []
     not_triggered = []
-
     for rule in ladder_rules:
         syms = rule.get("symbols", [])
         sym = syms[0] if syms else None
-        metric = rule.get("metric", "sealed_vol")
-        thr = rule.get("threshold", 0)
-        direction = rule.get("direction", "up")
-        warn_label = "炸板预警" if direction == "up" else "翘板预警"
-
-        # 取该 symbol 的封单数据
-        cur_vol = sealed.get(sym) if sym else None
-        row = mock.filter(pl.col("symbol") == sym) if sym else mock.clear()
-        cur_close = row["close"][0] if len(row) and "close" in row.columns else None
-        cur_amt = (cur_vol * 100 * cur_close) if (cur_vol and cur_close) else None
-        cur_val = cur_amt if metric == "sealed_amount" else cur_vol
-
-        # 条件判断: 封单 > 0 且 比较值 <= 阈值
-        if cur_val is not None and cur_val > 0 and cur_val <= thr:
-            if metric == "sealed_amount":
-                sv_text = f"{cur_val / 1e4:.0f}万元"
-                th_text = f"{thr / 1e4:.0f}万元"
-            else:
-                sv_text = f"{cur_val:,.0f} 手"
-                th_text = f"{thr:,.0f} 手"
+        row = row_by_sym.get(sym) if sym else None
+        event, diag = evaluate_ladder_entry(
+            rule,
+            symbol=sym or "",
+            sealed_vol=sealed.get(sym) if sym else None,
+            price=row.get("close") if row else None,
+            change_pct=row.get("change_pct") if row else None,
+            name=sym or "",
+        )
+        if event is not None:
             all_events.append({
-                "rule_id": rule["id"],
-                "rule_name": rule.get("name", ""),
+                "rule_id": event["rule_id"],
+                "rule_name": event["rule_name"],
                 "symbol": sym,
                 "name": sym,
-                "type": warn_label,
-                "message": f"{warn_label} · 封单 {sv_text} ≤ {th_text}",
-                "severity": rule.get("severity", "warn"),
-                "sealed_value": cur_val,
-                "sealed_metric": metric,
-                "current_sealed_vol": cur_vol,
-                "current_sealed_amount": cur_amt,
+                "type": event["type"],
+                "message": event["message"],
+                "severity": event["severity"],
+                "sealed_value": event["sealed_value"],
+                "sealed_metric": event["sealed_metric"],
+                "current_sealed_vol": diag["current_sealed_vol"],
+                "current_sealed_amount": diag["current_sealed_amount"],
             })
         else:
-            reason = "封单数据缺失" if cur_val is None else (
-                f"封单 {cur_val:,.0f} > 阈值 {thr:,.0f}" if cur_val > thr else "封单为 0"
-            )
             not_triggered.append({
                 "rule_id": rule["id"],
                 "rule_name": rule.get("name", ""),
                 "symbol": sym,
-                "metric": metric,
-                "threshold": thr,
-                "current_value": cur_val,
-                "current_sealed_vol": cur_vol,
-                "current_sealed_amount": cur_amt,
-                "reason": reason,
+                "metric": diag["metric"],
+                "threshold": diag["threshold"],
+                "current_value": diag["current_value"],
+                "current_sealed_vol": diag["current_sealed_vol"],
+                "current_sealed_amount": diag["current_sealed_amount"],
+                "reason": diag["reason"],
             })
 
     return {
@@ -612,91 +610,38 @@ def trigger_ladder(request: Request):
     import time
 
     from app.services import alert_store
+    from app.strategy.monitor import evaluate_ladder_entry
 
-    repo = request.app.state.repo
-    depth_svc = getattr(request.app.state, "depth_service", None)
-    engine = getattr(runtime_for(request), "monitor_engine", None)
     quote_svc = getattr(request.app.state, "quote_service", None)
-
-    if not depth_svc:
-        raise HTTPException(status_code=503, detail="depth 服务未初始化")
-    if not engine or not engine.has_rule_type("ladder"):
-        raise HTTPException(status_code=400, detail="无 ladder 类型监控规则")
-
-    latest = repo.enriched_latest_date()
-    if not latest:
-        raise HTTPException(status_code=400, detail="无 enriched 数据")
-
-    # 取封单
-    sealed: dict[str, int] = {}
-    for is_down in (False, True):
-        m = depth_svc.get_sealed_map(latest, is_down=is_down)
-        for sym, info in m.items():
-            vol = (info or {}).get("vol")
-            if vol and vol > 0:
-                sealed[sym] = vol
-    if not sealed:
-        raise HTTPException(status_code=400, detail="无封单数据")
-
-    # 构造真实 rule_events (与 _evaluate_ladder 产出格式一致)
-    import polars as pl
-    enriched_today, _ = repo.get_enriched_latest()
-    cols = [c for c in ["symbol", "close", "change_pct"] if c in enriched_today.columns]
-    mock = enriched_today.select(cols).filter(pl.col("symbol").is_in(list(sealed.keys())))
-    sealed_df = pl.DataFrame({"symbol": list(sealed.keys()), "_sealed_vol": list(sealed.values())})
-    mock = mock.join(sealed_df, on="symbol", how="inner")
+    repo, engine, _, sealed, row_by_sym, ladder_rules = _load_ladder_context(
+        request,
+        empty_sealed_detail="无封单数据",
+    )
 
     now = time.time()
-    rule_events: list[dict] = []
     name_map = {}
     with suppress(Exception):
         inst = repo.get_instruments()
         if not inst.is_empty() and "name" in inst.columns:
             name_map = {r["symbol"]: r["name"] for r in inst.select(["symbol", "name"]).iter_rows(named=True) if r.get("name")}
 
-    for rule in engine.rules.values():
-        if rule.get("type") != "ladder" or not rule.get("enabled", True):
-            continue
+    rule_events: list[dict] = []
+    for rule in ladder_rules:
         sym = rule.get("symbols", [""])[0] if rule.get("symbols") else ""
-        metric = rule.get("metric", "sealed_vol")
-        thr = rule.get("threshold", 0)
-        direction = rule.get("direction", "up")
-        warn_label = "炸板预警" if direction == "up" else "翘板预警"
-
-        row = mock.filter(pl.col("symbol") == sym)
-        if row.is_empty():
+        row = row_by_sym.get(sym)
+        if row is None:
             continue
-        cur_vol = row["_sealed_vol"][0]
-        close_v = row["close"][0] if "close" in row.columns else None
-        cur_val = cur_vol * 100 * close_v if metric == "sealed_amount" else cur_vol
-        if not cur_val or cur_val <= 0 or cur_val > thr:
-            continue  # 不满足条件, 跳过
-
-        if metric == "sealed_amount":
-            sv_text = f"{cur_val / 1e4:.0f}万元"
-            th_text = f"{thr / 1e4:.0f}万元"
-        else:
-            sv_text = f"{cur_val:,.0f} 手"
-            th_text = f"{thr:,.0f} 手"
-
-        rule_events.append({
-            "ts": int(now * 1000),
-            "rule_id": rule["id"],
-            "rule_name": rule.get("name", ""),
-            "source": "ladder",
-            "type": warn_label,
-            "symbol": sym,
-            "name": name_map.get(sym, sym),
-            "message": f"{warn_label} · 封单 {sv_text} ≤ {th_text}",
-            "price": close_v,
-            "change_pct": row["change_pct"][0] if "change_pct" in row.columns else None,
-            "signals": [],
-            "severity": rule.get("severity", "warn"),
-            "conditions": [],
-            "logic": "and",
-            "sealed_value": cur_val,
-            "sealed_metric": metric,
-        })
+        event, _ = evaluate_ladder_entry(
+            rule,
+            symbol=sym,
+            sealed_vol=sealed.get(sym),
+            price=row.get("close"),
+            change_pct=row.get("change_pct"),
+            name=name_map.get(sym, sym),
+            now=now,
+        )
+        if event is not None:
+            rule_events.append(event)
 
     if not rule_events:
         raise HTTPException(status_code=400, detail="当前无 ladder 规则满足触发条件 (封单均 > 阈值)")

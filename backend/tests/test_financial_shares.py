@@ -34,7 +34,9 @@ def test_first_share_sync_fetches_complete_history(tmp_path, monkeypatch):
 
     monkeypatch.setattr(financial_sync, "_fetch_table", fake_fetch)
 
-    rows = financial_sync.sync_shares(tmp_path, CapabilitySet())
+    rows = financial_sync._sync_history_table_for_symbols(
+        "shares", financial_sync._get_symbols(tmp_path), tmp_path, CapabilitySet(),
+    )
 
     assert rows == 2
     assert calls == [(["600000.SH"], False)]
@@ -71,7 +73,9 @@ def test_incremental_share_sync_updates_existing_and_backfills_new_symbols(tmp_p
 
     monkeypatch.setattr(financial_sync, "_fetch_table", fake_fetch)
 
-    rows = financial_sync.sync_shares(tmp_path, CapabilitySet())
+    rows = financial_sync._sync_history_table_for_symbols(
+        "shares", financial_sync._get_symbols(tmp_path), tmp_path, CapabilitySet(),
+    )
 
     assert rows == 3
     assert calls == [(["000001.SZ"], False), (["600000.SH"], True)]

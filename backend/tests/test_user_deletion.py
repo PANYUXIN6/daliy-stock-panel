@@ -1,7 +1,7 @@
 import subprocess
 import sys
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -66,8 +66,7 @@ def test_delete_removes_all_private_files_ledger_sessions_and_events_only_for_ta
             handle = strategy_run_queue.MANAGER.get_or_submit(("deletion-test",), ["demo"], lambda run, owner=owner: run.complete("demo", {"owner": owner.id}))
             handle.future.result(timeout=5)
             paper.create_account(tmp_path, 100000, name="模拟盘")
-            runtime = registry.get(owner)
-            runtime.mining_manager.store.create({}, {}, run_id="saved-run")
+            registry.get(owner)
             for filename in ("strategies/composite/demo.json", "user_data/reports/report.json", "research/analysis.json"):
                 path = user_data_dir() / filename
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -285,33 +284,6 @@ def test_user_deletion_is_owned_by_collector():
     assert collector_owns("DELETE", "/api/users/a")
     assert not collector_owns("PATCH", "/api/users/a")
     assert not collector_owns("GET", "/api/users")
-
-
-def test_queued_mining_job_does_not_start_or_recreate_data_after_deletion(accounts, tmp_path, monkeypatch):
-    import app.services.mining_manager as mining
-    from app.services.user_runtime import UserRuntimeRegistry
-
-    queued = []
-    future = Future()
-    # Model a scheduler that has claimed the task but has not entered its owner scope.
-    future.set_running_or_notify_cancel()
-    def defer(work):
-        queued.append(work)
-        return future
-    monkeypatch.setattr(mining, "submit_research", defer)
-    registry = UserRuntimeRegistry(SimpleNamespace(repo=SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))))
-    owner = accounts.owners[0]
-    with user_scope(owner):
-        runtime = registry.get(owner)
-        runtime.mining_manager.start({}, {}, run_id="queued")
-    accounts.store.prepare_user_deletion(owner.id, actor_id=accounts.admin["id"])
-    queued[0]()
-    future.set_result(None)
-    assert runtime.mining_manager._futures == {}
-    delete_user(accounts.store, owner.id, actor_id=accounts.admin["id"], runtimes=registry)
-    queued[0]()  # A stale scheduler callback must remain harmless after removal.
-    assert not user_data_dir(tmp_path, owner.id).exists()
-    assert accounts.store.get_user(owner.id) is None
 
 
 def test_pending_deletion_does_not_block_other_users_cache_maintenance(accounts, tmp_path):

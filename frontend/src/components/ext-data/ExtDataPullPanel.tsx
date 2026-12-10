@@ -54,9 +54,22 @@ export function ExtDataPullPanel({ config, onSaved }: {
   const [apiKey, setApiKey] = useState('')
   const [keyDirty, setKeyDirty] = useState(false)
   const [keyInfo, setKeyInfo] = useState<{ key_set: boolean; masked_key: string } | null>(null)
+  const [keyError, setKeyError] = useState('')
 
   useEffect(() => {
-    api.extDataApiKey(config.id).then(setKeyInfo).catch(() => {})
+    let cancelled = false
+    setKeyError('')
+    api.extDataApiKey(config.id)
+      .then((info) => {
+        if (!cancelled) setKeyInfo(info)
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setKeyInfo(null)
+          setKeyError(err instanceof Error ? err.message : '读取 API Key 状态失败')
+        }
+      })
+    return () => { cancelled = true }
   }, [config.id])
 
   const [saving, setSaving] = useState(false)
@@ -270,7 +283,12 @@ export function ExtDataPullPanel({ config, onSaved }: {
               <KeyRound className="h-3 w-3 text-muted" />
               <span>接口鉴权 (API Key)</span>
             </div>
-            {authType !== 'none' && keyInfo && (
+            {authType !== 'none' && keyError && (
+              <span className="text-[9px] text-danger" title={keyError}>
+                Key 状态加载失败
+              </span>
+            )}
+            {authType !== 'none' && !keyError && keyInfo && (
               <span className={`text-[9px] ${keyInfo.key_set ? 'text-emerald-500' : 'text-amber-500'}`}>
                 {keyInfo.key_set ? `已设置 ${keyInfo.masked_key}` : '未设置 Key'}
               </span>

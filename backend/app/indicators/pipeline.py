@@ -219,7 +219,12 @@ def validated_factor_events(factors: pl.DataFrame, *, through=None) -> pl.DataFr
     return factors.with_columns(pl.when(~invalid.any().over('symbol')).then('ex_factor').alias('ex_factor'))
 
 
-def _with_adjustment_ratio(raw: pl.DataFrame, factors: pl.DataFrame) -> pl.DataFrame:
+def _with_adjustment_ratio(
+    raw: pl.DataFrame,
+    factors: pl.DataFrame,
+    *,
+    assume_sorted: bool = False,
+) -> pl.DataFrame:
     """按行情日期取截至当日的累计因子 / 全部事件的累计因子，无效因子序列返回空比例。"""
     factors = validated_factor_events(factors.filter(pl.col("symbol").is_in(raw["symbol"].unique().implode())))
     unavailable = factors.filter(pl.col("ex_factor").is_null())["symbol"].unique()
@@ -239,7 +244,7 @@ def _with_adjustment_ratio(raw: pl.DataFrame, factors: pl.DataFrame) -> pl.DataF
         .agg(pl.col("cum_factor").last().alias("total_factor"))
     )
 
-    raw_sorted = raw.sort(["symbol", "date"])
+    raw_sorted = raw if assume_sorted else raw.sort(["symbol", "date"])
 
     # join_asof backward: 每根 K 线取 <= 其 date 的最新累积因子
     # 同时带 trade_date 列用于判断除权日标记
@@ -251,7 +256,7 @@ def _with_adjustment_ratio(raw: pl.DataFrame, factors: pl.DataFrame) -> pl.DataF
         strategy="backward",
     )
 
-    df = df.join(total_factors, on="symbol", how="left")
+    df = df.join(total_factors, on="symbol", how="left", maintain_order="left")
     ratio = pl.col("cum_factor").fill_null(1.0) / pl.col("total_factor").fill_null(1.0)
     is_ex_date = (pl.col("trade_date") == pl.col("date")).fill_null(False)
     if not unavailable.is_empty():
@@ -264,11 +269,16 @@ def _with_adjustment_ratio(raw: pl.DataFrame, factors: pl.DataFrame) -> pl.DataF
     ).drop("trade_date", "cum_factor", "total_factor")
 
 
-def _apply_adj_factor(raw: pl.DataFrame, factors: pl.DataFrame) -> pl.DataFrame:
+def _apply_adj_factor(
+    raw: pl.DataFrame,
+    factors: pl.DataFrame,
+    *,
+    assume_sorted: bool = False,
+) -> pl.DataFrame:
     """对原始 OHLC 应用前复权，保留原始价字段。"""
     if factors.is_empty():
         return raw
-    df = _with_adjustment_ratio(raw, factors)
+    df = _with_adjustment_ratio(raw, factors, assume_sorted=assume_sorted)
     prices = [c for c in ("open", "high", "low", "close") if c in df.columns]
     return df.with_columns(pl.col(prices) * pl.col("_adj_factor")).drop("_adj_factor")
 
@@ -782,7 +792,7 @@ def compute_limit_signals(
     if need_price_limits:
         inst_subset = _attach_no_limit_window(inst_subset)
 
-    df = df.join(inst_subset, on="symbol", how="left", suffix="_inst")
+    df = df.join(inst_subset, on="symbol", how="left", suffix="_inst", maintain_order="left")
 
     if "turnover_rate" in want:
         df = apply_historical_float_shares(df, historical_shares, today=cn_today())
@@ -1006,12 +1016,14 @@ def compute_all(
     df: pl.DataFrame,
     instruments: pl.DataFrame | None = None,
     historical_shares: pl.DataFrame | None = None,
+    *,
+    assume_sorted: bool = False,
 ) -> pl.DataFrame:
     """从 OHLCV 计算全套指标 + 信号。一站式调用。
 
     输入: symbol, date, open, high, low, close, volume, amount, raw_close
     """
-    df = compute_indicators(df)
+    df = compute_indicators(df, assume_sorted=assume_sorted)
     df = compute_signals(df)
     if instruments is not None and not instruments.is_empty():
         df = compute_limit_signals(df, instruments, historical_shares=historical_shares)
@@ -1056,6 +1068,8 @@ def compute_enriched(
     factors: pl.DataFrame | None = None,
     instruments: pl.DataFrame | None = None,
     historical_shares: pl.DataFrame | None = None,
+    *,
+    assume_sorted: bool = False,
 ) -> pl.DataFrame:
     """对原始日 K 应用前复权 + 全量计算指标 + 信号, 产出完整 enriched (含全部指标列)。
 
@@ -1081,18 +1095,21 @@ def compute_enriched(
 
     # 应用前复权（只改 open/high/low/close，raw_close 不受影响）
     if factors is not None and not factors.is_empty():
-        raw = _apply_adj_factor(raw, factors)
+        raw = _apply_adj_factor(raw, factors, assume_sorted=assume_sorted)
+        is_sorted = True
     else:
         raw = raw.with_columns(pl.lit(False).alias("ex_rights"))
+        is_sorted = assume_sorted
 
     # 排序
-    df = raw.sort(["symbol", "date"])
+    df = raw if is_sorted else raw.sort(["symbol", "date"])
 
     # 全量计算指标 + 信号
     df = compute_all(
         df,
         instruments=instruments,
         historical_shares=historical_shares,
+        assume_sorted=True,
     )
 
     return df
@@ -1218,10 +1235,11 @@ def formal_close_date(columns: list[str]) -> pl.Expr:
     return pl.when(pl.col("quote_ts").is_null()).then(day) if "quote_ts" in columns else day
 
 
-def prepare_deviation_history(df: pl.DataFrame) -> pl.DataFrame:
+def prepare_deviation_history(df: pl.DataFrame, *, assume_sorted: bool = False) -> pl.DataFrame:
     """在裁剪单日行情前，取出各窗口个股基期日期并补算缺失的收盘动量。"""
     formal_date = formal_close_date(df.columns)
-    return df.sort("symbol", "date").with_columns(
+    ordered = df if assume_sorted else df.sort("symbol", "date")
+    return ordered.with_columns(
         *[formal_date.shift(n).over("symbol").alias(f"_date_{n}d_ago")
           for n in DEVIATION_WINDOWS if f"_date_{n}d_ago" not in df.columns],
         *[(pl.col("close") / pl.col("close").shift(n).over("symbol") - 1).alias(f"momentum_{n}d")
@@ -1249,7 +1267,11 @@ def _aligned_deviations(joined: pl.DataFrame) -> pl.DataFrame:
 
 
 def attach_deviation_columns(
-    df: pl.DataFrame, data_dir: Path, instruments: pl.DataFrame | None = None,
+    df: pl.DataFrame,
+    data_dir: Path,
+    instruments: pl.DataFrame | None = None,
+    *,
+    assume_sorted: bool = False,
 ) -> pl.DataFrame:
     """为已含 momentum_Nd 的 enriched 帧附着 deviate_Nd 偏离列 (全量/冷路径)。
 
@@ -1267,12 +1289,18 @@ def attach_deviation_columns(
             pl.lit(None, dtype=pl.Float64).alias(f"deviate_{n}d") for n in DEVIATION_WINDOWS
         )
     return _aligned_deviations(
-        prepare_deviation_history(df)
+        prepare_deviation_history(df, assume_sorted=assume_sorted)
         .with_columns(
             _bench_key_expr(df.columns, data_dir, instruments).alias("_bench_ex"),
             formal_close_date(df.columns).alias("_close_date"),
         )
-        .join(bench, left_on=["_bench_ex", "_close_date"], right_on=["bench_key", "date"], how="left")
+        .join(
+            bench,
+            left_on=["_bench_ex", "_close_date"],
+            right_on=["bench_key", "date"],
+            how="left",
+            maintain_order="left",
+        )
         .drop("_close_date")
     )
 
@@ -1469,9 +1497,9 @@ def compute_enriched_history_window(
     for bs in range(0, len(symbols), sym_batch):
         batch = symbols[bs:bs + sym_batch]
         part = df_hist.filter(pl.col("symbol").is_in(batch)).sort(["symbol", "date"])
-        part = compute_indicators(part)
+        part = compute_indicators(part, assume_sorted=True)
         inst_batch = metadata.filter(pl.col("symbol").is_in(batch)) if not metadata.is_empty() else metadata
-        part = attach_deviation_columns(part, data_dir, instruments=inst_batch)
+        part = attach_deviation_columns(part, data_dir, instruments=inst_batch, assume_sorted=True)
         part = compute_signals(part)
         if has_instruments:
             shares_batch = (
@@ -1486,10 +1514,10 @@ def compute_enriched_history_window(
                 if inst_cols:
                     part = part.join(
                         inst_batch.select("symbol", *inst_cols).unique(subset=["symbol"]),
-                        on="symbol", how="left",
+                        on="symbol", how="left", maintain_order="left",
                     )
         # 连续、互不重叠的已排序 symbol 批次, 拼接后天然有序。
-        parts.append(part.sort(["symbol", "date"]))
+        parts.append(part)
     return parts[0] if len(parts) == 1 else pl.concat(parts, how="diagonal_relaxed", rechunk=False)
 
 
@@ -1580,6 +1608,7 @@ def recompute_daily_symbols(
                 factors=factors.filter(pl.col("symbol").is_in(batch)) if not factors.is_empty() else factors,
                 instruments=instruments.filter(pl.col("symbol").is_in(batch)) if not instruments.is_empty() else instruments,
                 historical_shares=shares.filter(pl.col("symbol").is_in(batch)) if not shares.is_empty() else shares,
+                assume_sorted=True,
             )
             output = _select_storage_cols(enriched.filter(pl.col("date") >= start))
             written += repo.replace_enriched_rows(asset_type, output, start=start, symbols=batch, publication=publication)
@@ -1852,6 +1881,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                 factors=batch_factors,
                 instruments=batch_inst,
                 historical_shares=batch_shares,
+                assume_sorted=True,
             )
 
             if not enriched.is_empty():
@@ -1870,7 +1900,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                         date_df_storage = date_df_storage.sort(["symbol"])
                         publication.mark_changed()
                         publication.write_parquet(date_df_storage, out)
-                        written += date_df_storage.height
+                        written += date_df.height
                 else:
                     # 全量模式: 写单批暂存文件 (按 date,symbol 排序 →
                     # 合并期 parquet 行组统计可按日期裁剪), 随即释放本批内存
@@ -2127,9 +2157,19 @@ def compute_enriched_today(
     # ---- KDJ (递推) ----
     kdj_ln = pl.min_horizontal(pl.col("_kdj_8d_low"), pl.col("low"))
     kdj_hn = pl.max_horizontal(pl.col("_kdj_8d_high"), pl.col("high"))
-    rsv = (pl.col("close") - kdj_ln) / (kdj_hn - kdj_ln).fill_null(1e-12) * 100
-    k_today = rsv / 3 + pl.col("kdj_k") * 2 / 3
-    d_today = k_today / 3 + pl.col("kdj_d") * 2 / 3
+    kdj_range = kdj_hn - kdj_ln
+    rsv = pl.when(kdj_range > 0).then((pl.col("close") - kdj_ln) / kdj_range * 100)
+    prev_k = pl.col("kdj_k")
+    prev_d = pl.col("kdj_d")
+    # 与全量 compute_indicators (ewm_mean(..., ignore_nulls=True)) 及矩阵路径同口径：
+    # 9 日零振幅时 RSV 无定义 -> 当日 kdj_k/d/j 置空；次日突破时由 live_agg 携带的
+    # 最近非空 kdj_k/kdj_d 继续递推。
+    k_today = pl.when(rsv.is_not_null()).then(
+        pl.when(prev_k.is_not_null()).then(rsv / 3 + prev_k * 2 / 3).otherwise(rsv)
+    )
+    d_today = pl.when(rsv.is_not_null() & k_today.is_not_null()).then(
+        pl.when(prev_d.is_not_null()).then(k_today / 3 + prev_d * 2 / 3).otherwise(k_today)
+    )
     df = df.with_columns([
         k_today.alias("kdj_k"),
         d_today.alias("kdj_d"),
@@ -2225,6 +2265,7 @@ def compute_enriched_today(
         "ma5": 4, "ma10": 9, "ma20": 19, "ma30": 29, "ma60": 59,
         "vol_ma5": 4, "vol_ma10": 9, "vol_ratio_5d": 5,
         "boll_upper": 19, "boll_lower": 19, "high_60d": 59, "low_60d": 59,
+        "kdj_k": 8, "kdj_d": 8, "kdj_j": 8,
         "momentum_3d": 3, "momentum_5d": 5, "momentum_10d": 10,
         "momentum_20d": 20, "momentum_30d": 30, "momentum_60d": 60,
         "annual_vol_20d": 20,
@@ -2280,9 +2321,6 @@ def compute_enriched_today(
                 .alias("signal_ma10_breakout"),
             ((pl.col("close") < pl.col("ma10")) & (pl.col("_prev_close_enriched") >= pl.col("_prev_ma10")))
                 .alias("signal_ma10_breakdown"),
-            # BOLL 突破
-            (pl.col("close") >= pl.col("boll_upper")).alias("signal_boll_breakout_upper"),
-            (pl.col("close") <= pl.col("boll_lower")).alias("signal_boll_breakdown_lower"),
         ])
 
         df = df.drop([
@@ -2290,10 +2328,12 @@ def compute_enriched_today(
             if c.startswith("_prev_") and c not in {"_prev_consec_up", "_prev_consec_down", "_prev_close_raw"}
         ])
 
-    # N日新高/新低 + 放量
+    # N日新高/新低 + BOLL 突破 + 放量 (不依赖 prev_enriched)
     df = df.with_columns([
         (pl.col("close") >= pl.col("high_60d")).alias("signal_n_day_high"),
         (pl.col("close") <= pl.col("low_60d")).alias("signal_n_day_low"),
+        (pl.col("close") > pl.col("boll_upper")).alias("signal_boll_breakout_upper"),
+        (pl.col("close") < pl.col("boll_lower")).alias("signal_boll_breakdown_lower"),
         (pl.col("vol_ratio_5d") >= 2.0).alias("signal_volume_surge"),
     ])
 
@@ -2372,7 +2412,7 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
 
     inst_subset = _attach_no_limit_window(inst_subset)
 
-    df = df.join(inst_subset, on="symbol", how="left", suffix="_inst")
+    df = df.join(inst_subset, on="symbol", how="left", suffix="_inst", maintain_order="left")
 
     # 换手率: API 有则直接用, 无则从 float_shares 计算
     if (

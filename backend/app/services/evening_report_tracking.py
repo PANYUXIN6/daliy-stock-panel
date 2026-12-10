@@ -124,11 +124,58 @@ def _selected(report: dict) -> list[dict]:
     return [row for row in report.get('records', []) if row.get('selected') is True]
 
 
+def _rollback_day_for_replacement(db, day: str, calendar: list[str]) -> None:
+    """回滚当日旧版本在跟踪库中的登记状态，避免当日重新生成产生重复计数。"""
+    old_versions = [row[0] for row in db.execute('SELECT version FROM reports WHERE day=?', (day,))]
+    if not old_versions:
+        return
+    later = db.execute('SELECT 1 FROM reports WHERE day>? LIMIT 1', (day,)).fetchone()
+    if later:
+        return
+    for old_ver in old_versions:
+        db.execute('DELETE FROM audit_analyses WHERE version=?', (old_ver,))
+        db.execute('DELETE FROM audit_cohorts WHERE version=?', (old_ver,))
+        db.execute('DELETE FROM recommendations WHERE version=?', (old_ver,))
+        db.execute('DELETE FROM reports WHERE version=?', (old_ver,))
+    db.execute('DELETE FROM outcome_evaluations WHERE day=?', (day,))
+    db.execute('DELETE FROM episodes WHERE started_at=? AND historical=0', (day,))
+    prior_days = [row[0] for row in db.execute('SELECT DISTINCT day FROM reports WHERE day<? ORDER BY day', (day,))]
+    cal_pos = {d: idx for idx, d in enumerate(calendar)}
+    affected = db.execute(
+        'SELECT id, started_at FROM episodes WHERE historical=0 AND (ended_at IS NULL OR ended_at=? OR last_seen=?)',
+        (day, day),
+    ).fetchall()
+    for ep in affected:
+        last_seen = db.execute(
+            'SELECT MAX(day) FROM recommendations WHERE episode_id=? AND day<?',
+            (ep['id'], day),
+        ).fetchone()[0]
+        if not last_seen:
+            db.execute('DELETE FROM episodes WHERE id=?', (ep['id'],))
+            continue
+        absence = 0
+        prev_report_day = last_seen
+        for rday in prior_days:
+            if rday <= last_seen:
+                continue
+            p_idx = cal_pos.get(prev_report_day)
+            r_idx = cal_pos.get(rday)
+            if p_idx is None or r_idx is None or r_idx != p_idx + 1:
+                absence = 0
+            absence += 1
+            prev_report_day = rday
+        db.execute(
+            'UPDATE episodes SET last_seen=?, absence_count=?, ended_at=NULL, end_known_at=NULL, end_reason=NULL WHERE id=?',
+            (last_seen, absence, ep['id']),
+        )
+
+
 def _register(db, report: dict, calendar: list[str], *, audit_rows: list[dict] | None = None) -> None:
     version = report['version']
     if db.execute('SELECT 1 FROM reports WHERE version=?', (version,)).fetchone():
         return
     day = report.get('trade_date') or report['date']
+    _rollback_day_for_replacement(db, day, calendar)
     kind = report.get('kind', 'original')
     last = db.execute('SELECT MAX(day) FROM reports').fetchone()[0]
     historical = bool(last and day <= last)

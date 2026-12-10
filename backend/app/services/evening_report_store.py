@@ -77,12 +77,11 @@ def report_view(report: dict) -> dict:
               'kind', 'mode', 'status', 'rule_version',
               'scope_version', 'selection_policy_version', 'disclaimer', 'summary', 'market', 'records', 'selected', 'limitations',
               'events', 'late_generation', 'recovery_note', 'storage_version', 'retention', 'as_of',
-              'wave_rule', 'dip_rule_version', 'regime_route', 'mindset_decision', 'market_eye_ref',
+              'wave_rule', 'wave_starts', 'dip_rule_version', 'regime_route', 'mindset_decision', 'market_eye_ref',
               'branches', 'attack_rule_version', 'variable_definitions', 'industry_status')
     result = {key: report[key] for key in fields if key in report}
     result['records'] = [row for row in report.get('records', []) if row.get('selected')]
-    result['statistics'] = {key: value for key, value in report.get('statistics', {}).items()
-                            if key not in ('selection_path_audit', 'identity_continuity_audit', 'legacy_confirmation_audit')}
+    result['statistics'] = dict(report.get('statistics', {}))
     provenance = report.get('provenance', {})
     classifications = []
     for item in provenance.get('classifications', []):
@@ -156,13 +155,13 @@ class EveningReportStore:
             if not isinstance(report.get('records'), list):
                 raise TypeError('invalid records')
             result = report_view(report) if view else report
-            if refresh_moves:
-                from app.services.abnormal_moves import refresh_report_moves
-                refresh_report_moves(self.root.parent, day, result["records"])
-            return result
         except (TypeError, KeyError, AttributeError):
             logger.warning('晚报归档内容无法读取 %s %s', day, entry['version'], exc_info=True)
             return None
+        if refresh_moves:
+            from app.services.abnormal_moves import refresh_report_moves
+            refresh_report_moves(self.root.parent, day, result["records"])
+        return result
 
     def has_original(self, day: str) -> bool:
         return self.original_metadata(day) is not None
@@ -175,13 +174,27 @@ class EveningReportStore:
                 result.append({'date': path.stem, 'status': 'published', 'versions': [entry]})
         return result
 
-    def save(self, day: str, payload: dict, input_reference: dict, *, before_publish=None) -> dict:
+    def latest_published_date(self, before_or_on: str | None = None) -> str | None:
+        for path in sorted((self.root / 'reports').glob('*.json'), reverse=True):
+            if before_or_on and path.stem > before_or_on:
+                continue
+            if self.original_metadata(path.stem):
+                return path.stem
+        return None
+
+    def save(self, day: str, payload: dict, input_reference: dict, *, before_publish=None,
+             overwrite: bool = False) -> dict:
         with _LOCK:
+            previous_entries: list[dict] = []
             if self._path(day).exists():
-                report = self.get(day)
-                if report is None:
-                    raise ValueError('该日已发布，定稿口径不符或归档无法读取，保留原件')
-                return report
+                if not overwrite:
+                    report = self.get(day)
+                    if report is None:
+                        raise ValueError('该日已发布，定稿口径不符或归档无法读取，保留原件')
+                    return report
+                prior = read_json(self._path(day))
+                if isinstance(prior, dict) and isinstance(prior.get('versions'), list):
+                    previous_entries = [item for item in prior['versions'] if isinstance(item, dict)]
             if payload.get('selection_policy_version', SELECTION_POLICY_VERSION) != SELECTION_POLICY_VERSION:
                 raise ValueError('只能发布现行选股规则的晚报')
             report = {**payload, 'selection_policy_version': SELECTION_POLICY_VERSION, 'date': day, 'mode': 'live', 'status': 'published',
@@ -196,7 +209,7 @@ class EveningReportStore:
             try:
                 for destination, value in files:
                     atomic_json(destination, value)
-                atomic_json(self._path(day), {'versions': [entry]}, before_commit=before_publish)
+                atomic_json(self._path(day), {'versions': [entry, *previous_entries]}, before_commit=before_publish)
             except BaseException:
                 for destination, _ in files:
                     destination.unlink(missing_ok=True)

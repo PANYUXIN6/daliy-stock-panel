@@ -318,6 +318,19 @@ it('晚报精简展示入围分支与主表，隐藏内部评分、辨识度与�
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('斜率')
 })
 
+it('顶部波浪图读取失败支持重试，且刷新晚报联动重拉波浪图', async () => {
+  mocks.indexWaves.mockRejectedValueOnce(new Error('指数服务暂不可用'))
+  await render()
+  expect(host.textContent).toContain('指数波浪读取失败：指数服务暂不可用')
+  await click('重试波浪图')
+  await settle()
+  expect(host.querySelectorAll('[data-wave-chart]')).toHaveLength(2)
+  const calls = mocks.indexWaves.mock.calls.length
+  const refreshBtn = host.querySelector<HTMLButtonElement>('[aria-label="刷新晚报"]')!
+  await act(async () => refreshBtn.click()); await settle(); await settle()
+  expect(mocks.indexWaves.mock.calls.length).toBeGreaterThan(calls)
+})
+
 function observation(index = 0): EveningObservation {
   return { pool: { id: "C", reason: "突破承接未确认", reason_code: "attack_not_confirmed" }, primary_branch: { id: `theme${Math.floor(index / 3)}`, name: `题材${Math.floor(index / 3)}`, rank: 1, score: 60, is_persistent: true }, niche: { id: index % 3 === 2 ? "dragon" : "relay", label: index % 3 === 2 ? "总龙" : "接力", rank: 1, evidence: {} }, board: index % 2 ? 'main' : 'chinext',
     values: { raw_close: 10 + index, change_pct: index / 100, return_5d: index / 100, return_20d: index / 10, identity_score: 40 + index, amount_day: 200000000 },
@@ -486,4 +499,101 @@ it('总龙关注按正负零及缺失数值正确格式化异动空间', async (
       expect(watchText).not.toContain('异动')
     }
   }
+})
+
+it('右上角重新生成按钮仅对管理员在当日16:00-24:00开放，且需二次确认才提交 force=true', async () => {
+  mocks.status.mockResolvedValue({ date: '2026-11-02', status: 'published', can_regenerate: true })
+  mocks.rebuild.mockResolvedValue({ job_id: 'regen-job-1', status: 'generating' })
+
+  // 普通访客不可见
+  await render('guest')
+  expect(host.textContent).not.toContain('重新生成')
+
+  // 管理员但非当日可重生成窗口（can_regenerate=false）不可见
+  mocks.status.mockResolvedValue({ date: '2026-11-02', status: 'published', can_regenerate: false })
+  await act(async () => root.render(null))
+  client.clear()
+  await render('admin')
+  expect(host.textContent).not.toContain('重新生成')
+
+  // 管理员且当日 16:00-24:00（can_regenerate=true）可见，二次确认后调用 force=true
+  mocks.status.mockResolvedValue({ date: '2026-11-02', status: 'published', can_regenerate: true })
+  await act(async () => root.render(null))
+  client.clear()
+  await render('admin')
+  expect(host.textContent).toContain('重新生成')
+  await click('重新生成')
+  expect(host.textContent).toContain('覆盖当日晚报？')
+  expect(mocks.rebuild).not.toHaveBeenCalled()
+  await click('确认')
+  expect(mocks.rebuild).toHaveBeenCalledWith('2026-11-02', true)
+})
+
+it('当日晚报未发布前默认展示上一份定稿并保留当日生成入口，发布后自动切换当日', async () => {
+  let publishedToday = false
+  mocks.status.mockImplementation(async (date: string) => {
+    if (!date) {
+      return publishedToday
+        ? { date: '2026-11-03', status: 'published', can_regenerate: true }
+        : { date: '2026-11-03', status: 'waiting', reason: '等待正式收盘数据', can_generate: true, latest_published_date: '2026-11-02' }
+    }
+    return date === '2026-11-03' && !publishedToday
+      ? { date: '2026-11-03', status: 'waiting', reason: '等待正式收盘数据', can_generate: true }
+      : { date, status: 'published' }
+  })
+  mocks.get.mockImplementation(async (date: string) => {
+    if (date === '2026-11-03' && !publishedToday) return { date: '2026-11-03', status: 'waiting', reason: '等待正式收盘数据' }
+    const report = fixture(date === '2026-11-03' ? 'v2' : 'v1')
+    report.date = report.trade_date = date
+    report.records[0].name = date === '2026-11-03' ? '今日新股' : '昨日旧股'
+    return report
+  })
+  mocks.rebuild.mockResolvedValue({ job_id: 'today-gen-1', status: 'generating' })
+
+  await render('admin')
+  // 默认展示上一份定稿（2026-11-02），顶部提示当日状态，且不展示"重新生成"覆盖按钮
+  expect((host.querySelector('[aria-label="报告日期"]') as HTMLInputElement).value).toBe('2026-11-02')
+  expect(host.textContent).toContain('当前展示上一份晚报（2026-11-02）')
+  expect(host.textContent).toContain('2026-11-03 等待数据')
+  expect(host.textContent).toContain('昨日旧股')
+  expect(host.textContent).not.toContain('重新生成')
+  // 管理员点击生成晚报仍针对当日 2026-11-03 提交
+  await click('生成晚报')
+  expect(mocks.rebuild).toHaveBeenCalledWith('2026-11-03', false)
+
+  // 手动选择今日（2026-11-03）时严格展示今日等待态，不回退上一份
+  await change('报告日期', '2026-11-03')
+  expect(host.textContent).toContain('2026-11-03 · 等待数据')
+  expect(host.textContent).not.toContain('昨日旧股')
+  expect(host.textContent).not.toContain('当前展示上一份晚报')
+
+  // 清空选日回到默认视图，当日发布并刷新后自动切换至今日定稿
+  await change('报告日期', '')
+  expect(host.textContent).toContain('昨日旧股')
+  publishedToday = true
+  await click('刷新'); await settle(); await settle()
+  expect((host.querySelector('[aria-label="报告日期"]') as HTMLInputElement).value).toBe('2026-11-03')
+  expect(host.textContent).toContain('今日新股')
+  expect(host.textContent).not.toContain('当前展示上一份晚报')
+})
+
+it('默认回退加载上一份晚报期间不闪现整块今日未发布状态卡片', async () => {
+  let resolvePrev!: (value: unknown) => void
+  mocks.status.mockResolvedValue({
+    date: '2026-11-03', status: 'waiting', reason: '等待正式收盘数据', latest_published_date: '2026-11-02',
+  })
+  mocks.get.mockImplementation(() => new Promise(resolve => { resolvePrev = resolve }))
+
+  await render()
+  expect(host.textContent).toContain('正在读取 2026-11-02 晚报观察名单…')
+  expect(host.textContent).not.toContain('2026-11-03 · 等待数据')
+
+  const prev = fixture('v1')
+  prev.date = prev.trade_date = '2026-11-02'
+  prev.records[0].name = '上一份定稿股'
+  await act(async () => resolvePrev(prev))
+  await settle(); await settle()
+  expect(host.textContent).toContain('当前展示上一份晚报（2026-11-02）')
+  expect(host.textContent).toContain('上一份定稿股')
+  expect(host.textContent).not.toContain('2026-11-03 · 等待数据')
 })

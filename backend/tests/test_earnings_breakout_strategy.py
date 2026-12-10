@@ -10,11 +10,11 @@ import polars as pl
 import pytest
 from test_earnings_breakout import bars, baseline, calendar, financial_row
 
-from app.backtest.strategy import StrategyDependencyResolver
 from app.services import earnings_breakout as service
 from app.services.financial_versions import read_versions, record_versions, version_path
 from app.services.screener import ScreenerService
 from app.strategy import market_data
+from app.strategy.dependencies import StrategyDependencyResolver
 from app.strategy.engine import StrategyDataContext, StrategyEngine, StrategyResult
 from app.strategy.monitor import MonitorRuleEngine
 

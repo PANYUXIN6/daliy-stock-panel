@@ -6,9 +6,12 @@ from functools import lru_cache
 logger = logging.getLogger(__name__)
 
 
+_MAX_PINYIN_KEYS = 64
+
+
 @lru_cache(maxsize=8192)
 def _name_pinyin_keys(name: str) -> tuple[str, ...]:
-    """返回中文名称所有可能的拼音首字母串 (多音字展开为笛卡尔积)。
+    """返回中文名称可能的拼音首字母串 (去重并限制多音字组合上限防长 ETF 名指数膨胀)。
 
     '平安银行' -> ('PAYH',); '重庆百货' -> ('CQBH', 'CQMH', 'ZQBH', 'ZQMH')。
     非汉字字符原样保留: '万科A' -> ('WKA',)。
@@ -20,7 +23,12 @@ def _name_pinyin_keys(name: str) -> tuple[str, ...]:
         return ()
     keys = [""]
     for group in pinyin(name, style=Style.FIRST_LETTER, heteronym=True):
-        keys = [k + g.upper() for k in keys for g in group]
+        letters = list(dict.fromkeys(g.upper() for g in group if g))
+        if not letters:
+            continue
+        if len(keys) * len(letters) > _MAX_PINYIN_KEYS:
+            letters = letters[:1]
+        keys = [k + g for k in keys for g in letters][:_MAX_PINYIN_KEYS]
     return tuple(keys)
 
 
@@ -120,7 +128,17 @@ def search_instruments(repo, q: str, limit: int, types: list[str]):
                     if len(pinyin_rows) >= remaining:
                         break
             if pinyin_rows:
-                collected.append(pl.DataFrame(pinyin_rows))
+                collected.append(
+                    pl.DataFrame(
+                        pinyin_rows,
+                        schema={
+                            "symbol": pl.Utf8,
+                            "name": pl.Utf8,
+                            "code": pl.Utf8,
+                            "asset_type": pl.Utf8,
+                        },
+                    )
+                )
                 seen.update(r["symbol"] for r in pinyin_rows)
                 remaining -= len(pinyin_rows)
 

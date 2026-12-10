@@ -162,7 +162,8 @@ def test_session_is_checked_before_both_version_and_browse_publication(tmp_path,
         ["600000.SH"], tmp_path, CapabilitySet(), before_write=before_write,
     )
     assert result["updated_symbols"] == ["600000.SH"]
-    assert states == [(False, False), (True, False)]
+    # 最终授权检查必须在 versions 与浏览表任何写盘之前完成，避免中断后两者写撕裂。
+    assert states == [(False, False)]
 
 
 @pytest.mark.parametrize("broken", ["browse", "versions"])

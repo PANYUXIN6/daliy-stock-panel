@@ -103,9 +103,11 @@ def test_numeric_only_specs(data_dir):
 
 
 def test_ensure_synced_registers_and_unregisters(data_dir):
+    from app.factors import registry as _registry
+
     _mk_config(data_dir)
-    assert get_factor(COL) is None
-    ext_factors.ensure_synced(data_dir)
+    assert COL not in _registry._REGISTRY
+    # get_factor("ext_...") 惰性触发同步
     assert get_factor(COL) is not None
     assert COL in custom_signals.allowed_fields()  # 信号字段白名单自动并入
     # 删除配置 → 下次同步注销
@@ -491,8 +493,8 @@ def test_cjk_string_field_end_to_end(data_dir):
 
 
 def test_overlay_ext_timeseries_agrees_with_matrix_and_rejects_snapshot(data_dir):
-    from app.backtest.matrix import build_market_data_matrix
     from app.strategy import overlay
+    from app.strategy.matrix import build_market_data_matrix
     cfg = _mk_config(data_dir)
     write_ext_parquet(pl.DataFrame({
         'symbol': ['A'], 'hot': [5.], 'cnt': [1], 'name': ['AI'],

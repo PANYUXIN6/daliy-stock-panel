@@ -8,13 +8,13 @@ import type { User } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { Dashboard } from './Dashboard'
 
-const mocks = vi.hoisted(() => ({ overview: vi.fn(), refreshCache: vi.fn() }))
+const mocks = vi.hoisted(() => ({ overview: vi.fn(), refreshCache: vi.fn(), matrix: { data: undefined as unknown } }))
 vi.mock('@/components/DatePicker', () => ({ DatePicker: ({ value, onChange }: { value: string; onChange: (date: string) => void }) => <button onClick={() => onChange('2026-10-18')}>日期 {value}</button> }))
 vi.mock('@/lib/api', () => ({ api: { overviewMarket: mocks.overview, refreshCache: mocks.refreshCache } }))
-vi.mock('@/lib/useSharedQueries', () => ({ useDataStatus: () => ({ data: {} }), useCapabilities: () => ({ data: {} }) }))
+vi.mock('@/lib/useSharedQueries', () => ({ useDataStatus: () => ({ data: {} }), useCapabilityMatrix: () => mocks.matrix }))
 vi.mock('@/components/dashboard/useDashboardLayout', () => ({ useDashboardLayout: () => ({ items: [{ i: 'monitor', t: 'monitor' }, { i: 'trend', t: 'trend' }], setItems: vi.fn() }) }))
 vi.mock('@/components/dashboard/registry', () => ({ DEFAULT_LAYOUT: [], widgetDef: vi.fn() }))
-vi.mock('@/components/dashboard/DashboardGrid', () => ({ DashboardGrid: ({ ctx, items }: { ctx: { score: number }; items: { i: string; t: string }[] }) => <div>市场分数 {ctx.score}{items.map(item => <span key={item.i} data-widget={item.t} />)}</div> }))
+vi.mock('@/components/dashboard/DashboardGrid', () => ({ DashboardGrid: ({ ctx, items }: { ctx: { score: number; hasDepth?: boolean; isSealedDegrade?: boolean }; items: { i: string; t: string }[] }) => <div data-has-depth={String(ctx.hasDepth)} data-degraded={String(ctx.isSealedDegrade)}>市场分数 {ctx.score}{items.map(item => <span key={item.i} data-widget={item.t} />)}</div> }))
 vi.mock('@/components/dashboard/AddWidgetPanel', () => ({ AddWidgetPanel: () => null }))
 vi.mock('@/components/StockPreviewDialog', () => ({ StockPreviewDialog: () => null }))
 vi.mock('@/components/DimensionMembersDialog', () => ({ DimensionMembersDialog: () => null }))
@@ -83,4 +83,25 @@ it('切换日期等待期间不展示上日数据，同日期刷新保留有效�
     expect(host.textContent).toContain('日期 2026-10-18')
     expect(host.textContent).not.toContain('市场分数 40')
   } finally { await act(async () => root.unmount()); qc.clear() }
+})
+
+it('看板五档盘口门控以能力路由矩阵 depth5.usable 为准', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  mocks.matrix.data = {
+    tickflow_tier: 'none',
+    capabilities: [{ id: 'depth5', usable: true, effective: 'fuyao', effective_display: '扶摇' }],
+  }
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+  qc.setQueryData(QK.overviewMarket(undefined), { emotion: { score: 50 }, limit: { sealed_ready: true }, quote_status: {} })
+  const host = document.createElement('div'); const root = createRoot(host)
+  try {
+    await act(async () => root.render(<QueryClientProvider client={qc}><Dashboard /></QueryClientProvider>))
+    const grid = host.querySelector('[data-has-depth]')!
+    expect(grid.getAttribute('data-has-depth')).toBe('true')
+    expect(grid.getAttribute('data-degraded')).toBe('false')
+  } finally {
+    mocks.matrix.data = undefined
+    await act(async () => root.unmount())
+    qc.clear()
+  }
 })

@@ -2,13 +2,14 @@
 
 import numpy as np
 
-from app.backtest.matrix import (
+from app.strategy.matrix import (
     MarketDataMatrix,
     SignalMatrix,
-    make_signal_matrix,
+    ma_breakdown_exit,
     matrix_feature,
+    single_signal_matrix,
 )
-from app.backtest.matrix import (
+from app.strategy.matrix import (
     valid_shift as shift,
 )
 
@@ -57,14 +58,22 @@ MAX_HOLD_DAYS = 10
 
 class BrokenBoardRecoveryMatrixStrategy:
     def required_fields(self) -> frozenset[str]:
-        return frozenset({"close", "volume", "raw_close"})
+        return frozenset({"close", "volume", "raw_close", "consecutive_limit_ups"})
 
     def required_warmup_bars(self, params: dict) -> int:
         del params
         return 60
 
     def compute_signals(self, market: MarketDataMatrix, params: dict) -> SignalMatrix:
-        entry = np.ones(market.shape, dtype=bool)
+        # 连板>=2后断板1-2天, 当日出现放量反包信号
+        valid_close = np.isfinite(market.close)
+        consec = market.field("consecutive_limit_ups")
+        prev1 = shift(consec, 1, valid_close)
+        prev2 = shift(consec, 2, valid_close)
+        prev3 = shift(consec, 3, valid_close)
+        broke_1d = (prev1 == 0) & (prev2 >= 2)
+        broke_2d = (prev1 == 0) & (prev2 == 0) & (prev3 >= 2)
+        entry = broke_1d | broke_2d
         if params.get("require_limit_up", True):
             entry &= market.limit_up_locked.astype(bool)
         if params.get("use_volume_filter", True):
@@ -75,16 +84,13 @@ class BrokenBoardRecoveryMatrixStrategy:
             entry &= matrix_feature(market, "change_pct") > float(
                 params.get("change_pct_min", 0.03)
             )
-        ma20 = matrix_feature(market, "ma20")
-        exit_ = (market.close < ma20) & (shift(market.close, 1) >= shift(ma20, 1))
-        return make_signal_matrix(
+        exit_ = ma_breakdown_exit(market, "ma20")
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            exit=exit_.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_limit_up",),
-            exit_signal_ids=("signal_ma20_breakdown",),
+            entry,
+            exit_,
+            entry_id="signal_limit_up",
+            exit_id="signal_ma20_breakdown",
         )
 
 

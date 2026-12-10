@@ -24,14 +24,14 @@
 """
 from __future__ import annotations
 
-import contextlib
 import logging
 import re
+import threading
 from pathlib import Path
 
 import polars as pl
 
-from app.factors.registry import FactorSpec, get_factor, register_factor, unregister_factor
+from app.factors.registry import FactorSpec, replace_ext_factors
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,7 @@ _NUMERIC_DTYPES = frozenset({"int", "float"})
 # 信号通道支持的 dtype: 数值 (Float64) + 字符串 (Utf8, contains/==/!=)
 _SIGNAL_DTYPES = _NUMERIC_DTYPES | {"string"}
 
+_LOCK = threading.RLock()
 # 帧缓存: (data_dir, config_id, mode) -> (目录/分区签名, DataFrame)
 _frame_cache: dict[tuple[str, str, str], tuple[tuple, pl.DataFrame]] = {}
 # 注册同步状态: (data_dir, 配置签名); None/失配 → 下次调用重新同步。
@@ -153,23 +154,12 @@ def ensure_synced(data_dir: Path | None = None) -> None:
     if sig is None:
         return
     key = (str(root), sig)
-    if _sync_state == key:
-        return
-    desired = ext_factor_specs(root)
-    desired_ids = {s.id for s in desired}
-    from app.factors.registry import _REGISTRY
-
-    for fid in [f for f in list(_REGISTRY) if f.startswith(EXT_PREFIX) and f not in desired_ids]:
-        try:
-            unregister_factor(fid)
-        except ValueError:
-            logger.warning("扩展因子注销失败: %s", fid)
-    for spec in desired:
-        if get_factor(spec.id) is not None:
-            with contextlib.suppress(ValueError):
-                unregister_factor(spec.id)
-        register_factor(spec)
-    _sync_state = key
+    with _LOCK:
+        if _sync_state == key:
+            return
+        desired = ext_factor_specs(root)
+        replace_ext_factors(desired)
+        _sync_state = key
 
 
 def _timeseries_signature(ts_dir: Path) -> tuple | None:
@@ -215,7 +205,8 @@ def _timeseries_frame(root: Path, config, fields: list) -> pl.DataFrame:
         return pl.DataFrame()
     key = (str(root), config.id, "timeseries")
     if sig is not None:
-        cached = _frame_cache.get(key)
+        with _LOCK:
+            cached = _frame_cache.get(key)
         if cached is not None and cached[0] == sig:
             return cached[1]
     parts: list[pl.DataFrame] = []
@@ -237,7 +228,8 @@ def _timeseries_frame(root: Path, config, fields: list) -> pl.DataFrame:
         if parts else pl.DataFrame()
     )
     if sig is not None:
-        _frame_cache[key] = (sig, frame)
+        with _LOCK:
+            _frame_cache[key] = (sig, frame)
     return frame
 
 
@@ -252,13 +244,15 @@ def _snapshot_frame(root: Path, config, fields: list) -> pl.DataFrame:
         if sig is None:
             return pl.DataFrame()
         key = (str(root), config.id, "snapshot")
-        cached = _frame_cache.get(key)
+        with _LOCK:
+            cached = _frame_cache.get(key)
         if cached is not None and cached[0] == sig:
             return cached[1]
         frame = _select_fields(pl.read_parquet(path), config, fields, with_date=None)
         if not frame.is_empty():
             frame = frame.unique(subset=["symbol"], keep="last")
-        _frame_cache[key] = (sig, frame)
+        with _LOCK:
+            _frame_cache[key] = (sig, frame)
         return frame
     except Exception as e:  # noqa: BLE001 - 扩展快照加载失败不得中断内置因子计算。
         logger.warning("扩展表 %s 快照读取失败, 跳过: %s", config.id, e, exc_info=True)
@@ -340,9 +334,10 @@ def invalidate_ext_caches(data_dir: Path | None = None, *, keep_strategy_cache: 
     """
     global _sync_state
     root_key = str(_resolve_dir(data_dir))
-    for key in [k for k in _frame_cache if k[0] == root_key]:
-        _frame_cache.pop(key, None)
-    _sync_state = None
+    with _LOCK:
+        for key in [k for k in _frame_cache if k[0] == root_key]:
+            _frame_cache.pop(key, None)
+        _sync_state = None
     if keep_strategy_cache:
         return
     from app.config import settings as _settings

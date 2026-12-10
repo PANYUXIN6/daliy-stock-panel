@@ -2,7 +2,12 @@
 
 import numpy as np
 
-from app.backtest.matrix import MarketDataMatrix, SignalMatrix, make_signal_matrix, matrix_feature
+from app.strategy.matrix import (
+    MarketDataMatrix,
+    SignalMatrix,
+    matrix_feature,
+    single_signal_matrix,
+)
 
 META = {
     "id": "consecutive_limit_ups",
@@ -53,11 +58,10 @@ class ConsecutiveLimitUpsMatrixStrategy:
             entry &= matrix_feature(market, "consecutive_limit_ups") >= int(
                 params.get("min_boards", 2)
             )
-        return make_signal_matrix(
+        return single_signal_matrix(
             market.shape,
-            entry=entry.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            entry_signal_ids=("signal_limit_up",),
+            entry,
+            entry_id="signal_limit_up",
         )
 
 

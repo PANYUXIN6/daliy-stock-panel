@@ -26,6 +26,7 @@ from app.custom.assistant.permissions import require_tool_access
 from app.custom.assistant.prompt import build_system_prompt
 from app.custom.assistant.streaming import stream_openai_round
 from app.services.ai_provider import (
+    _check_input_budget,
     ai_configured,
     current_ai_context_window,
     current_ai_max_output_tokens,
@@ -53,6 +54,7 @@ def _round_checkpoint() -> int:
     except (OSError, AttributeError, TypeError, ValueError, OverflowError):  # 配置异常时退回默认, 不因配置问题掐断对话
         return _TOOL_ROUND_CHECKPOINT
 
+_SESSION_CHECK_INTERVAL_S = 3.0
 _SETTINGS_HINT = "/settings?tab=ai"
 
 
@@ -103,28 +105,14 @@ def _truncate_history(
     return clean[start:], True
 
 
-def _estimate_input_tokens(messages: list[dict[str, Any]]) -> int:
-    """与核心 ai_provider 相同口径的粗估: 中文 1 字 1 token, 其余 4 字符 1 token。"""
-    total = 0
-    for message in messages:
-        text = str(message.get("content") or "") + str(message.get("reasoning_content") or "")
-        cjk = sum(1 for ch in text if "一" <= ch <= "鿿")
-        total += cjk + (len(text) - cjk) // 4 + 1
-    return max(1, total)
-
-
 def _guard_input_budget(messages: list[dict[str, Any]]) -> None:
-    """输入估算超出上下文窗口时提前报错(口径同核心 _check_input_budget)。"""
-    window = current_ai_context_window()
-    if window <= 0:
-        return
-    reserve = current_ai_max_output_tokens()
-    estimated = _estimate_input_tokens(messages)
-    if estimated + reserve > window:
-        raise ValueError(
-            f"输入过长: 估算输入约 {estimated} tokens, 加上输出预算 {reserve} tokens, "
-            f"超过上下文窗口 {window}。请缩短输入, 或在 AI 设置中调大『上下文窗口』。"
-        )
+    """输入估算超出上下文窗口时提前报错（复用 ai_provider._check_input_budget 统一口径）。"""
+    _check_input_budget(
+        messages,
+        max_tokens=None,
+        context_window=current_ai_context_window(),
+        output_reserve=current_ai_max_output_tokens(),
+    )
 
 
 def _parse_tool_arguments(raw: str) -> dict[str, Any]:
@@ -221,7 +209,7 @@ async def chat_stream(
 
     async def execute(name: str, args: dict[str, Any]) -> dict[str, Any]:
         from app.services.auth import AuthError, require_current_session
-        require_current_session()
+        await asyncio.to_thread(require_current_session)
         call_id = assistant_actions.new_call_id()
         await queue.put({
             "type": "tool_call",
@@ -275,7 +263,7 @@ async def chat_stream(
                     "elapsed_ms": int((time.monotonic() - started) * 1000),
                 })
                 return result
-        require_current_session()
+        await asyncio.to_thread(require_current_session)
         result = await assistant_tools.execute_assistant_tool(name, args, tool_ctx)
         elapsed_ms = int((time.monotonic() - started) * 1000)
         event = {
@@ -303,7 +291,8 @@ async def chat_stream(
     async def run() -> None:
         from app.services.auth import require_current_session
         try:
-            require_current_session()
+            await asyncio.to_thread(require_current_session)
+            last_session_check = time.monotonic()
             text_seen = False
             tool_rounds = 0
             round_checkpoint = _round_checkpoint()
@@ -316,15 +305,20 @@ async def chat_stream(
                 tool_calls: list[dict[str, Any]] = []
                 reasoning_content: str | None = None
                 round_context = current_reasoning_context_key()
-                async for event in stream_openai_round(req_messages, schemas, temperature=0.3, timeout=240.0):
-                    require_current_session()
-                    if event["type"] == "text":
-                        round_text.append(event["delta"])
-                        await queue.put({"type": "delta", "content": event["delta"]})
-                    elif event["type"] == "round_end":
-                        tool_calls = event.get("tool_calls") or []
-                        reasoning_content = event.get("reasoning_content")
-                        round_context = event.get("reasoning_context") or round_context
+                async with contextlib.aclosing(
+                    stream_openai_round(req_messages, schemas, temperature=0.3, timeout=240.0)
+                ) as round_stream:
+                    async for event in round_stream:
+                        if time.monotonic() - last_session_check >= _SESSION_CHECK_INTERVAL_S:
+                            await asyncio.to_thread(require_current_session)
+                            last_session_check = time.monotonic()
+                        if event["type"] == "text":
+                            round_text.append(event["delta"])
+                            await queue.put({"type": "delta", "content": event["delta"]})
+                        elif event["type"] == "round_end":
+                            tool_calls = event.get("tool_calls") or []
+                            reasoning_content = event.get("reasoning_content")
+                            round_context = event.get("reasoning_context") or round_context
 
                 if not tool_calls:
                     # 浏览器的一个占位消息承载整次生成，只保存最终答复的推理。

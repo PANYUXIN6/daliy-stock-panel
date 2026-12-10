@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import uuid
 from collections.abc import Callable
@@ -26,6 +25,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from time import time_ns
 from typing import Any, Literal, TypeVar
+
+from app.services.fs_utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
@@ -136,13 +137,17 @@ def _job_sort_key(job: dict[str, Any]) -> tuple[datetime, int]:
 
 
 class JobStore:
-    def __init__(self, max_jobs: int = 50, store_dir: Path = _STORE_DIR, *, recover: bool = True) -> None:
+    def __init__(self, max_jobs: int = 200, store_dir: Path = _STORE_DIR, *, recover: bool = True) -> None:
         self._max_jobs = max_jobs
         self._store_dir = store_dir
         self._active_jobs: dict[str, dict[str, Any]] = {}   # running/pending
         self._active_id: str | None = None
         self._stage_started_at: dict[str, str] = {}
+        self._pending_writes: dict[str, tuple[int, dict[str, Any]]] = {}
+        self._write_seq: int = 0
+        self._flushed_seq: dict[str, int] = {}
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._history: dict[str, tuple[tuple[datetime, int], dict]] | None = None
         self._store_dir.mkdir(parents=True, exist_ok=True)
         if recover:
@@ -150,25 +155,29 @@ class JobStore:
 
     # ===== persistence =====
 
-    def _write_file(self, job: dict[str, Any]) -> None:
-        """将 job 快照写入独立 JSON 文件(create/start/终态均落盘)。
+    def _write_file(self, job: dict[str, Any], *, seq: int | None = None) -> None:
+        """将 job 快照写入独立 JSON 文件(在锁外执行, 经 _io_lock 保序)。"""
+        job_id = job["id"]
+        path = self._store_dir / f"{job_id}.json"
+        payload = json.dumps(job, ensure_ascii=False, indent=None)
+        with self._io_lock:
+            if seq is not None and seq <= self._flushed_seq.get(job_id, 0):
+                return
+            try:
+                atomic_write_text(path, payload)
+                if seq is not None:
+                    self._flushed_seq[job_id] = seq
+            except (OSError, UnicodeError, TypeError, ValueError):
+                logger.warning("failed to write job file %s", path, exc_info=True)
 
-        临时文件 + os.replace 原子替换: get()/list_recent() 等无锁读者
-        不会读到写一半的 JSON —— 否则 _read_file 解析失败按"文件不存在"
-        返回 None, 轮询方会瞬时看到任务凭空消失。
-        """
-        path = self._store_dir / f"{job['id']}.json"
-        tmp = self._store_dir / f"{job['id']}.json.tmp"
+    def _flush_snapshot(self, job_id: str, seq: int, snapshot: dict[str, Any]) -> None:
         try:
-            tmp.write_text(
-                json.dumps(job, ensure_ascii=False, indent=None),
-                encoding="utf-8",
-            )
-            os.replace(tmp, path)
-        except (OSError, UnicodeError, TypeError, ValueError):
-            logger.warning("failed to write job file %s", path, exc_info=True)
-            with suppress(OSError):
-                tmp.unlink()
+            self._write_file(snapshot, seq=seq)
+        finally:
+            with self._lock:
+                pending = self._pending_writes.get(job_id)
+                if pending is not None and pending[0] == seq:
+                    self._pending_writes.pop(job_id, None)
 
     def _read_file(self, job_id: str) -> dict[str, Any] | None:
         """从磁盘读取单个 job 文件。"""
@@ -182,19 +191,55 @@ class JobStore:
             return None
 
     def _delete_oldest(self) -> None:
-        """删除最老的 job 文件,保持文件数量 < max_jobs。"""
-        try:
-            files = sorted(self._store_dir.glob("*.json"), key=lambda f: f.stat().st_mtime)
-        except OSError:
-            return
-        while len(files) >= self._max_jobs:
-            oldest = files.pop(0)
+        """按 created_at_ns 优先淘汰非当日最老 job 文件，必要时再淘汰当日最老非活跃记录以维持 max_jobs 上限。"""
+        from app.market_time import CN_TZ, cn_today
+
+        today = cn_today()
+        with self._lock:
+            active_ids = set(self._active_jobs)
+        with self._io_lock:
             try:
-                oldest.unlink()
-                if self._history is not None:
-                    self._history.pop(oldest.stem, None)
+                paths = list(self._store_dir.glob("*.json"))
             except OSError:
-                logger.warning("failed to delete old job file %s", oldest, exc_info=True)
+                return
+            if len(paths) < self._max_jobs:
+                return
+            entries: list[tuple[bool, int, Path]] = []
+            for path in paths:
+                if path.stem in active_ids:
+                    continue
+                try:
+                    stat = path.stat()
+                    created_ns = stat.st_mtime_ns
+                    is_today = datetime.fromtimestamp(stat.st_mtime, tz=CN_TZ).date() == today
+                    with suppress(OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
+                        raw = json.loads(path.read_text("utf-8"))
+                        if isinstance(raw, dict):
+                            if isinstance(raw.get("created_at_ns"), int):
+                                created_ns = raw["created_at_ns"]
+                            ts_text = raw.get("started_at") or raw.get("last_progress_at") or raw.get("finished_at")
+                            if isinstance(ts_text, str) and ts_text:
+                                is_today = _parse_utc(ts_text).astimezone(CN_TZ).date() == today
+                            else:
+                                is_today = datetime.fromtimestamp(created_ns / 1e9, tz=CN_TZ).date() == today
+                    entries.append((is_today, created_ns, path))
+                except OSError:
+                    continue
+            entries.sort(key=lambda item: (item[0], item[1]))
+            to_remove = len(paths) - self._max_jobs + 1
+            removed_ids: list[str] = []
+            for _, _, oldest in entries[:max(0, to_remove)]:
+                try:
+                    oldest.unlink()
+                    self._flushed_seq.pop(oldest.stem, None)
+                    removed_ids.append(oldest.stem)
+                except OSError:
+                    logger.warning("failed to delete old job file %s", oldest, exc_info=True)
+        if removed_ids:
+            with self._lock:
+                if self._history is not None:
+                    for jid in removed_ids:
+                        self._history.pop(jid, None)
 
     def _job_files_sorted(self) -> list[dict[str, Any]]:
         """按开始/创建时间排序，同秒旧记录使用原文件时间，不改写旧文件。"""
@@ -253,12 +298,13 @@ class JobStore:
             )
             self._write_file(j)
 
-        # 只有负责恢复的采集进程持有内存索引；只读进程仍能看到跨进程的新归档。
+        # 只有负责恢复的采集进程持有内存索引；磁盘扫描在锁外执行。
+        recovered_history = {
+            job["id"]: (_job_sort_key(job), _summary(job))
+            for job in self._job_files_sorted()
+        }
         with self._lock:
-            self._history = {
-                job["id"]: (_job_sort_key(job), _summary(job))
-                for job in self._job_files_sorted()
-            }
+            self._history = recovered_history
 
     # ===== lifecycle =====
 
@@ -298,6 +344,8 @@ class JobStore:
                     return self._active_id, False
 
             job_id = uuid.uuid4().hex[:10]
+            # 必须在释放 self._lock 暴露 _active_id 之前注册取消标志，避免并发 terminate 丢失取消信号
+            _register_cancel_flag(job_id)
             # last_progress_at 锚定创建时刻: pending 阶段(executor 排队/等重任务槽)
             # 也要有「已知存活」基准, 否则从未上报进度的排队任务永远不进 reap 视野。
             created_at = _now_iso()
@@ -324,10 +372,13 @@ class JobStore:
             self._active_jobs[job_id] = job
             self._stage_started_at[job_id] = created_at
             self._active_id = job_id
-            # pending 即落盘: 进程在 start() 前死亡时记录也不丢
-            self._delete_oldest()
-            self._write_file(job)
-        _register_cancel_flag(job_id)
+            self._write_seq += 1
+            seq = self._write_seq
+            snapshot = deepcopy(job)
+            self._pending_writes[job_id] = (seq, snapshot)
+        # 清理旧文件与 pending 落盘均在 self._lock 外执行
+        self._delete_oldest()
+        self._flush_snapshot(job_id, seq, snapshot)
         return job_id, True
 
     def start(self, job_id: str) -> None:
@@ -341,8 +392,12 @@ class JobStore:
             # 心跳基准初始化为启动时刻: start() 到首次 progress() 之间的
             # 初始化阶段(解析标的池等)同样计入停滞计时。
             j["last_progress_at"] = j["started_at"]
-            # running 快照落盘: 进程死亡后由下次启动的 _reap_orphans 补录
-            self._write_file(j)
+            self._write_seq += 1
+            seq = self._write_seq
+            snapshot = deepcopy(j)
+            self._pending_writes[job_id] = (seq, snapshot)
+        # running 快照落盘在锁外执行: 进程死亡后由下次启动的 recover_interrupted 补录
+        self._flush_snapshot(job_id, seq, snapshot)
 
     def succeed(self, job_id: str, result: Any) -> None:
         with self._lock:
@@ -359,17 +414,26 @@ class JobStore:
             j["duration_s"] = _duration_s(j)
             if self._active_id == job_id:
                 self._active_id = None
-            self._write_file(j)
             if self._history is not None:
                 self._history[job_id] = (_job_sort_key(j), _summary(j))
+            self._write_seq += 1
+            seq = self._write_seq
+            snapshot = deepcopy(j)
+            self._pending_writes[job_id] = (seq, snapshot)
+        self._flush_snapshot(job_id, seq, snapshot)
 
-    def fail(self, job_id: str, error: str) -> None:
+    def fail(self, job_id: str, error: str, *, cancelled: bool | None = None) -> None:
         with self._lock:
             j = self._active_jobs.pop(job_id, None)
             if not j:
                 return
             j["status"] = "failed"
-            j["outcome"] = "cancelled" if error == "用户手动取消" else "failed"
+            if cancelled is True:
+                j["outcome"] = "cancelled"
+            elif cancelled is False:
+                j["outcome"] = "failed"
+            else:
+                j["outcome"] = "cancelled" if error == "用户手动取消" else "failed"
             j["finished_at"] = _now_iso()
             self._finish_stage(j, j["finished_at"])
             self._finish_tasks(j, j["outcome"], j["finished_at"])
@@ -377,9 +441,13 @@ class JobStore:
             j["duration_s"] = _duration_s(j)
             if self._active_id == job_id:
                 self._active_id = None
-            self._write_file(j)
             if self._history is not None:
                 self._history[job_id] = (_job_sort_key(j), _summary(j))
+            self._write_seq += 1
+            seq = self._write_seq
+            snapshot = deepcopy(j)
+            self._pending_writes[job_id] = (seq, snapshot)
+        self._flush_snapshot(job_id, seq, snapshot)
 
     # ===== progress =====
 
@@ -506,27 +574,36 @@ class JobStore:
     # ===== query =====
 
     def get(self, job_id: str) -> dict[str, Any] | None:
-        # 取锁与 succeed()/fail() 的「pop 出内存 → 终态落盘」串行,
-        # 避免轮询方恰好落在两者之间, 瞬时看到任务凭空消失。
+        # 优先读内存中的活跃 job 或尚在落盘的终态快照；磁盘读取在锁外执行。
         with self._lock:
-            # 内存中的活跃 job 优先
             j = self._active_jobs.get(job_id)
             if j:
                 return self._snapshot(j)
-            # 否则从磁盘读
-            return self._read_file(job_id)
+            pending = self._pending_writes.get(job_id)
+            if pending is not None:
+                return deepcopy(pending[1])
+        return self._read_file(job_id)
 
     def list_recent(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
-            history = self._history
-            if history is None:
-                history = {job["id"]: (_job_sort_key(job), _summary(job))
-                           for job in self._job_files_sorted()}
-            rows = dict(history)
-            for jid, job in self._active_jobs.items():
-                rows[jid] = (_job_sort_key(job), _summary(self._snapshot(job)))
-            ordered = sorted(rows.values(), key=lambda row: row[0], reverse=True)
-            return [deepcopy(summary) for _, summary in ordered[:limit]]
+            has_history = self._history is not None
+            if has_history:
+                rows = dict(self._history)
+                for jid, job in self._active_jobs.items():
+                    rows[jid] = (_job_sort_key(job), _summary(self._snapshot(job)))
+        if not has_history:
+            disk_rows = {
+                job["id"]: (_job_sort_key(job), _summary(job))
+                for job in self._job_files_sorted()
+            }
+            with self._lock:
+                rows = disk_rows
+                for jid, (_, snap) in self._pending_writes.items():
+                    rows[jid] = (_job_sort_key(snap), _summary(snap))
+                for jid, job in self._active_jobs.items():
+                    rows[jid] = (_job_sort_key(job), _summary(self._snapshot(job)))
+        ordered = sorted(rows.values(), key=lambda row: row[0], reverse=True)
+        return [deepcopy(summary) for _, summary in ordered[:limit]]
 
     def active_id(self) -> str | None:
         with self._lock:
@@ -594,31 +671,38 @@ class JobStore:
                 self.terminate(
                     jid,
                     f"超时自动取消: 排队等待重任务执行槽 {int(stalled_s)}s 超过阈值 {timeout_s}s — "
-                    "槽位可能被长回测或未正常退出的残留任务占用, 请稍后重试; 若持续出现请重启后端")
+                    "槽位可能被长回测或未正常退出的残留任务占用, 请稍后重试; 若持续出现请重启后端",
+                    cancelled=False,
+                )
             else:
                 logger.warning(
                     "reap_stale: 强制取消卡死 job %s (进度停滞 %.0fs > 阈值 %ss, 总运行 %.0fs)",
                     jid, stalled_s, timeout_s, total_s)
-                self.terminate(jid, f"超时自动取消: 进度停滞 {int(stalled_s)}s 超过阈值 {timeout_s}s,已请求终止")
+                self.terminate(
+                    jid,
+                    f"超时自动取消: 进度停滞 {int(stalled_s)}s 超过阈值 {timeout_s}s,已请求终止",
+                    cancelled=False,
+                )
         elif not queued and total_s > HARD_JOB_TIMEOUT_S:
             logger.warning(
                 "reap_stale: 强制取消 job %s (总运行 %.0fs 超过硬上限 %ss)",
                 jid, total_s, HARD_JOB_TIMEOUT_S)
-            self.terminate(jid, f"超时自动取消: 总运行 {int(total_s)}s 超过硬上限,已请求终止")
+            self.terminate(
+                jid,
+                f"超时自动取消: 总运行 {int(total_s)}s 超过硬上限,已请求终止",
+                cancelled=False,
+            )
 
-    def terminate(self, job_id: str, message: str) -> None:
-        """标记失败 + 请求协作式终止 + 强制释放执行槽(带所有权)。
+    def terminate(self, job_id: str, message: str, *, cancelled: bool | None = None) -> None:
+        """标记失败 + 请求协作式终止。
 
-        reap_stale(判定卡死)与手动取消端点共用。
+        执行槽统一由工作线程退出时的 finally 释放，确保在途预取/写盘/finalize
+        完全退出前不会放行新写入者（遵循 docs/postmarket-pipeline.md 取消契约）。
         """
         # 先置 cancel flag 再标失败: fail() 弹出记录后,僵尸线程的 progress()
         # 依赖 flag(而非记录)感知取消。
         request_cancel(job_id)
-        self.fail(job_id, message)
-        # 强制释放重任务槽(按所有权): 卡死线程可能永远回不来释放。
-        # job 已标记 failed 且已请求终止; 僵尸线程即使后续短暂写盘,
-        # 也会在下一个分块回调处自行退出, 下次拉取会覆盖, 安全。
-        release_run_slot(job_id)
+        self.fail(job_id, message, cancelled=cancelled)
 
     def clear(self) -> None:
         """清空所有任务（内存 + 磁盘文件 + 取消标志）。"""
@@ -627,7 +711,10 @@ class JobStore:
             if self._history is not None:
                 self._history.clear()
             self._stage_started_at.clear()
+            self._pending_writes.clear()
             self._active_id = None
+        with self._io_lock:
+            self._flushed_seq.clear()
             for f in self._store_dir.glob("*.json"):
                 with suppress(OSError):
                     f.unlink()

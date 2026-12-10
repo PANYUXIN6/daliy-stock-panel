@@ -5,6 +5,9 @@ import hashlib
 import json
 import re
 from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlsplit
 
 import anyio
@@ -22,8 +25,6 @@ from app.services.ai_metering import (
 OPENAI_COMPAT_PROVIDER = "openai_compat"
 OPENAI_PROVIDER = "openai"
 CODEX_CLI_PROVIDER = "codex_cli"
-CODEX_DEFAULT_COMMAND = "codex"
-CODEX_SUPPORTED_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh"}
 OPENAI_DEFAULT_REASONING_EFFORT = "high"
 
 
@@ -88,19 +89,7 @@ def current_openai_model() -> str:
     return secrets_store.get_ai_config("ai_model", settings.ai_model)
 
 
-def current_codex_model() -> str:
-    stored = secrets_store.load()
-    model = stored.get("ai_codex_model")
-    # 旧版本的两种 provider 共用 ai_model。仅在旧配置仍启用 Codex 时回退读取,
-    # 避免把正常的 OpenAI-compatible 模型误当作 Codex 模型。
-    if model is None and current_ai_provider() == CODEX_CLI_PROVIDER:
-        model = stored.get("ai_model")
-    return normalize_codex_model(str(model or ""))
-
-
 def current_ai_model() -> str:
-    if current_ai_provider() == CODEX_CLI_PROVIDER:
-        return current_codex_model()
     return current_openai_model()
 
 
@@ -165,7 +154,7 @@ def _resolve_max_tokens(max_tokens: int | None) -> int | None:
     return max(1, min(int(max_tokens), cap))
 
 
-def _estimate_input_tokens(messages: Sequence[Message]) -> int:
+def _estimate_input_tokens(messages: Sequence[dict[str, Any]]) -> int:
     """粗略估算输入 token 数: 中文按 1 字 1 token, 其余按 4 字符 1 token。"""
     total = 0
     for m in messages:
@@ -175,69 +164,37 @@ def _estimate_input_tokens(messages: Sequence[Message]) -> int:
     return max(1, total)
 
 
-def _check_input_budget(messages: Sequence[Message], *, max_tokens: int | None) -> None:
+def _check_input_budget(
+    messages: Sequence[dict[str, Any]],
+    *,
+    max_tokens: int | None,
+    context_window: int | None = None,
+    output_reserve: int | None = None,
+) -> None:
     """输入估算超出上下文窗口时给出明确报错, 避免上游 400 或静默截断。
 
     token 计数不精确, 仅作安全网: 用中/英文混合估算, 只有明显超窗才拒绝;
     用户可在 AI 设置里调大『上下文窗口』。max_tokens=None(输出放开)时用
     配置上限作输出预留估计。
     """
-    context_window = current_ai_context_window()
-    if context_window <= 0:
+    window = current_ai_context_window() if context_window is None else context_window
+    if window <= 0:
         return
-    output_reserve = max_tokens if max_tokens is not None else current_ai_max_output_tokens()
+    reserve = (
+        output_reserve
+        if output_reserve is not None
+        else (max_tokens if max_tokens is not None else current_ai_max_output_tokens())
+    )
     est = _estimate_input_tokens(messages)
-    if est + output_reserve > context_window:
+    if est + reserve > window:
         raise ValueError(
-            f"输入过长: 估算输入约 {est} tokens, 加上输出预算 {max_tokens} tokens, "
-            f"超过上下文窗口 {context_window}。请缩短输入, 或在 AI 设置中调大『上下文窗口』。"
+            f"输入过长: 估算输入约 {est} tokens, 加上输出预算 {reserve} tokens, "
+            f"超过上下文窗口 {window}。请缩短输入, 或在 AI 设置中调大『上下文窗口』。"
         )
-
-
-def current_codex_command() -> str:
-    return normalize_codex_command(
-        secrets_store.get_ai_config("ai_codex_command", settings.ai_codex_command),
-        strict=False,
-    )
-
-
-def current_codex_reasoning_effort() -> str:
-    return normalize_codex_reasoning_effort(
-        secrets_store.get_ai_config(
-            "ai_codex_reasoning_effort",
-            settings.ai_codex_reasoning_effort,
-        )
-    )
 
 
 def is_codex_cli_provider(provider: str | None = None) -> bool:
     return (provider or current_ai_provider()) == CODEX_CLI_PROVIDER
-
-
-def normalize_codex_model(model: str) -> str:
-    value = model.strip()
-    aliases = {
-        "gpt5.5": "gpt-5.5",
-        "gpt5.6": "gpt-5.6-sol",
-        "gpt5.6-sol": "gpt-5.6-sol",
-        "gpt5.6-terra": "gpt-5.6-terra",
-        "gpt5.6-luna": "gpt-5.6-luna",
-    }
-    return aliases.get(value.lower(), value)
-
-
-def normalize_codex_reasoning_effort(effort: str | None) -> str:
-    value = (effort or "").strip().lower()
-    return value if value in CODEX_SUPPORTED_REASONING_EFFORTS else ""
-
-
-def normalize_codex_command(command: str | None, *, strict: bool = True) -> str:
-    value = (command or "").strip()
-    if not value or value.lower() == CODEX_DEFAULT_COMMAND:
-        return CODEX_DEFAULT_COMMAND
-    if strict:
-        raise ValueError("Codex CLI 仅支持使用默认 codex 命令自动解析, 不支持自定义可执行路径")
-    return CODEX_DEFAULT_COMMAND
 
 
 _VERSION_SEGMENT_RE = re.compile(r"/v\d+(?:\.\d+)?$", re.IGNORECASE)
@@ -413,6 +370,144 @@ async def _run_openai_message_once(
                 permit.settle(success=success)
 
 
+@dataclass
+class OpenAIStreamSession:
+    """已建立的 OpenAI 兼容流式会话（统一 usage 提取、完成校验与结算标记）。"""
+
+    stream: Any
+    permit: Any
+    model: str
+    base_url: str
+    reasoning_context: str
+    succeeded: bool = False
+
+    async def chunks(self) -> AsyncIterator[Any]:
+        """逐帧产出上游 chunk，并在消费前自动提取累计 usage（含无 choices 的尾帧）。"""
+        async for chunk in self.stream:
+            if self.permit is not None:
+                self.permit.record_usage(getattr(chunk, "usage", None))
+            yield chunk
+
+    def require_complete(self, finish_reason: str, *, allow_tools: bool = False) -> None:
+        if self.permit is not None:
+            require_complete_finish(finish_reason, allow_tools=allow_tools)
+
+    def mark_success(self) -> None:
+        self.succeeded = True
+
+
+@asynccontextmanager
+async def open_openai_stream(
+    messages: Sequence[dict[str, Any]],
+    *,
+    temperature: float | None,
+    max_tokens: int | None = None,
+    timeout: float = 180.0,
+    prefer_final_answer: bool = False,
+    tools: Sequence[dict[str, Any]] | None = None,
+    prepare_messages: bool = False,
+    missing_key_message: str = "AI API Key 未配置, 请在后端 .env 配置 AI_API_KEY 并重启服务",
+) -> AsyncIterator[OpenAIStreamSession]:
+    """面向 messages + tools 的底层 OpenAI 兼容流式原语。
+
+    统一封装客户端构建、400 不支持参数降级重试、首包前受控传输重试、
+    usage 自动提取、CancelScope 屏蔽关闭流与计量结算。
+    """
+    ai_key = secrets_store.get_ai_key()
+    if not ai_key:
+        raise RuntimeError(missing_key_message)
+
+    model = current_ai_model()
+    base_url = secrets_store.get_ai_config("ai_base_url", settings.ai_base_url)
+    req_messages = (
+        prepare_tool_messages(messages, model=model, base_url=base_url)
+        if prepare_messages
+        else list(messages)
+    )
+    reasoning_context = current_reasoning_context_key(model=model, base_url=base_url)
+    kwargs = _openai_kwargs(
+        temperature=temperature,
+        max_tokens=max_tokens,
+        model=model,
+        base_url=base_url,
+        prefer_final_answer=prefer_final_answer,
+        tools=tools,
+    )
+    include_usage = True
+    transport_retries = 0
+    while True:
+        permit = prepare_metered_call(
+            model=model,
+            base_url=base_url,
+            messages=req_messages,
+            tools=tools,
+            max_tokens=kwargs.get("max_tokens"),
+        )
+        request_kwargs = (
+            permit.request_kwargs(kwargs, stream=True, include_usage=include_usage)
+            if permit
+            else kwargs
+        )
+        try:
+            client = (
+                _openai_client(ai_key, timeout, base_url=base_url)
+                if permit
+                else _openai_client(ai_key, timeout)
+            )
+            stream = await client.chat.completions.create(
+                model=model,
+                messages=req_messages,
+                **request_kwargs,
+                stream=True,
+            )
+            break
+        except BaseException as exc:
+            if permit:
+                permit.settle(success=False)
+            retry_kwargs = (
+                _openai_retry_kwargs(exc, request_kwargs)
+                if isinstance(exc, Exception)
+                else None
+            )
+            if permit and permit.strict and retry_kwargs is not None and "extra_body" not in retry_kwargs:
+                retry_kwargs = None
+            if retry_kwargs is not None:
+                if "stream_options" in request_kwargs and "stream_options" not in retry_kwargs:
+                    include_usage = False
+                kwargs = retry_kwargs
+                continue
+            if isinstance(exc, Exception) and permit and await retry_metered_request(exc, transport_retries):
+                transport_retries += 1
+                continue
+            if isinstance(exc, Exception) and _is_openai_transport_error(exc):
+                raise RuntimeError(_format_openai_error(exc)) from exc
+            raise
+
+    session = OpenAIStreamSession(
+        stream=stream,
+        permit=permit,
+        model=model,
+        base_url=base_url,
+        reasoning_context=reasoning_context,
+    )
+    try:
+        yield session
+    except Exception as exc:
+        if _is_openai_transport_error(exc):
+            raise RuntimeError(_format_openai_error(exc)) from exc
+        raise
+    finally:
+        try:
+            with anyio.CancelScope(shield=True):
+                await stream.close()
+        except BaseException:
+            session.succeeded = False
+            raise
+        finally:
+            if permit:
+                permit.settle(success=session.succeeded)
+
+
 @limited_ai
 async def _stream_openai(
     messages: Sequence[Message],
@@ -422,76 +517,19 @@ async def _stream_openai(
     timeout: float,
     prefer_final_answer: bool,
 ) -> AsyncIterator[str]:
-    ai_key = secrets_store.get_ai_key()
-    if not ai_key:
-        raise RuntimeError("AI API Key 未配置, 请在后端 .env 配置 AI_API_KEY 并重启服务")
-
-    model = current_ai_model()
-    base_url = secrets_store.get_ai_config("ai_base_url", settings.ai_base_url)
-    req_messages = list(messages)
-
-    kwargs = _openai_kwargs(
+    async with open_openai_stream(
+        messages,
         temperature=temperature,
         max_tokens=max_tokens,
-        model=model,
-        base_url=base_url,
+        timeout=timeout,
         prefer_final_answer=prefer_final_answer,
-    )
-    include_usage = True
-    transport_retries = 0
-    while True:
-        permit = prepare_metered_call(
-            model=model, base_url=base_url, messages=req_messages, tools=None,
-            max_tokens=kwargs.get("max_tokens"),
-        )
-        request_kwargs = permit.request_kwargs(kwargs, stream=True, include_usage=include_usage) if permit else kwargs
-        stream = None
-        success = False
-        try:
-            client = (
-                _openai_client(ai_key, timeout, base_url=base_url)
-                if permit else _openai_client(ai_key, timeout)
-            )
-            stream = await client.chat.completions.create(
-                model=model,
-                messages=req_messages,
-                **request_kwargs,
-                stream=True,
-            )
-            async for piece in _iter_openai_text(
-                stream, usage_callback=permit.record_usage if permit else None,
-                strict_finish=permit is not None,
-            ):
-                yield piece
-            success = True
-            return
-        except Exception as exc:
-            # 仅首包前重试，每个实际请求独立记录；正文开始后不重放。
-            retry_kwargs = _openai_retry_kwargs(exc, request_kwargs) if stream is None else None
-            if permit and permit.strict and retry_kwargs is not None and "extra_body" not in retry_kwargs:
-                retry_kwargs = None
-            if retry_kwargs is not None:
-                if "stream_options" in request_kwargs and "stream_options" not in retry_kwargs:
-                    include_usage = False
-                kwargs = retry_kwargs
-                continue
-            if stream is None and permit and await retry_metered_request(exc, transport_retries):
-                transport_retries += 1
-                continue
-            if _is_openai_transport_error(exc):
-                raise RuntimeError(_format_openai_error(exc)) from exc
-            raise
-        finally:
-            try:
-                if stream is not None:
-                    with anyio.CancelScope(shield=True):
-                        await stream.close()
-            except BaseException:
-                success = False
-                raise
-            finally:
-                if permit:
-                    permit.settle(success=success)
+    ) as session:
+        async for piece in _iter_openai_text(
+            session.chunks(),
+            strict_finish=session.permit is not None,
+        ):
+            yield piece
+        session.mark_success()
 
 
 _LENGTH_FINISH_REASONS = {"length", "max_tokens", "max_output_tokens"}

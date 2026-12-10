@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import logging
 import math
-import re
 from datetime import date
 from pathlib import Path
 from statistics import median
@@ -31,6 +30,7 @@ from app.services import (
     market_eye,
     trading_day,
 )
+from app.services.evening_report_rules import is_tradable_record as _is_tradable_record
 from app.services.evening_report_store import EveningReportStore, atomic_json, read_json
 from app.services.shared_runtime import publish_data_update
 from app.tickflow.repository import _partition_files_in_range, _scan_kline_files
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 INTRADAY_SLOTS = ("0925", "1430")
 JOB_ID_1430 = "evening_slot_1430"
 INTRADAY_VERSION = "evening-intraday-v1"
-_GEM_RE = re.compile(r"^30[01]\d{3}\.SZ$")
+_GEM_RE = evening_report_gem_washout.GEM_RE
 
 
 def intraday_slot_path(data_dir: Path, day: str, slot: str) -> Path:
@@ -156,16 +156,6 @@ def _previous_trade_date(data_dir: Path, day_str: str) -> str | None:
     return days[-1] if days else None
 
 
-def _is_tradable_record(row: dict) -> bool:
-    if not row.get("selected"):
-        return False
-    obs = row.get("observation") or {}
-    pool_id = (obs.get("pool") or {}).get("id")
-    if pool_id in ("A", "B", "W"):
-        return True
-    return pool_id == "S" and (obs.get("slow_climb") or {}).get("grade") == "T0"
-
-
 def _scan_formal_enriched(
     repo,
     data_dir: Path,
@@ -196,7 +186,7 @@ def _scan_formal_enriched(
                 keep = [c for c in dict.fromkeys(["symbol", "date", *columns]) if c in schema_names]
                 lf = lf.select(keep)
             return guarded_collect(lf)
-        except Exception:  # noqa: BLE001 - 磁盘历史扫描失败时优雅降级为空表
+        except (OSError, pl.exceptions.PolarsError):
             logger.warning("读取 kline_daily_enriched 失败: %s..%s", start, end, exc_info=True)
             return pl.DataFrame()
     if hasattr(repo, "get_enriched_range") and callable(repo.get_enriched_range):
@@ -207,7 +197,8 @@ def _scan_formal_enriched(
                 if "quote_ts" in df.columns:
                     df = df.filter(pl.col("quote_ts").is_null())
                 return df
-        except Exception:  # noqa: BLE001
+        except (OSError, pl.exceptions.PolarsError):
+            logger.warning("通过 repo 读取 enriched 历史失败: %s..%s", start, end, exc_info=True)
             return pl.DataFrame()
     return pl.DataFrame()
 
@@ -223,7 +214,7 @@ def _prev_limit_context(
         return set(), set(), {}
     lookback_days = [date.fromisoformat(d) for d in prior_days[-3:]]
     prev_d = lookback_days[-1]
-    cols = ["symbol", "date", "close", "volume", "amount", "raw_close", "raw_high", "raw_low", "consecutive_limit_ups", "quote_ts"]
+    cols = ["symbol", "date", "low", "close", "volume", "amount", "raw_close", "raw_high", "raw_low", "consecutive_limit_ups", "quote_ts"]
     frame = _scan_formal_enriched(repo, data_dir, lookback_days, columns=cols)
     if frame.is_empty():
         return set(), set(), {}
@@ -658,18 +649,10 @@ def _gem_pre_check(
     sym: str,
     day: date,
 ) -> tuple[float, float, float, float, float, float, float] | None:
-    """D-1 首板/非一字 + D 日未涨跌停/涨跌幅/守MA5 快速前置过滤。"""
+    """D-1 首板/非一字 + D 日未涨跌停/涨跌幅/守MA5 快速前置过滤（复用盘后 W 轨核心规则）。"""
     if not row or not d1 or is_risk_warning_name(row.get("name")):
         return None
-    if d1.get("consecutive_limit_ups") != 1:
-        return None
-    p_rh, p_rl = _finite(d1.get("raw_high")), _finite(d1.get("raw_low"))
-    vol_prev, d1_amt = _finite(d1.get("volume")), _finite(d1.get("amount"))
-    if not (p_rh and p_rl and p_rh > p_rl > 0 and vol_prev and vol_prev > 0 and d1_amt and d1_amt > 0):
-        return None
     is_lu, is_ld = _row_limit_flags(row, sym, day)
-    if is_lu or is_ld:
-        return None
     rc = _finite(row.get("raw_close", row.get("close")))
     rl = _finite(row.get("raw_low", row.get("low")))
     c_qfq = _finite(row.get("close", rc))
@@ -678,17 +661,29 @@ def _gem_pre_check(
     pc = _finite(row.get("prev_close"))
     vol_d = _finite(row.get("volume"))
     cpos = _close_position(row)
-    if (rc is None or rl is None or c_qfq is None or l_qfq is None
-            or ma5 is None or ma5 <= 0 or cpos is None or vol_d is None or vol_d <= 0):
-        return None
     chg = _finite(row.get("change_pct"))
     if chg is None:
-        chg = (c_qfq / pc - 1.0) if (pc and pc > 0) else None
-    if chg is None or not (-0.075 - 1e-12 <= chg <= 0.035 + 1e-12):
+        chg = (c_qfq / pc - 1.0) if (c_qfq is not None and pc and pc > 0) else None
+    if rc is None or rl is None:
         return None
-    if c_qfq < ma5 - 1e-12 or l_qfq < ma5 * 0.985 - 1e-12 or cpos < 0.45 - 1e-12:
+    checked = evening_report_gem_washout.check_washout_today_and_d1(
+        d1,
+        close_qfq=c_qfq,
+        low_qfq=l_qfq,
+        ma5=ma5,
+        chg=chg,
+        cpos=cpos,
+        vol_d=vol_d,
+        is_limit_up=is_lu,
+        is_limit_down=is_ld,
+        require_d1_signal_limit_up=False,
+    )
+    if checked is None:
         return None
-    return rc, c_qfq, ma5, cpos, vol_d, vol_prev, d1_amt
+    vol_prev, d1_amt, vol_ratio_d1 = checked
+    return rc, float(c_qfq), float(ma5), float(cpos), vol_ratio_d1, vol_prev, d1_amt
+
+
 def _select_gem_washout_1430(
     live_map: dict[str, dict],
     prev_lu: set[str],
@@ -736,39 +731,39 @@ def _select_gem_washout_1430(
         if (fin_map.get(sym) or {}).get("excluded") is True or sym in dump_set:
             continue
         sym_rows = hist_by_sym[sym]
-        rc, c_qfq, ma5, cpos, vol_d, vol_prev, d1_amt = pre[sym]
+        rc, c_qfq, ma5, cpos, vol_ratio_d1, _, d1_amt = pre[sym]
         amts_5 = [a for d in prior_days[-5:] if (a := _finite((sym_rows.get(d) or {}).get("amount"))) and a > 0]
-        avg_5 = sum(amts_5) / len(amts_5) if amts_5 else 0.0
-        if max(d1_amt, avg_5) < 3e8:
-            continue
         prior_20 = [a for d in prior_days[-21:-1] if (a := _finite((sym_rows.get(d) or {}).get("amount"))) and a > 0]
-        if len(prior_20) < 10 or median(prior_20) <= 0:
+        c_d2 = _finite((sym_rows.get(d2_day) or {}).get("close"))
+        c_d22 = _finite((sym_rows.get(d22_day) or {}).get("close"))
+        c_d62 = _finite((sym_rows.get(d62_day) or {}).get("close")) if d62_day is not None else None
+        scored = evening_report_gem_washout.score_washout_history(
+            d1_amt=d1_amt,
+            amts_5=amts_5,
+            prior_20_amts=prior_20,
+            vol_ratio_d1=vol_ratio_d1,
+            cpos=cpos,
+            c_d2=c_d2,
+            c_d22=c_d22,
+            c_d62=c_d62,
+            micro_row=micro_map.get((sym, prev_day)),
+            close_qfq=c_qfq,
+            ma5=ma5,
+        )
+        if scored is None:
             continue
-        d1_ratio = d1_amt / median(prior_20)
-        micro_row = micro_map.get((sym, prev_day))
-        micro_ok, purity = evening_report_gem_washout._micro_purity(micro_row)
-        if not micro_ok or (micro_row is None and not (0.8 - 1e-12 <= d1_ratio <= 6.0 + 1e-12)):
-            continue
-        vol_ratio_d1 = vol_d / vol_prev
-        vol_cap, min_cpos = (1.60, 0.50) if d1_ratio < 2.2 else ((1.15, 0.45) if d1_ratio <= 3.5 else (0.90, 0.45))
-        if vol_ratio_d1 > vol_cap + 1e-12 or cpos < min_cpos - 1e-12:
-            continue
-        c_d2, c_d22 = _finite((sym_rows.get(d2_day) or {}).get("close")), _finite((sym_rows.get(d22_day) or {}).get("close"))
-        if not (c_d2 and c_d2 > 0 and c_d22 and c_d22 > 0 and (c_d2 / c_d22 - 1.0) < 0.20):
-            continue
-        if d62_day is not None:
-            c_d62 = _finite((sym_rows.get(d62_day) or {}).get("close"))
-            if c_d62 and c_d62 > 0 and (c_d2 / c_d62 - 1.0) >= 0.40:
-                continue
+        d1_low = _finite((d1_rows.get(sym) or {}).get("low")) or _finite((d1_rows.get(sym) or {}).get("raw_low"))
+        plan = evening_report_gem_washout.washout_plan({"close": c_qfq, "raw_close": rc, "ma5": ma5}, d1_low)
         vw = vwap_map.get(sym)
-        ranked.append(((-purity, vol_ratio_d1, abs(c_qfq / ma5 - 1.0), sym), {
+        ranked.append(((-scored["purity"], scored["vol_ratio_d1"], scored["abs_dist_ma5"], sym), {
             "symbol": sym, "name": live_map[sym].get("name") or name_map.get(sym) or sym, "track": "gem_washout",
             "price": round(rc, 2), "ma5": round(ma5, 2), "close_position": round(cpos, 3),
-            "vol_ratio_d1": round(vol_ratio_d1, 3), "purity_score": purity,
+            "vol_ratio_d1": round(scored["vol_ratio_d1"], 3), "purity_score": scored["purity"],
             "vwap": round(vw, 2) if vw is not None else None, "vwap_checked": vw is not None and vw > 0,
+            **({"support_price": round(plan["support_price"], 2), "stop_price": round(plan["stop_price"], 2)} if plan else {}),
         }))
     ranked.sort(key=lambda item: item[0])
-    return [row for _, row in ranked[:3]]
+    return [row for _, row in ranked[:evening_report_gem_washout.MAX_QUOTA]]
 
 
 def _screen_1430_candidates(

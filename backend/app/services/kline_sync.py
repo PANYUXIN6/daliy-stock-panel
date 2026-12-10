@@ -23,14 +23,23 @@ from typing import TYPE_CHECKING, Any
 import polars as pl
 
 from app.data_providers.base import AssetType
+from app.data_providers.normalizer import (
+    ADJ_DETAIL_COLS,
+    normalize_adj_factors,
+    normalize_daily,
+)
+from app.data_providers.normalizer import (
+    CANONICAL_DAILY_COLS as CANONICAL_DAILY_COLS,
+)
 from app.indicators.pipeline import filter_halt_days
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.services import minute_adjust, preferences
 from app.services.daily_coverage import DailyCoverage
+from app.services.fs_utils import atomic_write_parquet as _atomic_write_parquet
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
 from app.tickflow.rate_limits import chunked, resolve_limit, sleep_between_batches
-from app.tickflow.repository import KlineRepository, replace_with_retry
+from app.tickflow.repository import KlineRepository
 
 if TYPE_CHECKING:
     from app.data_providers.custom.provider import GenericHTTPProvider
@@ -74,72 +83,15 @@ def _sdk_call_with_deadline(fn: Callable[[], Any], *, timeout_s: float = _SDK_CA
     return outcome.get("result")
 
 
-def _atomic_write_parquet(df: pl.DataFrame, out) -> None:
-    """先写临时文件再原子替换, 避免进程中断留下损坏的 parquet。
-
-    与 repository._atomic_write_parquet 同语义。adj_factor 的 all.parquet 是全市场
-    单文件、每次「读→concat→原地写」, 直接 write_parquet(out) 在进程被 kill
-    (dev.sh 清端口用 kill -9)、reap 超时或断电时会留下半截文件, 之后复权视图
-    scan_parquet 整条链路报错、enriched 全市场重算不出。临时文件后缀 .tmp 不匹配
-    *.parquet glob, 不会被扫描误读。Windows 下目标正被并发读取时由
-    replace_with_retry 短退避穿过。
-    """
-    tmp = out.with_name(out.name + ".tmp")
-    df.write_parquet(tmp)
-    replace_with_retry(tmp, out)
-
-
-# 标准列(无论 SDK 返回什么形状,我们把它规范成这套)
-CANONICAL_DAILY_COLS = [
-    "symbol", "date", "open", "high", "low", "close", "volume", "amount",
-]
-
-
 def _normalize_daily(df_in, default_symbol: str | None = None,
                      coverage: DailyCoverage | None = None) -> pl.DataFrame:
-    """把 SDK 返回的 pandas/任意 DataFrame 规范成 canonical 列。"""
-    if df_in is None or len(df_in) == 0:
-        return pl.DataFrame()
-
-    if not isinstance(df_in, pl.DataFrame):
-        df = pl.from_pandas(df_in.reset_index() if hasattr(df_in, "reset_index") else df_in)
-    else:
-        df = df_in
-
-    # 兼容字段名差异
-    rename_map = {
-        "ts_code": "symbol",
-        "trade_date": "date",
-        "vol": "volume",
-        "amt": "amount",
-        "datetime": "date",
-    }
-    df = df.rename({k: v for k, v in rename_map.items() if k in df.columns})
-
-    if "symbol" not in df.columns and default_symbol is not None:
-        df = df.with_columns(pl.lit(default_symbol).alias("symbol"))
-
-    # 类型规范
-    if "date" in df.columns and df.schema["date"] != pl.Date:
-        df = df.with_columns(pl.col("date").cast(pl.Date, strict=False))
-
-    for col in ("open", "high", "low", "close"):
-        if col in df.columns:
-            df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
-    for col in ("volume", "amount"):
-        if col in df.columns:
-            df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
-
-    if {"symbol", "date"} <= set(df.columns):
-        df = df.unique(["symbol", "date"], keep="last", maintain_order=True)
-    if coverage is not None:
-        coverage.observe(df)
-    # 过滤停牌日 (open/high 为 0; close 可能被填充为前收盘价, 不能用全零判断)
-    df = filter_halt_days(df)
-
-    # 只保留 canonical 列
-    keep = [c for c in CANONICAL_DAILY_COLS if c in df.columns]
-    return df.select(keep)
+    """把 SDK 返回的 pandas/任意 DataFrame 规范成 canonical 列（委托 normalizer）。"""
+    return normalize_daily(
+        df_in,
+        default_symbol=default_symbol,
+        coverage=coverage,
+        include_quote_ts=False,
+    )
 
 
 def _instruments_symbol_index(data_dir) -> dict[str, list[str]] | None:
@@ -269,6 +221,8 @@ def _iter_tickflow_daily_frames(symbols, *, count=None, batch_size=None, rpm=Non
             logger.warning("batch fetch failed for %d symbols (chunk %d/%d): %s",
                            len(chunk), i + 1, len(chunks), e)
             failed_syms.extend(chunk)
+            if on_chunk_done:
+                on_chunk_done(i + 1, len(chunks))
             continue
 
         # False 直转: timestamp(UTC 毫秒) → 北京墙钟 datetime 列,
@@ -402,12 +356,28 @@ def sync_and_persist_daily_batch(
     if not symbols:
         return _finalize(0)
 
+    def _refresh_kline_daily_view() -> None:
+        try:
+            d = repo.store.data_dir.as_posix()
+            sql = (
+                f"CREATE OR REPLACE VIEW kline_daily AS "
+                f"SELECT * FROM read_parquet('{d}/kline_daily/**/*.parquet', union_by_name=true)"
+            )
+            lock = getattr(repo, "_lock", None)
+            if lock is not None:
+                with lock:
+                    repo.db.execute(sql)
+            else:
+                repo.db.execute(sql)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("refresh view failed: %s", e)
+
     provider_name = preferences.get_daily_data_provider()
     if provider_name != "tickflow":
         from app.data_providers import custom as custom_sources
         if custom_sources.provider_has_dataset(provider_name, "daily"):
             provider = custom_sources.get_provider(provider_name)
-            end_time = end_date or datetime.now()
+            end_time = end_date or cn_now()
             days = count or 365
             start_time = start_date or (end_time - timedelta(days=days))
             iter_daily = getattr(provider, "iter_daily", None)
@@ -421,7 +391,7 @@ def sync_and_persist_daily_batch(
                             seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
                         yield df
 
-                return _finalize(_persist_daily_chunks(
+                written = _persist_daily_chunks(
                     _tracking_chunks(iter_daily(
                         symbols,
                         start_time=start_time,
@@ -429,7 +399,10 @@ def sync_and_persist_daily_batch(
                         on_chunk_done=on_chunk_done,
                     )),
                     repo,
-                ))
+                )
+                if written > 0:
+                    _refresh_kline_daily_view()
+                return _finalize(written)
             df = provider.get_daily(
                 symbols,
                 start_time=start_time,
@@ -443,14 +416,7 @@ def sync_and_persist_daily_batch(
             if "symbol" in df.columns:
                 seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
             repo.append_daily(df)
-            try:
-                d = repo.store.data_dir.as_posix()
-                repo.db.execute(
-                    f"""CREATE OR REPLACE VIEW kline_daily AS
-                        SELECT * FROM read_parquet('{d}/kline_daily/**/*.parquet', union_by_name=true)"""
-                )
-            except Exception as e:  # noqa: BLE001
-                logger.warning("refresh view failed: %s", e)
+            _refresh_kline_daily_view()
             return _finalize(df.height)
         if coverage is not None:
             raise RuntimeError(f"数据源 {provider_name} 未提供正式日线，无法执行盘后同步")
@@ -461,7 +427,7 @@ def sync_and_persist_daily_batch(
 
     limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH, default_batch=100)
 
-    end_time = end_date or datetime.now()
+    end_time = end_date or cn_now()
     start_time = start_date or (end_time - timedelta(days=365))
 
     coverage_kwargs = {"coverage": coverage} if coverage is not None else {}
@@ -482,15 +448,7 @@ def sync_and_persist_daily_batch(
         return _finalize(0)
 
     repo.append_daily(df)
-
-    try:
-        d = repo.store.data_dir.as_posix()
-        repo.db.execute(
-            f"""CREATE OR REPLACE VIEW kline_daily AS
-                SELECT * FROM read_parquet('{d}/kline_daily/**/*.parquet', union_by_name=true)"""
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.warning("refresh view failed: %s", e)
+    _refresh_kline_daily_view()
 
     return _finalize(df.height)
 
@@ -591,63 +549,9 @@ def sync_daily_by_quotes(repo: KlineRepository) -> int:
     return daily_df.height
 
 
-# 除权事件明细列 (可选, 缺省为 null): 等差显示投影 (原始价 - Σ未来每股分红,
-# 分红按其后送转比例缩放) 与官方金额全精度因子链重建使用。
-# 存量 all.parquet 只有规范三列, 合并用 how="diagonal" 自动补 null;
-# 读取方 (_apply_adj_factor / minute_adjust) 只按规范三列消费, 不受影响。
-ADJ_DETAIL_COLS = ("dividend", "bonus", "allot", "allot_price", "prev_close")
-
-
 def _normalize_adj_factor(raw) -> pl.DataFrame:
-    """Normalize SDK ex_factors response to symbol/trade_date/ex_factor."""
-    if raw is None or len(raw) == 0:
-        return pl.DataFrame()
-    if isinstance(raw, dict):
-        rows: list[dict] = []
-        for sym, values in raw.items():
-            for item in values or []:
-                row = dict(item or {})
-                row.setdefault("symbol", sym)
-                rows.append(row)
-        df = pl.DataFrame(rows) if rows else pl.DataFrame()
-    elif isinstance(raw, pl.DataFrame):
-        df = raw
-    else:
-        df = pl.from_pandas(raw.reset_index() if hasattr(raw, "reset_index") else raw)
-    if df.is_empty():
-        return df
-    # rename: timestamp/date → trade_date, adj_factor → ex_factor
-    # 注意: 新版 SDK 可能同时返回 timestamp 和 trade_date (或 adj_factor 和 ex_factor),
-    # 直接 rename 会产生重复列报错。仅当目标列不存在时才 rename。
-    rename_map: dict[str, str] = {}
-    for src, dst in (("timestamp", "trade_date"), ("date", "trade_date"), ("adj_factor", "ex_factor")):
-        if src in df.columns and dst not in df.columns:
-            rename_map[src] = dst
-    df = df.rename(rename_map)
-    if "trade_date" in df.columns:
-        if df.schema["trade_date"] in {pl.Int64, pl.Int32, pl.UInt64, pl.UInt32, pl.Float64, pl.Float32}:
-            # 毫秒时间戳 → 北京墙钟日期。不能直接 from_epoch().dt.date():
-            # 那是 UTC 日期, 除权事件时间戳为北京零点 (= UTC 前一日 16:00),
-            # 会整体早一天 (与 SDK True 路径 fromtimestamp(ts/1000, Asia/Shanghai) 不一致)。
-            df = df.with_columns(
-                _timestamp_to_beijing_datetime(pl.col("trade_date")).dt.date().alias("trade_date")
-            )
-        else:
-            df = df.with_columns(pl.col("trade_date").cast(pl.Date, strict=False))
-    if "ex_factor" in df.columns:
-        df = df.with_columns(pl.col("ex_factor").cast(pl.Float64, strict=False))
-    if not all(c in df.columns for c in ("symbol", "trade_date", "ex_factor")):
-        return pl.DataFrame()
-    # 明细列存在则透传 (缺省不影响规范三列); drop_nulls 只作用于规范三列 ——
-    # 明细列合法可为 null (如纯送转事件的 dividend)。
-    df = df.with_columns([
-        pl.col(c).cast(pl.Float64, strict=False)
-        for c in ADJ_DETAIL_COLS if c in df.columns
-    ])
-    cols = ["symbol", "trade_date", "ex_factor"] + [
-        c for c in ADJ_DETAIL_COLS if c in df.columns
-    ]
-    return df.select(cols).drop_nulls(subset=["symbol", "trade_date", "ex_factor"])
+    """Normalize SDK ex_factors response to symbol/trade_date/ex_factor (delegates to normalizer)."""
+    return normalize_adj_factors(raw)
 
 
 def _align_adj_factor_frame(df: pl.DataFrame) -> pl.DataFrame:
@@ -1030,8 +934,8 @@ def _timestamp_to_beijing_datetime(col: pl.Expr) -> pl.Expr:
 
 
 def _datetime_to_ms(dt: datetime) -> int:
-    """datetime → 毫秒时间戳 (供 SDK start_time / end_time 使用)。"""
-    return int(dt.timestamp() * 1000)
+    """datetime → 毫秒时间戳 (naive 按北京墙钟解释，防止 UTC 容器偏斜 8 小时)。"""
+    return int(_as_beijing(dt).timestamp() * 1000)
 
 
 def _write_minute_partition(
@@ -1064,7 +968,9 @@ def _write_minute_partition(
             )
             day_df = pl.concat([other, merged])
         else:
-            day_df = day_df.drop("_trade_date")
+            day_df = day_df.drop("_trade_date").unique(
+                subset=["symbol", "datetime"], keep="last",
+            )
         day_df = day_df.sort("symbol", "datetime")
         _atomic_write_parquet(day_df, out)
         written += day_df.height
@@ -1229,6 +1135,8 @@ def sync_minute_batch(
                 continue
             except Exception as e:  # noqa: BLE001
                 logger.warning("minute batch fetch failed for %d symbols: %s", len(chunk), e)
+                if on_chunk_done:
+                    on_chunk_done(step, total_steps, seg_label)
                 continue
 
             seg = _normalize_minute(_compact_klines_to_df(raw))

@@ -361,12 +361,28 @@ def test_web_proxy_bills_only_collector_and_preserves_admin_restrictions(credit_
         assert forwarded == [("POST", path), ("GET", "/api/ai/credits")]
 
 
-@pytest.mark.parametrize("started,expected", [(True, "cancelled"), (False, "failed")])
-async def test_cancelling_generation_keeps_points_only_after_model_started(monkeypatch, started, expected):
-    from app.services import ai_credit_stream
+def _real_guest_owner(tmp_path):
+    from app.services.auth import AuthStore
+    from app.services.user_context import UserContext
 
-    outcomes = []
-    task = SimpleNamespace(started=started, finish=outcomes.append)
+    auth_store = AuthStore(tmp_path)
+    auth_store.bootstrap("admin", "initial-secret")
+    user = auth_store.create_user("guest", "temporary-secret")
+    token, _ = auth_store.login("guest", "temporary-secret", "test", "")
+    token, _ = auth_store.change_password(token, "temporary-secret", "changed-secret")
+    return UserContext(user["id"], "guest", tmp_path, session_token=token)
+
+
+@pytest.mark.parametrize("started,expected", [(True, "cancelled"), (False, "failed")])
+async def test_cancelling_generation_keeps_points_only_after_model_started(tmp_path, monkeypatch, started, expected):
+    from app.services import ai_credit_stream
+    from app.services.ai_credits import CreditStore
+
+    owner = _real_guest_owner(tmp_path)
+    store = CreditStore(tmp_path)
+    task = store.begin_task(owner, "assistant", request_id=f"req-{started}")
+    if started:
+        task.reserve_call(100, 50)
     monkeypatch.setattr(ai_credit_stream, "credit_task_scope", lambda _task: nullcontext())
 
     async def events():
@@ -375,15 +391,19 @@ async def test_cancelling_generation_keeps_points_only_after_model_started(monke
     stream = ai_credit_stream.charged_stream(task, events())
     await anext(stream)
     await stream.aclose()
-    assert outcomes == [expected]
+    with store._connection() as db:
+        state = db.execute("SELECT state FROM credit_tasks WHERE id=?", (task.id,)).fetchone()["state"]
+    assert state == expected
 
 
-async def test_response_cancelled_before_first_iteration_releases_reservation():
+async def test_response_cancelled_before_first_iteration_releases_reservation(tmp_path):
     from app.services.ai_credit_stream import CreditStreamingResponse
+    from app.services.ai_credits import CreditStore
 
-    outcomes = []
+    owner = _real_guest_owner(tmp_path)
+    store = CreditStore(tmp_path)
+    task = store.begin_task(owner, "assistant", request_id="req-early")
     entered = []
-    task = SimpleNamespace(started=False, finish=outcomes.append)
 
     async def events():
         entered.append(True)
@@ -400,4 +420,6 @@ async def test_response_cancelled_before_first_iteration_releases_reservation():
     with pytest.raises(asyncio.CancelledError):
         await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
     assert not entered
-    assert outcomes == ["failed"]
+    with store._connection() as db:
+        state = db.execute("SELECT state FROM credit_tasks WHERE id=?", (task.id,)).fetchone()["state"]
+    assert state == "failed"

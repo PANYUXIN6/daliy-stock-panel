@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import calendar
 import json
+import logging
 import re
 import threading
 from collections.abc import Callable, Iterable
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -23,9 +24,11 @@ from app.services.financial_snapshot import read_table
 from app.services.fs_utils import atomic_write_text
 from app.tickflow.capabilities import Cap, CapabilitySet
 
+logger = logging.getLogger(__name__)
 _guard = threading.Lock()
 _flights: dict[tuple, Future] = {}
 _runtimes: dict[Path, tuple] = {}
+_PREPARE_BATCH_COMMIT_SIZE = 20
 _SYMBOL = re.compile(r"[0-9]{6}\.(SH|SZ|BJ)\Z")
 FACTOR_TABLES = {
     "gross_margin_latest": "income", "net_margin_latest": "income",
@@ -104,8 +107,10 @@ def _receipt(data_dir, table, symbol, source) -> dict:
     return saved if saved.get("source") == source else {}
 
 
-def history_start(data_dir: Path, table: str, symbol: str, frame: pl.DataFrame | None = None) -> str | None:
-    """浏览只读：返回当前源已检查的最早边界，兼容已有更长的本地历史。"""
+def history_meta(
+    data_dir: Path, table: str, symbol: str, frame: pl.DataFrame | None = None,
+) -> tuple[str | None, list[str]]:
+    """单次持锁读取回执，同时返回 (history_start, missing_periods)。"""
     symbol = validate_symbol(symbol)
     source = preferences.get_financial_provider()
     with financial_sync.financial_write_lock:
@@ -119,11 +124,19 @@ def history_start(data_dir: Path, table: str, symbol: str, frame: pl.DataFrame |
             oldest = rows["period_end"].cast(pl.String).drop_nulls().min()
             if oldest:
                 starts.append(oldest[:10])
+        pending_map = saved.get("pending_periods", {})
         if not starts:
-            return None
-        # 更早年度部分取数时保留补采入口，不能因已保存的旧记录跳过缺失季度。
-        pending_before = [before for before in saved.get("pending_periods", {}).values() if before]
-        return max(min(starts), max(pending_before)) if pending_before else min(starts)
+            start_val = None
+        else:
+            # 更早年度部分取数时保留补采入口，不能因已保存的旧记录跳过缺失季度。
+            pending_before = [before for before in pending_map.values() if before]
+            start_val = max(min(starts), max(pending_before)) if pending_before else min(starts)
+        return start_val, sorted(pending_map, reverse=True)
+
+
+def history_start(data_dir: Path, table: str, symbol: str, frame: pl.DataFrame | None = None) -> str | None:
+    """浏览只读：返回当前源已检查的最早边界，兼容已有更长的本地历史。"""
+    return history_meta(data_dir, table, symbol, frame)[0]
 
 
 def missing_periods(data_dir: Path, table: str, symbol: str) -> list[str]:
@@ -218,6 +231,7 @@ def _fetch_and_merge(data_dir, capset, source, symbol, table, before_write, canc
         if fetched.is_empty() and not allow_empty and not missing:
             raise ValueError("数据源未返回该范围的可用财务数据")
     # 网络请求不占写锁；提交时重新读取，防不同股票同时获取丢失彼此的数据。
+    # 最终授权与取消检查必须在 _record_table 写 versions 前完成，避免 versions 与浏览表撕裂。
     with financial_sync.financial_write_lock:
         existing = read_table(path)
         if preferences.get_financial_provider() != source:
@@ -228,9 +242,6 @@ def _fetch_and_merge(data_dir, capset, source, symbol, table, before_write, canc
         if not fetched.is_empty():
             captured = financial_sync._record_table(table, fetched, data_dir)
             merged = financial_sync._merge_report_history(existing, captured)
-            if before_write:
-                before_write()
-            _check_cancel(cancel_event)
             financial_sync._write_table(table, merged, data_dir, publish=False)
         saved = _receipt(data_dir, table, symbol, source)
         saved["source"] = source
@@ -304,8 +315,222 @@ def prepare_factor_frame(data_dir: Path | None, frame: pl.DataFrame, names: Iter
         return frame
     if data_dir is not None:
         prepare_factors(data_dir, frame, financial_names)
-    from app.backtest.fundamentals import attach_fundamental_factors, load_fundamental_snapshot
+    from app.factors.fundamentals import attach_fundamental_factors, load_fundamental_snapshot
     return attach_fundamental_factors(frame, load_fundamental_snapshot(data_dir), financial_names)
+
+
+def _commit_prepared_batch(
+    data_dir: Path,
+    table: str,
+    source: str,
+    batch_items: list[tuple[str, pl.DataFrame]],
+    *,
+    today: str,
+    before_write: Callable[[], None] | None = None,
+    cancel_event=None,
+) -> None:
+    """按表批量提交准备好的财务数据，消除逐股 O(N²) 全表读写。"""
+    if not batch_items:
+        return
+    path = data_dir / "financials" / table / "part.parquet"
+    frames = [df for _sym, df in batch_items if not df.is_empty()]
+    with financial_sync.financial_write_lock:
+        existing = read_table(path)
+        if preferences.get_financial_provider() != source:
+            raise ValueError("财务数据源已改变，请重新获取")
+        if before_write:
+            before_write()
+        _check_cancel(cancel_event)
+        if frames:
+            combined = pl.concat(frames, how="diagonal_relaxed")
+            captured = financial_sync._record_table(table, combined, data_dir)
+            merged = financial_sync._merge_report_history(existing, captured)
+            financial_sync._write_table(table, merged, data_dir, publish=False)
+        receipt_dir = data_dir / "financials" / "demand" / table
+        receipt_dir.mkdir(parents=True, exist_ok=True)
+        for symbol, fetched in batch_items:
+            saved = _receipt(data_dir, table, symbol, source)
+            saved["source"] = source
+            pending = saved.get("pending_periods", {})
+            returned = (
+                set(fetched["period_end"].cast(pl.String).str.slice(0, 10).to_list())
+                if not fetched.is_empty() and "period_end" in fetched.columns
+                else set()
+            )
+            saved["pending_periods"] = {
+                period: before for period, before in pending.items() if period not in returned
+            }
+            saved["checked_on"] = today
+            atomic_write_text(receipt_dir / f"{symbol}.json", json.dumps(saved))
+    from app.api.data import invalidate_data_cache
+    from app.services.shared_runtime import publish_data_update
+    invalidate_data_cache("financials", storage=True)
+    publish_data_update(data_dir, ["financials"])
+
+
+def _is_cancel_error(exc: BaseException | None, cancel_event) -> bool:
+    if cancel_event is not None and cancel_event.is_set():
+        return True
+    if exc is None:
+        return False
+    from app.services.pipeline_jobs import JobCancelledError
+    return isinstance(exc, (JobCancelledError, CancelledError))
+
+
+def _release_batch_flights(
+    table: str,
+    pending_flights: list[tuple[tuple, Future, str, int]],
+    exc: BaseException | None = None,
+) -> None:
+    items = list(pending_flights)
+    pending_flights.clear()
+    with _guard:
+        for flight_key, _fut, _sym, _nrows in items:
+            _flights.pop(flight_key, None)
+    for _flight_key, fut, sym, nrows in items:
+        if fut.done():
+            continue
+        if exc is not None:
+            fut.set_exception(exc)
+        else:
+            fut.set_result({
+                "symbol": sym, "table": table, "rows": nrows,
+                "reused": False, "complete": True, "missing_periods": [],
+            })
+
+
+def _fetch_validated_symbol(
+    table: str, symbol: str, source: str, capset: CapabilitySet, cancel_event,
+) -> pl.DataFrame:
+    fetched = financial_sync._fetch_table(
+        table, [symbol], capset, latest_only=False, cancel_event=cancel_event,
+    )
+    _check_cancel(cancel_event)
+    if preferences.get_financial_provider() != source:
+        raise ValueError("财务数据源已改变，请重新获取")
+    if fetched.is_empty():
+        raise ValueError("数据源未返回该股票的可用财务数据")
+    if not {"symbol", "period_end", "source"} <= set(fetched.columns):
+        raise ValueError("财务数据缺少股票代码、报告期或来源，未保存")
+    if (set(fetched["symbol"].to_list()) != {symbol}
+            or set(fetched["source"].to_list()) != {source}):
+        raise ValueError("财务数据超出请求的股票或数据源范围，未保存")
+    return fetched
+
+
+def _prepare_table_batch(
+    data_dir: Path,
+    capset: CapabilitySet,
+    table: str,
+    source: str,
+    pending: list[str],
+    *,
+    today: str,
+    before_write: Callable[[], None] | None,
+    cancel_event,
+    failures: list[str],
+) -> None:
+    """多股批量准备：维护 _flights 单飞去重，分段及非取消异常兜底提交已校验成果。"""
+    resolved_dir = data_dir.resolve()
+    path = data_dir / "financials" / table / "part.parquet"
+    batch_items: list[tuple[str, pl.DataFrame]] = []
+    pending_flights: list[tuple[tuple, Future, str, int]] = []
+    seen_symbols: set[str] = set()
+    waited_any = False
+
+    def _flush_batch() -> None:
+        if not batch_items:
+            _release_batch_flights(table, pending_flights)
+            return
+        items = list(batch_items)
+        batch_items.clear()
+        try:
+            _commit_prepared_batch(
+                data_dir, table, source, items,
+                today=today, before_write=before_write, cancel_event=cancel_event,
+            )
+        except BaseException as commit_exc:
+            _release_batch_flights(table, pending_flights, commit_exc)
+            raise
+        _release_batch_flights(table, pending_flights)
+
+    abort_exc: BaseException | None = None
+    try:
+        for raw_symbol in pending:
+            _check_cancel(cancel_event)
+            try:
+                symbol = validate_symbol(raw_symbol)
+            except ValueError as exc:
+                failures.append(f"{raw_symbol}: {exc}")
+                continue
+            if symbol in seen_symbols:
+                continue
+            seen_symbols.add(symbol)
+            flight_key = (resolved_dir, source, table, symbol, None, None, False)
+            with _guard:
+                existing_future = _flights.get(flight_key)
+                if existing_future is None:
+                    my_future: Future = Future()
+                    _flights[flight_key] = my_future
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                waited_any = True
+                try:
+                    existing_future.result()
+                except ValueError as exc:
+                    failures.append(f"{raw_symbol}: {exc}")
+                continue
+            try:
+                if waited_any:
+                    with financial_sync.financial_write_lock:
+                        saved = _receipt(data_dir, table, symbol, source)
+                        if saved.get("checked_on") == today and not saved.get("pending_periods"):
+                            source_rows = _source_rows(read_table(path), source, symbol)
+                            already_ready = not source_rows.is_empty()
+                        else:
+                            source_rows = pl.DataFrame()
+                            already_ready = False
+                    if already_ready:
+                        with _guard:
+                            _flights.pop(flight_key, None)
+                        my_future.set_result({
+                            "symbol": symbol, "table": table, "rows": len(source_rows),
+                            "reused": True, "complete": True, "missing_periods": [],
+                        })
+                        continue
+                fetched = _fetch_validated_symbol(table, symbol, source, capset, cancel_event)
+            except BaseException as exc:
+                with _guard:
+                    _flights.pop(flight_key, None)
+                if not my_future.done():
+                    my_future.set_exception(exc)
+                if isinstance(exc, ValueError):
+                    failures.append(f"{raw_symbol}: {exc}")
+                    continue
+                raise
+            batch_items.append((symbol, fetched))
+            pending_flights.append((flight_key, my_future, symbol, len(fetched)))
+            if len(batch_items) >= _PREPARE_BATCH_COMMIT_SIZE:
+                _flush_batch()
+    except BaseException as exc:
+        abort_exc = exc
+        raise
+    finally:
+        if batch_items and not _is_cancel_error(abort_exc, cancel_event):
+            try:
+                _flush_batch()
+            except BaseException as commit_exc:
+                if abort_exc is None:
+                    raise
+                logger.warning("财务批量准备异常后保底提交失败 (%s): %s", table, commit_exc)
+        elif pending_flights:
+            cancel_err = abort_exc
+            if cancel_err is None:
+                from app.services.pipeline_jobs import JobCancelledError
+                cancel_err = JobCancelledError("financial_demand")
+            _release_batch_flights(table, pending_flights, cancel_err)
 
 
 def prepare_tables(data_dir: Path, frame: pl.DataFrame, tables: Iterable[str], *,
@@ -326,42 +551,56 @@ def prepare_tables(data_dir: Path, frame: pl.DataFrame, tables: Iterable[str], *
             before_write = require_current_session
     supported = supported_tables(capset)
     failures = []
-    symbols = sorted(frame["symbol"].unique().to_list())
+    valid_symbols: set[str] = set()
+    invalid_symbols: set[str] = set()
+    for raw_symbol in frame["symbol"].unique().to_list():
+        try:
+            valid_symbols.add(validate_symbol(raw_symbol))
+        except ValueError:
+            invalid_symbols.add(raw_symbol)
+    symbols = sorted(valid_symbols) + sorted(invalid_symbols)
     for table in tables:
         # Whole-table readiness is evaluated once per batch, not once per stock.
-        # Network misses still go through the shared flights and re-merge under the write lock.
         ready = set()
+        today = cn_today().isoformat()
+        source = preferences.get_financial_provider()
         if table in supported:
-            source = preferences.get_financial_provider()
             with financial_sync.financial_write_lock:
                 existing = read_table(data_dir / "financials" / table / "part.parquet")
                 financial_sync.read_versions(data_dir, table)
             present = set(existing.filter(pl.col("source") == source)["symbol"].unique().to_list()) \
                 if {"symbol", "source"} <= set(existing.columns) else set()
-            today = cn_today().isoformat()
             for symbol in present.intersection(symbols):
                 saved = _receipt(data_dir, table, symbol, source)
                 if saved.get("checked_on") == today and not saved.get("pending_periods"):
                     ready.add(symbol)
-        for symbol in symbols:
-            _check_cancel(cancel_event)
-            if symbol in ready:
-                continue
-            try:
-                if table not in supported:
-                    saved = financial_sync.read_versions(data_dir, table, symbol=symbol)
-                    if not _source_rows(saved, preferences.get_financial_provider(), symbol).is_empty():
-                        continue
-                fetch_stock(data_dir, capset, symbol, table,
-                            before_write=before_write, cancel_event=cancel_event)
-            except ValueError as exc:
-                failures.append(f"{symbol}: {exc}")
+        pending = [symbol for symbol in symbols if symbol not in ready]
+        if not pending:
+            continue
+        if table not in supported or len(pending) == 1:
+            for symbol in pending:
+                _check_cancel(cancel_event)
+                try:
+                    if table not in supported:
+                        saved = financial_sync.read_versions(data_dir, table, symbol=symbol)
+                        if not _source_rows(saved, preferences.get_financial_provider(), symbol).is_empty():
+                            continue
+                    fetch_stock(data_dir, capset, symbol, table,
+                                before_write=before_write, cancel_event=cancel_event)
+                except ValueError as exc:
+                    failures.append(f"{symbol}: {exc}")
+            continue
+        _prepare_table_batch(
+            data_dir, capset, table, source, pending,
+            today=today, before_write=before_write, cancel_event=cancel_event,
+            failures=failures,
+        )
     if failures:
         raise ValueError(f"财务数据准备未完成（{len(failures)}项）：" + "；".join(failures[:3]))
 
 
 def strategy_requirements(engine, strategy_ids, overrides_map=None, params_map=None) -> tuple[set[str], set[str]]:
-    from app.backtest.strategy import StrategyDependencyResolver
+    from app.strategy.dependencies import StrategyDependencyResolver
     from app.strategy.engine import StrategyDef, _parse_composite_children
     from app.strategy.scoring import effective_scoring, scoring_dependencies
     names, events = set(), set()
@@ -427,58 +666,3 @@ def prepare_strategies(repo, engine, strategy_ids, frame, as_of: date, *,
             prepare_tables(repo.store.data_dir, pl.concat(candidates, how="diagonal_relaxed"), ["income"],
                            cancel_event=cancel_event, before_write=before_write)
     return names
-
-
-def prepare_worker(task, cancel_event=None, progress_cb=None) -> None:
-    """在父 collector 内、spawn 之前准备回测/优化/挖掘共同输入。"""
-    runtime = _runtimes.get(Path(task["data_dir"]).resolve())
-    if runtime is None:
-        return
-    config = task["config"]
-    if task["kind"] == "mining":
-        config = config["request"]
-    asset_type = config.get("asset_type") or config.get("backtest_kwargs", {}).get("asset_type", "stock")
-    if asset_type != "stock":
-        return
-    from app.backtest.engine import BacktestEngine
-    from app.services.user_context import user_data_dir
-    from app.services.user_runtime import strategy_directories
-    from app.strategy import config as strategy_config
-    from app.strategy.engine import StrategyEngine
-    repo, _ = runtime
-    engine = StrategyEngine(strategy_dirs=strategy_directories(repo.store.data_dir),
-                            declarative_dirs=[user_data_dir(repo.store.data_dir) / "strategies" / "composite"],
-                            override_loader=lambda sid: strategy_config.load_override(repo.store.data_dir, sid))
-    ids = config.get("strategy_ids", []) or ([config["strategy_id"]] if config.get("strategy_id") else [])
-    overrides = {sid: (strategy_config.load_override(repo.store.data_dir, sid) if task["kind"] == "mining"
-                      else config.get("overrides")) or {} for sid in ids}
-    params = config.get("params") or config.get("base_params") or {}
-    names, events = strategy_requirements(engine, ids, overrides, {sid: params for sid in ids})
-    if config.get("param_grid"):
-        from app.backtest.optimizer import expand_param_grid
-        for sid in ids:
-            for combo in expand_param_grid(engine.get(sid).meta.get("params", []), config["param_grid"]):
-                extra, extra_events = strategy_requirements(engine, [sid], overrides, {sid: {**params, **combo}})
-                names.update(extra)
-                events.update(extra_events)
-    names |= financial_factors(config.get("factor_names", []))
-    if not names and not events:
-        return
-    if progress_cb:
-        progress_cb({"phase": "financials", "label": "准备任务所需财务数据", "done": 0, "total": 1}
-                    if task["kind"] == "mining"
-                    else {"day": 0, "total": 1, "date": "准备任务所需财务数据"})
-    from app.services.mining_preflight import enriched_partition_dates
-    days = enriched_partition_dates(repo.store.data_dir, asset_type)
-    if not days:
-        return
-    start = date.fromisoformat(config["start"]) if config.get("start") else days[0]
-    end = date.fromisoformat(config["end"]) if config.get("end") else days[-1]
-    frame = BacktestEngine(repo).load_panel(config.get("symbols"), start, end, columns=["symbol", "date"])
-    from app.services.auth import require_current_session
-    from app.services.user_context import current_user
-    owner = current_user(required=False)
-    before_write = require_current_session if owner and owner.session_token else None
-    prepare_factors(repo.store.data_dir, frame, names, cancel_event=cancel_event, before_write=before_write)
-    prepare_strategies(repo, engine, ids, frame, end, overrides_map=overrides,
-                       params_map={sid: params for sid in ids}, cancel_event=cancel_event, before_write=before_write)

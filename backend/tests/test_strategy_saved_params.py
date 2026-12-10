@@ -172,6 +172,7 @@ def test_saved_strategy_config_publishes_existing_config_update(tmp_path, monkey
         assert response.status_code == 200
         event = subscription.get_nowait()
         assert event["type"] == "data_updated" and event["data"]["datasets"] == ["config"]
-        assert (tmp_path / "runtime" / "data_update.json").exists()
+        assert event["data"]["owner_id"] == "a" * 32
+        assert not (tmp_path / "runtime" / "data_update.json").exists()
     finally:
         bus.unsubscribe(subscription)

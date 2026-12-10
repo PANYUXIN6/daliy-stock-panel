@@ -5,7 +5,7 @@ import math
 
 import polars as pl
 
-from app.services.evening_report_rules import finite, ratio
+from app.services.evening_report_rules import dip_stop_price, ensure_str_date, finite, ratio
 from app.services.evening_report_tracks import headroom_tight
 
 VERSION = "slow-climb-v1"
@@ -30,26 +30,21 @@ def _slow_climb_plan(v: dict) -> dict | None:
     if not (factor and finite(ma10, positive=True)):
         return None
     support = ma10 * factor
-    floor = support * 0.93
     ma20 = v.get("ma20")
     bull = v.get("bull_bear_line")
     candidates = {
         "MA20": ma20 * factor if finite(ma20, positive=True) else None,
         "多空线下方3%": bull * 0.97 * factor if finite(bull, positive=True) else None,
     }
-    basis, stop = max(
-        ((k, price) for k, price in candidates.items() if price is not None),
-        key=lambda pair: pair[1],
-        default=("7%兜底", 0.0),
-    )
+    stop_price, stop_basis, floor_applied = dip_stop_price(support, candidates)
     return {
         "track": "S",
         "reference_prices": {"reference": support, "close": raw_close},
         "basis_close": raw_close,
         "support_price": support,
-        "stop_price": max(stop, floor),
-        "stop_basis": "7%兜底" if stop < floor else basis,
-        "floor_applied": stop < floor,
+        "stop_price": stop_price,
+        "stop_basis": stop_basis,
+        "floor_applied": floor_applied,
         "trigger": "回踩MA10附近企稳且未破止损",
     }
 
@@ -114,7 +109,7 @@ def select_slow_climb(
     halt_pairs = [(s, d) for s in meta_map for d in halts.get(s, ()) if d in win20]
     win21 = calendar[-21:]
     base = (
-        inputs.prices.with_columns(pl.col("date").cast(pl.String))
+        ensure_str_date(inputs.prices)
         .filter(
             pl.col("symbol").is_in(list(meta_map))
             & pl.col("date").is_in(win21)
@@ -180,7 +175,7 @@ def select_slow_climb(
 
     cand_syms = stats["symbol"].to_list()
     full_frame = (
-        inputs.prices.with_columns(pl.col("date").cast(pl.String))
+        ensure_str_date(inputs.prices)
         .filter(pl.col("symbol").is_in(cand_syms) & pl.col("date").is_in(calendar))
     )
     groups = {k[0]: g for k, g in full_frame.partition_by("symbol", as_dict=True).items()}

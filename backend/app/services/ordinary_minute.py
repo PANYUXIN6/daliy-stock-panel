@@ -53,7 +53,7 @@ def collection_pool(repo) -> dict[str, list[str]]:
 
 
 def collect_minutes(repo, capset, groups: dict[str, list[str]], start: datetime, end: datetime, on_progress=None, *, should_collect=None) -> int:
-    """按资产与provider路由采集并写现有分钟分区；调用方持采集锁。"""
+    """按资产与provider路由采集并写现有分钟分区；仅在写盘阶段持采集锁。"""
     import polars as pl
 
     from app.jobs.daily_pipeline import _refresh_single_view
@@ -86,9 +86,9 @@ def collect_minutes(repo, capset, groups: dict[str, list[str]], start: datetime,
         )
         if df.is_empty():
             continue
-        with repo._write_lock:
+        with MINUTE_COLLECTION_LOCK, repo._write_lock:
             total += kline_sync._write_minute_partition(df, repo.store.data_dir / MINUTE_TABLES[asset])
-        _refresh_single_view(repo, MINUTE_TABLES[asset])
+            _refresh_single_view(repo, MINUTE_TABLES[asset])
     if total:
         publish_data_update(repo.store.data_dir, ["minute"])
     return total
@@ -101,20 +101,37 @@ def sync_symbol_minutes(repo, capset, symbol: str, days: int, on_progress=None) 
     if not sessions:
         raise ValueError("交易日历尚未就绪，无法确定分钟历史区间")
     start = datetime.combine(sessions[-days:][0], time(9, 30), tzinfo=end.tzinfo)
-    with MINUTE_COLLECTION_LOCK:
-        rows = collect_minutes(repo, capset, {repo.resolve_asset_type(symbol): [symbol]}, start, end, on_progress)
+    rows = collect_minutes(repo, capset, {repo.resolve_asset_type(symbol): [symbol]}, start, end, on_progress)
     if on_progress:
         on_progress("done", 100, f"分钟K完成，写入 {rows} 行")
     return {"symbol": symbol, "rows": rows}
 
 
+_SYMBOL_FETCH_GUARD = threading.Lock()
+_SYMBOL_FETCH_LOCKS: dict[tuple[str, str, date], threading.Lock] = {}
+
+
+def _symbol_fetch_lock(data_dir, symbol: str, trade_date: date) -> threading.Lock:
+    key = (str(data_dir), symbol, trade_date)
+    with _SYMBOL_FETCH_GUARD:
+        lock = _SYMBOL_FETCH_LOCKS.get(key)
+        if lock is None:
+            if len(_SYMBOL_FETCH_LOCKS) > 512:
+                # 清理已释放的旧锁，保持有界
+                for k in [k for k, v in _SYMBOL_FETCH_LOCKS.items() if not v.locked()]:
+                    _SYMBOL_FETCH_LOCKS.pop(k, None)
+            lock = threading.Lock()
+            _SYMBOL_FETCH_LOCKS[key] = lock
+        return lock
+
+
 def fetch_missing_symbol_minutes(repo, capset, symbol: str, trade_date: date, on_progress=None) -> dict:
-    """显式补采一个标的的一天；持采集锁复查，复用其他用户或后台已保存的结果。"""
+    """显式补采一个标的的一天；同标的同日串行复用，全局 MINUTE_COLLECTION_LOCK 仅锁写盘。"""
     now = cn_now()
     if trade_date > now.date():
         raise ValueError("采集日期不能晚于今天")
     asset_type = repo.resolve_asset_type(symbol)
-    with MINUTE_COLLECTION_LOCK:
+    with _symbol_fetch_lock(repo.store.data_dir, symbol, trade_date):
         existing = repo.get_minute(symbol, trade_date, asset_type=asset_type)
         if kline_sync.minute_session_covered(existing, symbol, trade_date, now):
             rows = existing.height
@@ -169,19 +186,17 @@ class OrdinaryMinuteService:
             return 0
         if job_store.active_id() or not minute_allowed(self._app_state.capabilities):
             return 0
-        with MINUTE_COLLECTION_LOCK:
-            if not preferences.get_ordinary_minute_enabled() or job_store.active_id():
-                return 0
-            groups = collection_pool(self._repo)
-            full = getattr(self._app_state, "minute_refresh", None)
-            full_status = full.status() if full is not None else {}
-            if full_status.get("enabled") and full_status.get("running") and full.capability_ok():
-                groups["stock"] = []
-            start = datetime.combine(now.date(), time(9, 30), tzinfo=now.tzinfo)
-            rows = collect_minutes(
-                self._repo, self._app_state.capabilities, groups, start, now,
-                should_collect=preferences.get_ordinary_minute_enabled,
-            )
+        # 网络取数不持 MINUTE_COLLECTION_LOCK；collect_minutes 仅在写盘阶段加锁，避免与全量分钟互相阻塞。
+        groups = collection_pool(self._repo)
+        full = getattr(self._app_state, "minute_refresh", None)
+        full_status = full.status() if full is not None else {}
+        if full_status.get("enabled") and full_status.get("running") and full.capability_ok():
+            groups["stock"] = []
+        start = datetime.combine(now.date(), time(9, 30), tzinfo=now.tzinfo)
+        rows = collect_minutes(
+            self._repo, self._app_state.capabilities, groups, start, now,
+            should_collect=preferences.get_ordinary_minute_enabled,
+        )
         self._last_update = now.isoformat()
         self._last_error = None
         return rows

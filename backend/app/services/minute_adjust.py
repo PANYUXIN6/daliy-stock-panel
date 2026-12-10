@@ -151,7 +151,10 @@ def apply_minute_adjustment(
     if not cols or "datetime" not in df.columns:
         return df
     pairs = compute_ratio_pairs(df, data_dir, asset_type)
-    if pairs.is_empty() or pairs["_ratio"].min() >= 1.0 - 1e-12:
+    if pairs.is_empty():
+        return df
+    max_dev = (pairs["_ratio"] - 1.0).abs().max()
+    if max_dev is None or float(max_dev) <= 1e-12:
         return df
     out = (
         df.with_columns(pl.col("datetime").dt.date().alias("_d"))

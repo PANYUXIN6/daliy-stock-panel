@@ -2,75 +2,26 @@ import { useEffect, useRef, useCallback, useMemo } from 'react'
 import { chartTheme, getTheme, useTheme } from '@/lib/theme'
 import { fmtPct, pricePrecision } from '@/lib/format'
 import * as echarts from 'echarts'
-import type { ECharts, EChartsOption } from 'echarts'
+import type { EChartsOption } from 'echarts'
 import type { BoxOscillation, PriceGap } from '@/lib/api'
+import { useEChartsInstance } from '@/lib/useEChartsInstance'
 import { buildBullBearLineSeries, BULL_BEAR_UP, BULL_BEAR_DOWN } from '@/lib/bullBearLine'
+import type {
+  OHLC,
+  ChartMarker,
+  ChartRange,
+  ChartPriceLine,
+  StockInfo,
+  VolumeCompareConfig,
+} from '@/lib/chart-types'
 
-export interface OHLC {
-  date: string
-  open: number
-  high: number
-  low: number
-  close: number
-  volume?: number
-  ma5?: number | null
-  ma10?: number | null
-  ma20?: number | null
-  ma60?: number | null
-  bull_bear_line?: number | null
-  macd_dif?: number | null
-  macd_dea?: number | null
-  macd_hist?: number | null
-  rsi_6?: number | null
-  rsi_14?: number | null
-  rsi_24?: number | null
-  kdj_k?: number | null
-  kdj_d?: number | null
-  kdj_j?: number | null
-  boll_upper?: number | null
-  boll_lower?: number | null
-}
-
-export interface ChartMarker {
-  date: string
-  kind: 'buy' | 'sell' | 'neutral'
-  label?: string
-  /** 标记的悬浮说明，纯文本，支持换行。 */
-  description?: string
-  /** 若为 true，标记放在蜡烛上方（如涨停连板标签）。 */
-  above?: boolean
-  /** 自定义标签颜色，覆盖默认的 kind 对应色。 */
-  color?: string
-  symbol?: 'arrow' | 'diamond'
-  offset?: number
-}
-
-export interface ChartRange {
-  start: string
-  end: string
-  label?: string
-  color?: string
-}
-
-export interface ChartPriceLine {
-  value: number
-  label?: string
-  color?: string
-  start?: string
-  end?: string
-}
-
-export interface StockInfo {
-  name?: string
-  total_shares?: number
-  float_shares?: number
-  /** 扩展数据（key: configId__fieldName），来自 klineDaily 的 ext_columns */
-  ext?: Record<string, unknown>
-}
-
-export interface VolumeCompareConfig {
-  enabled: boolean
-  days: number
+export type {
+  OHLC,
+  ChartMarker,
+  ChartRange,
+  ChartPriceLine,
+  StockInfo,
+  VolumeCompareConfig,
 }
 
 interface SubChartContext {
@@ -429,7 +380,7 @@ function buildSubInfoGraphics(
       id: `sub-sep-${key}`,
       type: 'line',
       shape: { x1: 0, y1: curTop, x2: 2000, y2: curTop },
-      style: { stroke: 'rgba(255,255,255,0.08)', lineWidth: 1 },
+      style: { stroke: CT().border, lineWidth: 1 },
       silent: true, z: 0,
     })
     graphics.push({
@@ -636,6 +587,90 @@ function buildBoxOscillationSeries(boxes: BoxOscillation[] | undefined, dates: s
   }, ...references]
 }
 
+function buildLinkedPriceMarkLine(linkedPrice: number | null | undefined, digits: number) {
+  return {
+    silent: true,
+    symbol: 'none',
+    animation: false,
+    data: linkedPrice != null ? [{
+      yAxis: linkedPrice,
+      lineStyle: { color: '#3B82F6', type: 'dashed', width: 1, opacity: 0.7 },
+      label: {
+        show: true,
+        formatter: linkedPrice.toFixed(digits),
+        position: 'insideEndTop',
+        color: '#3B82F6',
+        fontSize: 10,
+        fontFamily: 'JetBrains Mono, monospace',
+        backgroundColor: CT().tooltipBg,
+        borderColor: '#3B82F6',
+        borderWidth: 1,
+        padding: [1, 4],
+        borderRadius: 2,
+      },
+      symbol: 'none',
+    }] : [],
+  }
+}
+
+function buildMarkPointData(
+  data: OHLC[],
+  dateIndexMap: Map<string, number>,
+  markers: ChartMarker[] | undefined,
+  compact: boolean,
+): any[] {
+  const markPointData: any[] = []
+  if (!markers || markers.length === 0) return markPointData
+  for (const m of markers) {
+    const idx = dateIndexMap.get(m.date)
+    if (idx == null) continue
+    const d = data[idx]
+    const isBuy = m.kind === 'buy'
+    const isSell = m.kind === 'sell'
+    const tooltip = markerTooltip(m.description)
+
+    if (m.above) {
+      const dotColor = m.color ?? (isBuy ? '#FACC15' : CT().text)
+      if (compact) {
+        markPointData.push({
+          name: m.date, coord: [m.date, d.high], tooltip,
+          symbol: 'circle', symbolSize: 4, symbolOffset: [0, -10],
+          itemStyle: { color: dotColor, cursor: 'pointer' },
+          label: { show: false }, z: 100, zlevel: 10,
+        })
+      } else {
+        markPointData.push({
+          name: m.date, coord: [m.date, d.high], tooltip,
+          symbol: 'circle', symbolSize: 12, symbolOffset: [0, -2],
+          itemStyle: { color: 'transparent' },
+          label: {
+            show: true, formatter: m.label ?? '', position: 'top', distance: 0,
+            color: dotColor, fontSize: 10, fontWeight: 'normal',
+            fontFamily: 'JetBrains Mono, monospace',
+          },
+          z: 100, zlevel: 10,
+        })
+      }
+    } else {
+      markPointData.push({
+        name: m.date, tooltip,
+        coord: [m.date, isBuy ? d.low : d.high],
+        symbol: m.symbol ?? 'arrow', symbolSize: 12,
+        symbolRotate: isBuy ? 0 : 180,
+        symbolOffset: [0, m.offset ?? (isBuy ? '60%' : '-60%')],
+        itemStyle: { color: m.color ?? (isBuy ? THEME.bull : isSell ? THEME.bear : CT().text) },
+        label: {
+          show: !!m.label, formatter: m.label ?? '',
+          position: isBuy ? 'bottom' : 'top', distance: 8,
+          color: CT().text, fontSize: 10,
+          fontFamily: 'JetBrains Mono, monospace',
+        },
+      })
+    }
+  }
+  return markPointData
+}
+
 function buildOption(
   data: OHLC[],
   dates: string[],
@@ -659,56 +694,7 @@ function buildOption(
 
   const hasMA = showMA && data.some(d => d.ma5 != null || d.ma10 != null || d.ma20 != null || d.ma60 != null)
 
-  const markPointData: any[] = []
-  if (markers && markers.length > 0) {
-    for (const m of markers) {
-      const idx = dateIndexMap.get(m.date)
-      if (idx == null) continue
-      const d = data[idx]
-      const isBuy = m.kind === 'buy'
-      const isSell = m.kind === 'sell'
-      const tooltip = markerTooltip(m.description)
-
-      if (m.above) {
-        const dotColor = m.color ?? (isBuy ? '#FACC15' : CT().text)
-        if (compact) {
-          markPointData.push({
-            name: m.date, coord: [m.date, d.high], tooltip,
-            symbol: 'circle', symbolSize: 4, symbolOffset: [0, -10],
-            itemStyle: { color: dotColor, cursor: 'pointer' },
-            label: { show: false }, z: 100, zlevel: 10,
-          })
-        } else {
-          markPointData.push({
-            name: m.date, coord: [m.date, d.high], tooltip,
-            symbol: 'circle', symbolSize: 12, symbolOffset: [0, -2],
-            itemStyle: { color: 'transparent' },
-            label: {
-              show: true, formatter: m.label ?? '', position: 'top', distance: 0,
-              color: dotColor, fontSize: 10, fontWeight: 'normal',
-              fontFamily: 'JetBrains Mono, monospace',
-            },
-            z: 100, zlevel: 10,
-          })
-        }
-      } else {
-        markPointData.push({
-          name: m.date, tooltip,
-          coord: [m.date, isBuy ? d.low : d.high],
-          symbol: m.symbol ?? 'arrow', symbolSize: 12,
-          symbolRotate: isBuy ? 0 : 180,
-          symbolOffset: [0, m.offset ?? (isBuy ? '60%' : '-60%')],
-          itemStyle: { color: m.color ?? (isBuy ? THEME.bull : isSell ? THEME.bear : CT().text) },
-          label: {
-            show: !!m.label, formatter: m.label ?? '',
-            position: isBuy ? 'bottom' : 'top', distance: 8,
-            color: CT().text, fontSize: 10,
-            fontFamily: 'JetBrains Mono, monospace',
-          },
-        })
-      }
-    }
-  }
+  const markPointData = buildMarkPointData(data, dateIndexMap, markers, compact)
 
   // ====== 布局计算 ======
   const left = 60
@@ -828,27 +814,6 @@ function buildOption(
       return { yAxis: line.value, lineStyle, label, symbol: 'none' }
     })
 
-  if (linkedPrice != null) {
-    markLineData.push({
-      yAxis: linkedPrice,
-      lineStyle: { color: '#3B82F6', type: 'dashed', width: 1, opacity: 0.7 },
-      label: {
-        show: true,
-        formatter: linkedPrice.toFixed(digits),
-        position: 'insideEndTop',
-        color: '#3B82F6',
-        fontSize: 10,
-        fontFamily: 'JetBrains Mono, monospace',
-        backgroundColor: CT().tooltipBg,
-        borderColor: '#3B82F6',
-        borderWidth: 1,
-        padding: [1, 4],
-        borderRadius: 2,
-      },
-      symbol: 'none',
-    })
-  }
-
   series.push({
     name: 'K', type: 'candlestick', data: candleData,
     animation: false,
@@ -860,6 +825,17 @@ function buildOption(
     markPoint: markPointData.length > 0 ? { data: markPointData, animation: false } : undefined,
     markArea: markAreaData.length > 0 ? { silent: true, data: markAreaData } : undefined,
     markLine: markLineData.length > 0 ? { silent: true, symbol: 'none', data: markLineData, animation: false } : undefined,
+  })
+  // 独立静默序列承载分时联动价位线，悬停更新走增量 setOption 避免整图重绘
+  series.push({
+    id: '__linked-price',
+    name: '__linked-price',
+    type: 'line',
+    data: [],
+    silent: true,
+    animation: false,
+    tooltip: { show: false },
+    markLine: buildLinkedPriceMarkLine(linkedPrice, digits),
   })
 
   const gapAreas = (priceGaps ?? []).filter(gap => gap.date <= dates[dates.length - 1] && gap.upper > gap.lower).map(gap => {
@@ -1072,6 +1048,88 @@ function buildOption(
 }
 
 
+function buildInfoBarHTML(params: {
+  data: OHLC[]
+  index: number
+  hoverActive: boolean
+  stockInfo?: StockInfo
+  showMA: boolean
+  activeIndicators: string[]
+  digits: number
+}): string {
+  const { data, hoverActive, stockInfo, showMA, activeIndicators, digits } = params
+  let idx = params.index
+  let d = idx >= 0 && idx < data.length ? data[idx] : null
+  // fallback: 如果当前 idx 无数据，取最后一根 K 线
+  if (!d && data.length > 0) {
+    idx = data.length - 1
+    d = data[idx]
+  }
+  if (!d) return ''
+  const prev = idx > 0 ? data[idx - 1] : null
+  const chg = prev ? d.close - prev.close : 0
+  const isUp = chg >= 0
+  const clr = isUp ? THEME.bull : THEME.bear
+  const floatShares = stockInfo?.float_shares
+  const turnoverRate = floatShares && d.volume ? (d.volume * 100 / floatShares * 100) : null
+
+  let html = `<div style="display:flex;align-items:center;gap:6px;padding:0 8px;font:11px 'JetBrains Mono',monospace;select:none;min-height:20px;flex-wrap:wrap">`
+  html += `<span style="color:${CT().text}">${d.date}</span>`
+  html += `<span style="color:${CT().text}">开</span>`
+  html += `<span style="color:${d.open >= d.close ? THEME.bear : THEME.bull}">${d.open.toFixed(digits)}</span>`
+  html += `<span style="color:${CT().text}">高</span>`
+  html += `<span style="color:${THEME.bull}">${d.high.toFixed(digits)}</span>`
+  html += `<span style="color:${CT().text}">低</span>`
+  html += `<span style="color:${THEME.bear}">${d.low.toFixed(digits)}</span>`
+  html += `<span style="color:${CT().text}">收</span>`
+  html += `<span style="color:${clr};font-weight:600">${d.close.toFixed(digits)}</span>`
+  // 涨跌幅 (收盘后, 换手前; 和收间隔一些距离)
+  if (prev) {
+    const chgPct = (chg / prev.close * 100)
+    html += `<span style="color:${clr};margin-left:8px">${isUp ? '+' : ''}${chgPct.toFixed(2)}%</span>`
+  }
+  if (turnoverRate != null) {
+    html += `<span style="color:${CT().text}">换手</span>`
+    html += `<span style="color:${CT().text}">${turnoverRate.toFixed(2)}%</span>`
+  }
+  // 至今: 仅当竖虚线(crosshair)在图上且鼠标悬停某根 K 线时显示。
+  // 最新价取最后一根K线收盘 (后端 _maybe_inject_live_candle 盘中注入实时价, 收盘后即最近收盘)。
+  // 基准取该K线昨收(前一日收盘), 与同花顺及全市场涨幅口径一致; 数据第一根K线无昨收则跳过。
+  if (hoverActive && prev && Number.isFinite(prev.close) && prev.close > 0) {
+    const latestPrice = data[data.length - 1].close
+    if (Number.isFinite(latestPrice)) {
+      const sinceRatio = (latestPrice - prev.close) / prev.close
+      const sinceClr = sinceRatio >= 0 ? THEME.bull : THEME.bear
+      html += `<span style="color:${CT().text}">至今</span>`
+      html += `<span style="color:${sinceClr}">${fmtPct(sinceRatio)}</span>`
+      // 周期数: 从该K线(含)到最新一根K线共多少根; 悬停最后一根时为 1
+      html += `<span style="color:${CT().text}">周期 ${data.length - idx}</span>`
+    }
+  }
+  html += `</div>`
+
+  // 第二行: 均线与主图指标
+  if (showMA || activeIndicators.includes('bull_bear_line')) {
+    html += `<div style="display:flex;align-items:center;gap:10px;padding:0 8px;font:11px 'JetBrains Mono',monospace;select:none;min-height:20px;flex-wrap:wrap">`
+    if (showMA) {
+      if (d.ma5 != null) html += `<span style="color:${THEME.ma5}">MA5:${Number(d.ma5).toFixed(digits)}</span>`
+      if (d.ma10 != null) html += `<span style="color:${THEME.ma10}">MA10:${Number(d.ma10).toFixed(digits)}</span>`
+      if (d.ma20 != null) html += `<span style="color:${THEME.ma20}">MA20:${Number(d.ma20).toFixed(digits)}</span>`
+      if (d.ma60 != null) html += `<span style="color:${THEME.ma60}">MA60:${Number(d.ma60).toFixed(digits)}</span>`
+      if (d.boll_upper != null && activeIndicators.includes('boll')) {
+        html += `<span style="color:#E879F9">BOLL:${Number(d.boll_upper).toFixed(digits)}/${Number(d.ma20).toFixed(digits)}/${Number(d.boll_lower).toFixed(digits)}</span>`
+      }
+    }
+    if (activeIndicators.includes('bull_bear_line')) html += bullBearInfoHTML(data, idx, digits)
+    html += `</div>`
+  }
+
+  return html
+}
+
+const EMPTY_INDICATORS: string[] = []
+const DEFAULT_VOLUME_COMPARE: VolumeCompareConfig = { enabled: true, days: 1 }
+
 export function EChartsCandlestick({
   assetType,
   data,
@@ -1091,20 +1149,19 @@ export function EChartsCandlestick({
   onDateClick,
   onPriceDoubleClick,
   visibleBars = 60,
-  activeIndicators = [],
-  volumeCompare = { enabled: true, days: 1 },
+  activeIndicators = EMPTY_INDICATORS,
+  volumeCompare = DEFAULT_VOLUME_COMPARE,
   addedDate,
 }: Props) {
   const digits = pricePrecision(assetType)
   const hoverSurfaceRef = useRef<HTMLDivElement>(null)
-  const containerRef = useRef<HTMLDivElement>(null)
-  const chartRef = useRef<ECharts | null>(null)
   const dataRef = useRef(data)
   dataRef.current = data
   const onDateClickRef = useRef(onDateClick)
   onDateClickRef.current = onDateClick
-  const onPriceDoubleClickRef = useRef(onPriceDoubleClick)
-  onPriceDoubleClickRef.current = onPriceDoubleClick
+  const linkedPriceRef = useRef(linkedPrice)
+  linkedPriceRef.current = linkedPrice
+  const prevLinkedPriceRef = useRef<number | null | undefined>(linkedPrice)
   // 主题: buildOption/信息栏内部通过 CT() 动态取调色板, 这里只负责切换时触发重建
   const theme = useTheme()
 
@@ -1130,13 +1187,11 @@ export function EChartsCandlestick({
 
   // 强制刷新信息栏 DOM 的回调
   const infoBarRef = useRef<HTMLDivElement>(null)
-  const triggerInfoBarUpdate = useRef(() => {
+  const updateSubInfo = (chart: NonNullable<typeof chartRef.current>) => {
     const idx = infoIdxRef.current
     const curData = dataRef.current
     const d = idx >= 0 && idx < curData.length ? curData[idx] : null
     if (!d) return
-    const chart = chartRef.current
-    if (!chart) return
     const subStartTop = chartHeightRef.current - subTotalHRef.current
     const infoGraphics = buildSubInfoGraphics(
       curData,
@@ -1148,7 +1203,7 @@ export function EChartsCandlestick({
     if (infoGraphics.length > 0) {
       chart.setOption({ graphic: infoGraphics }, { lazyUpdate: true })
     }
-  }).current
+  }
 
   // 计算子图总高度
   const activeSubDefs = activeIndicators
@@ -1183,75 +1238,15 @@ export function EChartsCandlestick({
   }, [visibleBars, data.length])
 
   // ===== 信息栏 HTML 内容 (基于 infoIdxRef.current) =====
-  const getInfoBarHTML = useCallback(() => {
-    let idx = infoIdxRef.current
-    let d = idx >= 0 && idx < data.length ? data[idx] : null
-    // fallback: 如果当前 idx 无数据，取最后一根 K 线
-    if (!d && data.length > 0) {
-      idx = data.length - 1
-      d = data[idx]
-    }
-    if (!d) return ''
-    const prev = idx > 0 ? data[idx - 1] : null
-    const chg = prev ? d.close - prev.close : 0
-    const isUp = chg >= 0
-    const clr = isUp ? THEME.bull : THEME.bear
-    const floatShares = stockInfo?.float_shares
-    const turnoverRate = floatShares && d.volume ? (d.volume * 100 / floatShares * 100) : null
-
-    let html = `<div style="display:flex;align-items:center;gap:6px;padding:0 8px;font:11px 'JetBrains Mono',monospace;select:none;min-height:20px;flex-wrap:wrap">`
-    html += `<span style="color:${CT().text}">${d.date}</span>`
-    html += `<span style="color:${CT().text}">开</span>`
-    html += `<span style="color:${d.open >= d.close ? THEME.bear : THEME.bull}">${d.open.toFixed(digits)}</span>`
-    html += `<span style="color:${CT().text}">高</span>`
-    html += `<span style="color:${THEME.bull}">${d.high.toFixed(digits)}</span>`
-    html += `<span style="color:${CT().text}">低</span>`
-    html += `<span style="color:${THEME.bear}">${d.low.toFixed(digits)}</span>`
-    html += `<span style="color:${CT().text}">收</span>`
-    html += `<span style="color:${clr};font-weight:600">${d.close.toFixed(digits)}</span>`
-    // 涨跌幅 (收盘后, 换手前; 和收间隔一些距离)
-    if (prev) {
-      const chgPct = (chg / prev.close * 100)
-      html += `<span style="color:${clr};margin-left:8px">${isUp ? '+' : ''}${chgPct.toFixed(2)}%</span>`
-    }
-    if (turnoverRate != null) {
-      html += `<span style="color:${CT().text}">换手</span>`
-      html += `<span style="color:${CT().text}">${turnoverRate.toFixed(2)}%</span>`
-    }
-    // 至今: 仅当竖虚线(crosshair)在图上且鼠标悬停某根 K 线时显示。
-    // 最新价取最后一根K线收盘 (后端 _maybe_inject_live_candle 盘中注入实时价, 收盘后即最近收盘)。
-    // 基准取该K线昨收(前一日收盘), 与同花顺及全市场涨幅口径一致; 数据第一根K线无昨收则跳过。
-    if (hoverActiveRef.current && prev && Number.isFinite(prev.close) && prev.close > 0) {
-      const latestPrice = data[data.length - 1].close
-      if (Number.isFinite(latestPrice)) {
-        const sinceRatio = (latestPrice - prev.close) / prev.close
-        const sinceClr = sinceRatio >= 0 ? THEME.bull : THEME.bear
-        html += `<span style="color:${CT().text}">至今</span>`
-        html += `<span style="color:${sinceClr}">${fmtPct(sinceRatio)}</span>`
-        // 周期数: 从该K线(含)到最新一根K线共多少根; 悬停最后一根时为 1
-        html += `<span style="color:${CT().text}">周期 ${data.length - idx}</span>`
-      }
-    }
-    html += `</div>`
-
-    // 第二行: 均线与主图指标
-    if (showMA || activeIndicators.includes('bull_bear_line')) {
-      html += `<div style="display:flex;align-items:center;gap:10px;padding:0 8px;font:11px 'JetBrains Mono',monospace;select:none;min-height:20px;flex-wrap:wrap">`
-      if (showMA) {
-        if (d.ma5 != null) html += `<span style="color:${THEME.ma5}">MA5:${Number(d.ma5).toFixed(digits)}</span>`
-        if (d.ma10 != null) html += `<span style="color:${THEME.ma10}">MA10:${Number(d.ma10).toFixed(digits)}</span>`
-        if (d.ma20 != null) html += `<span style="color:${THEME.ma20}">MA20:${Number(d.ma20).toFixed(digits)}</span>`
-        if (d.ma60 != null) html += `<span style="color:${THEME.ma60}">MA60:${Number(d.ma60).toFixed(digits)}</span>`
-        if (d.boll_upper != null && activeIndicators.includes('boll')) {
-          html += `<span style="color:#E879F9">BOLL:${Number(d.boll_upper).toFixed(digits)}/${Number(d.ma20).toFixed(digits)}/${Number(d.boll_lower).toFixed(digits)}</span>`
-        }
-      }
-      if (activeIndicators.includes('bull_bear_line')) html += bullBearInfoHTML(data, idx, digits)
-      html += `</div>`
-    }
-
-    return html
-  }, [data, stockInfo, showMA, activeIndicators, digits])
+  const getInfoBarHTML = useCallback(() => buildInfoBarHTML({
+    data,
+    index: infoIdxRef.current,
+    hoverActive: hoverActiveRef.current,
+    stockInfo,
+    showMA,
+    activeIndicators,
+    digits,
+  }), [data, stockInfo, showMA, activeIndicators, digits])
   getInfoBarHTMLRef.current = getInfoBarHTML
 
   // data/symbol 变化时重置 infoIdx:
@@ -1266,120 +1261,112 @@ export function EChartsCandlestick({
     hoverActiveRef.current = false
   }, [_symbol, data.length])
 
-  // ===== 初始化 chart (只在 chartHeight 变化时重建) =====
-  useEffect(() => {
-    const el = containerRef.current
-    const hoverEl = hoverSurfaceRef.current
-    if (!el || !hoverEl) return
+  // ===== 初始化 chart（仅挂载/卸载时创建与销毁，高度变更走 resize 避免闪烁重建） =====
+  const { containerRef, chartRef } = useEChartsInstance({
+    onPriceDoubleClick,
+    getCurrentPrice: () => dataRef.current[dataRef.current.length - 1]?.close,
+    onInit: (chart) => {
+      const hoverEl = hoverSurfaceRef.current
 
-    const chart = echarts.init(el, undefined, { renderer: 'canvas' })
-    chartRef.current = chart
+      // 信息栏内容由本组件直接写 innerHTML; 悬停显隐与悬停 K 线变化共用这一处写入口
+      const writeInfoBar = () => {
+        const infoEl = infoBarRef.current
+        if (!infoEl) return
+        const html = getInfoBarHTMLRef.current()
+        if (html) infoEl.innerHTML = html  // 只在有内容时更新
+      }
 
-    // 信息栏内容由本组件直接写 innerHTML; 悬停显隐与悬停 K 线变化共用这一处写入口
-    const writeInfoBar = () => {
-      const infoEl = infoBarRef.current
-      if (!infoEl) return
-      const html = getInfoBarHTMLRef.current()
-      if (html) infoEl.innerHTML = html  // 只在有内容时更新
-    }
+      // 切换悬停态; 返回是否翻转, 翻转后由调用方重绘
+      const setHoverActive = (active: boolean) => {
+        if (active === hoverActiveRef.current) return false
+        hoverActiveRef.current = active
+        return true
+      }
 
-    // 切换悬停态; 返回是否翻转, 翻转后由调用方重绘
-    const setHoverActive = (active: boolean) => {
-      if (active === hoverActiveRef.current) return false
-      hoverActiveRef.current = active
-      return true
-    }
+      // The outer chart surface stays under the pointer when the info bar wraps and
+      // pushes the canvas down, so hover visibility cannot oscillate at that boundary.
+      const handlePointerEnter = () => { if (setHoverActive(true)) writeInfoBar() }
+      const handlePointerLeave = () => { if (setHoverActive(false)) writeInfoBar() }
+      hoverEl?.addEventListener('mouseenter', handlePointerEnter)
+      hoverEl?.addEventListener('mouseleave', handlePointerLeave)
 
-    // The outer chart surface stays under the pointer when the info bar wraps and
-    // pushes the canvas down, so hover visibility cannot oscillate at that boundary.
-    const handlePointerEnter = () => { if (setHoverActive(true)) writeInfoBar() }
-    const handlePointerLeave = () => { if (setHoverActive(false)) writeInfoBar() }
-    hoverEl.addEventListener('mouseenter', handlePointerEnter)
-    hoverEl.addEventListener('mouseleave', handlePointerLeave)
-
-    // 鼠标移动 → 只更新 ref + DOM，不触发 React re-render
-    // 设计原则: 找不到有效数据时保持上次显示，永远不清空信息栏。
-    chart.on('updateAxisPointer', (event: any) => {
-      const axesInfo = event.axesInfo
-      const d = dataRef.current
-      // 竖虚线是否正落在某根有效 K 线上 (鼠标在图表数据区内)
-      let foundIdx = -1
-      if (axesInfo) {
-        for (const info of Object.values(axesInfo)) {
-          const val = (info as any)?.value
-          if (val == null) continue
-          const idx = typeof val === 'number' ? val : d.findIndex(x => x.date === val)
-          if (idx >= 0 && idx < d.length) { foundIdx = idx; break }
+      // 鼠标移动 → 只更新 ref + DOM，不触发 React re-render
+      // 设计原则: 找不到有效数据时保持上次显示，永远不清空信息栏。
+      chart.on('updateAxisPointer', (event: any) => {
+        const axesInfo = event.axesInfo
+        const d = dataRef.current
+        // 竖虚线是否正落在某根有效 K 线上 (鼠标在图表数据区内)
+        let foundIdx = -1
+        if (axesInfo) {
+          for (const info of Object.values(axesInfo)) {
+            const val = (info as any)?.value
+            if (val == null) continue
+            const idx = typeof val === 'number' ? val : d.findIndex(x => x.date === val)
+            if (idx >= 0 && idx < d.length) { foundIdx = idx; break }
+          }
         }
+        if (foundIdx < 0) return
+        const idxChanged = infoIdxRef.current !== foundIdx
+        if (idxChanged) infoIdxRef.current = foundIdx
+        // 竖虚线命中 K 线即悬停成立: 切股后竖虚线重画而鼠标没离开图表区, 等不到 mouseenter, 靠这里复显
+        const hoverResumed = setHoverActive(true)
+        if (idxChanged || hoverResumed) writeInfoBar()
+        // 更新子图 graphic (仅悬停 K 线变化时; 纯显隐切换不影响副图)
+        if (idxChanged) updateSubInfo(chart)
+      })
+
+      chart.on('click', (params: any) => {
+        if (params.componentType === 'markPoint' && params.name) {
+          onDateClickRef.current?.(params.name)
+          return
+        }
+        if (params.seriesName !== 'K' || params.dataIndex == null) return
+        const d = dataRef.current
+        const idx = params.dataIndex
+        if (idx >= 0 && idx < d.length) {
+          onDateClickRef.current?.(d[idx].date)
+        }
+      })
+
+      // dataZoom → 优先直读事件参数避免 chart.getOption() 深拷贝；缺失时再回退读取
+      // compact 变化时需要增量更新 markPoint
+      chart.on('dataZoom', (params?: any) => {
+        const batchItem = params?.batch?.[0] ?? params
+        let start = typeof batchItem?.start === 'number' ? batchItem.start : undefined
+        let end = typeof batchItem?.end === 'number' ? batchItem.end : undefined
+        if (start === undefined || end === undefined) {
+          const opt = chart.getOption() as any
+          const zoom = opt?.dataZoom?.[0]
+          if (!zoom) return
+          start = zoom.start
+          end = zoom.end
+        }
+        userZoomRef.current = { start, end }
+
+        const d = dataRef.current
+        const total = d.length
+        const visibleCount = Math.round(total * (end - start) / 100)
+        const newCompact = visibleCount > COMPACT_THRESHOLD
+        if (newCompact !== compactRef.current) {
+          compactRef.current = newCompact
+          updateCompactPresentationRef.current()
+        }
+      })
+
+      return () => {
+        chart.off('updateAxisPointer')
+        chart.off('click')
+        chart.off('dataZoom')
+        hoverEl?.removeEventListener('mouseenter', handlePointerEnter)
+        hoverEl?.removeEventListener('mouseleave', handlePointerLeave)
       }
-      if (foundIdx < 0) return
-      const idxChanged = infoIdxRef.current !== foundIdx
-      if (idxChanged) infoIdxRef.current = foundIdx
-      // 竖虚线命中 K 线即悬停成立: 切股后竖虚线重画而鼠标没离开图表区, 等不到 mouseenter, 靠这里复显
-      const hoverResumed = setHoverActive(true)
-      if (idxChanged || hoverResumed) writeInfoBar()
-      // 更新子图 graphic (仅悬停 K 线变化时; 纯显隐切换不影响副图)
-      if (idxChanged) triggerInfoBarUpdate()
-    })
+    },
+  })
 
-    chart.on('click', (params: any) => {
-      if (params.componentType === 'markPoint' && params.name) {
-        onDateClickRef.current?.(params.name)
-        return
-      }
-      if (params.seriesName !== 'K' || params.dataIndex == null) return
-      const d = dataRef.current
-      const idx = params.dataIndex
-      if (idx >= 0 && idx < d.length) {
-        onDateClickRef.current?.(d[idx].date)
-      }
-    })
-
-    const handlePriceDoubleClick = (event: { offsetX: number; offsetY: number }) => {
-      const pixel: [number, number] = [event.offsetX, event.offsetY]
-      if (!chart.containPixel({ gridIndex: 0 }, pixel)) return
-      const coordinate = chart.convertFromPixel({ xAxisIndex: 0, yAxisIndex: 0 }, pixel)
-      const price = Array.isArray(coordinate) ? Number(coordinate[1]) : NaN
-      const currentPrice = dataRef.current[dataRef.current.length - 1]?.close
-      if (Number.isFinite(price) && price > 0 && Number.isFinite(currentPrice) && currentPrice > 0) {
-        onPriceDoubleClickRef.current?.(price, currentPrice)
-      }
-    }
-    chart.getZr().on('dblclick', handlePriceDoubleClick)
-
-    // dataZoom → 只更新 ref，不触发 React re-render
-    // compact 变化时需要增量更新 markPoint
-    chart.on('dataZoom', () => {
-      const opt = chart.getOption() as any
-      const zoom = opt?.dataZoom?.[0]
-      if (!zoom) return
-      userZoomRef.current = { start: zoom.start, end: zoom.end }
-
-      const d = dataRef.current
-      const total = d.length
-      const visibleCount = Math.round(total * (zoom.end - zoom.start) / 100)
-      const newCompact = visibleCount > COMPACT_THRESHOLD
-      if (newCompact !== compactRef.current) {
-        compactRef.current = newCompact
-        updateCompactPresentationRef.current()
-      }
-    })
-
-    const ro = new ResizeObserver(() => { chart.resize() })
-    ro.observe(el)
-
-    return () => {
-      chart.off('updateAxisPointer')
-      chart.off('click')
-      chart.off('dataZoom')
-      hoverEl.removeEventListener('mouseenter', handlePointerEnter)
-      hoverEl.removeEventListener('mouseleave', handlePointerLeave)
-      chart.getZr().off('dblclick', handlePriceDoubleClick)
-      ro.disconnect()
-      chart.dispose()
-      chartRef.current = null
-    }
-  }, [chartHeight]) // eslint-disable-line react-hooks/exhaustive-deps
+  // 副图增减导致高度变化时仅就地 resize，不销毁重建 ECharts 实例
+  useEffect(() => {
+    chartRef.current?.resize({ height: chartHeight })
+  }, [chartHeight])
 
   // 缩放跨过紧凑阈值时，仅增量更新标签，不重建整张图。
   function updateCompactPresentation() {
@@ -1388,54 +1375,8 @@ export function EChartsCandlestick({
     const mkrs = showMarkersProp ? markers : undefined
     const compact = compactRef.current
     const seriesUpdates: any[] = []
-    const markPointData: any[] = []
-    for (const m of mkrs ?? []) {
-      const idx = dateIndexMap.get(m.date)
-      if (idx == null) continue
-      const d = data[idx]
-      const isBuy = m.kind === 'buy'
-      const isSell = m.kind === 'sell'
-      const tooltip = markerTooltip(m.description)
-      if (m.above) {
-        const dotColor = m.color ?? (isBuy ? '#FACC15' : CT().text)
-        if (compact) {
-          markPointData.push({
-            name: m.date, coord: [m.date, d.high], tooltip,
-            symbol: 'circle', symbolSize: 4, symbolOffset: [0, -10],
-            itemStyle: { color: dotColor, cursor: 'pointer' },
-            label: { show: false }, z: 100, zlevel: 10,
-          })
-        } else {
-          markPointData.push({
-            name: m.date, coord: [m.date, d.high], tooltip,
-            symbol: 'circle', symbolSize: 12, symbolOffset: [0, -2],
-            itemStyle: { color: 'transparent' },
-            label: {
-              show: true, formatter: m.label ?? '', position: 'top', distance: 0,
-              color: dotColor, fontSize: 10, fontWeight: 'normal',
-              fontFamily: 'JetBrains Mono, monospace',
-            },
-            z: 100, zlevel: 10,
-          })
-        }
-      } else {
-        markPointData.push({
-          name: m.date, tooltip,
-          coord: [m.date, isBuy ? d.low : d.high],
-          symbol: m.symbol ?? 'arrow', symbolSize: 12,
-          symbolRotate: isBuy ? 0 : 180,
-          symbolOffset: [0, m.offset ?? (isBuy ? '60%' : '-60%')],
-          itemStyle: { color: m.color ?? (isBuy ? THEME.bull : isSell ? THEME.bear : CT().text) },
-          label: {
-            show: !!m.label, formatter: m.label ?? '',
-            position: isBuy ? 'bottom' : 'top', distance: 8,
-            color: CT().text, fontSize: 10,
-            fontFamily: 'JetBrains Mono, monospace',
-          },
-        })
-      }
-    }
     if (mkrs?.length) {
+      const markPointData = buildMarkPointData(data, dateIndexMap, mkrs, compact)
       seriesUpdates.push({
         name: 'K',
         markPoint: markPointData.length > 0 ? { data: markPointData, animation: false } : undefined,
@@ -1464,7 +1405,7 @@ export function EChartsCandlestick({
       showMA, compactRef.current,
       activeIndicators, chartHeight,
       infoIdxRef.current,
-      linkedPrice,
+      linkedPriceRef.current,
       volumeCompare,
       addedDate,
       priceGaps,
@@ -1487,54 +1428,33 @@ export function EChartsCandlestick({
     if (infoEl) {
       infoEl.innerHTML = getInfoBarHTML()
     }
-  }, [data, markers, ranges, priceLines, priceGaps, boxes, linkedPrice, showMA, showMarkersProp, activeIndicators, volumeCompare, addedDate, chartHeight, dates, dateIndexMap, initialZoom, getInfoBarHTML, theme, digits])
+  }, [data, markers, ranges, priceLines, priceGaps, boxes, showMA, showMarkersProp, activeIndicators, volumeCompare, addedDate, chartHeight, dates, dateIndexMap, initialZoom, getInfoBarHTML, theme, digits])
+
+  // 分时联动价位线变化时仅增量更新独立序列，避免鼠标移动触发全量 buildOption + setOption(true)
+  useEffect(() => {
+    if (prevLinkedPriceRef.current === linkedPrice) return
+    prevLinkedPriceRef.current = linkedPrice
+    const chart = chartRef.current
+    if (!chart) return
+    chart.setOption({
+      series: [{
+        id: '__linked-price',
+        markLine: buildLinkedPriceMarkLine(linkedPrice, digits),
+      }],
+    })
+  }, [linkedPrice, digits])
 
   // 渲染信息栏容器 (内容由 JS 直接写入)
-  const initialHTML = useMemo(() => {
-    const idx = data.length - 1
-    const d = idx >= 0 && idx < data.length ? data[idx] : null
-    if (!d) return ''
-    const floatShares = stockInfo?.float_shares
-    const turnoverRate = floatShares && d.volume ? (d.volume * 100 / floatShares * 100) : null
-    let html = `<div style="display:flex;align-items:center;gap:6px;padding:0 8px;font:11px 'JetBrains Mono',monospace;min-height:20px;flex-wrap:wrap">`
-    html += `<span style="color:${CT().text}">${d.date}</span>`
-    html += `<span style="color:${CT().text}">开</span>`
-    html += `<span style="color:${d.open >= d.close ? THEME.bear : THEME.bull}">${d.open.toFixed(digits)}</span>`
-    html += `<span style="color:${CT().text}">高</span>`
-    html += `<span style="color:${THEME.bull}">${d.high.toFixed(digits)}</span>`
-    html += `<span style="color:${CT().text}">低</span>`
-    html += `<span style="color:${THEME.bear}">${d.low.toFixed(digits)}</span>`
-    html += `<span style="color:${CT().text}">收</span>`
-    const prevClose0 = data[idx-1]?.close ?? d.close
-    const clr0 = d.close >= prevClose0 ? THEME.bull : THEME.bear
-    html += `<span style="color:${clr0};font-weight:600">${d.close.toFixed(digits)}</span>`
-    // 涨跌幅 (收盘后, 换手前; 和收间隔一些距离)
-    if (idx > 0) {
-      const chgPct0 = ((d.close - prevClose0) / prevClose0 * 100)
-      html += `<span style="color:${clr0};margin-left:8px">${chgPct0 >= 0 ? '+' : ''}${chgPct0.toFixed(2)}%</span>`
-    }
-    if (turnoverRate != null) {
-      html += `<span style="color:${CT().text}">换手</span>`
-      html += `<span style="color:${CT().text}">${turnoverRate.toFixed(2)}%</span>`
-    }
-    html += `</div>`
-    if (showMA || activeIndicators.includes('bull_bear_line')) {
-      html += `<div style="display:flex;align-items:center;gap:10px;padding:0 8px;font:11px 'JetBrains Mono',monospace;min-height:20px;flex-wrap:wrap">`
-      if (showMA) {
-        if (d.ma5 != null) html += `<span style="color:${THEME.ma5}">MA5:${Number(d.ma5).toFixed(digits)}</span>`
-        if (d.ma10 != null) html += `<span style="color:${THEME.ma10}">MA10:${Number(d.ma10).toFixed(digits)}</span>`
-        if (d.ma20 != null) html += `<span style="color:${THEME.ma20}">MA20:${Number(d.ma20).toFixed(digits)}</span>`
-        if (d.ma60 != null) html += `<span style="color:${THEME.ma60}">MA60:${Number(d.ma60).toFixed(digits)}</span>`
-        if (d.boll_upper != null && activeIndicators.includes('boll')) {
-          html += `<span style="color:#E879F9">BOLL:${Number(d.boll_upper).toFixed(digits)}/${Number(d.ma20).toFixed(digits)}/${Number(d.boll_lower).toFixed(digits)}</span>`
-        }
-      }
-      if (activeIndicators.includes('bull_bear_line')) html += bullBearInfoHTML(data, idx, digits)
-      html += `</div>`
-    }
-    return html
+  const initialHTML = useMemo(() => buildInfoBarHTML({
+    data,
+    index: data.length - 1,
+    hoverActive: false,
+    stockInfo,
+    showMA,
+    activeIndicators,
+    digits,
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }), [])
 
   return (
     <div ref={hoverSurfaceRef} className="w-full">

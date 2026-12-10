@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import smtplib
+import ssl
 import time
 from contextlib import suppress
 from email.message import EmailMessage
@@ -70,17 +71,18 @@ def send_email(
     message["To"] = ", ".join(recipients)
     message.set_content(str(body or ""))
 
+    tls_context = ssl.create_default_context() if security in ("ssl", "starttls") else None
     last_err = ""
     for attempt in range(1, max_attempts + 1):
         smtp = None
         try:
             if security == "ssl":
-                smtp = smtplib.SMTP_SSL(host, port, timeout=10)
+                smtp = smtplib.SMTP_SSL(host, port, timeout=10, context=tls_context)
             else:
                 smtp = smtplib.SMTP(host, port, timeout=10)
                 if security == "starttls":
                     smtp.ehlo()
-                    smtp.starttls()
+                    smtp.starttls(context=tls_context)
                     smtp.ehlo()
             if username:
                 smtp.login(username, password)

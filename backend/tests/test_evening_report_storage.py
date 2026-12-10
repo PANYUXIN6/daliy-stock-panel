@@ -173,7 +173,7 @@ def test_retention_refuses_a_symlink_outside_the_module(tmp_path):
 
 @pytest.mark.asyncio
 async def test_retention_uses_existing_slot_and_does_not_repeat_success(tmp_path, monkeypatch):
-    from app.api import pipeline
+    from app.services import job_runner
 
     store = EveningReportStore(tmp_path)
     store.save_readiness('2026-11-13', {'complete': False})
@@ -181,7 +181,7 @@ async def test_retention_uses_existing_slot_and_does_not_repeat_success(tmp_path
     monkeypatch.setattr(pipeline_jobs, 'job_store', registry)
     monkeypatch.setattr(jobs, 'cn_now', lambda: datetime(2026, 11, 13, 2, 10, tzinfo=CN_TZ))
     submit = AsyncMock(return_value={'job_id': 'maintenance'})
-    monkeypatch.setattr(pipeline, '_submit_job', submit)
+    monkeypatch.setattr(job_runner, 'submit_job', submit)
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
     assert (await jobs.run_retention(repo))['job_id'] == 'maintenance'
     args, kwargs = submit.call_args

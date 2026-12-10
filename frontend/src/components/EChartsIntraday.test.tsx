@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { EChartsIntraday } from './EChartsIntraday'
+import { EChartsMultiDayIntraday } from './EChartsMultiDayIntraday'
 
 const chart = vi.hoisted(() => ({
   handlers: {} as Record<string, (event?: any) => void>,
@@ -138,4 +139,39 @@ it('ETF分时价格轴和读数保留千分位，涨幅轴保持百分比口径'
     data={[{ datetime: '2026-11-05 09:30:00', open: 0.827, high: 0.829, low: 0.826, close: 0.828, volume: 100, amount: 8280 }]} />))
   expect(lastYAxis().axisLabel.formatter(0.827)).toBe('0.827')
   expect(host.textContent).toContain('0.828')
+})
+
+it('成交额按 1 亿 = 1e8 复用 fmtBigNum（单日与多日分时），并使用纯 CSS 十字光标不建 MutationObserver', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  const moSpy = vi.fn()
+  vi.stubGlobal('MutationObserver', class { constructor() { moSpy() } observe() {} disconnect() {} })
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  cleanup = async () => { await act(async () => root.unmount()) }
+  await act(async () => root.render(
+    <EChartsIntraday
+      date="2026-11-05"
+      data={[
+        { datetime: '2026-11-05 09:30:00', open: 10, high: 10, low: 10, close: 10, volume: 100, amount: 150_000_000 },
+        { datetime: '2026-11-05 09:31:00', open: 10, high: 10, low: 10, close: 10, volume: 100, amount: 1_350_000_000 },
+      ]}
+    />,
+  ))
+  // 累计额 = 15 亿，旧实现误除 1e9 会错显 1.50亿
+  expect(host.textContent).toContain('15.00亿')
+  expect(host.innerHTML).toContain('[&amp;_canvas]:!cursor-crosshair')
+  expect(moSpy).not.toHaveBeenCalled()
+
+  await act(async () => root.render(
+    <EChartsMultiDayIntraday
+      sessions={[{
+        date: '2026-11-05',
+        prev_close: 10,
+        rows: [{ datetime: '2026-11-05 09:30:00', open: 10, high: 10, low: 10, close: 10, volume: 100, amount: 150_000_000 }],
+      }]}
+    />,
+  ))
+  // 1.5 亿应显示 1.50亿，而非旧实现的 15000万
+  expect(host.textContent).toContain('1.50亿')
 })

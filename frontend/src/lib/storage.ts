@@ -39,9 +39,6 @@ export interface DefaultStrategyBasicFilter {
 }
 
 export const storage = {
-  /** 查询轮询 / SSE 配置 */
-  queryConfig:          kv<unknown>('tf-stocks-query-config'),
-
   /** 策略池 (screener) — 统一池 (日线+分钟共用, 执行按各自声明周期路由) */
   strategyPool:         kv<string[]>('strategy-pool'),
   /** 旧分钟隔离池 — 仅作一次性迁移读取源, 迁移完成后移除该 key */
@@ -120,6 +117,8 @@ export const storage = {
 
   /** 连板梯队 封单显示模式: vol=按成交量(手), amount=按金额(元) */
   limitLadderSealMode:  kv<'vol' | 'amount'>('limit-ladder-seal-mode'),
+  limitLadderViewMode:  kv<'boards' | 'sector'>('limit-ladder-view-mode'),
+  limitLadderStatsMode: kv<'primary' | 'raw'>('limit-ladder-stats-mode'),
 
   /** 新建策略默认基础过滤参数 (策略页「默认基础参数」设置; null=未自定义, 用内置默认) */
   defaultStrategyBasicFilter: kv<DefaultStrategyBasicFilter | null>('default-strategy-basic-filter'),

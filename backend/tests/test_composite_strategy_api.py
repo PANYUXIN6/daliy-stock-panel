@@ -231,3 +231,58 @@ def test_delete_composite_itself_succeeds(tmp_path):
     result = delete_strategy("composite_blend", request)
     assert result["ok"] is True
     assert not engine.has("composite_blend")
+
+
+def test_leaf_config_change_cascades_invalidation_to_override_children_composite(tmp_path, monkeypatch):
+    """回归 [P2 #13]: 父叠加策略通过 overrides['children'] 引用叶策略时，修改叶策略配置必须级联失效父叠加策略并阻止删除。"""
+    from app.api.strategy import SaveConfigRequest, delete_strategy, patch_config, save_config
+    from app.services import strategy_cache
+    from app.strategy import config as strategy_config
+
+    engine, request, custom_dir, _ = _setup_engine(tmp_path)
+    (custom_dir / "child_a.py").write_text(_filter_code("child_a"), encoding="utf-8")
+    (custom_dir / "child_b.py").write_text(_filter_code("child_b"), encoding="utf-8")
+    engine.reload()
+    # META 仅引用 child_a，随后通过用户 override['children'] 切换为引用 child_b
+    _save_composite_strategy(
+        _composite_req("composite_blend", [("child_a", 1.0)]), request
+    )
+    save_config(
+        SaveConfigRequest(
+            strategy_id="composite_blend",
+            overrides={"children": [{"strategy_id": "child_b", "weight": 1.0}]},
+        ),
+        request,
+    )
+
+    # find_dependents 传入 overrides_map 或配置 override_loader 时均应发现 composite_blend
+    all_overrides = strategy_config.list_overrides(tmp_path)
+    assert engine.find_dependents("child_b", overrides_map=all_overrides) == ["composite_blend"]
+    engine._override_loader = lambda sid: strategy_config.load_override(tmp_path, sid)
+    assert engine.find_dependents("child_b") == ["composite_blend"]
+
+    # 修改 child_b 配置 → 必须级联失效 composite_blend 的结果缓存与监控状态
+    cleared_cache: list[str | None] = []
+    invalidated_monitor: list[str | None] = []
+    monkeypatch.setattr(
+        strategy_cache,
+        "clear_cache",
+        lambda _dir, sid, **_kw: cleared_cache.append(sid),
+    )
+    fake_monitor = SimpleNamespace(invalidate_strategy_state=lambda sid: invalidated_monitor.append(sid))
+    runtime = request.app.state.user_runtimes.get(None)
+    runtime.monitor_engine = fake_monitor
+
+    patch_config(
+        SaveConfigRequest(strategy_id="child_b", overrides={"description": "updated"}),
+        request,
+    )
+    assert "child_b" in cleared_cache
+    assert "composite_blend" in cleared_cache
+    assert "composite_blend" in invalidated_monitor
+
+    # 删除被 overrides['children'] 引用的 child_b 同样应 409 fail-closed
+    with pytest.raises(HTTPException) as exc_info:
+        delete_strategy("child_b", request)
+    assert exc_info.value.status_code == 409
+    assert "composite_blend" in exc_info.value.detail

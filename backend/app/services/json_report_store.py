@@ -16,13 +16,13 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import time
 import uuid
 from pathlib import Path
 
 from app.market_time import cn_now
+from app.services.fs_utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
@@ -75,9 +75,7 @@ class JsonReportStore:
         """先写临时文件再 os.replace 原子替换, 避免进程中断留下损坏的 JSON。"""
         p = self._path()
         text = json.dumps(reports, indent=2, ensure_ascii=False)
-        tmp = p.with_suffix(p.suffix + ".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, p)
+        atomic_write_text(p, text)
 
     def _make_id(self, report: dict) -> str:
         base = f"{self.id_prefix}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:12]}"

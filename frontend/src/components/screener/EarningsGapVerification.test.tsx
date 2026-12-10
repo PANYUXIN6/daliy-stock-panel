@@ -56,7 +56,6 @@ vi.mock('@/components/StockPreviewDialog', () => ({
 }))
 vi.mock('@/components/screener/StrategySettingsDialog', () => ({ StrategySettingsDialog: () => null }))
 vi.mock('@/components/screener/DefaultStrategyParamsDialog', () => ({ DefaultStrategyParamsDialog: () => null }))
-vi.mock('@/components/screener/StrategyBuilderDialog', () => ({ StrategyBuilderDialog: () => null }))
 vi.mock('@/components/screener/CompositeStrategyDialog', () => ({ CompositeStrategyDialog: () => null }))
 vi.mock('@/components/screener/StrategyPoolDialog', () => ({
   StrategyPoolDialog: ({ onConfirm }: { onConfirm: (ids: string[]) => void }) =>

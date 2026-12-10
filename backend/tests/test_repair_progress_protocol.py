@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.api import kline, pipeline
-from app.services import heavy_job_limiter, pipeline_jobs, repair_daily, shared_runtime
+from app.api import kline
+from app.services import heavy_job_limiter, job_runner, pipeline_jobs, repair_daily, shared_runtime
 from app.services.pipeline_prefetch import PipelineProgress
 from app.tickflow.capabilities import Cap, CapabilityLimits, CapabilitySet
 
@@ -17,12 +17,11 @@ from app.tickflow.capabilities import Cap, CapabilityLimits, CapabilitySet
 async def test_repair_entry_forwards_progress_and_refreshes_partial_writes(tmp_path, monkeypatch, failed):
     store = pipeline_jobs.JobStore(store_dir=tmp_path / "jobs")
     monkeypatch.setattr(pipeline_jobs, "job_store", store)
-    monkeypatch.setattr(pipeline, "job_store", store)
     monkeypatch.setattr(pipeline_jobs, "_run_slot_owner", None)
     monkeypatch.setattr(pipeline_jobs, "_CANCEL_FLAGS", {})
     monkeypatch.setattr(heavy_job_limiter, "shared_heavy_job_limiter",
                         heavy_job_limiter.HeavyJobLimiter(capacity=2))
-    monkeypatch.setattr(pipeline, "_tasks", set())
+    monkeypatch.setattr(job_runner, "_tasks", set())
     publish = Mock()
     monkeypatch.setattr(shared_runtime, "publish_data_update", publish)
 
@@ -46,7 +45,7 @@ async def test_repair_entry_forwards_progress_and_refreshes_partial_writes(tmp_p
                               json=AsyncMock(return_value={"start_date": "2026-01-01"}))
     response = await kline.repair_daily(request)
     job_id = response["job_id"]
-    tasks = list(pipeline._tasks)
+    tasks = list(job_runner._tasks)
     assert tasks
     await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
     job = store.get(job_id)

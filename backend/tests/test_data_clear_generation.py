@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 import json
-from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
-import polars as pl
 import pytest
 
 from app.api import data as data_api
-from app.backtest.engine import PanelCache
 from app.enriched_generation import (
     EnrichedGenerationUnavailableError,
     get_enriched_generation,
@@ -53,7 +50,7 @@ def _stub_clear_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(data_api, "invalidate_data_cache", lambda _table=None: None)
 
 
-def test_clear_data_bumps_enriched_generations_and_invalidates_panel_cache(
+def test_clear_data_bumps_enriched_generations(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -66,27 +63,15 @@ def test_clear_data_bumps_enriched_generations_and_invalidates_panel_cache(
     stock_before = get_enriched_generation(tmp_path, "stock")
     etf_before = get_enriched_generation(tmp_path, "etf")
 
-    cache = PanelCache()
-    cache_args = (["000001.SZ"], date(2026, 8, 14), date(2026, 8, 14), None)
-    computes: list[int] = []
-
-    def compute(*_args) -> pl.DataFrame:
-        computes.append(len(computes) + 1)
-        return pl.DataFrame({"value": [computes[-1]]})
-
-    cache.get_or_compute(*cache_args, compute, "stock", stock_before)
     result = data_api.clear_data(_request(repo))
     stock_after = get_enriched_generation(tmp_path, "stock")
     etf_after = get_enriched_generation(tmp_path, "etf")
-    cached_after = cache.get_or_compute(*cache_args, compute, "stock", stock_after)
 
     assert result == {"deleted_files": 2}
     assert not stock_file.exists()
     assert not etf_file.exists()
     assert stock_after != stock_before
     assert etf_after != etf_before
-    assert cached_after["value"].item() == 2
-    assert cache.stats()["compute_count"] == 2
     assert repo.calls == ["clear_cache", "refresh_cache", "rebuild_views"]
 
 

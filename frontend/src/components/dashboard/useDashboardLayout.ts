@@ -7,8 +7,11 @@
  *   与内置默认布局完全一致时存 null(清除), 让代码内置默认可随版本演进。
  */
 import { useEffect, useMemo, useState } from 'react'
-import { api } from '@/lib/api'
+import { useQueryClient } from '@tanstack/react-query'
+import { ApiError, api, type Preferences } from '@/lib/api'
+import { QK } from '@/lib/queryKeys'
 import { usePreferences } from '@/lib/useSharedQueries'
+import { toast } from '@/components/Toast'
 import { DEFAULT_LAYOUT } from './registry'
 import { normalizeDashboardLayout } from './DashboardGrid'
 import { toBlob, type DashboardItem } from './layout'
@@ -19,6 +22,7 @@ export function useDashboardLayout(): {
   items: DashboardItem[]
   setItems: (next: DashboardItem[]) => void
 } {
+  const qc = useQueryClient()
   const { data: prefs } = usePreferences()
   const saved = useMemo(
     () => normalizeDashboardLayout(prefs?.dashboard_layout ?? undefined),
@@ -30,12 +34,21 @@ export function useDashboardLayout(): {
     if (local === null) return
     const blob = toBlob(local)
     const isDefault = JSON.stringify(blob.items) === JSON.stringify(DEFAULT_LAYOUT)
+    const payload = isDefault ? null : blob
     const timer = window.setTimeout(() => {
-      api.saveDashboardLayout(isDefault ? null : blob)
-        .catch(() => { /* 保存失败静默: 布局仍在本会话生效, 下次刷新回退上次保存 */ })
+      api.saveDashboardLayout(payload)
+        .then((res) => {
+          const nextLayout = res?.dashboard_layout !== undefined ? res.dashboard_layout : payload
+          qc.setQueryData<Preferences>(QK.preferences, old => old ? { ...old, dashboard_layout: nextLayout } : old)
+        })
+        .catch((err) => {
+          if (err instanceof DOMException && err.name === 'AbortError') return
+          if (err instanceof ApiError && err.status === 401) return
+          toast('看板布局保存失败，刷新后可能恢复原布局', 'error')
+        })
     }, SAVE_DEBOUNCE_MS)
     return () => window.clearTimeout(timer)
-  }, [local])
+  }, [local, qc])
 
   return { items: local ?? saved, setItems: setLocal }
 }

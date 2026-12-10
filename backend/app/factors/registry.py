@@ -305,6 +305,10 @@ _USER_REVISIONS: dict[str, int] = {}
 _USER_LOADING: set[str] = set()
 _USER_LOCK = threading.RLock()
 _ISOLATED_REGISTRY: ContextVar[dict[str, FactorSpec] | None] = ContextVar("isolated_factor_registry", default=None)
+_STAGING_USER_REGISTRY: ContextVar[tuple[str, dict[str, FactorSpec]] | None] = ContextVar(
+    "staging_user_factor_registry",
+    default=None,
+)
 
 
 @contextmanager
@@ -350,20 +354,23 @@ def _ensure_private_factors() -> None:
         if _USER_FINGERPRINTS.get(key) == fingerprint:
             return
         _USER_LOADING.add(key)
+        staged: dict[str, FactorSpec] = {}
+        token = _STAGING_USER_REGISTRY.set((key, staged))
         try:
-            _USER_REGISTRIES[key] = {}
             store.load_into_registry(owner.data_dir)
+            _USER_REGISTRIES[key] = staged
             _USER_FINGERPRINTS[key] = fingerprint
             _USER_REVISIONS[key] = _USER_REVISIONS.get(key, 0) + 1
         finally:
+            _STAGING_USER_REGISTRY.reset(token)
             _USER_LOADING.remove(key)
 
 
 def private_registry_revision() -> tuple[str | None, int]:
     _ensure_private_factors()
     key = _owner_key()
-    return key, _USER_REVISIONS.get(key, 0)
-
+    with _USER_LOCK:
+        return key, _USER_REVISIONS.get(key, 0)
 
 
 def _registry(fid: str = "") -> dict[str, FactorSpec]:
@@ -374,25 +381,65 @@ def _registry(fid: str = "") -> dict[str, FactorSpec]:
     if fid.startswith(("uf_", "cf_")):
         owner = current_user()
         key = str(owner.data_dir.resolve() / owner.id)
-        if key not in _USER_FINGERPRINTS and key not in _USER_LOADING:
-            from app.factors import store
-            directory = store._dir(owner.data_dir)
-            _USER_FINGERPRINTS[key] = tuple(sorted((f.name, f.stat().st_mtime_ns, f.stat().st_size)
-                                                   for f in directory.glob('*.json')))
-        return _USER_REGISTRIES.setdefault(key, {})
+        staging = _STAGING_USER_REGISTRY.get()
+        if staging is not None and staging[0] == key:
+            return staging[1]
+        with _USER_LOCK:
+            if key not in _USER_FINGERPRINTS and key not in _USER_LOADING:
+                from app.factors import store
+                directory = store._dir(owner.data_dir)
+                _USER_FINGERPRINTS[key] = tuple(sorted((f.name, f.stat().st_mtime_ns, f.stat().st_size)
+                                                       for f in directory.glob('*.json')))
+            return _USER_REGISTRIES.setdefault(key, {})
     return _REGISTRY
-
 
 
 def register_factor(spec: FactorSpec) -> None:
     """注册因子; 重复 id 且版本未增时拒绝 (fail-closed)。"""
-    existing = _registry(spec.id).get(spec.id)
-    if existing is not None and existing.version >= spec.version:
-        raise ValueError(f"factor id 已注册且版本未提升: {spec.id}")
-    _registry(spec.id)[spec.id] = spec
-    if spec.id.startswith(("uf_", "cf_")) and _ISOLATED_REGISTRY.get() is None:
-        key = _owner_key()
-        _USER_REVISIONS[key] = _USER_REVISIONS.get(key, 0) + 1
+    global _REGISTRY
+    isolated = _ISOLATED_REGISTRY.get()
+    if isolated is not None:
+        existing = isolated.get(spec.id)
+        if existing is not None and existing.version >= spec.version:
+            raise ValueError(f"factor id 已注册且版本未提升: {spec.id}")
+        isolated[spec.id] = spec
+        return
+    with _USER_LOCK:
+        if spec.id.startswith(("uf_", "cf_")):
+            from app.services.user_context import current_user
+            owner = current_user()
+            key = str(owner.data_dir.resolve() / owner.id)
+            staging = _STAGING_USER_REGISTRY.get()
+            if staging is not None and staging[0] == key:
+                existing = staging[1].get(spec.id)
+                if existing is not None and existing.version >= spec.version:
+                    raise ValueError(f"factor id 已注册且版本未提升: {spec.id}")
+                staging[1][spec.id] = spec
+                return
+            current = _registry(spec.id)
+            existing = current.get(spec.id)
+            if existing is not None and existing.version >= spec.version:
+                raise ValueError(f"factor id 已注册且版本未提升: {spec.id}")
+            _USER_REGISTRIES[key] = {**current, spec.id: spec}
+            _USER_REVISIONS[key] = _USER_REVISIONS.get(key, 0) + 1
+            return
+        existing = _REGISTRY.get(spec.id)
+        if existing is not None and existing.version >= spec.version:
+            raise ValueError(f"factor id 已注册且版本未提升: {spec.id}")
+        _REGISTRY = {**_REGISTRY, spec.id: spec}
+
+
+def replace_ext_factors(specs: list[FactorSpec]) -> None:
+    """原子替换所有 ext_ 扩展因子条目, 避免并发读看到空窗或重复注册冲突。"""
+    global _REGISTRY
+    with _USER_LOCK:
+        next_registry = {
+            fid: spec for fid, spec in _REGISTRY.items()
+            if not fid.startswith("ext_")
+        }
+        for spec in specs:
+            next_registry[spec.id] = spec
+        _REGISTRY = next_registry
 
 
 for _spec in _CATALOG:
@@ -400,20 +447,42 @@ for _spec in _CATALOG:
 
 
 def get_factor(fid: str) -> FactorSpec | None:
-    if fid.startswith(('uf_', 'cf_')):
+    if fid.startswith(("uf_", "cf_")):
         _ensure_private_factors()
-    return _registry(fid).get(fid)
+    elif fid.startswith("ext_"):
+        _ensure_ext_factors()
+    with _USER_LOCK:
+        return _registry(fid).get(fid)
 
 
 def unregister_factor(fid: str) -> FactorSpec | None:
     """注销动态注册的因子 (内置目录因子不可注销, fail-closed)。"""
+    global _REGISTRY
     if any(spec.id == fid for spec in _CATALOG):
         raise ValueError(f"内置因子不可注销: {fid}")
-    removed = _registry(fid).pop(fid, None)
-    if removed is not None and fid.startswith(("uf_", "cf_")) and _ISOLATED_REGISTRY.get() is None:
-        key = _owner_key()
-        _USER_REVISIONS[key] = _USER_REVISIONS.get(key, 0) + 1
-    return removed
+    isolated = _ISOLATED_REGISTRY.get()
+    if isolated is not None:
+        return isolated.pop(fid, None)
+    with _USER_LOCK:
+        if fid.startswith(("uf_", "cf_")):
+            from app.services.user_context import current_user
+            owner = current_user()
+            key = str(owner.data_dir.resolve() / owner.id)
+            staging = _STAGING_USER_REGISTRY.get()
+            if staging is not None and staging[0] == key:
+                return staging[1].pop(fid, None)
+            current = _registry(fid)
+            if fid not in current:
+                return None
+            removed = current[fid]
+            _USER_REGISTRIES[key] = {k: v for k, v in current.items() if k != fid}
+            _USER_REVISIONS[key] = _USER_REVISIONS.get(key, 0) + 1
+            return removed
+        if fid not in _REGISTRY:
+            return None
+        removed = _REGISTRY[fid]
+        _REGISTRY = {k: v for k, v in _REGISTRY.items() if k != fid}
+        return removed
 
 
 def _ordered_specs() -> list[FactorSpec]:
@@ -422,13 +491,15 @@ def _ordered_specs() -> list[FactorSpec]:
         return list(isolated.values())
     """内置目录顺序在前, 动态注册因子 (custom/composite) 按注册顺序追加。"""
     _ensure_private_factors()
-    ordered: list[FactorSpec] = list(_CATALOG)
-    known = {spec.id for spec in _CATALOG}
-    ordered.extend(spec for fid, spec in _REGISTRY.items() if fid not in known)
     from app.services.user_context import current_user
     owner = current_user(required=False)
-    if owner is not None:
-        ordered.extend(_USER_REGISTRIES.get(str(owner.data_dir.resolve() / owner.id), {}).values())
+    owner_key = str(owner.data_dir.resolve() / owner.id) if owner is not None else None
+    with _USER_LOCK:
+        ordered: list[FactorSpec] = list(_CATALOG)
+        known = {spec.id for spec in _CATALOG}
+        ordered.extend(spec for fid, spec in _REGISTRY.items() if fid not in known)
+        if owner_key is not None:
+            ordered.extend(_USER_REGISTRIES.get(owner_key, {}).values())
     return ordered
 
 

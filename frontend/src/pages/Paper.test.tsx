@@ -3,10 +3,11 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import type { PaperCompareRow, User } from '@/lib/api'
+import { ApiError, type PaperCompareRow, type User } from '@/lib/api'
 import { AuthContext } from '@/lib/auth'
 import { QK } from '@/lib/queryKeys'
 import { activateSession, accountStorage } from '@/lib/sessionRuntime'
+import { toast } from '@/components/Toast'
 import { Paper } from './Paper'
 
 const mocks = vi.hoisted(() => ({
@@ -14,8 +15,30 @@ const mocks = vi.hoisted(() => ({
   screenerStrategies: vi.fn(async () => ({ presets: [{ id: 'strategy-a', name: '策略甲' }] })),
   monitorRulesList: vi.fn(async () => ({ rules: [{ id: 'rule-a', name: '规则甲' }] })),
   paperArenaCreate: vi.fn(async (_body: unknown) => ({ created: [{ account: 'new-account' }] })),
+  paperOverview: vi.fn(async () => ({
+    initialized: true, status: 'active', initial_cash: 100000, total: 100000, cash: 50000, market_value: 50000, total_pnl: 0,
+    holdings: [
+      { symbol: '600519.SH', qty: 100, available_qty: 100, avg_cost: 100, last_price: 100, market_value: 10000, pnl: 0, pnl_pct: 0 },
+      { symbol: '000001.SZ', qty: 200, available_qty: 200, avg_cost: 10, last_price: 10, market_value: 2000, pnl: 0, pnl_pct: 0 },
+    ],
+    fees: { commission_pct: 0.00025, stamp_tax_pct: 0.0005, slippage_bps: 0 },
+  })),
+  paperOrders: vi.fn(async () => ({ orders: [] })),
+  paperTrades: vi.fn(async () => ({
+    fills: [{ seq: 1, ts: '2026-10-20T16:00:00', date: '2026-10-20', order_id: null, symbol: '000001.SZ', asset_type: 'stock', side: 'corp_action', kind: 'corp_action', factor: 1.5, qty_before: 1000 }],
+  })),
+  paperNav: vi.fn(async () => ({ nav: [] })),
+  paperStats: vi.fn(async () => ({ rounds: 0, win_rate: 0, profit_loss_ratio: null, avg_holding_days: 0, realized_pnl: 0, max_drawdown: null })),
+  paperRounds: vi.fn(async () => ({ rounds: [] })),
+  paperAutoRules: vi.fn(async () => ({ rules: [] })),
+  paperFreeze: vi.fn(async () => ({ ok: true })),
+  instrumentNames: vi.fn(async () => ({ names: {} })),
 }))
-vi.mock('@/lib/api', () => ({ api: mocks }))
+vi.mock('@/lib/api', async importOriginal => {
+  const actual = await importOriginal<typeof import('@/lib/api')>()
+  return { ...actual, api: mocks }
+})
+vi.mock('@/components/Toast', () => ({ toast: vi.fn() }))
 vi.mock('@/lib/useSharedQueries', () => ({ useQuoteStatus: () => ({ data: undefined }) }))
 
 const mounted: Array<() => Promise<void>> = []
@@ -182,4 +205,49 @@ it('new account defaults belong to the logged-in user, including after switching
       host.remove()
     }
   }
+})
+
+it('展开账户按激活 Tab 懒加载成交与回合、排序持仓代码并补全除权后数量', async () => {
+  const { host } = await renderPaper([compareRow('acc_demo', { name: '测试账户' })])
+  const rowCell = [...host.querySelectorAll('td')].find(td => td.textContent?.includes('测试账户'))!
+  await act(async () => rowCell.click())
+  for (let i = 0; i < 4; i++) await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+
+  // 默认 orders Tab 下不提前拉取 trades 与 rounds
+  expect(mocks.paperTrades).not.toHaveBeenCalled()
+  expect(mocks.paperRounds).not.toHaveBeenCalled()
+  // holdingSymbols 按字典序排序
+  expect(mocks.instrumentNames).toHaveBeenCalledWith(['000001.SZ', '600519.SH'])
+
+  // 切到「成交台账」才拉取，且除权行显示除权后数量 1500
+  const tradesTab = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('成交台账'))!
+  await act(async () => tradesTab.click())
+  for (let i = 0; i < 4; i++) await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+  expect(mocks.paperTrades).toHaveBeenCalledWith('acc_demo')
+  expect(host.textContent).toContain('除权 ×1.5 (000001.SZ: 1000 → 1500)')
+
+  // 冻结走 mutation
+  await click(host, '冻结账户')
+  expect(mocks.paperFreeze).toHaveBeenCalledWith(true, 'acc_demo')
+})
+
+it('账户冻结失败对 ApiError(含 401/400)跳过重复 toast，仅对非 ApiError 兜底提示', async () => {
+  const { host } = await renderPaper([compareRow('acc_demo', { name: '测试账户' })])
+  const rowCell = [...host.querySelectorAll('td')].find(td => td.textContent?.includes('测试账户'))!
+  await act(async () => rowCell.click())
+  for (let i = 0; i < 4; i++) await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+
+  vi.mocked(toast).mockClear()
+  mocks.paperFreeze.mockRejectedValueOnce(new ApiError('Unauthorized', 401))
+  await act(async () => { button(host, '冻结账户').click(); await new Promise(r => setTimeout(r, 10)) })
+  expect(toast).not.toHaveBeenCalled()
+
+  mocks.paperFreeze.mockRejectedValueOnce(new ApiError('冻结失败', 400))
+  await act(async () => { button(host, '冻结账户').click(); await new Promise(r => setTimeout(r, 10)) })
+  expect(toast).not.toHaveBeenCalled()
+
+  mocks.paperFreeze.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+  await act(async () => { button(host, '冻结账户').click(); await new Promise(r => setTimeout(r, 10)) })
+  expect(toast).toHaveBeenCalledTimes(1)
+  expect(toast).toHaveBeenLastCalledWith('Failed to fetch', 'error')
 })

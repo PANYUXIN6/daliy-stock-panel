@@ -100,7 +100,6 @@ def test_collector_initial_snapshot_includes_etf_and_index_without_stocks(tmp_pa
     from app.tickflow.repository import DataStore, KlineRepository
 
     monkeypatch.setattr(main.settings, 'data_dir', tmp_path)
-    monkeypatch.setattr(main.settings, 'backtest_matrix_disk_cache_enabled', False)
     monkeypatch.setattr(main, 'detect_capabilities', lambda: shared_runtime.CapabilitySet())
     monkeypatch.setattr(auth, 'bootstrap_from_env', lambda: None)
     monkeypatch.setattr('app.data_providers.custom.load_all', lambda: None)

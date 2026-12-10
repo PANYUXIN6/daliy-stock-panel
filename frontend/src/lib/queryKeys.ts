@@ -43,6 +43,7 @@ export const QK = {
   etfFlow: (date?: string, window = 60) => ['etf-flow', date ?? 'latest', window] as const,
   etfFlowAll: ['etf-flow'] as const,
   indexQuotes:    ['index-quotes'] as const,
+  sidebarCoreIndexQuotes: ['index-quotes', 'sidebar', 'core'] as const,
 
   // Watchlist
   watchlist:            ['watchlist'] as const,
@@ -83,6 +84,8 @@ export const QK = {
   screenerKlineBatch:   (symbols: string) => ['screener-kline-batch', symbols] as const,
   marketSnapshot:       ['market-snapshot'] as const,
   limitLadder:          (asOf?: string) => ['limit-ladder', asOf] as const,
+  highBoardEmotion:     (asOf?: string) => ['limit-ladder', 'high-board-emotion', asOf ?? 'latest'] as const,
+  regulatoryStance:     (asOf?: string) => ['limit-ladder', 'regulatory-stance', asOf ?? 'latest'] as const,
   strengthLadder:       (asOf?: string) => ['limit-ladder', 'strength', asOf ?? 'latest'] as const,
 
   factorColumns:        ['screener-scoring-columns'] as const,
@@ -148,6 +151,7 @@ export const QK = {
   paperCompare:         ['paper', 'compare'] as const,
   paperAutoRules:       (acc: string) => ['paper', 'auto-rules', acc] as const,
   alerts:               (source?: string) => ['alerts', source ?? ''] as const,
+  alertsTotal:          ['alerts-total'] as const,
 
   // AI 大盘复盘
   reviewPrompt:         (userId: string) => ['review-prompt', userId] as const,
@@ -172,8 +176,8 @@ export const QK = {
   // 板块切换的指数叠加线 (核心四只, 默认上证) — 分钟取当日, 日K取昨收基准
   sectorRotationIndexMinute: (symbol: string, date?: string) => ['sector-rotation-index-minute', symbol, date ?? ''] as const,
   sectorRotationIndexDaily:  (symbol: string) => ['sector-rotation-index-daily', symbol] as const,
-  // 扩展表 schema 清单 (板块切换的资金流列选择器等)
-  extSchemaAll:         ['ext-schema-all'] as const,
+  // 扩展表 schema 清单（与 extDataSchemaAll 共享同一缓存键，消除平行重复请求）
+  extSchemaAll:         ['ext-data-schema-all'] as const,
 } as const
 
 /** 单股单日分钟落盘后，只刷新该股票的单日、多日和包含它的批量查询。 */

@@ -46,7 +46,7 @@ import { MiniIntraday } from '@/components/stock-table/MiniIntraday'
 import { boardTag, renderBuiltinDataCell } from '@/components/stock-table/primitives'
 import { getSignals, signalCls, getSortValue, getIntradaySortValue, UNSORTABLE_KEYS } from '@/lib/stock-table'
 import { resolveCandleConfig, resolveIntradayConfig } from '@/lib/list-columns'
-import { useQuoteStatus, useCapabilities, usePreferences } from '@/lib/useSharedQueries'
+import { useQuoteStatus, usePreferences } from '@/lib/useSharedQueries'
 import {
   type ColumnConfig,
   BUILTIN_COLUMNS,
@@ -732,10 +732,8 @@ export function Watchlist() {
   )
   // 分时列渲染配置（宽高, 来自列定制, 已钳制边界）
   const intradayResolved = useMemo(() => resolveIntradayConfig(intradayColumn?.intradayConfig), [intradayColumn])
-  // 分时图依赖分钟K批量数据 (kline.minute.batch), 无数据时开了列也不拉
-  const caps = useCapabilities()
-  const hasMinuteBatch = !!caps.data?.capabilities?.['kline.minute.batch']
-  const intradayVisible = !!intradayColumn && hasMinuteBatch && intradayChartVisible
+  // 分时列纯读本地已落盘分钟K，不受在线数据源能力门控
+  const intradayVisible = !!intradayColumn && intradayChartVisible
 
   // 计算可见列（列是否出现只由自定义列配置决定）
   const visibleColumns = useMemo(() => {

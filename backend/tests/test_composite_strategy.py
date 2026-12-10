@@ -419,9 +419,9 @@ def test_composite_single_candidate_child_matches_backtest_merge():
     与 merge_signal_matrices (n <= 1 → 中性分) 分叉 —— 同一天同一标的在选股页
     和回测里评分与排序都不一样, 正是本模块要防的口径分裂。
     """
-    from app.backtest.matrix import make_signal_matrix
     from app.strategy import composite as composite_mod
     from app.strategy.engine import StrategyResult
+    from app.strategy.matrix import make_signal_matrix
 
     as_of = date(2026, 1, 2)
     child_a = StrategyResult(as_of=as_of, strategy_id="a", scores={"X": 7.0})
@@ -477,7 +477,7 @@ def test_composite_empty_children_returns_empty(tmp_path):
 
 def _make_sig(shape, *, entry, exit_, score=None):
     """构造一个轻量 SignalMatrix(用 make_signal_matrix 保证 dtype/只读)。"""
-    from app.backtest.matrix import make_signal_matrix
+    from app.strategy.matrix import make_signal_matrix
 
     entry_arr = np.array(entry, dtype=np.uint8)
     exit_arr = np.array(exit_, dtype=np.uint8)

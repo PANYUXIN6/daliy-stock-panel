@@ -171,6 +171,7 @@ class StrategyDataContext:
     # Command-local complete earnings prices and precomputed pullback indicators.
     earnings_prices: Any | None = None
     local_financial_factors: frozenset[str] = frozenset()
+    user_context_applied: bool = False
 
 
 @dataclass(frozen=True)
@@ -576,7 +577,7 @@ class StrategyEngine:
         composite_spec: CompositeSpec | None = None
         minute_daily_bars = 0
         if execution_backend == "matrix_native":
-            from app.backtest.matrix import MatrixStrategy
+            from app.strategy.matrix import MatrixStrategy
 
             if matrix_strategy is None:
                 raise ValueError("matrix_native strategy must declare MATRIX_STRATEGY")
@@ -711,18 +712,40 @@ class StrategyEngine:
             self._realtime_matrices.clear()
         return True
 
-    def find_dependents(self, strategy_id: str) -> list[str]:
+    def find_dependents(
+        self,
+        strategy_id: str,
+        overrides_map: dict[str, dict] | None = None,
+    ) -> list[str]:
         """返回引用了 strategy_id 作为子策略的所有 composite 策略 id。
 
-        供删除校验使用: 删除被引用的子策略会令 composite 加载失败,
-        删除前应阻止(fail-closed)或提示用户先解除引用。策略数量通常很小,
-        线性遍历注册表即可, 无需维护反向索引。
+        同时检查 META["children"] 与用户覆盖配置中的 overrides["children"]：
+        - 供删除校验使用: 删除被引用的子策略会令 composite 加载或运行失败,
+          删除前应阻止(fail-closed)或提示用户先解除引用。
+        - 供配置保存/重置后的级联失效使用: 修改叶策略配置时一并失效依赖它的父叠加策略。
         """
         dependents: list[str] = []
         for sid, strategy in self._strategies.items():
             if strategy.execution_backend != "composite" or strategy.composite is None:
                 continue
-            if any(c.strategy_id == strategy_id for c in strategy.composite.children):
+            referenced = any(c.strategy_id == strategy_id for c in strategy.composite.children)
+            if not referenced:
+                if overrides_map is not None:
+                    ov = overrides_map.get(sid) or {}
+                elif self._override_loader is not None:
+                    try:
+                        ov = self._override_loader(sid) or {}
+                    except Exception:  # noqa: BLE001 -- 读取单个覆盖失败不阻断其他依赖检测
+                        ov = {}
+                else:
+                    ov = {}
+                override_children = ov.get("children")
+                if isinstance(override_children, list):
+                    referenced = any(
+                        isinstance(item, dict) and item.get("strategy_id") == strategy_id
+                        for item in override_children
+                    )
+            if referenced:
                 dependents.append(sid)
         return dependents
 
@@ -853,8 +876,8 @@ class StrategyEngine:
         overrides_map: dict[str, dict] | None = None,
     ):
         """Build once, then update only the latest live bar for matrix strategies."""
-        from app.backtest.matrix import RealtimeMarketDataMatrix
         from app.strategy.custom_signals import apply_user_context, required_user_history
+        from app.strategy.matrix import RealtimeMarketDataMatrix
 
         current = context.current
         if current is None:
@@ -914,56 +937,66 @@ class StrategyEngine:
             symbols,
         )
 
+        cache_key = context.cache_key or f"{context.asset_type}:{context.timeframe}"
+        signal_bars = required_user_history() if context.timeframe == "1d" else 1
         with self._realtime_matrix_lock:
-            cache_key = context.cache_key or f"{context.asset_type}:{context.timeframe}"
             entry = self._realtime_matrices.get(cache_key)
             matching_entry = entry is not None and entry.fingerprint == fingerprint
-            signal_bars = required_user_history() if context.timeframe == '1d' else 1
-            if signal_bars > 1 and context.history is None and matching_entry:
-                context = replace(context, history=entry.signal_history)
-            context = apply_user_context(context)
-            current = context.current
-            # Matrix extra fields are numeric; convert only requested personal booleans.
-            current = current.with_columns(
-                pl.col(name).cast(pl.Float32)
-                for name in field_columns
-                if name.startswith("csg_") and current.schema.get(name) == pl.Boolean
-            )
-            signal_history = None
-            if signal_bars > 1 and context.history is not None:
-                signal_history = context.history.sort(['symbol', 'date']).group_by(
-                    'symbol', maintain_order=True,
-                ).tail(signal_bars)
-            if matching_entry:
-                try:
-                    entry.buffer.update(current)
-                    entry.signal_history = signal_history
-                    return entry.buffer.snapshot()
-                except ValueError as exc:
-                    logger.info("realtime matrix %s invalidated: %s", cache_key, exc)
-
-            history = context.history
-            if history is None:
-                raise ValueError("matrix strategy realtime context requires history data")
-            if history is None or history.is_empty():
-                raise ValueError("matrix strategy realtime history is empty")
-            if timestamp_col in history.columns:
-                history = history.filter(pl.col(timestamp_col) != latest_value)
-            elif "date" in history.columns:
-                history = history.filter(pl.col("date") != as_of)
-            panel = pl.concat([history, current], how="diagonal_relaxed")
+            cached_signal_history = entry.signal_history if matching_entry else None
             previous_builds = entry.buffer.build_count if entry is not None else 0
-            buffer = RealtimeMarketDataMatrix(
-                panel,
-                field_columns=field_columns,
-                build_count=previous_builds + 1,
-            )
-            self._realtime_matrices[cache_key] = _RealtimeMatrixEntry(
-                fingerprint=fingerprint,
-                buffer=buffer,
-                signal_history=signal_history,
-            )
-            return buffer.snapshot()
+
+        if signal_bars > 1 and context.history is None and cached_signal_history is not None:
+            context = replace(context, history=cached_signal_history)
+        if not context.user_context_applied:
+            context = replace(apply_user_context(context), user_context_applied=True)
+        current = context.current
+        # Matrix extra fields are numeric; convert only requested personal booleans.
+        current = current.with_columns(
+            pl.col(name).cast(pl.Float32)
+            for name in field_columns
+            if name.startswith("csg_") and current.schema.get(name) == pl.Boolean
+        )
+        signal_history = None
+        if signal_bars > 1 and context.history is not None:
+            signal_history = context.history.sort(["symbol", "date"]).group_by(
+                "symbol", maintain_order=True,
+            ).tail(signal_bars)
+
+        if matching_entry:
+            with self._realtime_matrix_lock:
+                live_entry = self._realtime_matrices.get(cache_key)
+                if live_entry is entry and live_entry.fingerprint == fingerprint:
+                    try:
+                        live_entry.buffer.update(current)
+                        live_entry.signal_history = signal_history
+                        return live_entry.buffer.snapshot()
+                    except ValueError as exc:
+                        logger.info("realtime matrix %s invalidated: %s", cache_key, exc)
+
+        # 全量矩阵重建在锁外执行，避免阻塞并发读线程 (CONTRIBUTING §6.2)
+        history = context.history
+        if history is None:
+            raise ValueError("matrix strategy realtime context requires history data")
+        if history.is_empty():
+            raise ValueError("matrix strategy realtime history is empty")
+        if timestamp_col in history.columns:
+            history = history.filter(pl.col(timestamp_col) != latest_value)
+        elif "date" in history.columns:
+            history = history.filter(pl.col("date") != as_of)
+        panel = pl.concat([history, current], how="diagonal_relaxed")
+        buffer = RealtimeMarketDataMatrix(
+            panel,
+            field_columns=field_columns,
+            build_count=previous_builds + 1,
+        )
+        new_entry = _RealtimeMatrixEntry(
+            fingerprint=fingerprint,
+            buffer=buffer,
+            signal_history=signal_history,
+        )
+        with self._realtime_matrix_lock:
+            self._realtime_matrices[cache_key] = new_entry
+        return buffer.snapshot()
 
     def clear_realtime_matrices(self) -> None:
         with self._realtime_matrix_lock:
@@ -1003,8 +1036,9 @@ class StrategyEngine:
         """
         t0 = time.perf_counter()
 
-        from app.strategy.custom_signals import apply_user_context
-        context = apply_user_context(context)
+        if not context.user_context_applied:
+            from app.strategy.custom_signals import apply_user_context
+            context = replace(apply_user_context(context), user_context_applied=True)
         s = self.get(strategy_id)
         self.validate_context(s, context)
         as_of = context.as_of
@@ -1256,6 +1290,7 @@ class StrategyEngine:
         *,
         strategy_ids: list[str] | None = None,
         parallel: bool = True,
+        pool: list[str] | None = None,
     ) -> dict[str, StrategyResult]:
         """批量执行策略；当前数据、历史和矩阵均来自同一个调用上下文。
 
@@ -1266,6 +1301,9 @@ class StrategyEngine:
         """
         if context.current is None:
             raise ValueError("strategy run_all context requires current data")
+        if not context.user_context_applied:
+            from app.strategy.custom_signals import apply_user_context
+            context = replace(apply_user_context(context), user_context_applied=True)
         df = context.current
         params_map = params_map or {}
         overrides_map = overrides_map or {}
@@ -1302,6 +1340,7 @@ class StrategyEngine:
                     history=shared_history,
                     market=shared_matrix,
                 ),
+                pool=pool,
                 params=params_map.get(sid),
                 overrides=overrides_map.get(sid),
             )
@@ -1320,9 +1359,9 @@ class StrategyEngine:
         if parallel and workers > 1:
             with ThreadPoolExecutor(
                 max_workers=workers, thread_name_prefix="strategy-run"
-            ) as pool:
+            ) as executor:
                 from contextvars import copy_context
-                futures = [pool.submit(copy_context().run, _execute, sid) for sid, _ in selected]
+                futures = [executor.submit(copy_context().run, _execute, sid) for sid, _ in selected]
                 # 按原顺序收集: 首个失败策略的异常语义与串行执行一致。
                 for future in futures:
                     sid, result = future.result()
@@ -1357,7 +1396,7 @@ class StrategyEngine:
         if not matrix_strats or history is None or history.is_empty():
             return None
 
-        from app.backtest.matrix import build_market_data_matrix
+        from app.strategy.matrix import build_market_data_matrix
 
         field_columns: set[str] = set()
         for sid, strategy in matrix_strats:
@@ -1434,7 +1473,7 @@ class StrategyEngine:
         context: StrategyDataContext,
         started_at: float,
     ) -> StrategyResult:
-        from app.backtest.matrix import (
+        from app.strategy.matrix import (
             MatrixPipelineConfig,
             MatrixStrategyPipeline,
             build_market_data_matrix,
@@ -1463,7 +1502,7 @@ class StrategyEngine:
         # 策略扫描的运行期过滤同样要按资产类型中和股票专属键 (boards/价格界),
         # 否则 ETF 候选在矩阵掩码阶段被静默清零 (#215); 函数级导入避免
         # engine ↔ backtest.strategy 的模块级循环依赖 (与上方 matrix 导入同模式)
-        from app.backtest.strategy import _basic_filter_for_asset
+        from app.strategy.dependencies import _basic_filter_for_asset
         basic_filter = _basic_filter_for_asset(basic_filter, context.asset_type)
         scoring = effective_scoring(strategy.meta.get("scoring"), overrides)
         asset_mask = None
@@ -1539,7 +1578,10 @@ class StrategyEngine:
                 exit_signal_hits=exit_signal_hits,
             )
 
+        hit_symbols = [market.symbols[int(asset_id)] for asset_id in selected_assets]
         target_frame = self._matrix_target_frame(source_panel, as_of)
+        if not target_frame.is_empty():
+            target_frame = target_frame.filter(pl.col("symbol").is_in(hit_symbols))
         row_by_symbol = {
             str(row["symbol"]): row
             for row in target_frame.iter_rows(named=True)
@@ -1615,8 +1657,8 @@ class StrategyEngine:
                     loaded = self._override_loader(cid)
                     if isinstance(loaded, dict):
                         child_override = dict(loaded)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("composite child %s override load failed: %s", cid, exc)
             if shared_basic_filter:
                 child_override["basic_filter"] = shared_basic_filter
             overrides_map[cid] = child_override
@@ -1631,6 +1673,7 @@ class StrategyEngine:
             # 嵌套调用串行: 父级 worker 已并发, 子级再开池会使线程总数随叠加
             # 层数放大 (4×4×...), 超出并发闸与核数的合理范围。
             parallel=False,
+            pool=pool,
         )
         ordered_results = [child_results[cid] for cid in child_ids]
 
@@ -1642,6 +1685,11 @@ class StrategyEngine:
             as_of=context.as_of,
             strategy_id=strategy_id,
         )
+        if pool is not None:
+            pool_set = set(pool)
+            merged_scores = {s: v for s, v in merged.scores.items() if s in pool_set}
+        else:
+            merged_scores = merged.scores
 
         # 构造展示行: 按 symbol 从各子结果取首个命中的行(含 name/价格等展示字段),
         # 融合 score。子策略间 schema 可能不同, 保留首个命中子的字段即可。
@@ -1649,13 +1697,13 @@ class StrategyEngine:
         for res in ordered_results:
             for row in res.rows:
                 sym = str(row.get("symbol"))
-                if sym and sym not in row_by_symbol and sym in merged.scores:
+                if sym and sym not in row_by_symbol and sym in merged_scores:
                     row_by_symbol[sym] = row
 
         order_desc = bool(strategy.meta.get("descending", True))
         ranked_symbols = sorted(
-            merged.scores.keys(),
-            key=lambda s: merged.scores[s],
+            merged_scores.keys(),
+            key=lambda s: merged_scores[s],
             reverse=order_desc,
         )
         limit = self._result_limit(strategy, overrides)
@@ -1663,7 +1711,7 @@ class StrategyEngine:
             ranked_symbols = ranked_symbols[:limit]
 
         rows = _sanitize([
-            {**row_by_symbol[sym], "score": merged.scores[sym]}
+            {**row_by_symbol[sym], "score": merged_scores[sym]}
             for sym in ranked_symbols
             if sym in row_by_symbol
         ])

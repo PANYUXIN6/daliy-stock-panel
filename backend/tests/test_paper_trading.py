@@ -647,24 +647,34 @@ def test_legacy_single_account_layout_migrates(tmp_path, monkeypatch):
 
 # ── V3 补全: 结算成交留痕 / 自动跟单下单事件 ──────────
 def test_day_fill_events_returns_todays_fills(tmp_path, monkeypatch):
-    """day_fill_events: 只取指定交易日、kind=fill 的台账行, 转 AlertEvent 同构事件。"""
+    """day_fill_events: 返回当日盘后结算成交 (排除盘中已记录成交避免重复落盘)。"""
     day = date(2026, 9, 24)
     monkeypatch.setattr(paper, "cn_today", lambda: day)
-    _write_daily(tmp_path, [(day - timedelta(days=1), 10.0, 10.0)])
+    monkeypatch.setattr(paper, "cn_now", lambda: datetime(2026, 9, 24, 10, 0, tzinfo=CN_TZ))
+    _write_daily(tmp_path, [(day - timedelta(days=1), 10.0, 10.0), (day, 10.0, 10.2)])
     _cap_account(tmp_path)
 
     # 当日无成交 → 空列表
     assert paper.day_fill_events(tmp_path, day.isoformat()) == []
 
+    # 盘中即时成交已由 evaluate_intraday 返回, day_fill_events 不重复输出
     _, err = paper.create_order(tmp_path, SYM, "buy", qty=1000, ref_price=10.0)
     assert err is None
     assert len(paper.evaluate_intraday(tmp_path, {SYM: 10.0})) == 1
+    assert paper.day_fill_events(tmp_path, day.isoformat()) == []
+
+    # 盘后结算成交由 day_fill_events 返回
+    _, err2 = paper.create_order(tmp_path, SYM, "buy", qty=500, order_type="close", ref_price=10.2)
+    assert err2 is None
+    settled = paper.settle_day(tmp_path, day.isoformat())
+    assert settled["filled"] == 1
 
     events = paper.day_fill_events(tmp_path, day.isoformat())
     assert len(events) == 1
     ev = events[0]
     assert ev["source"] == "paper" and ev["type"] == "fill" and ev["severity"] == "info"
-    assert ev["symbol"] == SYM and ev["side"] == "buy" and ev["qty"] == 1000
+    assert ev["symbol"] == SYM and ev["side"] == "buy" and ev["qty"] == 500
+    assert ev["change_pct"] is None
     assert isinstance(ev["ts"], int) and ev["ts"] > 0
     assert "买入成交" in ev["message"]
     # 幂等 (结算重跑同日不重复追加事件)
@@ -691,3 +701,82 @@ def test_auto_order_events_shape(tmp_path):
     assert sell_ev["rule_id"] == "" and "卖出" in sell_ev["message"] and "即时" in sell_ev["message"]
     # 空列表 → 空
     assert paper_auto.auto_order_events([]) == []
+
+
+def test_latest_close_invalidates_on_same_day_overwrite_and_never_caches_none(tmp_path):
+    """回归 [P2 #14]: _PREV_CLOSE_CACHE 纳入最新分区 (mtime_ns, size) 且不缓存 None。"""
+    import os
+
+    day_str = "2026-09-10"
+    part = tmp_path / "kline_daily" / f"date={day_str}" / "part.parquet"
+    part.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1) 初始分区仅含 600000.SH=10.0，缺少 000001.SZ -> None 不得被缓存
+    pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "date": [date(2026, 9, 10)],
+        "open": [9.9], "high": [10.1], "low": [9.8], "close": [10.0], "volume": [1000.0],
+    }).write_parquet(part)
+
+    assert paper.latest_close(tmp_path, "600000.SH", "stock") == pytest.approx(10.0)
+    assert paper.latest_close(tmp_path, "000001.SZ", "stock") is None
+
+    # 2) 同日原位覆写分区：600000.SH 修正为 12.34，同时补入 000001.SZ=20.5
+    prev_mtime = part.stat().st_mtime_ns
+    pl.DataFrame({
+        "symbol": ["600000.SH", "000001.SZ"],
+        "date": [date(2026, 9, 10), date(2026, 9, 10)],
+        "open": [12.0, 20.0], "high": [12.5, 20.8], "low": [11.9, 19.8],
+        "close": [12.34, 20.5], "volume": [1500.0, 2000.0],
+    }).write_parquet(part)
+    st = part.stat()
+    if st.st_mtime_ns == prev_mtime:
+        os.utime(part, ns=(st.st_atime_ns, prev_mtime + 10_000_000))
+
+    assert paper.latest_close(tmp_path, "600000.SH", "stock") == pytest.approx(12.34)
+    assert paper.latest_close(tmp_path, "000001.SZ", "stock") == pytest.approx(20.5)
+
+
+def test_latest_close_suspended_fallback_not_cached_under_latest_partition_stat(tmp_path):
+    """回归 [P2 #2]: 停牌股回溯命中次分区时不写入首分区缓存，原位修补次分区立即可见。"""
+    import os
+
+    part_latest = tmp_path / "kline_daily" / "date=2026-09-10" / "part.parquet"
+    part_prev = tmp_path / "kline_daily" / "date=2026-09-09" / "part.parquet"
+    part_latest.parent.mkdir(parents=True, exist_ok=True)
+    part_prev.parent.mkdir(parents=True, exist_ok=True)
+
+    # 首分区仅有正常股 600000.SH，停牌股 000001.SZ 仅出现在次分区 partitions[1]
+    pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "date": [date(2026, 9, 10)],
+        "open": [9.9], "high": [10.1], "low": [9.8], "close": [10.0], "volume": [1000.0],
+    }).write_parquet(part_latest)
+    pl.DataFrame({
+        "symbol": ["600000.SH", "000001.SZ"],
+        "date": [date(2026, 9, 9), date(2026, 9, 9)],
+        "open": [9.7, 14.8], "high": [9.9, 15.2], "low": [9.6, 14.7],
+        "close": [9.8, 15.0], "volume": [1000.0, 2000.0],
+    }).write_parquet(part_prev)
+
+    assert paper.latest_close(tmp_path, "600000.SH", "stock") == pytest.approx(10.0)
+    assert paper.latest_close(tmp_path, "000001.SZ", "stock") == pytest.approx(15.0)
+
+    latest_stat_before = part_latest.stat()
+    prev_mtime = part_prev.stat().st_mtime_ns
+
+    # 原位修补次分区 partitions[1]，首分区保持完全不变
+    pl.DataFrame({
+        "symbol": ["600000.SH", "000001.SZ"],
+        "date": [date(2026, 9, 9), date(2026, 9, 9)],
+        "open": [9.7, 16.0], "high": [9.9, 17.0], "low": [9.6, 15.9],
+        "close": [9.8, 16.8], "volume": [1000.0, 2200.0],
+    }).write_parquet(part_prev)
+    st_prev = part_prev.stat()
+    if st_prev.st_mtime_ns == prev_mtime:
+        os.utime(part_prev, ns=(st_prev.st_atime_ns, prev_mtime + 10_000_000))
+
+    latest_stat_after = part_latest.stat()
+    assert latest_stat_after.st_mtime_ns == latest_stat_before.st_mtime_ns
+    assert latest_stat_after.st_size == latest_stat_before.st_size
+    assert paper.latest_close(tmp_path, "000001.SZ", "stock") == pytest.approx(16.8)

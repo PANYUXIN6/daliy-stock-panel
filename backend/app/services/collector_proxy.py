@@ -36,6 +36,8 @@ def _under(path: str, prefix: str) -> bool:
 
 
 def collector_owns(method: str, path: str) -> bool:
+    if method == 'OPTIONS':
+        return False
     if method == 'DELETE' and _under(path, '/api/users'):
         return True  # Deletion must stop the owner's live tasks before removing files.
     if method == 'POST' and path in _LOCAL_POSTS:
@@ -93,14 +95,30 @@ async def proxy_middleware(request: Request, call_next):
     response = await call_next(request)
     if (request.app.state.service_role == 'collector'
             and request.method in {'POST', 'PUT', 'PATCH', 'DELETE'}
-            and response.status_code < 400
-            and any(_under(request.url.path, prefix) for prefix in (
-                '/api/settings', '/api/capabilities', '/api/strategies',
-                '/api/monitor-rules', '/api/watchlist',
-            ))):
-        import asyncio
+            and response.status_code < 400):
+        path = request.url.path
+        is_shared_cfg = any(_under(path, prefix) for prefix in ('/api/settings', '/api/capabilities'))
+        is_personal_cfg = any(_under(path, prefix) for prefix in (
+            '/api/strategies', '/api/monitor-rules', '/api/watchlist',
+        ))
+        if any(_under(path, prefix) for prefix in (
+            '/api/monitor-rules', '/api/paper', '/api/lots', '/api/settings', '/api/users',
+        )):
+            from app.services.user_runtime import invalidate_background_active_cache
+            invalidate_background_active_cache()
+            user_runtimes = getattr(request.app.state, 'user_runtimes', None)
+            if user_runtimes is not None and hasattr(user_runtimes, 'invalidate_background_active'):
+                user_runtimes.invalidate_background_active()
+        if is_shared_cfg or is_personal_cfg:
+            from app.services.shared_runtime import publish_data_update, publish_runtime_status
+            from app.services.user_context import current_user
 
-        from app.services.shared_runtime import publish_data_update, publish_quotes
-        await asyncio.to_thread(publish_quotes, request.app.state.quote_service)
-        publish_data_update(request.app.state.repo.store.data_dir, ['config'])
+            if is_shared_cfg:
+                publish_runtime_status(request.app.state)
+            private_event = is_personal_cfg and current_user(required=False) is not None
+            publish_data_update(
+                request.app.state.repo.store.data_dir,
+                ['config'],
+                private=private_event,
+            )
     return response

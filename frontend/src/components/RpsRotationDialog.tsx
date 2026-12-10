@@ -67,26 +67,67 @@ export function RpsRotationDialog({ onClose, kind = 'concept' }: Props) {
   const [analysisMeta, setAnalysisMeta] = useState<{ summary?: string } | null>(null)
   const [focus, setFocus] = useState('')                  // 用户追加的关注点
 
+  const abortRef = useRef<AbortController | null>(null)
+  const cancelAnalysis = useCallback(() => {
+    abortRef.current?.abort()
+    abortRef.current = null
+  }, [])
+
+  // 卸载或切换核心分析参数时中止在途 AI 流，避免后台持续消耗额度与旧闭包写入状态
+  useEffect(() => () => {
+    cancelAnalysis()
+  }, [cancelAnalysis])
+
+  useEffect(() => {
+    cancelAnalysis()
+    setAnalyzing(false)
+    setAnalysis('')
+    setAnalysisMeta(null)
+    setAnalysisError('')
+  }, [days, level, kind, cancelAnalysis])
+
   const runAnalysis = useCallback(async (daysParam: number, focusParam: string) => {
     if (!quota.available) return
+    cancelAnalysis()
+    const controller = new AbortController()
+    abortRef.current = controller
     setAnalyzing(true)
     setAnalysis('')
     setAnalysisError('')
     setAnalysisMeta(null)
+    let stream: ReturnType<typeof api.rotationAnalyzeStream> | null = null
+    const onAbort = () => { void stream?.return?.(undefined) }
+    controller.signal.addEventListener('abort', onAbort, { once: true })
     try {
       const lv = kind === 'industry' ? level : undefined
-      for await (const ev of api.rotationAnalyzeStream(daysParam, focusParam, kind, lv)) {
+      // 兼容传入可选第 5 参数 signal (api.ts 同步支持透传给 sessionFetch)
+      type StreamFn = (
+        days: number,
+        focus?: string,
+        kind?: 'concept' | 'industry',
+        level?: number,
+        signal?: AbortSignal,
+      ) => ReturnType<typeof api.rotationAnalyzeStream>
+      stream = (api.rotationAnalyzeStream as StreamFn)(daysParam, focusParam, kind, lv, controller.signal)
+      for await (const ev of stream) {
+        if (controller.signal.aborted) break
         if (ev.type === 'meta') setAnalysisMeta({ summary: ev.summary })
         else if (ev.type === 'delta') setAnalysis(a => a + (ev.content ?? ''))
         else if (ev.type === 'error') setAnalysisError(ev.message ?? '未知错误')
         // done: 无操作
       }
     } catch (e) {
-      setAnalysisError(friendlyStreamError(e instanceof Error ? e.message : String(e)))
+      if (!controller.signal.aborted) {
+        setAnalysisError(friendlyStreamError(e instanceof Error ? e.message : String(e)))
+      }
     } finally {
-      setAnalyzing(false)
+      controller.signal.removeEventListener('abort', onAbort)
+      if (abortRef.current === controller) {
+        abortRef.current = null
+        setAnalyzing(false)
+      }
     }
-  }, [kind, level, quota.available])
+  }, [kind, level, quota.available, cancelAnalysis])
 
   // 数据请求: React Query 缓存, 同 (kind, level, days) 5 分钟内重开秒开
   const lvParam = kind === 'industry' ? level : undefined

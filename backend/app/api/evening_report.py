@@ -16,6 +16,7 @@ router = APIRouter(prefix='/api/evening-report', tags=['evening-report'])
 class RebuildRequest(BaseModel):
     date: _date
     mode: Literal['live', 'revision'] = 'live'
+    force: bool = Field(default=False, strict=True)
     diagnostics: bool = Field(default=False, strict=True)
 
 
@@ -67,9 +68,10 @@ def report(request: Request, date: _date | None = None,
     store = EveningReportStore(request.app.state.repo.store.data_dir)
     if date is None:
         latest = evening_report_jobs.status(request.app.state.repo.store.data_dir)
-        if latest['status'] != 'published':
+        target = latest.get('date') if latest['status'] == 'published' else latest.get('latest_published_date')
+        if not target:
             return latest
-        date = _date.fromisoformat(latest['date'])
+        date = _date.fromisoformat(target)
     result = store.get(date.isoformat(), version, view=True)
     if result is None:
         if store.original_metadata(date.isoformat(), version):
@@ -85,6 +87,7 @@ async def rebuild(request: Request, body: RebuildRequest) -> dict:
     return await evening_report_jobs.trigger(request.app.state.repo,
                                              getattr(request.app.state, 'quote_service', None),
                                              day=body.date, revision=body.mode == 'revision',
+                                             force=body.force,
                                              diagnostics=body.diagnostics,
                                              capset=request.app.state.capabilities)
 

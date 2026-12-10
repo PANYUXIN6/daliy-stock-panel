@@ -4,10 +4,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 
-from app.api.strategy import (
-    StrategyCodeValidateRequest,
-    _prepare_strategy_code,
-)
+from app.strategy import code_validator
 from app.strategy.engine import StrategyEngine
 
 
@@ -40,27 +37,19 @@ def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
 '''
 
 
-def test_prepare_strategy_code_rejects_forbidden_import():
-    req = StrategyCodeValidateRequest(
-        strategy_id="custom_bad",
-        code='''import os\nMETA = {"id": "custom_bad"}\n''',
-    )
-
+def test_validate_safety_rejects_forbidden_import():
     with pytest.raises(ValueError, match="禁止 import os"):
-        _prepare_strategy_code(req)
+        code_validator.validate_safety('''import os\nMETA = {"id": "custom_bad"}\n''')
 
 
-def test_prepare_strategy_code_rejects_unknown_scoring_field():
-    req = StrategyCodeValidateRequest(
-        strategy_id="custom_bad_score",
-        code=_code("custom_bad_score").replace(
-            '"scoring": {},',
-            '"scoring": {"volume_surge": 1.0},',
-        ),
+def test_validate_meta_semantics_rejects_unknown_scoring_field():
+    code = _code("custom_bad_score").replace(
+        '"scoring": {},',
+        '"scoring": {"volume_surge": 1.0},',
     )
-
+    meta = code_validator.extract_meta(code)
     with pytest.raises(ValueError, match="volume_surge"):
-        _prepare_strategy_code(req)
+        code_validator.validate_meta_semantics(code, meta)
 
 
 @pytest.fixture(params=['admin', 'guest', 'pro'])

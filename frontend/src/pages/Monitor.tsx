@@ -168,7 +168,7 @@ export function Monitor() {
     // 切筛选 tab 沿用上一份同 source 记录, 整表不闪没 (跨 source 不透传)
     placeholderData: (prev: any, prevQuery: any) => {
       const prevKey = prevQuery?.queryKey as readonly unknown[] | undefined
-      return prevKey?.[1] === (filter === 'all' ? undefined : filter) ? prev : undefined
+      return prevKey?.[1] === (filter === 'all' ? '' : filter) ? prev : undefined
     },
   })
   const total = alertsQuery.data?.total ?? 0

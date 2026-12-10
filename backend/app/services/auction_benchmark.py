@@ -36,30 +36,20 @@ _DATE_DIR_RE = re.compile(r"^date=(\d{4}-\d{2}-\d{2})$")
 
 def _local_trading_days(data_dir: Path) -> list[date_cls]:
     """本地日K分区日期 = 已知交易日集合 (升序)。扫描失败返回空。"""
-    root = data_dir / "kline_daily"
-    out: list[date_cls] = []
-    try:
-        for d in root.iterdir():
-            m = _DATE_DIR_RE.match(d.name)
-            if d.is_dir() and m:
-                try:
-                    out.append(date_cls.fromisoformat(m.group(1)))
-                except ValueError:
-                    continue
-    except OSError:
-        return []
+    out: set[date_cls] = set()
+    for folder in ("kline_daily", "kline_daily_enriched"):
+        root = data_dir / folder
+        try:
+            for d in root.iterdir():
+                m = _DATE_DIR_RE.match(d.name)
+                if d.is_dir() and m:
+                    try:
+                        out.add(date_cls.fromisoformat(m.group(1)))
+                    except ValueError:
+                        continue
+        except OSError:
+            continue
     return sorted(out)
-
-
-def resolve_trade_date(data_dir: Path, target: date_cls | None) -> date_cls | None:
-    """目标日 → ≤目标日的最近本地交易日。None → None (由 fuyao 取当日)。"""
-    if target is None:
-        return None
-    days = _local_trading_days(data_dir)
-    if not days:
-        return target
-    candidates = [d for d in days if d <= target]
-    return max(candidates) if candidates else target
 
 
 def _prev_trading_day(data_dir: Path, d: date_cls) -> date_cls | None:
@@ -105,57 +95,134 @@ def _raw_items(data: dict) -> list[dict]:
     return [r for r in items if isinstance(r, dict)] if isinstance(items, list) else []
 
 
-def _read_kline_closes(data_dir: Path, d: date_cls) -> dict[str, float]:
-    """某交易日全市场 {symbol: close}; 无分区/读失败返回空。"""
-    root = data_dir / "kline_daily" / f"date={d.isoformat()}"
+def _read_day_bars(
+    data_dir: Path,
+    folder: str,
+    d: date_cls,
+    symbols: list[str],
+) -> pl.DataFrame:
+    """读取单日正式成交的 open/close（过滤盘中 quote_ts 与停牌零量/非正价行）。"""
+    root = data_dir / folder / f"date={d.isoformat()}"
     try:
         files = sorted(root.glob("*.parquet"))
         if not files:
-            return {}
-        df = pl.concat([pl.read_parquet(f, columns=["symbol", "close"]) for f in files])
-        return dict(zip(df["symbol"].to_list(), df["close"].to_list(), strict=True))
+            return pl.DataFrame()
+        frames: list[pl.DataFrame] = []
+        for f in files:
+            schema = pl.read_parquet_schema(f)
+            cols = [c for c in ("symbol", "open", "close", "volume", "quote_ts") if c in schema]
+            if not {"symbol", "open", "close"} <= set(cols):
+                continue
+            df = pl.read_parquet(f, columns=cols)
+            if symbols:
+                df = df.filter(pl.col("symbol").is_in(symbols))
+            if "quote_ts" in df.columns:
+                df = df.filter(pl.col("quote_ts").is_null())
+            if "volume" in df.columns:
+                df = df.filter(pl.col("volume").is_finite() & (pl.col("volume") > 0))
+            df = df.filter(
+                pl.col("open").is_finite() & (pl.col("open") > 0)
+                & pl.col("close").is_finite() & (pl.col("close") > 0)
+            )
+            if not df.is_empty():
+                frames.append(
+                    df.select(
+                        pl.col("symbol").cast(pl.String),
+                        pl.lit(d).cast(pl.Date).alias("date"),
+                        pl.col("open").cast(pl.Float64),
+                        pl.col("close").cast(pl.Float64),
+                    )
+                )
+        if not frames:
+            return pl.DataFrame()
+        return pl.concat(frames).unique(subset=["symbol", "date"], keep="last", maintain_order=True)
     except (OSError, pl.exceptions.PolarsError):
+        return pl.DataFrame()
+
+
+def _has_formal_enriched_partition(data_dir: Path, d: date_cls) -> bool:
+    """判断指定日期的 kline_daily_enriched 是否存在正式收盘数据（含 quote_ts 为空行）。"""
+    root = data_dir / "kline_daily_enriched" / f"date={d.isoformat()}"
+    try:
+        files = sorted(root.glob("*.parquet"))
+    except OSError:
+        return False
+    if not files:
+        return False
+    for f in files:
+        try:
+            schema = pl.read_parquet_schema(f)
+            lf = pl.scan_parquet(f)
+            if "quote_ts" in schema:
+                lf = lf.filter(pl.col("quote_ts").is_null())
+            if lf.limit(1).collect().height > 0:
+                return True
+        except (OSError, pl.exceptions.PolarsError):
+            continue
+    return False
+
+
+def _load_qfq_bars(data_dir: Path, dates: list[date_cls], symbols: list[str]) -> dict[tuple[str, date_cls], tuple[float, float]]:
+    """加载多日同基准前复权 (open, close)；全窗口均具备正式 enriched 时消费之，否则统一回退 kline_daily + adj_factor。"""
+    if not dates or not symbols:
         return {}
+    use_enriched = all(_has_formal_enriched_partition(data_dir, d) for d in dates)
+    folder = "kline_daily_enriched" if use_enriched else "kline_daily"
+    frames = [df for d in dates if not (df := _read_day_bars(data_dir, folder, d, symbols)).is_empty()]
+    if not frames and not use_enriched:
+        # 仅存在部分日期正式 enriched 而本地无 kline_daily 时（如盘中快照混入次日目录），降级读取正式 enriched 分区
+        frames = [df for d in dates if not (df := _read_day_bars(data_dir, "kline_daily_enriched", d, symbols)).is_empty()]
+        use_enriched = True
+    if not frames:
+        return {}
+    combined = pl.concat(frames).unique(subset=["symbol", "date"], keep="last", maintain_order=True)
+    if not use_enriched:
+        factor_path = data_dir / "adj_factor" / "all.parquet"
+        if factor_path.is_file():
+            try:
+                from app.indicators.pipeline import _apply_adj_factor, validated_factor_events
+
+                factors = validated_factor_events(
+                    pl.read_parquet(factor_path).filter(pl.col("symbol").is_in(symbols)),
+                    through=max(dates),
+                )
+                combined = _apply_adj_factor(combined, factors)
+            except (OSError, pl.exceptions.PolarsError):
+                logger.warning("盘前风向标应用复权因子失败，降级使用原价", exc_info=True)
+    out: dict[tuple[str, date_cls], tuple[float, float]] = {}
+    for sym, d, o, c in combined.select("symbol", "date", "open", "close").iter_rows():
+        if o is not None and c is not None and o > 0 and c > 0:
+            out[(sym, d)] = (float(o), float(c))
+    return out
 
 
 def _enrich(data_dir: Path, trade_date: date_cls, items: list[dict]) -> list[dict]:
-    """名单叠加真实收益: day0_oc (开盘买→收盘卖) / day0_pct (全天) / d1_pct (次日)。
+    """名单叠加真实前复权收益: day0_oc (开盘买→收盘卖) / day0_pct (全天) / d1_pct (次日)。
 
-    用相邻 kline_daily 分区现算, 不落缓存 — 次日分区晚到时先给 None, 到了自然补上。
+    用相邻前复权分区现算, 不落缓存 — 次日分区晚到时先给 None, 到了自然补上。
     """
-    root = data_dir / "kline_daily" / f"date={trade_date.isoformat()}"
-    day0: dict[str, tuple[float, float]] = {}  # symbol -> (open, close)
-    try:
-        files = sorted(root.glob("*.parquet"))
-        if files:
-            df = pl.concat([pl.read_parquet(f, columns=["symbol", "open", "close"]) for f in files])
-            day0 = dict(zip(
-                df["symbol"].to_list(),
-                zip(df["open"].to_list(), df["close"].to_list(), strict=True),
-                strict=True,
-            ))
-    except (OSError, pl.exceptions.PolarsError):
-        day0 = {}
-
+    symbols = sorted({str(r.get("thscode") or "") for r in items if r.get("thscode")})
     prev = _prev_trading_day(data_dir, trade_date)
-    prev_close = _read_kline_closes(data_dir, prev) if prev else {}
     nxt = _next_trading_day(data_dir, trade_date)
-    next_close = _read_kline_closes(data_dir, nxt) if nxt else {}
+    needed_dates = [d for d in (prev, trade_date, nxt) if d is not None]
+    bars = _load_qfq_bars(data_dir, needed_dates, symbols)
 
     out: list[dict] = []
     for r in items:
         sym = str(r.get("thscode") or "")
         oc = pct = d1 = None
-        if sym in day0:
-            o, c = day0[sym]
-            if o and o > 0 and c is not None:
-                oc = c / o - 1.0
-            pc = prev_close.get(sym)
-            if pc and pc > 0 and c is not None:
-                pct = c / pc - 1.0
-            nc = next_close.get(sym)
-            if c and c > 0 and nc is not None:
-                d1 = nc / c - 1.0
+        cur = bars.get((sym, trade_date))
+        if cur is not None:
+            o, c = cur
+            oc = c / o - 1.0
+            if prev is not None:
+                prev_bar = bars.get((sym, prev))
+                if prev_bar is not None and prev_bar[1] > 0:
+                    pct = c / prev_bar[1] - 1.0
+            if nxt is not None:
+                next_bar = bars.get((sym, nxt))
+                if next_bar is not None and c > 0:
+                    d1 = next_bar[1] / c - 1.0
         out.append({
             "thscode": sym,
             "ticker": r.get("ticker"),
@@ -222,29 +289,26 @@ def sync_auction_benchmark(data_dir: Path, target: date_cls | None = None) -> di
 
 def _respond(
     data_dir: Path,
-    trade_date: date_cls | None,
+    trade_date: date_cls,
     base: dict,
     state: str,
-    requested: str | None = None,
 ) -> dict:
-    """缓存/现拉的原始容器 → 叠加收益 enrich 后的前端容器。"""
-    if trade_date is None:
-        return {**base, "state": state}
-    payload = {
+    """缓存原始容器 → 叠加收益 enrich 后的前端容器。"""
+    return {
         "state": state,
-        "requested_date": requested if requested is not None else base.get("requested_date"),
+        "requested_date": base.get("requested_date"),
         "trade_date": base.get("trade_date") or trade_date.isoformat(),
         "count": base.get("count") or 0,
         "items": _enrich(data_dir, trade_date, base.get("raw_items") or []),
     }
-    return payload
 
 
-def build_recap_context(data_dir: Path) -> str:
+def build_recap_context(data_dir: Path, as_of: date_cls | str | None = None) -> str:
     """AI 复盘的盘前风向标摘要段 (纯文本, 失败返回空串不影响复盘)。"""
     try:
-        payload = get_auction_benchmark(data_dir, None)
-        if payload.get("state") not in ("ok", "fallback_prev"):
+        target = date_cls.fromisoformat(as_of) if isinstance(as_of, str) else as_of
+        payload = get_auction_benchmark(data_dir, target)
+        if payload.get("state") != "ok":
             return ""
         items = payload.get("items") or []
         if not items:

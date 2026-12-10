@@ -532,3 +532,61 @@ def test_history_resume_does_not_refetch_complete_share_and_nav_inputs(sync_env)
     result = sync.sync_board(repo, None, full_history=True, source=source, nav_provider=nav, daily_provider=daily)
     assert result['flow_as_of'] == DAYS[-1]
     assert flow.read_snapshot(repo.store.data_dir)['daily'][0]['net_flow_yuan'] == 800
+
+
+def test_sync_minutes_with_real_collect_minutes_lock_persists_without_deadlock(sync_env, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.services import shared_runtime
+
+    old_repo, source, nav, daily = sync_env
+    data_dir = old_repo.store.data_dir
+    repo = KlineRepository(DataStore(data_dir))
+    caps = CapabilitySet({Cap.KLINE_MINUTE_BATCH: CapabilityLimits(batch=100, rpm=30)})
+    monkeypatch.setattr(ordinary_minute, "minute_allowed", lambda _: True)
+    monkeypatch.setattr(shared_runtime, "publish_data_update", lambda *a, **k: None)
+
+    def fake_minute_batch(symbols, start_time, end_time, asset_type="stock", **kwargs):
+        if asset_type == "etf":
+            return pl.DataFrame([
+                {
+                    "symbol": sym,
+                    "datetime": datetime.fromisoformat(f"{day}T{minute}:00"),
+                    "open": 2.0, "high": 2.1, "low": 1.9, "close": 2.05,
+                    "volume": 1000.0, "amount": 2050.0,
+                }
+                for day in DAYS[1:]
+                for sym in symbols
+                for minute in ("09:30", "09:31")
+            ])
+        return pl.DataFrame([
+            {
+                "symbol": sym,
+                "datetime": datetime.fromisoformat(f"{day}T{minute}:00"),
+                "open": 3000.0, "high": 3010.0, "low": 2990.0, "close": 3005.0,
+                "volume": 10000.0, "amount": 30050000.0,
+            }
+            for day in DAYS[1:]
+            for sym in symbols
+            for minute in ("09:30", "09:31")
+        ])
+
+    monkeypatch.setattr(ordinary_minute.kline_sync, "sync_minute_batch", fake_minute_batch)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(
+                sync.sync_board, repo, caps, source=source, nav_provider=nav, daily_provider=daily,
+            )
+            result = fut.result(timeout=10)
+        assert not ordinary_minute.MINUTE_COLLECTION_LOCK.locked()
+        etf_part = data_dir / "kline_etf_minute" / f"date={DAYS[-1]}" / "part.parquet"
+        idx_part = data_dir / "kline_index_minute" / f"date={DAYS[-1]}" / "part.parquet"
+        assert etf_part.exists() and idx_part.exists()
+        saved_etf = pl.read_parquet(etf_part)
+        assert set(saved_etf["symbol"].unique().to_list()) == set(FOCUS_SYMBOLS)
+        snapshot = flow.read_snapshot(data_dir)
+        assert snapshot["profiles"][DAYS[-1]]["covered"] == len(FOCUS_SYMBOLS)
+        assert snapshot["profiles"][DAYS[-1]]["points"][0]["index_close"] == pytest.approx(3005.0)
+        assert result["flow_as_of"] == DAYS[-1]
+    finally:
+        repo.db.close()

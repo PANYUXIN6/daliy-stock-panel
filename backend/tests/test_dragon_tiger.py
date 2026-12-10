@@ -1,8 +1,7 @@
 """龙虎榜服务测试 (不依赖真实网络)。
 
-覆盖: 交易日回退 (非交易日/目标日解析)、历史日 JSON 缓存命中与落盘、
-fuyao 未配置降级、当日未发布 fallback_prev、彻底失败 no_data、
-AI 复盘摘要段构建。
+覆盖: 历史日 JSON 缓存命中与落盘、fuyao 未配置降级、目标日失败不回退前日、
+彻底失败 no_data、AI 复盘摘要段构建。
 日期用 2026-08-27/28 (写作时为过去交易日), 与仓库既有绝对日期测试风格一致。
 """
 
@@ -65,20 +64,6 @@ class _FakeProvider:
 def _use_provider(monkeypatch, provider) -> _FakeProvider:
     monkeypatch.setattr(dt, "_provider", lambda: provider)
     return provider
-
-
-# ---- 交易日解析 ----
-
-def test_resolve_rolls_back_non_trading_day(data_dir):
-    # 周日 08-30 → 最近分区 08-28
-    assert dt.resolve_trade_date(data_dir, date(2026, 8, 30)) == date(2026, 8, 28)
-    # 08-27 是交易日 → 原样
-    assert dt.resolve_trade_date(data_dir, date(2026, 8, 27)) == date(2026, 8, 27)
-
-
-def test_resolve_older_than_all_partitions_returns_target(data_dir):
-    # 早于全部本地分区 → 原样返回, 由调用方显式尝试 (失败如实 no_data)
-    assert dt.resolve_trade_date(data_dir, date(2020, 1, 1)) == date(2020, 1, 1)
 
 
 # ---- 状态与缓存 ----

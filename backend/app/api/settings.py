@@ -73,9 +73,6 @@ def get_settings() -> dict:
         current_ai_max_output_tokens,
         current_ai_model,
         current_ai_round_checkpoint,
-        current_codex_command,
-        current_codex_model,
-        current_codex_reasoning_effort,
         current_openai_model,
         current_openai_reasoning_effort,
     )
@@ -100,9 +97,6 @@ def get_settings() -> dict:
         "ai_model": current_ai_model(),
         "ai_openai_model": current_openai_model(),
         "ai_reasoning_effort": current_openai_reasoning_effort(),
-        "ai_codex_model": current_codex_model(),
-        "ai_codex_command": current_codex_command(),
-        "ai_codex_reasoning_effort": current_codex_reasoning_effort(),
         "ai_user_agent": secrets_store.get_ai_config("ai_user_agent", settings.ai_user_agent),
         "ai_max_output_tokens": current_ai_max_output_tokens(),
         "ai_context_window": current_ai_context_window(),
@@ -166,8 +160,6 @@ class AiSettingsIn(BaseModel):
     api_key: str | None = None
     model: str = ""
     reasoning_effort: str = Field(default="high", max_length=64)
-    codex_command: str = ""
-    codex_reasoning_effort: str = ""
     user_agent: str = ""
     max_output_tokens: int | None = None   # 输出上限, 钳制所有任务的 max_tokens
     context_window: int | None = None      # 输入上下文窗口上限 (约 token)
@@ -190,40 +182,22 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
         current_ai_model,
         current_ai_provider,
         current_ai_round_checkpoint,
-        current_codex_command,
-        current_codex_model,
-        current_codex_reasoning_effort,
         current_openai_model,
         current_openai_reasoning_effort,
-        normalize_codex_command,
-        normalize_codex_model,
-        normalize_codex_reasoning_effort,
     )
 
     updates: dict = {}
     if req.provider:
         updates["ai_provider"] = req.provider
         settings.ai_provider = req.provider
-    if req.provider == "codex_cli":
-        updates["ai_codex_model"] = normalize_codex_model(req.model)
-        try:
-            codex_command = normalize_codex_command(req.codex_command)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        codex_reasoning_effort = normalize_codex_reasoning_effort(req.codex_reasoning_effort)
-        updates["ai_codex_command"] = codex_command
-        updates["ai_codex_reasoning_effort"] = codex_reasoning_effort
-        settings.ai_codex_command = codex_command
-        settings.ai_codex_reasoning_effort = codex_reasoning_effort
-    else:
-        if req.base_url:
-            updates["ai_base_url"] = req.base_url
-            settings.ai_base_url = req.base_url
-        if req.model:
-            updates["ai_model"] = req.model
-            settings.ai_model = req.model
-        if req.provider == OPENAI_PROVIDER:
-            updates["ai_reasoning_effort"] = req.reasoning_effort.strip()
+    if req.base_url:
+        updates["ai_base_url"] = req.base_url
+        settings.ai_base_url = req.base_url
+    if req.model:
+        updates["ai_model"] = req.model
+        settings.ai_model = req.model
+    if req.provider == OPENAI_PROVIDER:
+        updates["ai_reasoning_effort"] = req.reasoning_effort.strip()
     # user_agent 允许清空(回到默认浏览器 UA),故无条件持久化
     updates["ai_user_agent"] = req.user_agent
     settings.ai_user_agent = req.user_agent
@@ -256,9 +230,6 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
         "ai_model": current_ai_model(),
         "ai_openai_model": current_openai_model(),
         "ai_reasoning_effort": current_openai_reasoning_effort(),
-        "ai_codex_model": current_codex_model(),
-        "ai_codex_command": current_codex_command(),
-        "ai_codex_reasoning_effort": current_codex_reasoning_effort(),
         "ai_configured": ai_configured(provider),
         "ai_max_output_tokens": current_ai_max_output_tokens(),
         "ai_context_window": current_ai_context_window(),
@@ -406,86 +377,90 @@ class CustomSourceTestIn(BaseModel):
 def get_preferences() -> dict:
     """返回用户偏好设置。"""
     from app.services import preferences
-    result = {
-        "realtime_quotes_enabled": preferences.get_realtime_quotes_enabled(),
-        "realtime_allowed": _realtime_allowed(),
-        "watchlist_groups_in_nav": preferences.get_watchlist_groups_in_nav(),
-        "minute_sync_enabled": preferences.get_minute_sync_enabled(),
-        "ordinary_minute_enabled": preferences.get_ordinary_minute_enabled(),
-        "minute_sync_days": preferences.get_minute_sync_days(),
-        "minute_sync_segment_days": preferences.get_minute_sync_segment_days(),
-        "minute_refresh_enabled": preferences.get_minute_refresh_enabled(),
-        "minute_refresh_interval": preferences.get_minute_refresh_interval(),
-        "daily_data_provider": preferences.get_daily_data_provider(),
-        "adj_factor_provider": preferences.get_adj_factor_provider(),
-        "minute_data_provider": preferences.get_minute_data_provider(),
-        "full_minute_data_provider": preferences.get_full_minute_data_provider(),
-        "minute_history_days": _minute_history_days(),
-        "depth5_data_provider": preferences.get_depth5_data_provider(),
-        "realtime_data_provider": preferences.get_realtime_data_provider(),
-        "financial_data_provider": preferences.get_financial_provider(),
-        "fund_nav_provider": preferences.get_fund_nav_provider(),
-        "data_source_job_timeout_s": preferences.get_data_source_job_timeout_s(),
-        "data_source_long_job_timeout_s": preferences.get_data_source_long_job_timeout_s(),
-        "minute_batch_compress": preferences.get_minute_batch_compress(),
-        "daily_batch_compress": preferences.get_daily_batch_compress(),
-        **preferences.get_realtime_quote_scope(),
-        "pipeline_pull_a_share": preferences.get_pipeline_pull_a_share(),
-        "pipeline_pull_etf": preferences.get_pipeline_pull_etf(),
-        "pipeline_pull_index": preferences.get_pipeline_pull_index(),
-        "pipeline_regime_enabled": preferences.get_pipeline_regime_enabled(),
-        "regime_batch_days": preferences.get_regime_batch_days(),
-        "regime_warmup_days": preferences.get_regime_warmup_days(),
-        "pipeline_index_symbols": preferences.get_pipeline_index_symbols(),
-        "pipeline_schedule": preferences.get_pipeline_schedule(),
-        "instruments_schedule": preferences.get_instruments_schedule(),
-        "enriched_batch_size": preferences.get_enriched_batch_size(),
-        "index_daily_batch_size": preferences.get_index_daily_batch_size(),
-        "watchlist_columns": preferences.get_watchlist_columns(),
-        "stock_info_bar_fields": preferences.load().get("stock_info_bar_fields"),
-        "screener_result_columns": preferences.get_screener_result_columns(),
-        "sse_refresh_pages": preferences.get_sse_refresh_pages(),
-        "strategy_monitor_enabled": preferences.get_strategy_monitor_enabled(),
-        "strategy_monitor_ids": preferences.get_strategy_monitor_ids(),
-        "feishu_webhook_url": preferences.get_feishu_webhook_url(),
-        "feishu_webhook_secret": preferences.get_feishu_webhook_secret(),
-        "wecom_webhook_url": preferences.get_wecom_webhook_url(),
-        "custom_webhook_url": preferences.get_custom_webhook_url(),
-        "custom_webhook_secret_set": bool(secrets_store.get_custom_webhook_secret()),
-        "email_smtp_config": preferences.get_email_smtp_config(),
-        "email_smtp_password_set": bool(secrets_store.get_email_smtp_password()),
-        "wecom_bot_id": preferences.get_wecom_bot_id(),
-        "wecom_bot_secret": preferences.get_wecom_bot_secret(),
-        "wecom_bot_enabled": preferences.get_wecom_bot_enabled(),
-        "webhook_enabled_default": preferences.get_webhook_enabled_default(),
-        "webhook_default_channels": preferences.get_webhook_default_channels(),
-        "minute_intraday_refresh": preferences.get_minute_intraday_refresh(),
-        "minute_intraday_refresh_interval": preferences.get_minute_intraday_refresh_interval(),
-        "monitor_ext_fields": preferences.get_monitor_ext_fields(),
-        "nav_order": preferences.get_nav_order(),
-        "nav_hidden": preferences.get_nav_hidden(),
-        "dashboard_layout": preferences.get_dashboard_layout(),
-        "screener_auto_run": preferences.get_screener_auto_run(),
-        "limit_ladder_monitor_enabled": preferences.get_limit_ladder_monitor_enabled(),
-        "depth_polling_interval": preferences.get_depth_polling_interval(),
-        "depth_finalize_time": preferences.get_depth_finalize_time(),
-        "review_schedule": preferences.get_review_schedule(),
-        "review_push_channels": preferences.get_review_push_channels(),
-        "review_push_mode": preferences.get_review_push_mode(),
-    }
-
     from app.services.user_context import current_user
+
     user = current_user(required=False)
-    if user is not None and user.role != "admin":
-        # Only display capabilities and this account's preferences to ordinary users.
-        readable = preferences.PERSONAL_KEYS | {
-            "realtime_quotes_enabled", "realtime_allowed", "minute_history_days",
-            "daily_data_provider", "adj_factor_provider", "minute_data_provider",
-            "full_minute_data_provider", "depth5_data_provider", "realtime_data_provider",
-            "financial_data_provider", "fund_nav_provider", "ordinary_minute_enabled",
+    is_admin = user is None or user.role == "admin"
+
+    with preferences.snapshot() as raw_prefs:
+        # 普通用户与管理员共用的个人偏好 + 能力路由只读字段
+        result: dict = {
+            "realtime_quotes_enabled": preferences.get_realtime_quotes_enabled(),
+            "realtime_allowed": _realtime_allowed(),
+            "watchlist_groups_in_nav": preferences.get_watchlist_groups_in_nav(),
+            "ordinary_minute_enabled": preferences.get_ordinary_minute_enabled(),
+            "daily_data_provider": preferences.get_daily_data_provider(),
+            "adj_factor_provider": preferences.get_adj_factor_provider(),
+            "minute_data_provider": preferences.get_minute_data_provider(),
+            "full_minute_data_provider": preferences.get_full_minute_data_provider(),
+            "minute_history_days": _minute_history_days(),
+            "depth5_data_provider": preferences.get_depth5_data_provider(),
+            "realtime_data_provider": preferences.get_realtime_data_provider(),
+            "financial_data_provider": preferences.get_financial_provider(),
+            "fund_nav_provider": preferences.get_fund_nav_provider(),
+            "watchlist_columns": preferences.get_watchlist_columns(),
+            "stock_info_bar_fields": raw_prefs.get("stock_info_bar_fields"),
+            "screener_result_columns": preferences.get_screener_result_columns(),
+            "sse_refresh_pages": preferences.get_sse_refresh_pages(),
+            "strategy_monitor_enabled": preferences.get_strategy_monitor_enabled(),
+            "strategy_monitor_ids": preferences.get_strategy_monitor_ids(),
+            "webhook_enabled_default": preferences.get_webhook_enabled_default(),
+            "webhook_default_channels": preferences.get_webhook_default_channels(),
+            "monitor_ext_fields": preferences.get_monitor_ext_fields(),
+            "nav_order": preferences.get_nav_order(),
+            "nav_hidden": preferences.get_nav_hidden(),
+            "dashboard_layout": preferences.get_dashboard_layout(),
+            "screener_auto_run": preferences.get_screener_auto_run(),
         }
-        return {key: value for key, value in result.items() if key in readable}
-    return result
+        if not is_admin:
+            return result
+
+        feishu_secret = preferences.get_feishu_webhook_secret()
+        wecom_bot_secret = preferences.get_wecom_bot_secret()
+        result.update({
+            "minute_sync_enabled": preferences.get_minute_sync_enabled(),
+            "minute_sync_days": preferences.get_minute_sync_days(),
+            "minute_sync_segment_days": preferences.get_minute_sync_segment_days(),
+            "minute_refresh_enabled": preferences.get_minute_refresh_enabled(),
+            "minute_refresh_interval": preferences.get_minute_refresh_interval(),
+            "data_source_job_timeout_s": preferences.get_data_source_job_timeout_s(),
+            "data_source_long_job_timeout_s": preferences.get_data_source_long_job_timeout_s(),
+            "minute_batch_compress": preferences.get_minute_batch_compress(),
+            "daily_batch_compress": preferences.get_daily_batch_compress(),
+            **preferences.get_realtime_quote_scope(),
+            "pipeline_pull_a_share": preferences.get_pipeline_pull_a_share(),
+            "pipeline_pull_etf": preferences.get_pipeline_pull_etf(),
+            "pipeline_pull_index": preferences.get_pipeline_pull_index(),
+            "pipeline_regime_enabled": preferences.get_pipeline_regime_enabled(),
+            "regime_batch_days": preferences.get_regime_batch_days(),
+            "regime_warmup_days": preferences.get_regime_warmup_days(),
+            "pipeline_index_symbols": preferences.get_pipeline_index_symbols(),
+            "pipeline_schedule": preferences.get_pipeline_schedule(),
+            "instruments_schedule": preferences.get_instruments_schedule(),
+            "enriched_batch_size": preferences.get_enriched_batch_size(),
+            "index_daily_batch_size": preferences.get_index_daily_batch_size(),
+            "feishu_webhook_url": preferences.get_feishu_webhook_url(),
+            "feishu_webhook_secret": secrets_store.mask(feishu_secret) if feishu_secret else "",
+            "feishu_webhook_secret_set": bool(feishu_secret),
+            "wecom_webhook_url": preferences.get_wecom_webhook_url(),
+            "custom_webhook_url": preferences.get_custom_webhook_url(),
+            "custom_webhook_secret_set": bool(secrets_store.get_custom_webhook_secret()),
+            "email_smtp_config": preferences.get_email_smtp_config(),
+            "email_smtp_password_set": bool(secrets_store.get_email_smtp_password()),
+            "wecom_bot_id": preferences.get_wecom_bot_id(),
+            "wecom_bot_secret": secrets_store.mask(wecom_bot_secret) if wecom_bot_secret else "",
+            "wecom_bot_secret_set": bool(wecom_bot_secret),
+            "wecom_bot_enabled": preferences.get_wecom_bot_enabled(),
+            "minute_intraday_refresh": preferences.get_minute_intraday_refresh(),
+            "minute_intraday_refresh_interval": preferences.get_minute_intraday_refresh_interval(),
+            "limit_ladder_monitor_enabled": preferences.get_limit_ladder_monitor_enabled(),
+            "depth_polling_interval": preferences.get_depth_polling_interval(),
+            "depth_finalize_time": preferences.get_depth_finalize_time(),
+            "review_schedule": preferences.get_review_schedule(),
+            "review_push_channels": preferences.get_review_push_channels(),
+            "review_push_mode": preferences.get_review_push_mode(),
+        })
+        return result
 
 
 @router.get("/data-sources")
@@ -606,27 +581,43 @@ def install_plugin(name: str, request: Request) -> dict:
     return result
 
 
+_PROVIDER_ROUTE_DEFAULTS: tuple[tuple[str, str], ...] = (
+    ("daily_data_provider", "tickflow"),
+    ("adj_factor_provider", "tickflow"),
+    ("minute_data_provider", "tickflow"),
+    ("full_minute_data_provider", "tickflow"),
+    ("depth5_data_provider", "tickflow"),
+    ("realtime_data_provider", "tickflow"),
+    ("financial_data_provider", "tickflow"),
+    ("fund_nav_provider", "fuyao"),
+)
+
+
+def _fallback_removed_provider_routes(removed_name: str) -> None:
+    """在 custom_sources.load_all() 之前检查原始持久化路由并回退被删/卸载的数据源。"""
+    from app.services import preferences
+
+    raw = preferences.load()
+    updates = {
+        key: default
+        for key, default in _PROVIDER_ROUTE_DEFAULTS
+        if raw.get(key) == removed_name
+    }
+    if updates:
+        preferences.save(updates)
+
+
 @router.delete("/plugins/{name}/install")
 def uninstall_plugin(name: str, request: Request) -> dict:
     """卸载指定插件的依赖 (删除 node_modules / pip uninstall), 完成后重新扫描。
 
-    如果该插件当前正被使用, 自动回退到 tickflow。
+    如果该插件当前正被使用, 自动回退到默认源。
     """
     from app.data_providers import custom as custom_sources
-    from app.services import preferences
     if not custom_sources.is_builtin(name):
         raise HTTPException(status_code=404, detail=f"插件 '{name}' 不存在")
     ok, message = custom_sources.uninstall_plugin(name)
-    # 卸载后若该插件正被使用, 回退 tickflow
-    for getter, key, default in [
-        (preferences.get_daily_data_provider, "daily_data_provider", "tickflow"),
-        (preferences.get_minute_data_provider, "minute_data_provider", "tickflow"),
-        (preferences.get_realtime_data_provider, "realtime_data_provider", "tickflow"),
-        (preferences.get_financial_provider, "financial_data_provider", "tickflow"),
-        (preferences.get_fund_nav_provider, "fund_nav_provider", "fuyao"),
-    ]:
-        if getter() == name:
-            preferences.save({key: default})
+    _fallback_removed_provider_routes(name)
     custom_sources.load_all()
     _refresh_data_source_runtime(request)
     result = list_data_sources()
@@ -678,30 +669,16 @@ def save_data_source(req: CustomSourceIn, request: Request) -> dict:
 def delete_data_source(name: str, request: Request) -> dict:
     """删除一个自定义数据源 yaml, 保存后自动 reload。
 
-    若当前总开关选中的就是被删的源, 回退到 tickflow。
+    若当前能力路由选中的就是被删的源, 先回退原始路由配置再 reload。
     """
     from app.data_providers import custom as custom_sources
-    from app.services import preferences
     try:
         custom_sources.delete_config(name)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    _fallback_removed_provider_routes(name)
     custom_sources.load_all()
-    # 回退被删源的偏好
-    updates: dict = {}
-    if preferences.get_daily_data_provider() == name:
-        updates["daily_data_provider"] = "tickflow"
-    if preferences.get_realtime_data_provider() == name:
-        updates["realtime_data_provider"] = "tickflow"
-    if preferences.get_financial_provider() == name:
-        updates["financial_data_provider"] = "tickflow"
-    if preferences.get_fund_nav_provider() == name:
-        updates["fund_nav_provider"] = "fuyao"
-    if preferences.get_adj_factor_provider() == name:
-        updates["adj_factor_provider"] = "tickflow"
-    if updates:
-        preferences.save(updates)
-    # 删除源可能触发偏好回退 tickflow, 同步刷新能力快照
+    # 删除源可能触发偏好回退默认源, 同步刷新能力快照
     _refresh_data_source_runtime(request)
     return list_data_sources()
 
@@ -1176,8 +1153,19 @@ def update_feishu_webhook(req: FeishuWebhookPrefsIn) -> dict:
                    "(https://open.feishu.cn/open-apis/bot/v2/hook/...)",
         )
     saved_url = preferences.set_feishu_webhook_url(url)
-    saved_secret = preferences.set_feishu_webhook_secret((req.secret or "").strip())
-    return {"feishu_webhook_url": saved_url, "feishu_webhook_secret": saved_secret}
+    existing_secret = preferences.get_feishu_webhook_secret()
+    incoming_secret = None if req.secret is None else req.secret.strip()
+    if incoming_secret is not None and not (
+        existing_secret and incoming_secret == secrets_store.mask(existing_secret)
+    ):
+        saved_secret = preferences.set_feishu_webhook_secret(incoming_secret)
+    else:
+        saved_secret = existing_secret
+    return {
+        "feishu_webhook_url": saved_url,
+        "feishu_webhook_secret": secrets_store.mask(saved_secret) if saved_secret else "",
+        "feishu_webhook_secret_set": bool(saved_secret),
+    }
 
 
 class WecomWebhookPrefsIn(BaseModel):
@@ -1367,9 +1355,13 @@ def update_wecom_bot(req: WecomBotPrefsIn, request: Request) -> dict:
     from app.services import preferences
 
     bot_id = (req.bot_id or "").strip()
-    secret = (req.secret or "").strip()
+    existing_secret = preferences.get_wecom_bot_secret()
+    incoming_secret = (req.secret or "").strip()
+    if existing_secret and incoming_secret == secrets_store.mask(existing_secret):
+        secret = existing_secret
+    else:
+        secret = preferences.set_wecom_bot_secret(incoming_secret)
     preferences.set_wecom_bot_id(bot_id)
-    preferences.set_wecom_bot_secret(secret)
     # 凭证不齐时强制关闭(避免 enabled=True 但连不上)
     enabled = req.enabled and bool(bot_id) and bool(secret)
     preferences.set_wecom_bot_enabled(enabled)
@@ -1382,7 +1374,8 @@ def update_wecom_bot(req: WecomBotPrefsIn, request: Request) -> dict:
         status = bot_svc.status()
     return {
         "wecom_bot_id": preferences.get_wecom_bot_id(),
-        "wecom_bot_secret": preferences.get_wecom_bot_secret(),
+        "wecom_bot_secret": secrets_store.mask(secret) if secret else "",
+        "wecom_bot_secret_set": bool(secret),
         "wecom_bot_enabled": preferences.get_wecom_bot_enabled(),
         "wecom_bot_status": status,
     }
@@ -1711,7 +1704,7 @@ def update_instruments_schedule(req: PipelineScheduleIn, request: Request) -> di
                 timezone="Asia/Shanghai",
             ),
         )
-        return sched
+    return sched
 
 
 class EnrichedBatchSizeIn(BaseModel):
@@ -1871,39 +1864,3 @@ def update_review_push(req: ReviewPushIn) -> dict:
     if req.mode is not None:
         mode = preferences.set_review_push_mode(req.mode)
     return {"review_push_channels": saved, "review_push_mode": mode}
-
-
-# ================================================================
-# 保留的 API Token 管理端点；当前 auth_access 统一拒绝访问。
-# ================================================================
-class ApiTokenCreateIn(BaseModel):
-    name: str
-    scopes: list[str]
-
-
-@router.get("/api-tokens")
-def api_tokens_list(request: Request) -> dict:
-    from app.services import api_tokens as svc
-
-    return {"tokens": svc.list_tokens(request.app.state.repo.store.data_dir)}
-
-
-@router.post("/api-tokens")
-def api_tokens_create(body: ApiTokenCreateIn, request: Request) -> dict:
-    """创建 Token — 明文只在本次响应出现一次, 前端弹窗提示立即保存。"""
-    from app.services import api_tokens as svc
-
-    try:
-        record, plaintext = svc.create_token(request.app.state.repo.store.data_dir, body.name, body.scopes)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    return {"token": record, "plaintext": plaintext}
-
-
-@router.delete("/api-tokens/{token_id}")
-def api_tokens_revoke(token_id: str, request: Request) -> dict:
-    from app.services import api_tokens as svc
-
-    if not svc.revoke_token(request.app.state.repo.store.data_dir, token_id):
-        raise HTTPException(status_code=404, detail=f"Token '{token_id}' 不存在")
-    return {"status": "revoked", "id": token_id}

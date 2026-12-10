@@ -71,11 +71,12 @@ def status(data_dir: Path, day: str | None = None) -> dict:
     from app.services.trading_day import calendar_status
 
     store = EveningReportStore(data_dir)
+    default_query = not day
     if not day:
         today = cn_now().date().isoformat()
         day = max((value for value in calendar_status(data_dir).get('days', []) if value <= today), default='')
         if not day:
-            day = max((entry['date'] for entry in store.dates() if entry['date'] <= today), default='')
+            day = store.latest_published_date(today) or ''
         if not day:
             return {'date': '', 'status': 'waiting', 'reason': '交易日历尚未就绪，暂时无法确定最近交易日'}
     original = store.original_metadata(day)
@@ -100,6 +101,14 @@ def status(data_dir: Path, day: str | None = None) -> dict:
                 'reason': message or '正在重新生成每日晚报',
             })
         return result
+
+    def _with_fallback(payload: dict) -> dict:
+        if default_query:
+            latest_pub = store.latest_published_date(day)
+            if latest_pub:
+                return {**payload, 'latest_published_date': latest_pub}
+        return payload
+
     now = cn_now()
     blocker = _generation_blocker(date.fromisoformat(day), now, data_dir)
     can_generate = blocker is None
@@ -107,21 +116,28 @@ def status(data_dir: Path, day: str | None = None) -> dict:
     job = job_store.get(attempt['job_id']) if attempt.get('job_id') else None
     if job and job['status'] in ('pending', 'running'):
         message = next((entry['msg'] for entry in reversed(job.get('log', [])) if not entry.get('task_id')), None)
-        return {**attempt, 'date': day, 'status': 'generating', 'reason': message or '正在核验输入并计算每日晚报',
-                'progress': job.get('progress', 0)}
+        return _with_fallback({
+            **attempt, 'date': day, 'status': 'generating',
+            'reason': message or '正在核验输入并计算每日晚报', 'progress': job.get('progress', 0),
+        })
     if day != now.date().isoformat():
-        return {'date': day, 'status': 'unpublished', 'reason': '该日无正式晚报'}
+        return _with_fallback({'date': day, 'status': 'unpublished', 'reason': '该日无正式晚报'})
     if attempt.get('status') in ('failed', 'cancelled'):
-        return {**attempt, 'date': day, 'has_report': store.has_original(day)}
+        return _with_fallback({**attempt, 'date': day, 'has_report': store.has_original(day)})
     if job and job['status'] == 'failed':
         # JobStore startup recovery also covers a process dying before our callback.
-        return {**attempt, 'date': day, 'status': 'cancelled' if job.get('outcome') == 'cancelled' else 'failed',
-                'reason': job.get('error')}
+        return _with_fallback({
+            **attempt, 'date': day,
+            'status': 'cancelled' if job.get('outcome') == 'cancelled' else 'failed',
+            'reason': job.get('error'),
+        })
     ready = store.readiness(day)
     complete = bool(ready and ready.get('complete'))
-    return {'date': day, 'can_generate': can_generate, 'status': 'ready' if complete else 'waiting',
-            'reason': blocker or ('输入已验收，等待执行槽' if complete else
-                      (ready or {}).get('reason', '等待正式行情、分类与市场环境完成本轮验收'))}
+    return _with_fallback({
+        'date': day, 'can_generate': can_generate, 'status': 'ready' if complete else 'waiting',
+        'reason': blocker or ('输入已验收，等待执行槽' if complete else
+                              (ready or {}).get('reason', '等待正式行情、分类与市场环境完成本轮验收')),
+    })
 
 
 def _refresh_selected_financials(repo, capset, inputs, payload: dict, progress, check, *, max_rounds: int = 2) -> dict:

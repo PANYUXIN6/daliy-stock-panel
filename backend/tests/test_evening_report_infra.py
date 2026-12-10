@@ -211,6 +211,42 @@ def test_browser_serves_the_same_original_by_date_or_version(tmp_path, monkeypat
     assert store.get(day)['version'] == original['version']
 
 
+def test_default_status_and_report_fallback_to_latest_published_before_today_ready(tmp_path, monkeypatch):
+    from app.services import evening_report_store
+
+    store = EveningReportStore(tmp_path)
+    atomic_json(tmp_path / 'calendar' / 'trading_days.json', {'days': ['2026-10-15', '2026-10-16', '2026-10-19']})
+    monkeypatch.setattr(evening_report_store, 'cn_now', lambda: datetime(2026, 10, 16, 18, tzinfo=CN_TZ))
+    prev = store.save('2026-10-16', {'audit': {}, 'rule_version': 'r1', 'summary': '上一份晚报'}, {'stock_generation': 'g1'})
+    # 下一交易日盘中（2026-10-19 11:00）尚未出当日晚报
+    monkeypatch.setattr(jobs, 'cn_now', lambda: datetime(2026, 10, 19, 11, tzinfo=CN_TZ))
+    app = FastAPI()
+    app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    app.include_router(evening_report.router)
+    with TestClient(app) as client:
+        st = client.get('/api/evening-report/status').json()
+        assert st['date'] == '2026-10-19'
+        assert st['status'] == 'waiting'
+        assert st['latest_published_date'] == '2026-10-16'
+        # 默认不带 date 时返回上一份已发布定稿
+        latest_report = client.get('/api/evening-report').json()
+        assert latest_report['date'] == '2026-10-16'
+        assert latest_report['version'] == prev['version']
+        # 显式指定当日时严格返回当日未发布状态，不附带或串用上一份
+        explicit_status = client.get('/api/evening-report/status?date=2026-10-19').json()
+        assert explicit_status['date'] == '2026-10-19'
+        assert 'latest_published_date' not in explicit_status
+        explicit_report = client.get('/api/evening-report?date=2026-10-19').json()
+        assert explicit_report['date'] == '2026-10-19'
+        assert explicit_report['status'] == 'waiting'
+        # 当日发布后默认接口自动切换为当日定稿
+        monkeypatch.setattr(evening_report_store, 'cn_now', lambda: datetime(2026, 10, 19, 18, tzinfo=CN_TZ))
+        today_rep = store.save('2026-10-19', {'audit': {}, 'rule_version': 'r1', 'summary': '今日晚报'}, {'stock_generation': 'g2'})
+        st_after = client.get('/api/evening-report/status').json()
+        assert st_after['date'] == '2026-10-19' and st_after['status'] == 'published'
+        assert client.get('/api/evening-report').json()['version'] == today_rep['version']
+
+
 def test_browser_read_is_available_to_guest_but_shared_write_is_admin_only(tmp_path, monkeypatch):
     from app.api import auth
     from app.services.auth import AuthStore

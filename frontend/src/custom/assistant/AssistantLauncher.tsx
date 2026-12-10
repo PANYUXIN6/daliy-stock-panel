@@ -55,8 +55,11 @@ export function AssistantLauncher(props: AnySlotContext) {
   const queryClient = useQueryClient()
 
   const { data: latest } = useQuery<EveningReportStatus>({ queryKey: QK.eveningReportStatus(), enabled: false })
+  const defaultReportDate = latest?.status === 'published'
+    ? latest.date
+    : latest?.latest_published_date || latest?.date
   const reportDate = pathname === '/evening-report'
-    ? new URLSearchParams(search).get('date') || latest?.date || undefined
+    ? new URLSearchParams(search).get('date') || defaultReportDate || undefined
     : undefined
 
   useEffect(() => subscribeToolSuccess(name => {

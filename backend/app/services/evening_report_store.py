@@ -174,6 +174,14 @@ class EveningReportStore:
                 result.append({'date': path.stem, 'status': 'published', 'versions': [entry]})
         return result
 
+    def latest_published_date(self, before_or_on: str | None = None) -> str | None:
+        for path in sorted((self.root / 'reports').glob('*.json'), reverse=True):
+            if before_or_on and path.stem > before_or_on:
+                continue
+            if self.original_metadata(path.stem):
+                return path.stem
+        return None
+
     def save(self, day: str, payload: dict, input_reference: dict, *, before_publish=None,
              overwrite: bool = False) -> dict:
         with _LOCK:

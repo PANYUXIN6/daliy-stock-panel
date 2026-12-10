@@ -52,8 +52,10 @@ export function EveningReport() {
       return pollIntervalForStatus(st)
     },
   })
-  const day = chosenDate || latest.data?.date || ''
-  const report = useQuery({ queryKey: QK.eveningReport(day, version), queryFn: ({ signal }) => api.eveningReport(day, version, signal), enabled: !!day })
+  const statusDay = chosenDate || latest.data?.date || ''
+  const fallbackPreviousDate = !chosenDate && latest.data && latest.data.status !== 'published' ? (latest.data.latest_published_date ?? '') : ''
+  const reportDay = chosenDate || (latest.data?.status === 'published' ? latest.data.date : fallbackPreviousDate || latest.data?.date) || ''
+  const report = useQuery({ queryKey: QK.eveningReport(reportDay, version), queryFn: ({ signal }) => api.eveningReport(reportDay, version, signal), enabled: !!reportDay })
   const selectedStatus = useQuery({
     queryKey: QK.eveningReportStatus(chosenDate),
     queryFn: ({ signal }) => api.eveningReportStatus(chosenDate, signal),
@@ -64,7 +66,7 @@ export function EveningReport() {
   const data = report.data && 'records' in report.data ? report.data : undefined
   const displayStatus = report.data?.status === 'missing' ? report.data as EveningReportStatus : status.data ?? (report.data && !data ? report.data as EveningReportStatus : undefined)
   const refresh = () => { void qc.invalidateQueries({ queryKey: QK.eveningReportRoot }); void qc.invalidateQueries({ queryKey: QK.indexWaveRoot }); if (user) void qc.invalidateQueries({ queryKey: QK.eveningPersonalRoot(user.id) }) }
-  const job = useCollectorJob((submittedJob?.date === day ? submittedJob.id : null) ?? (user?.role === 'admin' ? status.data?.job_id ?? null : null), refresh)
+  const job = useCollectorJob((submittedJob?.date === statusDay ? submittedJob.id : null) ?? (user?.role === 'admin' ? status.data?.job_id ?? null : null), refresh)
   const rebuild = useMutation({
     mutationFn: ({ date, force = false }: { date: string; force?: boolean }) => api.eveningReportRebuild(date, force),
     onSuccess: (result, vars) => {
@@ -73,7 +75,7 @@ export function EveningReport() {
       refresh()
     },
   })
-  const canRegenerate = user?.role === 'admin' && Boolean(data) && !version && status.data?.can_regenerate === true
+  const canRegenerate = user?.role === 'admin' && Boolean(data) && !version && !fallbackPreviousDate && status.data?.can_regenerate === true
   const regenBusy = rebuild.isPending || job.running || status.data?.status === 'generating' || status.data?.regenerating === true
   function changeDate(value: string) {
     const next = new URLSearchParams(searchParams)
@@ -86,20 +88,21 @@ export function EveningReport() {
     rebuild.reset()
   }
 
-  const loading = (!chosenDate && latest.isLoading) || (day && report.isLoading)
-  const showPublishedJobBanner = user?.role === 'admin' && Boolean(data) && (
+  const loading = (!chosenDate && latest.isLoading) || (Boolean(reportDay) && report.isLoading)
+  const showingPrevious = Boolean(fallbackPreviousDate && data && displayStatus && displayStatus.status !== 'published')
+  const showPublishedJobBanner = user?.role === 'admin' && Boolean(data) && !fallbackPreviousDate && (
     rebuild.isError || job.running || status.data?.regenerating === true || job.isError || job.cancel.isError ||
-    (submittedJob?.date === day && Boolean(job.data) && job.data?.status !== 'succeeded')
+    (submittedJob?.date === statusDay && Boolean(job.data) && job.data?.status !== 'succeeded')
   )
   return <div className="mx-auto min-w-0 max-w-[1600px] space-y-5 break-words p-4 pb-8 sm:p-6 sm:pb-10 lg:p-8">
     <PageHeader className="flex-col items-start px-0 pt-0 pb-4 sm:flex-row sm:items-center" title="每日晚报" right={
       <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-        <label className="min-w-0 flex-1 sm:flex-none"><span className="sr-only">报告日期</span><input aria-label="报告日期" type="date" className={`${control} h-9 w-full tabular-nums [color-scheme:light] dark:[color-scheme:dark] sm:w-auto`} value={day} onChange={e => changeDate(e.target.value)} /></label>
+        <label className="min-w-0 flex-1 sm:flex-none"><span className="sr-only">报告日期</span><input aria-label="报告日期" type="date" className={`${control} h-9 w-full tabular-nums [color-scheme:light] dark:[color-scheme:dark] sm:w-auto`} value={reportDay} onChange={e => changeDate(e.target.value)} /></label>
         <button className={`${control} inline-flex h-9 shrink-0 items-center gap-1.5`} onClick={refresh} aria-label="刷新晚报" aria-busy={report.isFetching}><RefreshCw className={`h-3.5 w-3.5 ${report.isFetching ? 'motion-safe:animate-spin' : ''}`} aria-hidden="true" />刷新</button>
         {canRegenerate && (confirmRegen ? (
           <span className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-2.5 text-xs">
             <span className="text-amber-700 dark:text-amber-300">覆盖当日晚报？</span>
-            <button type="button" className="rounded bg-amber-600 px-2 py-1 text-[11px] font-medium text-white disabled:opacity-50" disabled={regenBusy} onClick={() => rebuild.mutate({ date: day, force: true })}>{rebuild.isPending ? '提交中…' : '确认'}</button>
+            <button type="button" className="rounded bg-amber-600 px-2 py-1 text-[11px] font-medium text-white disabled:opacity-50" disabled={regenBusy} onClick={() => rebuild.mutate({ date: statusDay, force: true })}>{rebuild.isPending ? '提交中…' : '确认'}</button>
             <button type="button" className="rounded border border-border bg-surface px-2 py-1 text-[11px] text-secondary hover:text-foreground" onClick={() => setConfirmRegen(false)}>取消</button>
           </span>
         ) : (
@@ -132,10 +135,18 @@ export function EveningReport() {
         {(job.isError || job.cancel.isError) && <span role="alert" className="text-danger">任务操作失败：{job.error?.message ?? job.cancel.error?.message}</span>}
       </div>
     )}
-    {loading && <div className={`${panel} animate-pulse`} role="status">正在读取 {day || '最近交易日'} 晚报观察名单…</div>}
-    {displayStatus && (displayStatus.status !== 'published' || !data) && <section className={panel}><Status value={displayStatus} /></section>}
-    {user?.role === 'admin' && !data && status.data?.can_generate && <details className="rounded-lg border border-border px-4 py-3 text-xs"><summary className="cursor-pointer text-secondary">生成管理{job.running ? ' · 生成中' : ''}</summary>
-      <div className="mt-3 space-y-3"><div className="flex flex-wrap items-center gap-3"><button className={control} disabled={rebuild.isPending || job.running || status.data?.status === 'generating'} onClick={() => rebuild.mutate({ date: day })}>{rebuild.isPending ? '提交中…' : '生成晚报'}</button><span className="text-muted">北京时间16:00后可准备正式数据并生成。发布后直接读取定稿。</span></div>
+    {loading && <div className={`${panel} animate-pulse`} role="status">正在读取 {reportDay || '最近交易日'} 晚报观察名单…</div>}
+    {showingPrevious && displayStatus && (
+      <div role="status" className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-border bg-surface px-4 py-2.5 text-xs text-secondary">
+        <span className="font-medium text-foreground">当前展示上一份晚报（{data!.date}）</span>
+        <span>· {displayStatus.date} {statuses[displayStatus.status] ?? displayStatus.status}</span>
+        {displayStatus.progress !== undefined && <span>· {displayStatus.progress}%</span>}
+        {displayStatus.reason && <span className="text-muted">· {displayStatus.reason}</span>}
+      </div>
+    )}
+    {!showingPrevious && !(fallbackPreviousDate && report.isLoading) && displayStatus && (displayStatus.status !== 'published' || !data) && <section className={panel}><Status value={displayStatus} /></section>}
+    {user?.role === 'admin' && (!data || Boolean(fallbackPreviousDate)) && status.data?.can_generate && <details className="rounded-lg border border-border px-4 py-3 text-xs"><summary className="cursor-pointer text-secondary">生成管理{job.running ? ' · 生成中' : ''}</summary>
+      <div className="mt-3 space-y-3"><div className="flex flex-wrap items-center gap-3"><button className={control} disabled={rebuild.isPending || job.running || status.data?.status === 'generating'} onClick={() => rebuild.mutate({ date: statusDay })}>{rebuild.isPending ? '提交中…' : '生成晚报'}</button><span className="text-muted">北京时间16:00后可准备正式数据并生成。发布后直接读取定稿。</span></div>
       {rebuild.isError && <p role="alert" className="text-danger">提交失败：{rebuild.error.message}</p>}
       {job.data && <div role="status">任务：{job.data.outcome === 'cancelled' ? '已取消' : job.data.status === 'succeeded' ? '已完成' : job.data.status === 'failed' ? '失败' : '生成中'} · {job.data.progress}% · {job.message}{job.data.error && <p className="text-danger">{job.data.error}</p>}{job.running && <button className={`${control} ml-3`} disabled={job.cancel.isPending} onClick={() => job.cancel.mutate()}>取消生成</button>}</div>}
       {(job.isError || job.cancel.isError) && <p role="alert" className="text-danger">任务操作失败：{job.error?.message ?? job.cancel.error?.message}</p>}

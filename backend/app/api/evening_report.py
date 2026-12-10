@@ -68,9 +68,10 @@ def report(request: Request, date: _date | None = None,
     store = EveningReportStore(request.app.state.repo.store.data_dir)
     if date is None:
         latest = evening_report_jobs.status(request.app.state.repo.store.data_dir)
-        if latest['status'] != 'published':
+        target = latest.get('date') if latest['status'] == 'published' else latest.get('latest_published_date')
+        if not target:
             return latest
-        date = _date.fromisoformat(latest['date'])
+        date = _date.fromisoformat(target)
     result = store.get(date.isoformat(), version, view=True)
     if result is None:
         if store.original_metadata(date.isoformat(), version):

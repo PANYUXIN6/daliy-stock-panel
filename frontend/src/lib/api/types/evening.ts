@@ -200,6 +200,7 @@ export interface EveningReportStatus {
   progress?: number
   date: string
   status: 'waiting' | 'ready' | 'generating' | 'published' | 'failed' | 'cancelled' | 'unpublished' | 'missing'
+  latest_published_date?: string | null
   can_generate?: boolean
   can_regenerate?: boolean
   regenerating?: boolean

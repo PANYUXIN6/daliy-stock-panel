@@ -39,7 +39,7 @@ it('reloads the saved overview without rebuilding shared backend data', async ()
   } finally { await act(async () => root.unmount()); qc.clear() }
 })
 
-it.each(['guest', 'pro', 'admin'] as const)('saved dashboard widgets respect %s permissions', async role => {
+it.each(['guest', 'admin'] as const)('saved dashboard widgets respect %s permissions', async role => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
   qc.setQueryData(QK.overviewMarket(undefined), { emotion: { score: 40, label: '震荡' }, limit: {}, quote_status: {} })

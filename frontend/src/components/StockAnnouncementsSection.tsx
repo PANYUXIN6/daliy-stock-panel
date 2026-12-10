@@ -3,6 +3,7 @@ import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/
 import { useIsPresent } from 'framer-motion'
 import { ChevronDown, ChevronRight, ExternalLink, RefreshCw } from 'lucide-react'
 import { api } from '@/lib/api'
+import { useCurrentUser } from '@/lib/auth'
 import { cnDateFromUtc, cnDateTimeFromUtc } from '@/lib/format'
 import { QK } from '@/lib/queryKeys'
 import { storage } from '@/lib/storage'
@@ -23,6 +24,7 @@ export function StockAnnouncementsSection({ symbol, assetType }: Props) {
 }
 
 function Announcements({ symbol, attempted }: { symbol: string; attempted: Set<string> }) {
+  const isAdmin = useCurrentUser()?.role === 'admin'
   const client = useQueryClient()
   const [expanded, setExpanded] = useState(() => storage.stockAnnouncementsExpanded.get(true))
   const key = QK.stockAnnouncements(symbol)
@@ -46,7 +48,7 @@ function Announcements({ symbol, attempted }: { symbol: string; attempted: Set<s
   const today = cnDateFromUtc(new Date().toISOString())
   const data = query.data
   useEffect(() => {
-    if (!query.isSuccess || query.isFetching || attempted.has(symbol) || pending ||
+    if (!isAdmin || !query.isSuccess || query.isFetching || attempted.has(symbol) || pending ||
         cnDateFromUtc(data?.fetched_at) >= today) return
     const timer = window.setTimeout(() => {
       if (attempted.has(symbol)) return
@@ -54,7 +56,7 @@ function Announcements({ symbol, attempted }: { symbol: string; attempted: Set<s
       mutate(false)
     }, 400)
     return () => window.clearTimeout(timer)
-  }, [attempted, symbol, data?.fetched_at, query.isSuccess, query.isFetching, pending, today, mutate])
+  }, [isAdmin, attempted, symbol, data?.fetched_at, query.isSuccess, query.isFetching, pending, today, mutate])
 
   const manualRefresh = () => {
     attempted.add(symbol)
@@ -76,9 +78,9 @@ function Announcements({ symbol, attempted }: { symbol: string; attempted: Set<s
           {freshCount > 0 && <span className="rounded bg-warning/10 px-1 text-[10px] text-warning">今日/预披露 {freshCount} 条</span>}
         </button>
         <span className="text-[10px] text-muted">{data?.fetched_at ? `更新于 ${cnDateTimeFromUtc(data.fetched_at).slice(5, 16)}` : '尚未拉取'}</span>
-        <button type="button" aria-label="刷新近期公告" disabled={pending} onClick={manualRefresh} className="flex shrink-0 items-center gap-1 text-secondary disabled:opacity-50">
+        {isAdmin && <button type="button" aria-label="刷新近期公告" disabled={pending} onClick={manualRefresh} className="flex shrink-0 items-center gap-1 text-secondary disabled:opacity-50">
           <RefreshCw size={12} className={pending ? 'animate-spin' : ''} />刷新
-        </button>
+        </button>}
       </div>
       {expanded && (data?.items.length ? (
         <ul className="max-h-44 divide-y divide-border/40 overflow-y-auto border-t border-border/40 px-2">
@@ -96,7 +98,7 @@ function Announcements({ symbol, attempted }: { symbol: string; attempted: Set<s
         <div className="border-t border-border/40 px-3 py-2 text-muted" role="status">
           {pending || query.isLoading ? '正在同步近期公告…' : data?.fetched_at ? '近两周暂无上市公司公告' : <>
             {failure?.message || '尚未拉取近期公告'}
-            <button type="button" onClick={manualRefresh} className="ml-2 text-primary">立即拉取</button>
+            {isAdmin && <button type="button" onClick={manualRefresh} className="ml-2 text-primary">立即拉取</button>}
           </>}
         </div>
       ))}

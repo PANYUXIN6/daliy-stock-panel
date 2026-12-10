@@ -154,19 +154,27 @@ def _list_data_capabilities(args, ctx) -> dict[str, Any]:
 
 def fetch_financial(ctx, symbol, table, ctx_tool="get_financials"):
     from app.services import financial_demand
-    from app.services.auth import AuthError
+    from app.services.auth import AuthError, require_current_session
 
     from ..permissions import require_tool_access
 
+    if require_current_session()["role"] != "admin":
+        return {"financial_note": "本地暂无，补采仅限管理员"}
     if ctx.capabilities is None:
         return {"financial_note": "未配置可用财务源"}
+
+    def _before_write():
+        if require_current_session()["role"] != "admin":
+            raise AuthError("此操作仅限管理员", 403, "ADMIN_REQUIRED")
+        require_tool_access(ctx_tool)
+
     try:
         financial_demand.fetch_stock_history(
             ctx.data_dir,
             ctx.capabilities,
             symbol,
             table,
-            before_write=lambda: require_tool_access(ctx_tool),
+            before_write=_before_write,
         )
     except AuthError:
         raise
@@ -558,7 +566,7 @@ TOOLS = (
         "财务查询",
         "查询本地个股财务报表与核心指标。",
         "我的与个股",
-        "pro",
+        "guest",
         handler=_get_financials,
         parameters=parameters(
             {

@@ -24,7 +24,7 @@ vi.mock('echarts', () => ({ init: () => ({
 
 const admin: User = {
   id: 'admin', username: 'admin', role: 'admin', is_initial_admin: true,
-  pro_expires_on: null, is_active: true, must_change_password: false,
+  is_active: true, must_change_password: false,
   created_at: '', last_login_at: null, last_login_ip: null, login_count: 0,
 }
 const row: RegimeRow = {
@@ -129,7 +129,7 @@ it('计算为零时提示补齐基础数据，不宣称分析成功', async () =
 })
 
 it('普通用户看到管理员提示，无共享数据计算入口', async () => {
-  await render({ ...admin, role: 'pro' })
+  await render({ ...admin, role: 'guest' })
   expect(findButton('环境分析')).toBeUndefined()
   expect(host.textContent).toContain('请联系管理员生成市场环境数据')
   expect(mocks.regimeRecompute).not.toHaveBeenCalled()

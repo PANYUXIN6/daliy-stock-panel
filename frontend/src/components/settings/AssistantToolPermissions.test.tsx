@@ -14,14 +14,14 @@ vi.mock('@/lib/api', () => ({ api: { assistantToolPermissions: mocks.load, saveA
 const baseTools: AssistantToolPermissionsResponse['tools'] = [
   { name: 'quote', label: '股票行情', description: '查询最新股票行情', group: '基础查询', min_role: 'guest', default_min_role: 'guest', locked: false, requires_confirmation: false },
   { name: 'watchlist', label: '添加自选', description: '添加到当前用户自选股', group: '个人自选', min_role: 'guest', default_min_role: 'guest', locked: false, requires_confirmation: true },
-  { name: 'strategy', label: '运行策略', description: '执行选股策略', group: '策略分析', min_role: 'pro', default_min_role: 'pro', locked: false, requires_confirmation: false },
+  { name: 'strategy', label: '运行策略', description: '执行选股策略', group: '策略分析', min_role: 'admin', default_min_role: 'guest', locked: false, requires_confirmation: false },
   { name: 'backtest', label: '策略回测', description: '执行策略回测', group: '策略分析', min_role: 'admin', default_min_role: 'admin', locked: true, requires_confirmation: true },
 ]
 function response(): AssistantToolPermissionsResponse {
-  return { tools: baseTools.map(tool => ({ ...tool })), counts: { guest: 2, pro: 3, admin: 4 }, configuration_error: null }
+  return { tools: baseTools.map(tool => ({ ...tool })), counts: { guest: 2, admin: 4 }, configuration_error: null }
 }
 function user(role: UserRole): User {
-  return { id: role, username: role, role, is_initial_admin: role === 'admin', pro_expires_on: null, is_active: true, must_change_password: false, created_at: '', last_login_at: null, last_login_ip: null, login_count: 1 }
+  return { id: role, username: role, role, is_initial_admin: role === 'admin', is_active: true, must_change_password: false, created_at: '', last_login_at: null, last_login_ip: null, login_count: 1 }
 }
 let host: HTMLDivElement
 let root: Root
@@ -62,17 +62,15 @@ async function select(label: string, value: UserRole) {
   await act(async () => { field.value = value; field.dispatchEvent(new Event('change', { bubbles: true })) })
 }
 
-it('lets an admin edit inherited permissions and saves the full draft separately', async () => {
+it('lets an admin edit permissions and saves the full draft separately', async () => {
   await render()
   expect(host.querySelector('[aria-label="游客可用 2 个工具"]')).not.toBeNull()
-  expect(host.querySelector('[aria-label="Pro可用 3 个工具"]')).not.toBeNull()
   expect(host.textContent).toContain('执行前需确认')
   expect(host.querySelector<HTMLSelectElement>('select[aria-label="添加自选最低可用角色"]')?.value).toBe('guest')
   expect(host.querySelector<HTMLSelectElement>('select[aria-label="策略回测最低可用角色"]')?.disabled).toBe(true)
 
   await select('运行策略', 'guest')
   expect(host.querySelector('[aria-label="游客可用 3 个工具"]')).not.toBeNull()
-  expect(host.querySelector('[aria-label="Pro可用 3 个工具"]')).not.toBeNull()
   expect(host.querySelector('[aria-label="管理员可用 4 个工具"]')).not.toBeNull()
   expect(mocks.save).not.toHaveBeenCalled()
   await click('保存工具权限')
@@ -84,15 +82,15 @@ it('lets an admin edit inherited permissions and saves the full draft separately
 
 it('restores defaults only in the draft and preserves unsaved edits during cache refresh', async () => {
   const custom = response()
-  custom.tools[0].min_role = 'pro'
+  custom.tools[0].min_role = 'admin'
   mocks.load.mockResolvedValue(custom)
   await render()
-  await select('添加自选', 'pro')
+  await select('添加自选', 'admin')
   await act(async () => { qc.setQueryData(QK.assistantToolPermissions, response()) })
-  expect(host.querySelector<HTMLSelectElement>('select[aria-label="添加自选最低可用角色"]')?.value).toBe('pro')
+  expect(host.querySelector<HTMLSelectElement>('select[aria-label="添加自选最低可用角色"]')?.value).toBe('admin')
   await click('恢复默认')
   expect(host.querySelector<HTMLSelectElement>('select[aria-label="添加自选最低可用角色"]')?.value).toBe('guest')
-  expect(host.querySelector<HTMLSelectElement>('select[aria-label="运行策略最低可用角色"]')?.value).toBe('pro')
+  expect(host.querySelector<HTMLSelectElement>('select[aria-label="运行策略最低可用角色"]')?.value).toBe('guest')
   expect(host.querySelector<HTMLSelectElement>('select[aria-label="策略回测最低可用角色"]')?.value).toBe('admin')
   expect(mocks.save).not.toHaveBeenCalled()
 })
@@ -101,14 +99,14 @@ it('keeps failed drafts and prevents edits or duplicate submissions while saving
   let reject!: (reason: Error) => void
   mocks.save.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail }))
   await render()
-  await select('股票行情', 'pro')
+  await select('股票行情', 'admin')
   await click('保存工具权限')
   expect([...host.querySelectorAll('select')].every(field => field.disabled)).toBe(true)
   expect(host.querySelector<HTMLButtonElement>('button:last-child')?.disabled).toBe(true)
   await act(async () => reject(new Error('配置写入失败')))
   await settle()
   expect(host.textContent).toContain('保存失败：配置写入失败')
-  expect(host.querySelector<HTMLSelectElement>('select[aria-label="股票行情最低可用角色"]')?.value).toBe('pro')
+  expect(host.querySelector<HTMLSelectElement>('select[aria-label="股票行情最低可用角色"]')?.value).toBe('admin')
   await click('保存工具权限')
   expect(host.textContent).toContain('工具权限已保存')
 })
@@ -137,7 +135,7 @@ it('shows loading, retryable errors, and the empty state', async () => {
   expect(host.textContent).toContain('暂无可配置的助手工具')
 })
 
-it.each(['guest', 'pro', null] as const)('does not request or show admin settings for %s', async role => {
+it.each(['guest', null] as const)('does not request or show admin settings for %s', async role => {
   await render(role ? user(role) : null)
   expect(mocks.load).not.toHaveBeenCalled()
   expect(host.textContent).toBe('')

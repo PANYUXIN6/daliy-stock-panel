@@ -55,7 +55,7 @@ class ActionDecisionRequest(BaseModel):
 
 class ToolPermissionsRequest(BaseModel):
     model_config = {"extra": "forbid"}
-    permissions: dict[str, Literal["guest", "pro", "admin"]]
+    permissions: dict[str, Literal["guest", "admin"]]
 
 
 def build_router() -> APIRouter:

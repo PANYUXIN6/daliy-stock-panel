@@ -136,7 +136,7 @@ TOOLS = (
         "晚报个股归因",
         "核对入选与落选、同组竞争、波次及低吸条件。",
         "每日晚报",
-        "pro",
+        "guest",
         explain_evening_stock,
         parameters({"date": _DATE, "symbol": {"type": "string"}}, ["symbol"]),
         "名单及低吸归因用 explain_evening_stock。",

@@ -25,12 +25,12 @@ def usage_env(tmp_path, monkeypatch):
     admin = accounts.bootstrap("admin", "initial-password")
     admin_token, _ = accounts.login("admin", "initial-password", "test", "")
     owners = {"admin": UserContext(admin["id"], "admin", tmp_path, session_token=admin_token)}
-    for name, role in (("guest_alpha", "guest"), ("pro_beta", "pro")):
+    for name in ("guest_alpha", "guest_beta"):
         clock["now"] += 1
-        user = accounts.create_user(name, "temporary-password", role, "2026-12-31" if role == "pro" else None)
+        user = accounts.create_user(name, "temporary-password")
         token, _ = accounts.login(name, "temporary-password", "test", "")
         token, _ = accounts.change_password(token, "temporary-password", "changed-password")
-        owners[name] = UserContext(user["id"], role, tmp_path, session_token=token)
+        owners[name] = UserContext(user["id"], "guest", tmp_path, session_token=token)
     clock["now"] += 1
     empty = accounts.create_user("guest_empty", "temporary-password")
 
@@ -70,7 +70,7 @@ def test_user_list_aggregates_points_tokens_and_cost_including_refunded_failures
     record_call(env, "guest_alpha", feature="financial_analysis", prompt=2000, completion=200,
                 cost=8000, outcome="failed")
     pending = env.ledger.begin_task(env.owners["guest_alpha"], "assistant")
-    record_call(env, "pro_beta", feature="stock_analysis", prompt=4000, completion=600, cost=32_000)
+    record_call(env, "guest_beta", feature="stock_analysis", prompt=4000, completion=600, cost=32_000)
     # 账号已经停用、会话被撤销，管理员仍应能读到汇总，不能代入该账号会话查询。
     env.accounts.update_user(env.owners["guest_alpha"].id, {"is_active": False})
 
@@ -84,12 +84,12 @@ def test_user_list_aggregates_points_tokens_and_cost_including_refunded_failures
         "unpriced_calls": 0, "total_calls": 2,
     }
     assert rows["guest_alpha"]["is_active"] is False
-    pro = rows["pro_beta"]["ai_usage"]
-    assert pro["monthly_points"] == 4000
-    assert pro["used_points"] == 5
-    assert pro["remaining_points"] == 3995
-    assert pro["total_tokens"] == 4600
-    assert pro["estimated_cost_cny"] == "0.032000"
+    beta = rows["guest_beta"]["ai_usage"]
+    assert beta["monthly_points"] == 60
+    assert beta["used_points"] == 5
+    assert beta["remaining_points"] == 55
+    assert beta["total_tokens"] == 4600
+    assert beta["estimated_cost_cny"] == "0.032000"
     assert pending.period == "2026-10"
 
 
@@ -103,10 +103,10 @@ def test_search_pagination_queries_usage_once_for_only_the_returned_users(usage_
         return original(store, page, **kwargs)
 
     monkeypatch.setattr(CreditStore, "usage_for_users", observed)
-    response = env.client.get("/api/users", params={"search": "guest_", "limit": 1, "offset": 1})
+    response = env.client.get("/api/users", params={"search": "guest_", "limit": 1, "offset": 2})
     assert response.status_code == 200
     payload = response.json()
-    assert payload["total"] == 2
+    assert payload["total"] == 3
     assert [user["username"] for user in payload["users"]] == ["guest_empty"]
     assert calls == [[env.empty["id"]]]
     usage = payload["users"][0]["ai_usage"]
@@ -151,11 +151,10 @@ def test_unreported_and_unpriced_calls_are_explicit_in_admin_summary(usage_env):
     assert usage["estimated_cost_cny"] == "0.000000"
 
 
-def test_admin_usage_is_counted_without_debit_and_expired_pro_uses_guest_quota(usage_env):
+def test_admin_usage_is_counted_without_debit_and_guest_uses_guest_quota(usage_env):
     env = usage_env
     record_call(env, "admin", prompt=1000, completion=100, cost=2800)
-    record_call(env, "pro_beta", feature="stock_analysis")
-    env.accounts.update_user(env.owners["pro_beta"].id, {"pro_expires_on": "2026-10-30"})
+    record_call(env, "guest_beta", feature="stock_analysis")
     rows = {user["username"]: user for user in listed(env, "")["users"]}
     admin = rows["admin"]["ai_usage"]
     assert admin["unlimited"]
@@ -163,13 +162,13 @@ def test_admin_usage_is_counted_without_debit_and_expired_pro_uses_guest_quota(u
     assert admin["used_points"] == 0
     assert admin["total_tokens"] == 1100
     assert admin["estimated_cost_cny"] == "0.002800"
-    expired = rows["pro_beta"]
-    assert expired["role"] == "guest"
-    assert expired["ai_usage"]["monthly_points"] == 60
-    assert expired["ai_usage"]["remaining_points"] == 55
+    guest = rows["guest_beta"]
+    assert guest["role"] == "guest"
+    assert guest["ai_usage"]["monthly_points"] == 60
+    assert guest["ai_usage"]["remaining_points"] == 55
 
 
-@pytest.mark.parametrize("name,expected", [(None, 401), ("guest_alpha", 403), ("pro_beta", 403)])
+@pytest.mark.parametrize("name,expected", [(None, 401), ("guest_alpha", 403), ("guest_beta", 403)])
 def test_user_usage_is_admin_only(usage_env, name, expected):
     env = usage_env
     env.client.cookies.clear()

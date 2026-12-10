@@ -5,6 +5,7 @@ SQLite 的短写事务协调 web/collector 与并发请求。任务保存规则�
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -229,6 +230,13 @@ class CreditStore:
     def _policy(db) -> tuple[int, CreditPolicy]:
         row = db.execute("SELECT version,rules FROM credit_policy WHERE singleton=1").fetchone()
         try:
+            raw = json.loads(row["rules"])
+            if isinstance(raw, dict):
+                for key in ("monthly_points", "failure_budget_micros"):
+                    bucket = raw.get(key)
+                    if isinstance(bucket, dict) and "pro" in bucket:
+                        raw[key] = {k: v for k, v in bucket.items() if k != "pro"}
+                return row["version"], CreditPolicy.model_validate_json(json.dumps(raw))
             return row["version"], CreditPolicy.model_validate_json(row["rules"])
         except (ValueError, TypeError, KeyError) as exc:
             raise CreditError("AI 点数规则不可用，请联系管理员", 503, "AI_POLICY_UNAVAILABLE") from exc

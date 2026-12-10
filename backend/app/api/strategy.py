@@ -299,16 +299,15 @@ def patch_config(req: SaveConfigRequest, request: Request):
     engine = _get_engine(request)
     strategy = _get_public_strategy(engine, req.strategy_id)
     data_dir = _data_dir(request)
-    overrides = strategy_config.load_override(data_dir, req.strategy_id)
-    overrides.update(req.overrides)
-    _validate_overlay_config(overrides, strategy)
-    _validate_scoring_config(overrides)
-    _validate_children_config(overrides, strategy, engine)
-    strategy_config.save_override(
-        data_dir,
-        req.strategy_id,
-        _strip_defaults(req.strategy_id, overrides, engine),
-    )
+
+    def _apply_patch(overrides: dict) -> dict:
+        overrides.update(req.overrides)
+        _validate_overlay_config(overrides, strategy)
+        _validate_scoring_config(overrides)
+        _validate_children_config(overrides, strategy, engine)
+        return _strip_defaults(req.strategy_id, overrides, engine)
+
+    strategy_config.update_override(data_dir, req.strategy_id, _apply_patch)
     _invalidate_strategy_runtime(request, req.strategy_id)
     return {"ok": True}
 

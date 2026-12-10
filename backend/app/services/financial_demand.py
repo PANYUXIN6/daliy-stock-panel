@@ -309,12 +309,24 @@ def prepare_factors(data_dir: Path, frame: pl.DataFrame, names: Iterable[str], *
 
 
 def prepare_factor_frame(data_dir: Path | None, frame: pl.DataFrame, names: Iterable[str]) -> pl.DataFrame:
-    """显式因子计算共用：准备财务依赖，再按版本可用日附加输入。"""
+    """显式因子计算共用：仅管理员触发按需财务补采，非管理员仅按版本可用日附加本地输入。"""
     financial_names = financial_factors(names)
     if not financial_names or frame.is_empty():
         return frame
     if data_dir is not None:
-        prepare_factors(data_dir, frame, financial_names)
+        from app.services.auth import require_current_session
+        from app.services.user_context import current_user
+
+        owner = current_user(required=False)
+        allow_fetch = True
+        if owner is not None:
+            allow_fetch = (
+                require_current_session()["role"] == "admin"
+                if owner.session_token
+                else owner.role == "admin"
+            )
+        if allow_fetch:
+            prepare_factors(data_dir, frame, financial_names)
     from app.factors.fundamentals import attach_fundamental_factors, load_fundamental_snapshot
     return attach_fundamental_factors(frame, load_fundamental_snapshot(data_dir), financial_names)
 

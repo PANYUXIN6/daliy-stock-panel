@@ -10,7 +10,7 @@ FEATURES = (
     "concept_rotation", "industry_rotation",
 )
 FLASH_MODELS = ("deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp")
-Role = Literal["guest", "pro"]
+Role = Literal["guest"]
 
 
 class CreditPolicy(BaseModel):
@@ -18,14 +18,14 @@ class CreditPolicy(BaseModel):
 
     # 点数是试运营的唯一用量门槛。旧持久化配置无此字段时也默认关闭金额限制。
     enforce_cost_limits: bool = False
-    monthly_points: dict[str, int] = Field(default_factory=lambda: {"guest": 60, "pro": 4000})
+    monthly_points: dict[str, int] = Field(default_factory=lambda: {"guest": 60})
     feature_points: dict[str, int] = Field(default_factory=lambda: {
         feature: 3 if feature == "assistant" else 5 for feature in FEATURES
     })
     # 货币一律使用整数微元（1 元 = 1,000,000 微元），不用浮点账。
     cost_per_point_micros: int = Field(default=20_000, gt=0, le=1_000_000)
     failure_budget_micros: dict[str, int] = Field(
-        default_factory=lambda: {"guest": 300_000, "pro": 8_000_000},
+        default_factory=lambda: {"guest": 300_000},
     )
     model: str = "deepseek-flash"
     allowed_models: tuple[str, ...] = FLASH_MODELS
@@ -42,8 +42,8 @@ class CreditPolicy(BaseModel):
     @model_validator(mode="after")
     def valid_rules(self):
         for values, keys, maximum in (
-            (self.monthly_points, {"guest", "pro"}, 1_000_000),
-            (self.failure_budget_micros, {"guest", "pro"}, 1_000_000_000),
+            (self.monthly_points, {"guest"}, 1_000_000),
+            (self.failure_budget_micros, {"guest"}, 1_000_000_000),
             (self.feature_points, set(FEATURES), 100_000),
         ):
             if set(values) != keys or any(
@@ -52,8 +52,6 @@ class CreditPolicy(BaseModel):
                 raise ValueError("额度与入口规则必须完整，且为有效的非负整数")
         if any(value == 0 for value in self.feature_points.values()):
             raise ValueError("AI 入口扣点必须大于零")
-        if self.monthly_points["pro"] < self.monthly_points["guest"]:
-            raise ValueError("Pro 额度不能低于游客")
         if self.cached_input_micros_per_million > self.input_micros_per_million:
             raise ValueError("缓存输入价格不能超过未命中价格")
         if self.model != "deepseek-flash" or set(self.allowed_models) != set(FLASH_MODELS):

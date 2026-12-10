@@ -13,7 +13,7 @@ vi.mock('@/lib/useSharedQueries', () => ({
   usePreferences: () => ({ data: { nav_order: ['/backtest', '/monitor', '/lots', '/signals', '/watchlist'], nav_hidden: [] } }),
 }))
 
-it.each(['guest', 'pro', 'admin'] as const)('saved menu order respects %s permissions', async role => {
+it.each(['guest', 'admin'] as const)('saved menu order respects %s permissions', async role => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   const host = document.createElement('div')
   document.body.append(host)

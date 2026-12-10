@@ -12,8 +12,8 @@ from app.services.fs_utils import atomic_write_text
 
 from .catalog import TOOLS
 
-Role = Literal["guest", "pro", "admin"]
-_ROLE_LEVEL = {"guest": 0, "pro": 1, "admin": 2}
+Role = Literal["guest", "admin"]
+_ROLE_LEVEL = {"guest": 0, "admin": 1}
 _lock = threading.RLock()
 _CONFIGURATION_ERROR = "AI 助手工具权限配置无法读取，普通账号的工具已停用；请恢复默认设置或重新保存。"
 
@@ -32,8 +32,10 @@ def _validate(permissions: object, *, loading: bool = False) -> dict[str, str]:
     result = {}
     for name, tool in TOOLS.items():
         role = permissions.get(name, tool.default_min_role)
+        if loading and role == "pro":
+            role = "guest"
         if not isinstance(role, str) or role not in _ROLE_LEVEL:
-            raise ValueError("最低角色必须是 guest、pro 或 admin")
+            raise ValueError("最低角色必须是 guest 或 admin")
         if tool.locked:
             if role != "admin" and not loading:
                 raise ValueError("持仓提醒只能由管理员使用")
@@ -130,6 +132,4 @@ def require_tool_access(name: str) -> None:
     minimum = permissions[name]
     if _ROLE_LEVEL.get(role, -1) >= _ROLE_LEVEL[minimum]:
         return
-    if minimum == "admin":
-        raise AuthError("此操作仅限管理员", 403, "ADMIN_REQUIRED")
-    raise AuthError("此工具仅限 Pro 或管理员使用", 403, "TOOL_ACCESS_DENIED")
+    raise AuthError("此操作仅限管理员", 403, "ADMIN_REQUIRED")

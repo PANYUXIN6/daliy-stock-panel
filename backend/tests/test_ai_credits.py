@@ -147,21 +147,24 @@ def test_concurrent_requests_cannot_overspend_points(ledger):
     assert store.status(owner)["remaining_points"] == 6
 
 
-def test_upgrade_expiry_and_renewal_do_not_grant_again(ledger):
-    store, accounts, _admin, owner, now = ledger
+def test_legacy_policy_with_pro_keys_migrates_on_read_and_forged_context_uses_live_role(ledger):
+    store, _accounts, _admin, owner, now = ledger
     store.begin_task(owner, "assistant").finish("success")
-    accounts.update_user(owner.id, {"role": "pro", "pro_expires_on": "2099-12-31"})
-    assert store.status(owner)["remaining_points"] == 3997
-    store.begin_task(owner, "market_recap").finish("success")
-    accounts.update_user(owner.id, {"pro_expires_on": "2099-12-30"})
-    assert store.status(owner)["remaining_points"] == 3992
-    accounts.update_user(owner.id, {"role": "guest"})
-    assert store.status(owner)["remaining_points"] == 52
-    # 到期的 Pro 使用 auth 的有效角色，不能相信请求开始前捕获的 owner.role。
-    accounts.update_user(owner.id, {"role": "pro", "pro_expires_on": "2026-10-30"})
-    forged_role = UserContext(owner.id, "pro", owner.data_dir, session_token=owner.session_token)
-    assert store.status(forged_role, now=now)["role"] == "guest"
-    assert store.status(forged_role, now=now)["remaining_points"] == 52
+    with store._connection(True) as db:
+        legacy_rules = CreditPolicy().model_dump(mode="json")
+        legacy_rules["monthly_points"] = {"guest": 120, "pro": 4000}
+        legacy_rules["failure_budget_micros"] = {"guest": 500_000, "pro": 8_000_000}
+        db.execute("UPDATE credit_policy SET version=9, rules=? WHERE singleton=1", (json.dumps(legacy_rules),))
+    policy = store.get_policy()
+    assert policy["policy_version"] == 9
+    assert policy["policy"]["monthly_points"] == {"guest": 120}
+    assert policy["policy"]["failure_budget_micros"] == {"guest": 500_000}
+    # 不能相信请求开始前伪造的 owner.role，始终按 auth 会话实时角色核算。
+    forged_role = UserContext(owner.id, "admin", owner.data_dir, session_token=owner.session_token)
+    status = store.status(forged_role, now=now)
+    assert status["role"] == "guest"
+    assert status["unlimited"] is False
+    assert status["remaining_points"] == 117
 
 
 def test_beijing_month_and_late_refund_stay_in_original_period(ledger):
@@ -375,7 +378,8 @@ def test_legacy_schema_migration_preserves_rows_without_claiming_reserved_cost(t
 
 
 @pytest.mark.parametrize("change", [
-    {"monthly_points": {"guest": 60}},
+    {"monthly_points": {}},
+    {"monthly_points": {"guest": 60, "pro": 4000}},
     {"feature_points": {"assistant": 3}},
     {"cost_per_point_micros": -1},
     {"model": "unpriced-model"},

@@ -17,12 +17,12 @@ def _allowed() -> bool:
         return False
     user = (require_current_session() if owner.session_token
             else get_store(owner.data_dir).get_user(owner.id))
-    return bool(user and user["is_active"] and user["role"] in {"pro", "admin"})
+    return bool(user and user["is_active"])
 
 
 def require_access() -> None:
     if not _allowed():
-        raise AuthError("自定义复盘提示词仅限 Pro 和管理员", 403, "PRO_REQUIRED")
+        raise AuthError("未登录或账号不可用", 401, "SESSION_INVALID")
 
 
 def _custom() -> str:

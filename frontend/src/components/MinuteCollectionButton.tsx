@@ -2,13 +2,19 @@ import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Download } from 'lucide-react'
 import { api } from '@/lib/api'
+import { useCurrentUser } from '@/lib/auth'
 import { MissingCapChip, routeCapUsable } from '@/lib/capability-labels'
 import { minuteCollectionAffectsQuery, QK } from '@/lib/queryKeys'
 import { useCollectorJob } from '@/lib/useCollectorJob'
 import { useCapabilityMatrix } from '@/lib/useSharedQueries'
 
-/** 由调用方按股票和日期设置 key；离开图表只停止跟踪，不取消共享采集任务。 */
+/** 由调用方按股票和日期设置 key；离开图表只停止跟踪，不取消共享采集任务。仅管理员可补采。 */
 export function MinuteCollectionButton({ symbol, date }: { symbol: string; date: string }) {
+  if (useCurrentUser()?.role !== 'admin') return null
+  return <AdminMinuteCollectionButton symbol={symbol} date={date} />
+}
+
+function AdminMinuteCollectionButton({ symbol, date }: { symbol: string; date: string }) {
   const qc = useQueryClient()
   const matrix = useCapabilityMatrix()
   const usable = routeCapUsable(matrix.data, 'minute')

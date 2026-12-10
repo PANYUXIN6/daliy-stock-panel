@@ -118,7 +118,7 @@ TOOLS = (
         "策略目录",
         "查询当前账号可用策略的标识、参数与说明。",
         "策略与因子",
-        "pro",
+        "guest",
         handler=_list_strategies,
         parameters=parameters({}, []),
         model_description="检索已加载的策略目录 (含 research_only 研究模板)。返回策略 id、名称、描述、标签、适用资产/周期、可调参数与执行后端, 用于参考已有策略或路由。",
@@ -130,7 +130,7 @@ TOOLS = (
         "执行选股策略",
         "运行策略并返回命中标的。",
         "策略与因子",
-        "pro",
+        "guest",
         handler=_run_strategy,
         parameters=parameters(
             {"strategy_id": {"type": "string", "description": "策略 id"}}, ["strategy_id"]

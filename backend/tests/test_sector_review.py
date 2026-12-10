@@ -667,7 +667,7 @@ def test_shared_review_requires_login_but_is_available_to_guest(market):
     app = FastAPI()
     store = AuthStore(market.root / "test_auth")
     store.bootstrap("admin", "initial-secret")
-    store.create_user("guest", "temporary-secret", "guest", None)
+    store.create_user("guest", "temporary-secret")
     token, _ = store.login("guest", "temporary-secret", "ip", "")
     token, _ = store.change_password(token, "temporary-secret", "permanent-secret")
     app.state.auth_store, app.state.repo = store, market.repo

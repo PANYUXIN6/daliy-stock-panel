@@ -7,15 +7,14 @@ from app.services.auth import AuthStore
 from app.services.auth_access import install_auth_middleware
 
 
-@pytest.mark.parametrize("role", [None, "guest", "pro", "admin"])
-def test_minute_fetch_is_available_to_signed_in_users_without_opening_maintenance(tmp_path, role):
+@pytest.mark.parametrize("role", [None, "guest", "admin"])
+def test_minute_fetch_is_admin_only_and_keeps_csrf_protection(tmp_path, role):
     store = AuthStore(tmp_path)
     store.bootstrap("admin", "initial-secret")
     token = None
     if role:
         if role != "admin":
-            store.create_user(role, "initial-secret", role,
-                              "2099-12-31" if role == "pro" else None)
+            store.create_user(role, "initial-secret")
         token, _ = store.login(role, "initial-secret", "test", "")
         if role != "admin":
             token, _ = store.change_password(token, "initial-secret", "changed-secret")
@@ -42,13 +41,10 @@ def test_minute_fetch_is_available_to_signed_in_users_without_opening_maintenanc
     with TestClient(app) as client:
         if token:
             client.cookies.set("tf_session", token)
+        response = client.request("GET", "/api/kline/minute/fetch/job1")
+        assert response.status_code == (200 if role else 401)
         for method, path in [
             ("POST", "/api/kline/minute/fetch"),
-            ("GET", "/api/kline/minute/fetch/job1"),
-        ]:
-            response = client.request(method, path)
-            assert response.status_code == (200 if role else 401)
-        for method, path in [
             ("POST", "/api/kline/sync_minute_single"),
             ("POST", "/api/kline/sync_minute"),
             ("GET", "/api/pipeline/jobs/job1"),

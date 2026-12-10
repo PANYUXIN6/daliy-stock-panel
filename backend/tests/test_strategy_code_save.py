@@ -52,7 +52,7 @@ def test_validate_meta_semantics_rejects_unknown_scoring_field():
         code_validator.validate_meta_semantics(code, meta)
 
 
-@pytest.fixture(params=['admin', 'guest', 'pro'])
+@pytest.fixture(params=['admin', 'guest'])
 def code_client(request, tmp_path):
     from fastapi.testclient import TestClient
 
@@ -67,7 +67,7 @@ def code_client(request, tmp_path):
     password = 'initial-secret'
     if role != 'admin':
         username = role
-        store.create_user(username, 'temporary-secret', role, '2099-12-31' if role == 'pro' else None)
+        store.create_user(username, 'temporary-secret')
         token, _ = store.login(username, 'temporary-secret', 'test', '')
         store.change_password(token, 'temporary-secret', 'changed-secret')
         password = 'changed-secret'

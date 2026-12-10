@@ -9,9 +9,11 @@ from __future__ import annotations
 import copy
 import json
 import logging
+from collections.abc import Callable
 from pathlib import Path
 
 from app.services.fs_utils import atomic_write_text
+from app.services.path_locks import path_lock
 from app.services.private_storage import identifier, private_path
 
 logger = logging.getLogger(__name__)
@@ -77,17 +79,35 @@ def load_override(data_dir: Path, strategy_id: str) -> dict:
 def save_override(data_dir: Path, strategy_id: str, overrides: dict) -> None:
     """保存策略的用户覆盖配置（全量覆盖写）"""
     p = _path(data_dir, strategy_id)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(p, json.dumps(overrides, ensure_ascii=False, indent=2))
-    _invalidate_override_cache(p)
+    with path_lock(p):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(p, json.dumps(overrides, ensure_ascii=False, indent=2))
+        _invalidate_override_cache(p)
+
+
+def update_override(
+    data_dir: Path,
+    strategy_id: str,
+    updater: Callable[[dict], dict],
+) -> dict:
+    """在单策略路径锁内原子完成读取、修改、写回，避免并发 PATCH 互相覆盖。"""
+    p = _path(data_dir, strategy_id)
+    with path_lock(p):
+        current = load_override(data_dir, strategy_id)
+        updated = updater(current)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(p, json.dumps(updated, ensure_ascii=False, indent=2))
+        _invalidate_override_cache(p)
+        return updated
 
 
 def delete_override(data_dir: Path, strategy_id: str) -> None:
     """删除策略的用户覆盖配置（重置为默认值）"""
     p = _path(data_dir, strategy_id)
-    _invalidate_override_cache(p)
-    if p.exists():
-        p.unlink()
+    with path_lock(p):
+        _invalidate_override_cache(p)
+        if p.exists():
+            p.unlink()
 
 
 def list_overrides(data_dir: Path) -> dict[str, dict]:

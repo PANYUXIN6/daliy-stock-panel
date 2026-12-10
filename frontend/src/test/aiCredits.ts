@@ -2,7 +2,7 @@ import type { AiCredits, User } from '@/lib/api'
 
 export const guestUser: User = {
   id: 'guest-test', username: 'guest', role: 'guest', is_initial_admin: false,
-  pro_expires_on: null, is_active: true, must_change_password: false,
+  is_active: true, is_shared: false, must_change_password: false,
   created_at: '', last_login_at: null, last_login_ip: null, login_count: 1,
 }
 

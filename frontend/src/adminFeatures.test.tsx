@@ -12,7 +12,7 @@ vi.mock('./pages/Monitor', () => ({ Monitor: () => <div>监控内容</div> }))
 vi.mock('./pages/Signals', () => ({ Signals: () => <div>信号内容</div> }))
 vi.mock('./pages/Lots', () => ({ Lots: () => <div>持仓提醒内容</div> }))
 
-it.each(['guest', 'pro', 'admin'] as const)('checks direct feature URLs for %s', async role => {
+it.each(['guest', 'admin'] as const)('checks direct feature URLs for %s', async role => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   const { router } = await import('./router')
   const host = document.createElement('div')

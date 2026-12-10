@@ -15,13 +15,11 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 SESSION_TTL = 7 * 24 * 3600
-_BEIJING = ZoneInfo("Asia/Shanghai")
 _ITERATIONS = 600_000
 # Used only when seeding an empty account database, never as a login fallback.
 _DEFAULT_ADMIN_USERNAME = "pyxadmin"
@@ -62,20 +60,12 @@ def _username(value: str) -> str:
     return value
 
 
-def _role(role: str, expires: str | None) -> tuple[str, str | None]:
+def _role(role: str) -> str:
     if role == "admin":
         raise AuthError("管理员账号唯一，不可新增或授予管理员权限", 409)
-    if role not in ("pro", "guest"):
+    if role != "guest":
         raise AuthError("无效角色")
-    if role != "pro" or expires is None:
-        return role, None
-    try:
-        parsed = date.fromisoformat(expires or "")
-        if parsed.isoformat() != expires:
-            raise ValueError
-    except ValueError:
-        raise AuthError("Pro 到期日须为 YYYY-MM-DD，永久 Pro 请使用空值") from None
-    return role, expires
+    return role
 
 
 def _public(row, now: float | None = None) -> dict:
@@ -85,7 +75,6 @@ def _public(row, now: float | None = None) -> dict:
             "id",
             "username",
             "role",
-            "pro_expires_on",
             "is_active",
             "is_initial_admin",
             "must_change_password",
@@ -94,16 +83,14 @@ def _public(row, now: float | None = None) -> dict:
             "last_login_ip",
             "login_count",
             "deletion_pending",
+            "is_shared",
         )
     }
     user["is_active"] = bool(user["is_active"])
     user["is_initial_admin"] = bool(user["is_initial_admin"])
     user["must_change_password"] = bool(user["must_change_password"])
     user["deletion_pending"] = bool(user["deletion_pending"])
-    today = datetime.fromtimestamp(time.time() if now is None else now, _BEIJING).date()
-    if (user["role"] == "pro" and user["pro_expires_on"] is not None
-            and date.fromisoformat(user["pro_expires_on"]) < today):
-        user["role"] = "guest"
+    user["is_shared"] = bool(user["is_shared"])
     return user
 
 
@@ -119,15 +106,18 @@ class AuthStore:
                 CREATE TABLE IF NOT EXISTS users (
                     id TEXT PRIMARY KEY, username TEXT UNIQUE COLLATE NOCASE NOT NULL,
                     password_hash TEXT NOT NULL, role TEXT NOT NULL,
-                    pro_expires_on TEXT, is_active INTEGER NOT NULL DEFAULT 1,
+                    is_active INTEGER NOT NULL DEFAULT 1,
                     is_initial_admin INTEGER NOT NULL DEFAULT 0,
                     must_change_password INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL,
-                    last_login_at TEXT, last_login_ip TEXT, login_count INTEGER NOT NULL DEFAULT 0
+                    last_login_at TEXT, last_login_ip TEXT, login_count INTEGER NOT NULL DEFAULT 0,
+                    is_shared INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS sessions (
-                    user_id TEXT PRIMARY KEY REFERENCES users(id),
-                    digest TEXT UNIQUE NOT NULL, expires REAL NOT NULL
+                    digest TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id),
+                    expires REAL NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS sessions_user_id ON sessions(user_id);
                 CREATE TABLE IF NOT EXISTS login_events (
                     id INTEGER PRIMARY KEY, user_id TEXT, username TEXT NOT NULL,
                     occurred REAL NOT NULL, ip TEXT NOT NULL, user_agent TEXT NOT NULL,
@@ -143,6 +133,28 @@ class AuthStore:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
             if "deletion_pending" not in columns:
                 db.execute("ALTER TABLE users ADD COLUMN deletion_pending INTEGER NOT NULL DEFAULT 0")
+            if "is_shared" not in columns:
+                db.execute("ALTER TABLE users ADD COLUMN is_shared INTEGER NOT NULL DEFAULT 0")
+            db.execute("UPDATE users SET role='guest' WHERE role='pro'")
+            if "pro_expires_on" in columns:
+                db.execute("ALTER TABLE users DROP COLUMN pro_expires_on")
+            session_info = {row["name"]: row["pk"] for row in db.execute("PRAGMA table_info(sessions)")}
+            if session_info.get("digest", 0) != 1:
+                db.execute(
+                    """
+                    CREATE TABLE sessions_new (
+                        digest TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL REFERENCES users(id),
+                        expires REAL NOT NULL
+                    )
+                    """
+                )
+                db.execute(
+                    "INSERT INTO sessions_new(digest, user_id, expires) SELECT digest, user_id, expires FROM sessions"
+                )
+                db.execute("DROP TABLE sessions")
+                db.execute("ALTER TABLE sessions_new RENAME TO sessions")
+            db.execute("CREATE INDEX IF NOT EXISTS sessions_user_id ON sessions(user_id)")
         if os.name != "nt":
             self.path.chmod(0o600)
 
@@ -268,18 +280,22 @@ class AuthStore:
             )
             return {"users": [_public(r) for r in rows], "total": total}
 
-    def create_user(self, username, password, role="guest", pro_expires_on=None, *, actor_id=None):
+    def create_user(
+        self, username, password, role="guest", *, is_shared=False, actor_id=None
+    ):
         from app.services.user_runtime import invalidate_background_active_cache
 
         username, hashed = _username(username), _password_hash(password)
-        role, expires = _role(role, pro_expires_on)
+        role = _role(role)
+        shared = bool(is_shared)
+        must_change = 0 if shared else 1
         with self._connection(True) as db:
             self._admin(db, actor_id)
             uid = uuid.uuid4().hex
             try:
                 db.execute(
-                    "INSERT INTO users(id,username,password_hash,role,pro_expires_on,created_at) VALUES(?,?,?,?,?,?)",
-                    (uid, username, hashed, role, expires, _iso(time.time())),
+                    "INSERT INTO users(id,username,password_hash,role,must_change_password,is_shared,created_at) VALUES(?,?,?,?,?,?,?)",
+                    (uid, username, hashed, role, must_change, int(shared), _iso(time.time())),
                 )
             except sqlite3.IntegrityError:
                 raise AuthError("用户名已存在", 409) from None
@@ -293,16 +309,16 @@ class AuthStore:
         with self._connection(True) as db:
             self._admin(db, actor_id)
             row = self._managed_user(db, uid)
-            role, expires = _role(
-                changes.get("role", row["role"]),
-                changes.get("pro_expires_on", row["pro_expires_on"]),
-            )
+            role = _role(changes.get("role", row["role"]))
             active = changes.get("is_active", bool(row["is_active"]))
+            was_shared = bool(row["is_shared"])
+            is_shared = changes.get("is_shared", was_shared)
+            must_change = 0 if is_shared else row["must_change_password"]
             db.execute(
-                "UPDATE users SET role=?,pro_expires_on=?,is_active=? WHERE id=?",
-                (role, expires, active, uid),
+                "UPDATE users SET role=?,is_active=?,is_shared=?,must_change_password=? WHERE id=?",
+                (role, int(bool(active)), int(bool(is_shared)), must_change, uid),
             )
-            if not active:
+            if not active or (was_shared and not is_shared):
                 db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
             result = _public(db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone())
         invalidate_background_active_cache()
@@ -312,18 +328,24 @@ class AuthStore:
         hashed = _password_hash(password)
         with self._connection(True) as db:
             self._admin(db, actor_id)
-            self._managed_user(db, uid)
+            row = self._managed_user(db, uid)
+            must_change = 0 if row["is_shared"] else 1
             db.execute(
-                "UPDATE users SET password_hash=?,must_change_password=1 WHERE id=?", (hashed, uid)
+                "UPDATE users SET password_hash=?,must_change_password=? WHERE id=?",
+                (hashed, must_change, uid),
             )
             db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
 
     @staticmethod
-    def _issue(db, uid, now):
+    def _issue(db, uid, now, *, is_shared: bool = False):
         token = secrets.token_urlsafe(32)
+        if is_shared:
+            db.execute("DELETE FROM sessions WHERE user_id=? AND expires<=?", (uid, now))
+        else:
+            db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
         db.execute(
-            "INSERT OR REPLACE INTO sessions(user_id,digest,expires) VALUES(?,?,?)",
-            (uid, hashlib.sha256(token.encode()).hexdigest(), now + SESSION_TTL),
+            "INSERT INTO sessions(digest,user_id,expires) VALUES(?,?,?)",
+            (hashlib.sha256(token.encode()).hexdigest(), uid, now + SESSION_TTL),
         )
         return token
 
@@ -376,7 +398,7 @@ class AuthStore:
                     error = AuthError("用户名或密码错误，或账号已禁用", 401, "INVALID_CREDENTIALS")
                     reason = "invalid_credentials"
                 else:
-                    token = self._issue(db, row["id"], now)
+                    token = self._issue(db, row["id"], now, is_shared=bool(row["is_shared"]))
                     db.execute("DELETE FROM login_limits WHERE ip=?", (ip,))
                     db.execute(
                         "UPDATE users SET login_count=login_count+1,last_login_at=?,last_login_ip=? WHERE id=?",
@@ -442,6 +464,8 @@ class AuthStore:
             ).fetchone()
         if not pre_row:
             raise AuthError("未登录或会话已过期", 401)
+        if pre_row["is_shared"]:
+            raise AuthError("共享账号不可自行修改密码，请联系管理员重置", 403, "SHARED_ACCOUNT_PASSWORD_FORBIDDEN")
         orig_hash = pre_row["password_hash"]
         if not _verify(old_password, orig_hash):
             raise AuthError("旧密码错误", 400)
@@ -457,6 +481,8 @@ class AuthStore:
             ).fetchone()
             if not row:
                 raise AuthError("未登录或会话已过期", 401)
+            if row["is_shared"]:
+                raise AuthError("共享账号不可自行修改密码，请联系管理员重置", 403, "SHARED_ACCOUNT_PASSWORD_FORBIDDEN")
             if row["password_hash"] != orig_hash:
                 raise AuthError("旧密码错误", 400)
             db.execute(

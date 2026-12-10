@@ -35,14 +35,21 @@ def collection_options(request: Request):
 
 @router.post("/fetch")
 def fetch_financials(request: Request, req: FetchRequest):
-    """所有登录用户均可请求一股一表；不允许传入任意路径、股票池或源。"""
+    """仅管理员可按需抓取单股财务数据；不允许传入任意路径、股票池或源。"""
     from app.data_providers.base import ProviderRateLimitError
     from app.services.auth import AuthError, require_current_session
     from app.services.financial_demand import fetch_stock_history
-    require_current_session()
+
+    def _require_admin():
+        user = require_current_session()
+        if user["role"] != "admin":
+            raise AuthError("此操作仅限管理员", 403, "ADMIN_REQUIRED")
+        return user
+
+    _require_admin()
     try:
         return fetch_stock_history(request.app.state.repo.store.data_dir, request.app.state.capabilities,
-                                   req.symbol, req.table, before=req.before, before_write=require_current_session)
+                                   req.symbol, req.table, before=req.before, before_write=_require_admin)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except ProviderRateLimitError as exc:

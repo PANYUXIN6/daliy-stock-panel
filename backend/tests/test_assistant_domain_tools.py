@@ -158,6 +158,7 @@ def test_review_fixed_members_by_return(market, mode):
     )
 
 
+@pytest.mark.usefixtures("authenticated_actor")
 def test_structure_intraday_and_missing_financials(tmp_path, monkeypatch):
     day = date(2026, 11, 27)
     symbol = "000001.SZ"
@@ -256,6 +257,7 @@ def test_confirmed_box_chart_and_gap_evidence(tmp_path, monkeypatch, returned, s
     assert result["price_basis"] == "qfq"
 
 
+@pytest.mark.usefixtures("authenticated_actor")
 def test_financial_demand_only_for_stocks_and_reload(tmp_path, monkeypatch):
     from app.services import financial_sync
 
@@ -280,6 +282,38 @@ def test_financial_demand_only_for_stocks_and_reload(tmp_path, monkeypatch):
     assert query(symbol, "stock")["rows"][0]["net_income"] == 120
     assert query("510300.SH", "etf")["rows"] == []
     assert fetch.call_count == 1 and fetch.call_args.args[2:] == (symbol, "income")
+
+
+def test_guest_financial_and_structure_tools_skip_remote_fetch(tmp_path, monkeypatch):
+    from app.config import settings
+    from app.services import financial_sync
+    from app.services.auth import AuthStore
+    from app.services.user_context import UserContext, user_scope
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    store = AuthStore(tmp_path)
+    store.bootstrap("admin", "initial-password")
+    guest = store.create_user("guest", "temp-password")
+    token, _ = store.login("guest", "temp-password", "test", "")
+    token, _ = store.change_password(token, "temp-password", "changed-password")
+
+    monkeypatch.setattr(financial_sync, "get_financial_df", lambda *args: pl.DataFrame())
+    monkeypatch.setattr(financial_demand, "history_start", lambda *args: None)
+    fetch = Mock()
+    monkeypatch.setattr(financial_demand, "fetch_stock_history", fetch)
+
+    with user_scope(UserContext(guest["id"], "guest", tmp_path, session_token=token)):
+        res = TOOLS["get_financials"].handler(
+            {"symbol": "600000.SH", "table": "income"},
+            ToolContext(
+                repo=SimpleNamespace(resolve_asset_type=lambda _: "stock"),
+                capabilities=object(),
+                data_dir=tmp_path,
+            ),
+        )
+    assert res["financial_note"] == "本地暂无，补采仅限管理员"
+    assert res["rows"] == []
+    fetch.assert_not_called()
 
 
 @pytest.mark.parametrize(

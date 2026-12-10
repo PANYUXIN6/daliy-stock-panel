@@ -78,7 +78,7 @@ it('changes the publication date at Beijing midnight and uses the selected histo
   } finally { await act(async () => root.unmount()); qc.clear() }
 })
 
-it.each(['guest', 'pro', 'admin'] as const)('shows prompt customization for %s according to role without granting scheduling', async role => {
+it.each(['guest', 'admin'] as const)('shows prompt customization for %s without granting scheduling to guest', async role => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   mocks.publication.mockResolvedValue({ as_of: '2026-10-22', published: false, overview: null })
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -88,7 +88,7 @@ it.each(['guest', 'pro', 'admin'] as const)('shows prompt customization for %s a
     await act(async () => root.render(<AuthContext.Provider value={user}><MemoryRouter><QueryClientProvider client={qc}><Review /></QueryClientProvider></MemoryRouter></AuthContext.Provider>))
     await settle()
     const buttons = [...host.querySelectorAll('button')].map(button => button.textContent)
-    expect(buttons.includes('提示词')).toBe(role === 'pro' || role === 'admin')
+    expect(buttons.includes('提示词')).toBe(true)
     expect(buttons.includes('定时')).toBe(role === 'admin')
   } finally { await act(async () => root.unmount()); qc.clear() }
 })

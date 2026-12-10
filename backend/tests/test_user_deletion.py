@@ -24,12 +24,12 @@ def accounts(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     store = AuthStore(tmp_path)
     admin = store.bootstrap("admin", "initial-password")
-    rows = [store.create_user(name, "initial-password", "pro") for name in ("alice", "other")]
+    rows = [store.create_user(name, "initial-password") for name in ("alice", "other")]
     owners = []
     for row in rows:
         token, _ = store.login(row["username"], "initial-password", row["username"], "browser")
         token, _ = store.change_password(token, "initial-password", "changed-password")
-        owners.append(UserContext(row["id"], "pro", tmp_path, session_token=token))
+        owners.append(UserContext(row["id"], "guest", tmp_path, session_token=token))
     app = FastAPI()
     app.state.auth_store = store
     app.include_router(auth.router)
@@ -227,7 +227,7 @@ def test_cross_process_active_operation_blocks_cleanup_until_retry(accounts, tmp
 import sys
 from pathlib import Path
 from app.services.user_context import UserContext, user_scope, user_data_dir
-with user_scope(UserContext(sys.argv[2], 'pro', Path(sys.argv[1]))):
+with user_scope(UserContext(sys.argv[2], 'guest', Path(sys.argv[1]))):
     path = user_data_dir() / 'worker.json'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text('worker-data')
@@ -247,25 +247,20 @@ with user_scope(UserContext(sys.argv[2], 'pro', Path(sys.argv[1]))):
     assert not user_data_dir(tmp_path, target.id).exists()
 
 
-def test_permanent_pro_can_be_created_and_switched_to_and_from_expiring_pro(accounts):
+def test_create_and_update_user_reject_removed_pro_fields_and_support_shared_toggle(accounts):
     client, store = accounts.client, accounts.store
-    created = client.post("/api/users", json={"username": "forever", "password": "temporary-password", "role": "pro", "pro_expires_on": None})
+    assert client.post("/api/users", json={"username": "legacy", "password": "temporary-password", "role": "pro"}).status_code == 422
+    created = client.post("/api/users", json={"username": "friends", "password": "temporary-password", "is_shared": True})
     assert created.status_code == 200
     uid = created.json()["user"]["id"]
-    future = datetime(2099, 1, 1, tzinfo=UTC).timestamp()
-    assert AuthStore(store.data_dir).get_user(uid, now=future)["role"] == "pro"
-    assert client.patch(f"/api/users/{uid}", json={"pro_expires_on": "2026-10-13"}).status_code == 200
-    boundary = datetime(2026, 10, 13, 16, tzinfo=UTC).timestamp()
-    assert store.get_user(uid, now=boundary - 1)["role"] == "pro"
-    assert store.get_user(uid, now=boundary)["role"] == "guest"
-    restored = client.patch(f"/api/users/{uid}", json={"pro_expires_on": None})
-    assert restored.json()["user"]["role"] == "pro"
-    assert store.get_user(uid, now=future)["role"] == "pro"
-    assert client.patch(f"/api/users/{uid}", json={"pro_expires_on": ""}).status_code == 400
-    assert client.patch(f"/api/users/{uid}", json={"pro_expires_on": "2026-02-30"}).status_code == 400
-    client.patch(f"/api/users/{uid}", json={"role": "guest"})
-    assert store.get_user(uid)["role"] == "guest"
-    assert store.get_user(uid)["pro_expires_on"] is None
+    assert created.json()["user"]["role"] == "guest"
+    assert created.json()["user"]["is_shared"] is True
+    assert "pro_expires_on" not in created.json()["user"]
+    assert client.patch(f"/api/users/{uid}", json={"pro_expires_on": "2026-10-13"}).status_code == 422
+    assert client.patch(f"/api/users/{uid}", json={"role": "admin"}).status_code == 422
+    updated = client.patch(f"/api/users/{uid}", json={"is_shared": False})
+    assert updated.status_code == 200
+    assert store.get_user(uid)["is_shared"] is False
 
 
 def test_existing_accounts_survive_concurrent_schema_upgrade(accounts):

@@ -11,8 +11,8 @@ export const FINANCIAL_QK = {
   shares: (symbol?: string) => ['financials', 'shares', symbol],
 }
 
-export function useFinancialCollectionOptions() {
-  return useQuery({ queryKey: FINANCIAL_QK.collectionOptions, queryFn: api.financialCollectionOptions, staleTime: 30_000 })
+export function useFinancialCollectionOptions(enabled = true) {
+  return useQuery({ queryKey: FINANCIAL_QK.collectionOptions, queryFn: api.financialCollectionOptions, enabled, staleTime: 30_000 })
 }
 
 export function useFinancialFetch() {

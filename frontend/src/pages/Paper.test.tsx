@@ -104,8 +104,8 @@ it('batch strategies retain automatic exits after adding and removing a monitor 
   }))
 })
 
-it.each(['guest', 'pro'] as const)('hides monitor sources and skips rule queries for %s', async role => {
-  const { client } = await renderPaper([], role)
+it('hides monitor sources and skips rule queries for guest', async () => {
+  const { client } = await renderPaper([], 'guest')
   await act(async () => { client.setQueryData(QK.screenerStrategies('any', 'all'), await mocks.screenerStrategies()) })
   await click(document, '批量创建账户')
   const dialog = document.querySelector('[role="dialog"]')!

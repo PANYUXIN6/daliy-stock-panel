@@ -5,8 +5,13 @@ import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { QK } from '@/lib/queryKeys'
+import { AuthContext } from '@/lib/auth'
+import type { User } from '@/lib/api'
 import { fetchMinuteBatchIncremental } from '@/lib/minuteBatchIncremental'
 import { StockIntradayChart } from './StockIntradayChart'
+
+const adminUser: User = { id: 'admin', username: 'admin', role: 'admin', is_initial_admin: true, is_active: true, must_change_password: false, created_at: '', last_login_at: null, last_login_ip: null, login_count: 1 }
+const guestUser: User = { ...adminUser, id: 'guest', username: 'guest', role: 'guest', is_initial_admin: false }
 
 const mocks = vi.hoisted(() => ({ minute: vi.fn(), batch: vi.fn(), fetch: vi.fn(), job: vi.fn(), adminJob: vi.fn(), matrix: vi.fn() }))
 vi.mock('@/lib/api', () => ({ api: {
@@ -45,10 +50,10 @@ afterEach(async () => {
 async function settle() {
   for (let index = 0; index < 6; index++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 }
-async function render(nextSymbol = symbol, nextDate = date) {
-  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}>
+async function render(nextSymbol = symbol, nextDate = date, user: User = adminUser) {
+  await act(async () => root.render(<AuthContext.Provider value={user}><MemoryRouter><QueryClientProvider client={client}>
     <StockIntradayChart symbol={nextSymbol} date={nextDate} />
-  </QueryClientProvider></MemoryRouter>))
+  </QueryClientProvider></MemoryRouter></AuthContext.Provider>))
   await settle()
 }
 function button(text: string) {
@@ -260,5 +265,12 @@ it('缺少采集能力仍显示已有分钟图，读取错误只提供重新加�
   expect(host.textContent).not.toContain('采集该日分钟数据')
   await click('重新加载')
   expect(host.textContent).toContain('请先配置可用的分钟数据源')
+  expect(mocks.fetch).not.toHaveBeenCalled()
+})
+
+it('guest 空态不显示分钟补采按钮，也不查询能力矩阵', async () => {
+  await render(symbol, date, guestUser)
+  expect(host.textContent).not.toContain('采集该日分钟数据')
+  expect(mocks.matrix).not.toHaveBeenCalled()
   expect(mocks.fetch).not.toHaveBeenCalled()
 })

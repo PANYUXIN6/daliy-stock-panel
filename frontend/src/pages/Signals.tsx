@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Lock, Plus, Settings2, Trash2, Zap } from 'lucide-react'
-import { api, type CustomSignal } from '@/lib/api'
+import { ApiError, api, type CustomSignal } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { BUILTIN_SIGNAL_DEFINITIONS, type SignalKind } from '@/lib/signals'
 import { CustomSignalDialog } from '@/components/signals/CustomSignalDialog'
@@ -90,7 +90,11 @@ function SignalsBody({ highlight }: { highlight: string }) {
   const toggleMut = useMutation({
     mutationFn: (sig: CustomSignal) => api.customSignalSave({ ...sig, enabled: !sig.enabled }),
     onSuccess: () => qc.invalidateQueries({ queryKey: QK.customSignals }),
-    onError: (e: unknown) => toast(e instanceof Error ? e.message : '更新信号状态失败', 'error'),
+    onError: (e: unknown) => {
+      if (e instanceof ApiError) return
+      if (e instanceof DOMException && e.name === 'AbortError') return
+      toast(e instanceof Error ? e.message : '更新信号状态失败', 'error')
+    },
   })
 
   const toggleEnabled = (sig: CustomSignal) => {

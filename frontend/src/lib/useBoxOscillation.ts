@@ -49,7 +49,7 @@ export function useBoxOscillation(symbol: string, range: KlineDateRange, startOv
   const requestRange = { ...expandedRange, start: startOverrides?.[period] ?? expandedRange.start }
   const rangeError = !requestRange.start || !requestRange.end ? '请选择完整的起止日期'
     : requestRange.start > requestRange.end ? '起始日期不能晚于截止日期' : null
-  const { data: quoteStatus } = useQuery<{ is_trading_hours?: boolean } | null>({ queryKey: QK.quoteStatus, queryFn: () => null, enabled: false })
+  const { data: quoteStatus } = useQuery({ queryKey: QK.quoteStatus, queryFn: api.quoteStatus, enabled: false })
   const isTrading = quoteStatus?.is_trading_hours ?? isCnTradingHours()
   const query = useQuery({
     queryKey: QK.klineBoxes(symbol, period, requestRange.start, requestRange.end),

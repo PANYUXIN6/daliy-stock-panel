@@ -74,7 +74,7 @@ _FEE_LIMITS = (
     ("slippage_bps", 0.0, 200.0),     # 滑点 ≤200bps
 )
 _PREV_CLOSE_LOCK = threading.Lock()
-_PREV_CLOSE_CACHE: OrderedDict[tuple[str, str, str, str], float | None] = OrderedDict()
+_PREV_CLOSE_CACHE: OrderedDict[tuple[str, str, str, int, int, str], float] = OrderedDict()
 _PREV_CLOSE_CACHE_MAX = 4096
 
 
@@ -945,15 +945,28 @@ def latest_close(data_dir: Path, symbol: str, asset_type: str, *, before_day: st
         return None
     partitions = _date_partitions_desc(base, before_day=before_day)
     if partitions:
-        latest_tag = partitions[0][0]
-        cache_key = (str(base.resolve()), before_day or "*", latest_tag, symbol)
-        with _PREV_CLOSE_LOCK:
-            if cache_key in _PREV_CLOSE_CACHE:
-                _PREV_CLOSE_CACHE.move_to_end(cache_key)
-                return _PREV_CLOSE_CACHE[cache_key]
+        latest_tag, latest_part = partitions[0]
+        try:
+            st = latest_part.stat()
+            cache_key: tuple[str, str, str, int, int, str] | None = (
+                str(base.resolve()),
+                before_day or "*",
+                latest_tag,
+                st.st_mtime_ns,
+                st.st_size,
+                symbol,
+            )
+        except OSError:
+            cache_key = None
+        if cache_key is not None:
+            with _PREV_CLOSE_LOCK:
+                if cache_key in _PREV_CLOSE_CACHE:
+                    _PREV_CLOSE_CACHE.move_to_end(cache_key)
+                    return _PREV_CLOSE_CACHE[cache_key]
         found: float | None = None
+        hit_idx: int | None = None
         # 倒序扫描最近有效分区 (常规股票第 1 个分区即命中; 停牌股最多回溯 60 个交易日)
-        for _d_str, part in partitions[:60]:
+        for idx, (_d_str, part) in enumerate(partitions[:60]):
             try:
                 df = (
                     scan_daily_parquet(part.as_posix())
@@ -965,12 +978,14 @@ def latest_close(data_dir: Path, symbol: str, asset_type: str, *, before_day: st
                 continue
             if not df.is_empty() and df["close"][0] is not None:
                 found = float(df["close"][0])
+                hit_idx = idx
                 break
-        with _PREV_CLOSE_LOCK:
-            _PREV_CLOSE_CACHE[cache_key] = found
-            _PREV_CLOSE_CACHE.move_to_end(cache_key)
-            while len(_PREV_CLOSE_CACHE) > _PREV_CLOSE_CACHE_MAX:
-                _PREV_CLOSE_CACHE.popitem(last=False)
+        if found is not None and hit_idx == 0 and cache_key is not None:
+            with _PREV_CLOSE_LOCK:
+                _PREV_CLOSE_CACHE[cache_key] = found
+                _PREV_CLOSE_CACHE.move_to_end(cache_key)
+                while len(_PREV_CLOSE_CACHE) > _PREV_CLOSE_CACHE_MAX:
+                    _PREV_CLOSE_CACHE.popitem(last=False)
         return found
 
     # 兼容无 date=* 分区目录的测试/扁平目录布局

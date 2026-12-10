@@ -86,16 +86,109 @@ def test_intraday_kdj_zero_range_and_boll_strict_boundary():
     # 零振幅下 BOLL 严格 >/<, 不得同时触发上破与下破
     assert flat["signal_boll_breakout_upper"] is False
     assert flat["signal_boll_breakdown_lower"] is False
-    # 600001.SH 9 日零振幅时沿用前值 K/D 而非产出 NaN/null
+    # 600001.SH 连续 9 日零振幅时 RSV 无定义，盘中与全量口径统一为 None
+    full_today = compute_indicators(bars, assume_sorted=True).filter(pl.col("date") == today)
+    full_600001 = full_today.filter(pl.col("symbol") == "600001.SH").to_dicts()[0]
     carry = inc.filter(pl.col("symbol") == "600001.SH").to_dicts()[0]
-    prev_600001 = prev_enriched.filter(pl.col("symbol") == "600001.SH").to_dicts()[0]
-    assert carry["kdj_k"] == prev_600001["kdj_k"]
-    assert carry["kdj_d"] == prev_600001["kdj_d"]
+    assert full_600001["kdj_k"] is None and full_600001["kdj_d"] is None
+    assert carry["kdj_k"] is None and carry["kdj_d"] is None and carry["kdj_j"] is None
 
     # prev_enriched 为空时 BOLL 信号仍产出
     inc_no_prev = compute_enriched_today(live_agg, prev_enriched.head(0), quotes, None)
     assert "signal_boll_breakout_upper" in inc_no_prev.columns
     assert "signal_boll_breakdown_lower" in inc_no_prev.columns
+
+
+def test_intraday_kdj_aligns_with_full_on_nine_flat_days_and_next_day_breakout(tmp_path):
+    """回归 [P2 #12]: 连续 9 日零振幅 + 次日突破，盘中 live_agg + compute_enriched_today 与全量精确对齐。"""
+    import pytest
+
+    from app.parquet import ENRICHED_STORAGE_SCHEMA
+    from app.tickflow.repository import DataStore, KlineRepository
+
+    base = date(2025, 1, 2)
+    # 95 个自然日满足 _build_live_agg 的 90 天热缓存窗口条件：
+    # 0..84 正常波动(85日), 85..93 连续 9 日零振幅(10.0), 94 次日放量突破
+    days = [base + timedelta(days=i) for i in range(95)]
+    rows = []
+    for i, d in enumerate(days):
+        if i < 85:
+            c = 10.0 + (i % 4) * 0.25
+            hi, lo = c + 0.4, c - 0.35
+        elif i < 94:
+            c = hi = lo = 10.0
+        else:
+            c, hi, lo = 10.6, 10.8, 10.1
+        rows.append({
+            "symbol": "600001.SH", "date": d,
+            "open": c, "high": hi, "low": lo, "close": c,
+            "volume": 1000.0, "amount": c * 1000.0,
+            "raw_close": c, "raw_high": hi, "raw_low": lo,
+            "turnover_rate": 1.0,
+            "consecutive_limit_ups": 0, "consecutive_limit_downs": 0,
+            "quote_ts": None,
+        })
+    bars = pl.DataFrame(rows, schema=ENRICHED_STORAGE_SCHEMA)
+    full = compute_indicators(bars, assume_sorted=True)
+
+    # 1) 第 9 个零振幅日 (days[93]): 全量与盘中均为 None
+    flat_day = days[93]
+    flat_full = full.filter(pl.col("date") == flat_day).to_dicts()[0]
+    assert flat_full["kdj_k"] is None and flat_full["kdj_d"] is None
+
+    # 2) 将截至第 9 个零振幅日 (days[0..93]) 写入 enriched 分区，通过真实 KlineRepository 构建 live_agg
+    for d in days[:94]:
+        part = tmp_path / "kline_daily_enriched" / f"date={d.isoformat()}" / "part.parquet"
+        part.parent.mkdir(parents=True, exist_ok=True)
+        bars.filter(pl.col("date") == d).write_parquet(part)
+
+    breakout_day = days[94]
+    breakout_quotes = bars.filter(pl.col("date") == breakout_day).select(
+        ["symbol", "date", "open", "high", "low", "close", "volume", "amount"]
+    )
+    prev_enriched = full.filter(pl.col("date") == flat_day)
+
+    # 覆盖两条 live_agg 构建路径：parquet 降级路径 & _enriched_history_cache 热路径
+    repo_parquet = KlineRepository(DataStore(tmp_path))
+    repo_parquet._build_live_agg(flat_day)
+    live_agg_parquet = repo_parquet._live_agg_cache
+    assert live_agg_parquet is not None and not live_agg_parquet.is_empty()
+    # 关键：live_agg 携带的是零振幅前的最近非空 kdj_k/kdj_d，而非 None
+    pre_flat = full.filter(pl.col("date") == days[92]).to_dicts()[0]
+    assert pre_flat["kdj_k"] is not None and pre_flat["kdj_d"] is not None
+    assert live_agg_parquet["kdj_k"][0] == pytest.approx(pre_flat["kdj_k"])
+    assert live_agg_parquet["kdj_d"][0] == pytest.approx(pre_flat["kdj_d"])
+
+    inc_parquet = compute_enriched_today(live_agg_parquet, prev_enriched, breakout_quotes, None).to_dicts()[0]
+    expected = full.filter(pl.col("date") == breakout_day).to_dicts()[0]
+    assert expected["kdj_k"] is not None and expected["kdj_d"] is not None and expected["kdj_j"] is not None
+    assert inc_parquet["kdj_k"] == pytest.approx(expected["kdj_k"], rel=1e-6, abs=1e-6)
+    assert inc_parquet["kdj_d"] == pytest.approx(expected["kdj_d"], rel=1e-6, abs=1e-6)
+    assert inc_parquet["kdj_j"] == pytest.approx(expected["kdj_j"], rel=1e-6, abs=1e-6)
+
+    # 再验证第 9 个零振幅日本身用 days[0..92] 的 live_agg 增量计算也产出 None
+    flat_quotes = bars.filter(pl.col("date") == flat_day).select(
+        ["symbol", "date", "open", "high", "low", "close", "volume", "amount"]
+    )
+    repo_parquet._build_live_agg(days[92])
+    live_agg_before_flat = repo_parquet._live_agg_cache
+    inc_flat = compute_enriched_today(
+        live_agg_before_flat, full.filter(pl.col("date") == days[92]), flat_quotes, None
+    ).to_dicts()[0]
+    assert inc_flat["kdj_k"] is None and inc_flat["kdj_d"] is None and inc_flat["kdj_j"] is None
+
+    # 验证 _enriched_history_cache 热路径同样精确对齐
+    repo_cached = KlineRepository(DataStore(tmp_path))
+    repo_cached._enriched_history_cache = full.filter(pl.col("date") <= flat_day)
+    repo_cached._build_live_agg(flat_day)
+    live_agg_cached = repo_cached._live_agg_cache
+    assert live_agg_cached is not None and not live_agg_cached.is_empty()
+    assert live_agg_cached["kdj_k"][0] == pytest.approx(pre_flat["kdj_k"])
+    assert live_agg_cached["kdj_d"][0] == pytest.approx(pre_flat["kdj_d"])
+    inc_cached = compute_enriched_today(live_agg_cached, prev_enriched, breakout_quotes, None).to_dicts()[0]
+    assert inc_cached["kdj_k"] == pytest.approx(expected["kdj_k"], rel=1e-6, abs=1e-6)
+    assert inc_cached["kdj_d"] == pytest.approx(expected["kdj_d"], rel=1e-6, abs=1e-6)
+    assert inc_cached["kdj_j"] == pytest.approx(expected["kdj_j"], rel=1e-6, abs=1e-6)
 
 
 def test_levels_partial_null_atr_does_not_wipe_other_groups():

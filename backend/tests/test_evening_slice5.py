@@ -862,3 +862,64 @@ def test_assign_pools_dragon_watch_exclusions_across_no_open_and_open_days():
         assert "dragon_watch" not in blocked["observation"]
     assert open_rows[3]["observation"]["pool"]["reason_code"] == "dip_not_full"
     assert open_rows[3]["observation"]["dragon_watch"]["tag"] == "总龙深水关注"
+
+
+def test_1430_gem_washout_uses_qfq_d1_low_on_ex_rights_day(tmp_path: Path):
+    """回归 [P2 #17]: 除权日 14:30 W 轨止损价必须使用前复权 low，不得回落到未复权 raw_low。"""
+    cal_days = _trade_days_ending("2026-11-03", 25)
+    _seed_calendar(tmp_path, cal_days)
+    prev_day = cal_days[-2]
+    market_eye.save_snapshot(tmp_path, {
+        "version": market_eye.VERSION, "trade_date": prev_day, "slot": "close",
+        "breadth": {"state": "strong"},
+        "sentiment": {"phase": "rally", "loss_effect_trend": "stable"},
+        "index_waves": {},
+    })
+
+    syms = ["300010.SZ", *[f"6001{i:02d}.SH" for i in range(10)]]
+    _write_instruments(tmp_path, [{"symbol": s, "name": "除权创首板" if i == 0 else f"主涨停{i}", "is_st": False} for i, s in enumerate(syms)])
+    rows_by_day: dict[str, list[dict]] = {}
+    for d in cal_days[:-2]:
+        rows_by_day[d] = [
+            {"symbol": s, "close": 10.0, "low": 9.8, "raw_close": 20.0, "raw_high": 20.4, "raw_low": 19.6,
+             "volume": 1_000_000.0, "amount": 1.6e8, "consecutive_limit_ups": 0}
+            for s in syms
+        ]
+    # 模拟 10 送 10 除权：D-1 原始价为前复权价的 2 倍（qfq low=11.40 vs raw_low=22.80）
+    rows_by_day[prev_day] = [
+        {"symbol": "300010.SZ", "close": 12.0, "low": 11.40, "raw_close": 24.0, "raw_high": 24.0, "raw_low": 22.80,
+         "volume": 3_000_000.0, "amount": 4.0e8, "consecutive_limit_ups": 1},
+        *[{"symbol": f"6001{i:02d}.SH", "close": 11.0, "low": 10.2, "raw_close": 11.0, "raw_high": 11.0, "raw_low": 10.2,
+           "volume": 1_500_000.0, "amount": 2.0e8, "consecutive_limit_ups": 1}
+          for i in range(10)],
+    ]
+    repo = _write_enriched_partitions(tmp_path, rows_by_day)
+
+    # D 日除权后：raw_close == close == 12.2, ma5 == 11.95 (factor = 1.0)
+    # 7% 兜底为 11.95 * 0.93 = 11.1135；上限为 11.95 * 0.995 = 11.89025。
+    # 若正确读取前复权 low=11.40 → stop_price = 11.40；
+    # 若漏读 low 而混用 raw_low=22.80 → 22.80 > support=11.95 会误触发 7% 兜底 11.11。
+    live_rows = [
+        {
+            "symbol": "300010.SZ", "prev_close": 12.0,
+            "raw_close": 12.2, "close": 12.2, "raw_high": 12.5, "high": 12.5,
+            "raw_low": 11.9, "low": 11.9, "ma5": 11.95, "ma20": 11.0,
+            "volume": 2_000_000.0, "amount": 12.15 * 2_000_000.0 * 100.0,
+        },
+        *[
+            {
+                "symbol": f"6001{i:02d}.SH", "prev_close": 11.0,
+                "raw_close": 11.2, "close": 11.2, "raw_high": 11.4, "high": 11.4,
+                "raw_low": 10.9, "low": 10.9, "ma5": 10.5, "ma20": 10.0,
+                "volume": 1_000_000.0, "amount": 11.1 * 1_000_000.0 * 100.0,
+            }
+            for i in range(10)
+        ],
+    ]
+    doc = evening_report_intraday.build_1430_slot(
+        repo, None, date(2026, 11, 3), live_frame=pl.DataFrame(live_rows), report=_sample_report(), send_brief=False,
+    )
+    gem = doc["payload"]["gem_washout_candidates"]
+    assert len(gem) == 1 and gem[0]["symbol"] == "300010.SZ"
+    assert gem[0]["support_price"] == pytest.approx(11.95)
+    assert gem[0]["stop_price"] == pytest.approx(11.40)

@@ -214,7 +214,7 @@ def _prev_limit_context(
         return set(), set(), {}
     lookback_days = [date.fromisoformat(d) for d in prior_days[-3:]]
     prev_d = lookback_days[-1]
-    cols = ["symbol", "date", "close", "volume", "amount", "raw_close", "raw_high", "raw_low", "consecutive_limit_ups", "quote_ts"]
+    cols = ["symbol", "date", "low", "close", "volume", "amount", "raw_close", "raw_high", "raw_low", "consecutive_limit_ups", "quote_ts"]
     frame = _scan_formal_enriched(repo, data_dir, lookback_days, columns=cols)
     if frame.is_empty():
         return set(), set(), {}

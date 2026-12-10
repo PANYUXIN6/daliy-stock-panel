@@ -179,3 +179,44 @@ def test_matrix_native_resolves_raw_fields_and_protocol_warmup_without_indicator
     assert plan.full_feature_fallback is False
 
 
+def test_private_signal_dependencies_are_owner_local_and_fail_closed(tmp_path):
+    """补回 [P2 #22]: StrategyDependencyResolver 对用户私有 csg_* 信号保持多用户隔离与无主 fail-closed。"""
+    import pytest
+
+    from app.services.user_context import UserContext, user_scope
+    from app.strategy import custom_signals
+
+    strategy = _strategy(meta={"id": "personal"}, filter_fn=None, required_features=frozenset())
+
+    def resolve_plan():
+        return StrategyDependencyResolver().resolve(
+            strategy,
+            params={},
+            basic_filter={"enabled": False},
+            entry_signals=["csg_private"],
+            exit_signals=[],
+        )
+
+    with user_scope(UserContext("a" * 32, "guest", tmp_path)):
+        custom_signals.save_one(
+            tmp_path,
+            {
+                "id": "private",
+                "name": "private",
+                "kind": "entry",
+                "conditions": [{"left": "rsi_14", "op": ">", "right": 50}],
+            },
+        )
+        plan = resolve_plan()
+        assert "csg_private" in plan.signal_columns
+        assert "rsi_14" in plan.indicator_columns
+
+    # 其他用户（含 admin）不可见用户 A 的私有信号，必须 fail-closed
+    with user_scope(UserContext("b" * 32, "admin", tmp_path)), pytest.raises(ValueError, match="不存在"):
+        resolve_plan()
+
+    # 无用户上下文同样 fail-closed，不得泄漏任意用户私有信号
+    with user_scope(None), pytest.raises(ValueError, match="不存在"):
+        resolve_plan()
+
+

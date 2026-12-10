@@ -3,6 +3,7 @@ import { AlertCircle, Bell, X } from 'lucide-react'
 import { api, type LimitLadderStock, type MonitorRule } from '@/lib/api'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import { usePreferences } from '@/lib/useSharedQueries'
+import { MissingCapChip } from '@/lib/capability-labels'
 import type { Direction } from './helpers'
 
 const VOL_UNITS = [
@@ -161,9 +162,12 @@ export function MonitorMenu({ stock, direction, sealMode, monitorRule, anchorRec
             </div>
           </div>
           {!hasDepth && (
-            <div className="flex items-start gap-1.5 rounded border border-amber-400/30 bg-amber-400/5 px-2 py-1.5 text-[10px] leading-relaxed text-amber-400/90">
-              <AlertCircle className="h-3 w-3 shrink-0 mt-px" />
-              <span>当前 Key 权限无法获取五档行情,后续会适配免费数据源</span>
+            <div className="flex flex-col items-start gap-1.5 rounded border border-amber-400/30 bg-amber-400/5 px-2 py-1.5 text-[10px] leading-relaxed text-amber-400/90">
+              <div className="flex items-start gap-1.5">
+                <AlertCircle className="h-3 w-3 shrink-0 mt-px" />
+                <span>需要五档盘口能力，请前往 设置 → 数据源 配置支持五档盘口的数据源</span>
+              </div>
+              <MissingCapChip capKey="depth5" />
             </div>
           )}
         </div>
@@ -172,7 +176,7 @@ export function MonitorMenu({ stock, direction, sealMode, monitorRule, anchorRec
           {monitorRule && (
             <button onClick={st.handleRemove} disabled={st.saving || !hasDepth} className="shrink-0 h-7 px-2.5 rounded text-[11px] text-muted hover:text-danger hover:bg-danger/5 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors">关闭监控</button>
           )}
-          <button onClick={st.handleSave} disabled={st.saving || !st.threshold || !hasDepth} title={!hasDepth ? '五档盘口(批量)数据不可用' : ''} className="flex-1 h-7 rounded text-[11px] font-medium transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed bg-accent text-white hover:bg-accent/90 active:scale-[0.98] disabled:active:scale-100">
+          <button onClick={st.handleSave} disabled={st.saving || !st.threshold || !hasDepth} title={!hasDepth ? '需要五档盘口能力，请前往 设置 → 数据源 配置' : ''} className="flex-1 h-7 rounded text-[11px] font-medium transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed bg-accent text-white hover:bg-accent/90 active:scale-[0.98] disabled:active:scale-100">
             {st.saving ? '保存中…' : !hasDepth ? '五档盘口不可用' : monitorRule ? '更新监控' : '开启监控'}
           </button>
         </div>

@@ -802,6 +802,44 @@ def _announcements_signature(ann_dir: Path) -> tuple:
     return (dir_mt, count, max_mtime, total_size)
 
 
+def _partition_table_signature(root: Path, table: str, days: list[str]) -> tuple:
+    """对回放窗口内各日期分区生成轻量指纹（覆盖 4~90 日内原位修补）。"""
+    base = root / table
+    if not base.is_dir():
+        return ()
+    sig: list[tuple[str, int, int, int]] = []
+    for d in days:
+        date_dir = base / f"date={d}"
+        try:
+            dir_mt = date_dir.stat().st_mtime_ns
+        except OSError:
+            continue
+        part = date_dir / "part.parquet"
+        try:
+            st = part.stat()
+            sig.append((d, dir_mt, st.st_mtime_ns, st.st_size))
+            continue
+        except OSError:
+            pass
+        max_mt = 0
+        total_sz = 0
+        try:
+            with os.scandir(date_dir) as it:
+                for entry in it:
+                    if entry.name.endswith(".parquet"):
+                        try:
+                            est = entry.stat()
+                        except OSError:
+                            continue
+                        total_sz += est.st_size
+                        if est.st_mtime_ns > max_mt:
+                            max_mt = est.st_mtime_ns
+        except OSError:
+            pass
+        sig.append((d, dir_mt, max_mt, total_sz))
+    return tuple(sig)
+
+
 def get_regulatory_stance(
     repo: Any,
     as_of: date | None = None,
@@ -823,7 +861,7 @@ def get_regulatory_stance(
     root = Path(repo.store.data_dir)
     target_s = target.isoformat()
     calendar = _resolve_calendar(root, target_s)
-    recent_days = calendar[-3:]
+    replay_days = calendar[-(LOOKBACK + 1):]
     live_frame: pl.DataFrame | None = None
     live_sig: Any = None
     try:
@@ -842,14 +880,17 @@ def get_regulatory_stance(
         _dir_mtime(root / "kline_daily"),
         _dir_mtime(root / "trading_status"),
     )
+    partition_sigs = (
+        _partition_table_signature(root, "kline_daily_enriched", replay_days),
+        _partition_table_signature(root, "kline_index_daily", replay_days),
+        _partition_table_signature(root, "kline_daily", replay_days),
+    )
     stamps = [
-        *_dated_paths(root, "kline_daily_enriched", recent_days),
-        *_dated_paths(root, "kline_index_daily", recent_days),
-        *_dated_paths(root, "kline_daily", recent_days),
+        root / ".matrix_generation_stock.json",
         root / "adj_factor" / "all.parquet",
         root / "instruments" / "instruments.parquet",
         root / "calendar" / "trading_days.json",
-        *(root / "trading_status" / f"{d}.json" for d in recent_days),
+        *(root / "trading_status" / f"{d}.json" for d in replay_days),
     ]
     cache_key = (
         str(root),
@@ -857,6 +898,7 @@ def get_regulatory_stance(
         window,
         live_sig,
         dir_mtimes,
+        partition_sigs,
         _announcements_signature(ann_dir),
         fingerprint(stamps, root),
     )

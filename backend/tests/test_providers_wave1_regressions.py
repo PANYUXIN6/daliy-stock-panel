@@ -264,10 +264,23 @@ def test_analysis_path_traversal_and_custom_loader_security_and_serialization(tm
             "/api/analysis-menus/中文菜单",
             json={"label": "测试", "data_source": "ext_gn"},
         ).status_code == 400
+        # 末尾换行符 (%0A) 不得绕过白名单正则触发 500
+        assert client.post(
+            "/api/analysis-menus/valid_menu%0A",
+            json={"label": "测试", "data_source": "ext_gn"},
+        ).status_code == 400
+        assert client.delete("/api/analysis-menus/valid_menu%0A").status_code == 400
 
     assert custom_loader.plugin_manifest("../services") is None
+    assert custom_loader.plugin_manifest("fuyao\n") is None
     with pytest.raises(ValueError):
         custom_loader.plugin_dir_of("../services")
+    with pytest.raises(ValueError):
+        custom_loader.plugin_dir_of("fuyao\n")
+    with pytest.raises(ValueError):
+        custom_loader.save_config("my_src\n", {"name": "my_src", "datasets": {}})
+    with pytest.raises(ValueError):
+        custom_loader.delete_config("my_src\n")
 
     cfg = config_from_dict({
         "name": "my_src",

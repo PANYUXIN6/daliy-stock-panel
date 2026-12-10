@@ -69,6 +69,42 @@ def test_evening_report_store_get_does_not_swallow_refresh_errors(tmp_path, monk
         store.get(day, view=True)
 
 
+def test_get_evening_report_view_preserves_wave_starts(tmp_path, monkeypatch):
+    """回归 [P2 #16]: report_view 白名单保留 wave_starts，AI 助手 get_evening_report(view=True) 不丢波次起点。"""
+    from app.custom.assistant.catalog import evening_report as catalog_evening
+    from app.services.evening_report_store import EveningReportStore
+
+    store = EveningReportStore(tmp_path)
+    day = "2026-10-12"
+    wave_starts = [{"symbol": "000001.SZ", "name": "龙头", "start_date": "2026-10-08", "gain_pct": 0.25}]
+    store.save(
+        day,
+        {
+            "summary": {"total": 1},
+            "market": {"regime": "strong"},
+            "wave_starts": wave_starts,
+            "audit": {},
+            "records": [{
+                "symbol": "000001.SZ", "name": "龙头", "selected": True,
+                "observation": {
+                    "decision": {"steps": [], "comparison_eligible": False},
+                    "eligibility": {"inputs": {}},
+                    "data_completeness": {"missing_fields": []},
+                },
+            }],
+        },
+        {},
+    )
+    monkeypatch.setattr(catalog_evening, "cn_today", lambda: date(2026, 10, 12))
+    viewed = store.get(day, view=True)
+    assert viewed is not None and viewed["wave_starts"] == wave_starts
+
+    ctx = SimpleNamespace(data_dir=tmp_path, report_date=day)
+    result = catalog_evening.get_evening_report({"date": day}, ctx)
+    assert result["status"] == "published"
+    assert result["wave_starts"] == wave_starts
+
+
 @pytest.mark.asyncio
 async def test_archive_analysis_closes_upstream_on_auth_error_and_throttles_session(tmp_path, monkeypatch):
     """archive_analysis 遇到会话失效早退时必须立即关闭上游流，且常规 delta 不逐 chunk 同步查 SQLite。"""

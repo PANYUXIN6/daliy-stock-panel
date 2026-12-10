@@ -147,8 +147,8 @@ export function useQuoteStream(
       esRef.current = es
 
       es.onopen = () => {
-        if (hasOpened) {
-          // 断线重连期间可能遗漏落盘与任务事件；只补读共享数据，保留已有页面数据。
+        if (hasOpened || failCount > 0) {
+          // 断线重连（含首连失败后的首次恢复）期间可能遗漏落盘与任务事件；只补读共享数据，保留已有页面数据。
           const prefixes = dataUpdateQueryPrefixes(Object.keys(DATASET_QUERY_PREFIXES))
           void qc.invalidateQueries({ predicate: query => prefixes.has(String(query.queryKey[0]))
             && (query.queryKey[0] !== 'evening-personal' || query.queryKey[1] === userId) })

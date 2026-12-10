@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Banknote, PieChart, Settings, TrendingUp, Wallet } from 'lucide-react'
-import { api, type PaperFill, type PaperHolding, type PaperOrder, type PaperRound } from '@/lib/api'
+import { ApiError, api, type PaperFill, type PaperHolding, type PaperOrder, type PaperRound } from '@/lib/api'
 import { cn } from '@/lib/cn'
 import { fmtPct, priceColorClass } from '@/lib/format'
 import { QK } from '@/lib/queryKeys'
@@ -111,7 +111,11 @@ export function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: str
   const freezeM = useMutation({
     mutationFn: (freeze: boolean) => api.paperFreeze(freeze, acc),
     onSuccess: invalidateAll,
-    onError: (e: unknown) => toast(e instanceof Error ? e.message : '账户状态更新失败', 'error'),
+    onError: (e: unknown) => {
+      if (e instanceof ApiError) return
+      if (e instanceof DOMException && e.name === 'AbortError') return
+      toast(e instanceof Error ? e.message : '账户状态更新失败', 'error')
+    },
   })
 
   if (overviewQ.isLoading) return <div className="py-8 text-center text-xs text-muted">加载中…</div>
@@ -139,7 +143,9 @@ export function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: str
         const res = await qc.fetchQuery({ queryKey: QK.paperTrades(acc), queryFn: () => api.paperTrades(acc) })
         fills = res.fills ?? []
       } catch (e) {
-        toast(e instanceof Error ? e.message : '导出成交台账失败', 'error')
+        if (!(e instanceof ApiError) && !(e instanceof DOMException && e.name === 'AbortError')) {
+          toast(e instanceof Error ? e.message : '导出成交台账失败', 'error')
+        }
         return
       }
     }

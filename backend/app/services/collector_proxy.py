@@ -102,10 +102,13 @@ async def proxy_middleware(request: Request, call_next):
             '/api/strategies', '/api/monitor-rules', '/api/watchlist',
         ))
         if any(_under(path, prefix) for prefix in (
-            '/api/monitor-rules', '/api/paper', '/api/settings', '/api/users',
+            '/api/monitor-rules', '/api/paper', '/api/lots', '/api/settings', '/api/users',
         )):
             from app.services.user_runtime import invalidate_background_active_cache
             invalidate_background_active_cache()
+            user_runtimes = getattr(request.app.state, 'user_runtimes', None)
+            if user_runtimes is not None and hasattr(user_runtimes, 'invalidate_background_active'):
+                user_runtimes.invalidate_background_active()
         if is_shared_cfg or is_personal_cfg:
             from app.services.shared_runtime import publish_data_update, publish_runtime_status
             from app.services.user_context import current_user

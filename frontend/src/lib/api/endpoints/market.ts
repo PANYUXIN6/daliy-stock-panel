@@ -21,7 +21,6 @@ import type {
   PhaseSegments,
   PriceGapsResponse,
   PriceLimitInfo,
-  Quote,
   RegimeCoverage,
   RegimeHistory,
   RegimeRow,
@@ -269,7 +268,6 @@ export const marketEndpoints = {
       `/api/watchlist/${encodeURIComponent(symbol)}/top`,
       { method: 'POST' },
     ),
-  watchlistQuotes: () => request<{ quotes: Quote[] }>('/api/watchlist/quotes'),
   watchlistEnriched: (extColumns?: string) =>
     request<{
       rows: any[]

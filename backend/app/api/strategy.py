@@ -57,12 +57,13 @@ def _invalidate_strategy_runtime(request: Request, strategy_id: str | None = Non
     from app.services import strategy_cache
 
     runtime = runtime_for(request)
+    data_dir = _data_dir(request)
     target_ids: list[str | None] = [strategy_id]
     if strategy_id is not None:
-        for dep in runtime.strategy_engine.find_dependents(strategy_id):
+        all_overrides = strategy_config.list_overrides(data_dir)
+        for dep in runtime.strategy_engine.find_dependents(strategy_id, overrides_map=all_overrides):
             if dep not in target_ids:
                 target_ids.append(dep)
-    data_dir = _data_dir(request)
     for sid in target_ids:
         strategy_cache.clear_cache(data_dir, sid, invalidate_manual=False)
     runtime.strategy_engine.clear_realtime_matrices()
@@ -693,8 +694,12 @@ def delete_strategy(strategy_id: str, request: Request):
     if s.source == "builtin":
         raise HTTPException(status_code=403, detail="内置策略不可删除")
 
-    # 删除被引用的子策略会令叠加策略加载失败; 删除前 fail-closed 阻止。
-    dependents = engine.find_dependents(strategy_id)
+    # 删除被引用的子策略会令叠加策略加载或运行失败; 删除前 fail-closed 阻止。
+    data_dir = _data_dir(request)
+    dependents = engine.find_dependents(
+        strategy_id,
+        overrides_map=strategy_config.list_overrides(data_dir),
+    )
     if dependents:
         raise HTTPException(
             status_code=409,
@@ -702,7 +707,6 @@ def delete_strategy(strategy_id: str, request: Request):
         )
 
     path = s.file_path
-    data_dir = _data_dir(request)
     if path is None or s.source not in {"custom", "composite"}:
         raise HTTPException(status_code=400, detail="策略源文件路径无效, 无法删除")
 

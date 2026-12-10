@@ -3,10 +3,11 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import type { PaperCompareRow, User } from '@/lib/api'
+import { ApiError, type PaperCompareRow, type User } from '@/lib/api'
 import { AuthContext } from '@/lib/auth'
 import { QK } from '@/lib/queryKeys'
 import { activateSession, accountStorage } from '@/lib/sessionRuntime'
+import { toast } from '@/components/Toast'
 import { Paper } from './Paper'
 
 const mocks = vi.hoisted(() => ({
@@ -33,7 +34,11 @@ const mocks = vi.hoisted(() => ({
   paperFreeze: vi.fn(async () => ({ ok: true })),
   instrumentNames: vi.fn(async () => ({ names: {} })),
 }))
-vi.mock('@/lib/api', () => ({ api: mocks }))
+vi.mock('@/lib/api', async importOriginal => {
+  const actual = await importOriginal<typeof import('@/lib/api')>()
+  return { ...actual, api: mocks }
+})
+vi.mock('@/components/Toast', () => ({ toast: vi.fn() }))
 vi.mock('@/lib/useSharedQueries', () => ({ useQuoteStatus: () => ({ data: undefined }) }))
 
 const mounted: Array<() => Promise<void>> = []
@@ -224,4 +229,25 @@ it('展开账户按激活 Tab 懒加载成交与回合、排序持仓代码并�
   // 冻结走 mutation
   await click(host, '冻结账户')
   expect(mocks.paperFreeze).toHaveBeenCalledWith(true, 'acc_demo')
+})
+
+it('账户冻结失败对 ApiError(含 401/400)跳过重复 toast，仅对非 ApiError 兜底提示', async () => {
+  const { host } = await renderPaper([compareRow('acc_demo', { name: '测试账户' })])
+  const rowCell = [...host.querySelectorAll('td')].find(td => td.textContent?.includes('测试账户'))!
+  await act(async () => rowCell.click())
+  for (let i = 0; i < 4; i++) await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+
+  vi.mocked(toast).mockClear()
+  mocks.paperFreeze.mockRejectedValueOnce(new ApiError('Unauthorized', 401))
+  await act(async () => { button(host, '冻结账户').click(); await new Promise(r => setTimeout(r, 10)) })
+  expect(toast).not.toHaveBeenCalled()
+
+  mocks.paperFreeze.mockRejectedValueOnce(new ApiError('冻结失败', 400))
+  await act(async () => { button(host, '冻结账户').click(); await new Promise(r => setTimeout(r, 10)) })
+  expect(toast).not.toHaveBeenCalled()
+
+  mocks.paperFreeze.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+  await act(async () => { button(host, '冻结账户').click(); await new Promise(r => setTimeout(r, 10)) })
+  expect(toast).toHaveBeenCalledTimes(1)
+  expect(toast).toHaveBeenLastCalledWith('Failed to fetch', 'error')
 })

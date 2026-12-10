@@ -27,6 +27,15 @@ def _data_dir(request: Request) -> Path:
     return request.app.state.repo.store.data_dir
 
 
+def _invalidate_background_active(request: Request) -> None:
+    from app.services.user_runtime import invalidate_background_active_cache
+
+    invalidate_background_active_cache()
+    user_runtimes = getattr(request.app.state, "user_runtimes", None)
+    if user_runtimes is not None and hasattr(user_runtimes, "invalidate_background_active"):
+        user_runtimes.invalidate_background_active()
+
+
 def _acc(request: Request, account: str) -> str:
     try:
         return paper.validate_account_id(account)
@@ -103,6 +112,7 @@ def create_account(request: Request, body: AccountModel):
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    _invalidate_background_active(request)
     return {"account": acc}
 
 
@@ -112,6 +122,7 @@ def delete_account(request: Request, force: bool = False, account: str = Query(p
     result, err = paper.delete_account(_data_dir(request), _acc(request, account), force=force)
     if err:
         raise HTTPException(status_code=400 if "force" in (err or "") else 404, detail=err)
+    _invalidate_background_active(request)
     return {"ok": True, "deleted": _acc(request, account), **(result or {})}
 
 
@@ -306,6 +317,7 @@ def freeze(request: Request, frozen: bool = True, account: str = Query(paper.DEF
         acc = paper.freeze_account(_data_dir(request), frozen=frozen, account_id=_acc(request, account))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    _invalidate_background_active(request)
     return {"account": acc}
 
 
@@ -316,6 +328,7 @@ def update_settings(request: Request, body: SettingsModel, account: str = Query(
         acc = paper.update_settings(_data_dir(request), _acc(request, account), **body.model_dump())
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    _invalidate_background_active(request)
     return {"account": acc}
 
 
@@ -346,6 +359,7 @@ def create_auto_rule(request: Request, body: AutoRuleModel, account: str = Query
         rule = paper_auto.create_auto_rule(_data_dir(request), body.model_dump(), _acc(request, account))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    _invalidate_background_active(request)
     return {"rule": rule}
 
 
@@ -358,6 +372,7 @@ def set_auto_rule_enabled(request: Request, rule_id: str, enabled: bool, account
         raise HTTPException(status_code=400, detail=str(e)) from e
     if rule is None:
         raise HTTPException(status_code=404, detail=f"规则不存在: {rule_id}")
+    _invalidate_background_active(request)
     return {"rule": rule}
 
 
@@ -370,6 +385,7 @@ def delete_auto_rule(request: Request, rule_id: str, account: str = Query(paper.
         raise HTTPException(status_code=400, detail=str(e)) from e
     if not deleted:
         raise HTTPException(status_code=404, detail=f"规则不存在: {rule_id}")
+    _invalidate_background_active(request)
     return {"ok": True}
 
 
@@ -449,4 +465,5 @@ def arena_batch_create(request: Request, body: ArenaBatchModel):
             created.append({"account": account_id, "name": acc_name, "rule_id": saved["id"]})
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    _invalidate_background_active(request)
     return {"created": created}

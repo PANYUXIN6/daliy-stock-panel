@@ -4,10 +4,11 @@ import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { QK } from '@/lib/queryKeys'
+import { useQuoteStatus } from '@/lib/useSharedQueries'
 import { StockDailyKChart } from './StockDailyKChart'
 
-const mocks = vi.hoisted(() => ({ daily: vi.fn(), earnings: vi.fn(), gaps: vi.fn(), boxes: vi.fn() }))
-vi.mock('@/lib/api', () => ({ api: { klineDaily: mocks.daily, klineEarningsBreakout: mocks.earnings, klineGaps: mocks.gaps, klineBoxes: mocks.boxes } }))
+const mocks = vi.hoisted(() => ({ daily: vi.fn(), earnings: vi.fn(), gaps: vi.fn(), boxes: vi.fn(), quoteStatus: vi.fn() }))
+vi.mock('@/lib/api', () => ({ api: { klineDaily: mocks.daily, klineEarningsBreakout: mocks.earnings, klineGaps: mocks.gaps, klineBoxes: mocks.boxes, quoteStatus: mocks.quoteStatus } }))
 vi.mock('@/components/EChartsCandlestick', async importOriginal => ({
   ...await importOriginal<typeof import('./EChartsCandlestick')>(),
   EChartsCandlestick: ({ assetType, data, activeIndicators, markers, showMarkers, priceGaps, boxes, ranges, priceLines }: any) => <div data-chart data-asset-type={assetType ?? ''} data-rows={JSON.stringify(data)} data-ranges={ranges?.length ?? 0} data-lines={priceLines?.length ?? 0}>
@@ -36,6 +37,7 @@ beforeEach(() => {
   mocks.daily.mockReset()
   mocks.earnings.mockReset()
   mocks.gaps.mockReset()
+  mocks.quoteStatus.mockReset()
   mocks.boxes.mockReset().mockImplementation(async (symbol: string, period: string) => ({
     symbol, period, status: 'ready', history_start: range.start, as_of: range.end, rows: [], boxes: [], diagnostics: [],
   }))
@@ -386,4 +388,34 @@ it('非交易时段关闭箱体与缺口 30s 轮询，交易时段才开启', as
   } finally {
     vi.useRealTimers()
   }
+})
+
+it('挂载 StockDailyKChart 与 useBoxOscillation 后失效 QK.quoteStatus 仍调用真实 api.quoteStatus 且不覆写为 null', async () => {
+  const initialStatus = { is_trading_hours: true, running: true, paused: false, mode: 'full_market' }
+  const refreshedStatus = { is_trading_hours: false, running: true, paused: false, mode: 'full_market' }
+  mocks.quoteStatus.mockResolvedValueOnce(initialStatus).mockResolvedValueOnce(refreshedStatus)
+  mocks.daily.mockResolvedValue(response('600000.SH', 10.25))
+
+  function GlobalQuoteStatusOwner() {
+    const { data } = useQuoteStatus()
+    return <div data-quote-status>{data ? String(data.is_trading_hours) : 'empty'}</div>
+  }
+
+  await act(async () => root.render(
+    <QueryClientProvider client={client}>
+      <GlobalQuoteStatusOwner />
+      <StockDailyKChart symbol="600000.SH" dateRange={range} />
+    </QueryClientProvider>,
+  ))
+  await settle()
+  expect(mocks.quoteStatus).toHaveBeenCalledTimes(1)
+  expect(client.getQueryData(QK.quoteStatus)).toEqual(initialStatus)
+  expect(host.querySelector('[data-quote-status]')?.textContent).toBe('true')
+
+  // 模拟 SSE quotes_updated 触发全局 QK.quoteStatus 失效
+  await act(async () => { await client.invalidateQueries({ queryKey: QK.quoteStatus }) })
+  await settle()
+  expect(mocks.quoteStatus).toHaveBeenCalledTimes(2)
+  expect(client.getQueryData(QK.quoteStatus)).toEqual(refreshedStatus)
+  expect(host.querySelector('[data-quote-status]')?.textContent).toBe('false')
 })

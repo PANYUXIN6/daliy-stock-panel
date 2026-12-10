@@ -170,7 +170,7 @@ export function StockDailyKChart({
   // 查询配置统一来自 klineDailyQueryOptions, 与 StockPanel 信息条/邻近预取共享同一 cache key (只发一次请求)
   const kline = useQuery({ ...klineDailyQueryOptions(symbol, dateRange, extColumns), enabled: !!symbol && isDaily && !boxView.rangeError })
 
-  const { data: quoteStatus } = useQuery<{ is_trading_hours?: boolean } | null>({ queryKey: QK.quoteStatus, queryFn: () => null, enabled: false })
+  const { data: quoteStatus } = useQuery({ queryKey: QK.quoteStatus, queryFn: api.quoteStatus, enabled: false })
   const isTrading = quoteStatus?.is_trading_hours ?? isCnTradingHours()
   const earnings = useQuery({
     queryKey: QK.earningsBreakout(symbol, dateRange.start, dateRange.end),

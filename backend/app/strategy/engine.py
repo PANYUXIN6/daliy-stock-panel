@@ -712,18 +712,40 @@ class StrategyEngine:
             self._realtime_matrices.clear()
         return True
 
-    def find_dependents(self, strategy_id: str) -> list[str]:
+    def find_dependents(
+        self,
+        strategy_id: str,
+        overrides_map: dict[str, dict] | None = None,
+    ) -> list[str]:
         """返回引用了 strategy_id 作为子策略的所有 composite 策略 id。
 
-        供删除校验使用: 删除被引用的子策略会令 composite 加载失败,
-        删除前应阻止(fail-closed)或提示用户先解除引用。策略数量通常很小,
-        线性遍历注册表即可, 无需维护反向索引。
+        同时检查 META["children"] 与用户覆盖配置中的 overrides["children"]：
+        - 供删除校验使用: 删除被引用的子策略会令 composite 加载或运行失败,
+          删除前应阻止(fail-closed)或提示用户先解除引用。
+        - 供配置保存/重置后的级联失效使用: 修改叶策略配置时一并失效依赖它的父叠加策略。
         """
         dependents: list[str] = []
         for sid, strategy in self._strategies.items():
             if strategy.execution_backend != "composite" or strategy.composite is None:
                 continue
-            if any(c.strategy_id == strategy_id for c in strategy.composite.children):
+            referenced = any(c.strategy_id == strategy_id for c in strategy.composite.children)
+            if not referenced:
+                if overrides_map is not None:
+                    ov = overrides_map.get(sid) or {}
+                elif self._override_loader is not None:
+                    try:
+                        ov = self._override_loader(sid) or {}
+                    except Exception:  # noqa: BLE001 -- 读取单个覆盖失败不阻断其他依赖检测
+                        ov = {}
+                else:
+                    ov = {}
+                override_children = ov.get("children")
+                if isinstance(override_children, list):
+                    referenced = any(
+                        isinstance(item, dict) and item.get("strategy_id") == strategy_id
+                        for item in override_children
+                    )
+            if referenced:
                 dependents.append(sid)
         return dependents
 
@@ -1337,9 +1359,9 @@ class StrategyEngine:
         if parallel and workers > 1:
             with ThreadPoolExecutor(
                 max_workers=workers, thread_name_prefix="strategy-run"
-            ) as pool:
+            ) as executor:
                 from contextvars import copy_context
-                futures = [pool.submit(copy_context().run, _execute, sid) for sid, _ in selected]
+                futures = [executor.submit(copy_context().run, _execute, sid) for sid, _ in selected]
                 # 按原顺序收集: 首个失败策略的异常语义与串行执行一致。
                 for future in futures:
                     sid, result = future.result()

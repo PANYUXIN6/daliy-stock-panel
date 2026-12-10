@@ -52,7 +52,13 @@ def _reconcile_index_asset_type(rule: dict, repo) -> dict:
 
 
 def _sync_engine(request: Request) -> None:
-    """保存/删除后,把最新规则集 reload 到引擎内存态。"""
+    """保存/删除后,把最新规则集 reload 到引擎内存态并失效后台活跃缓存。"""
+    from app.services.user_runtime import invalidate_background_active_cache
+
+    invalidate_background_active_cache()
+    user_runtimes = getattr(request.app.state, "user_runtimes", None)
+    if user_runtimes is not None and hasattr(user_runtimes, "invalidate_background_active"):
+        user_runtimes.invalidate_background_active()
     engine = getattr(runtime_for(request), "monitor_engine", None)
     if engine is not None:
         repo = request.app.state.repo

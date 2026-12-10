@@ -76,7 +76,7 @@ def _base_dir(request: Request) -> Path:
     return _data_dir(request) / "analysis_menus"
 
 
-_MENU_ID_RE = re.compile(r"^[a-zA-Z0-9_]{1,64}$")
+_MENU_ID_RE = re.compile(r"^[a-zA-Z0-9_]{1,64}\Z")
 
 
 def _validate_menu_id(menu_id: str) -> str:

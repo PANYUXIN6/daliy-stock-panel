@@ -256,6 +256,37 @@ it('skips full invalidation storm on initial open, catches up on reconnect, and 
   }
 })
 
+it('catches up managed datasets and analysis history when initial connection fails and later recovers', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  vi.useFakeTimers()
+  vi.stubGlobal('EventSource', Stream)
+  vi.mocked(loadStockAnalysisHistory).mockClear()
+  vi.mocked(loadFinancialAnalysisHistory).mockClear()
+  const qc = new QueryClient()
+  qc.setQueryData(['financials', 'status'], { value: 1 })
+  qc.setQueryData(['unrelated'], { value: 1 })
+  const root = createRoot(document.createElement('div'))
+  try {
+    await act(async () => root.render(<QueryClientProvider client={qc}><Probe /></QueryClientProvider>))
+    // 首连尚未 open 就直接失败
+    await act(async () => Stream.current.onerror?.())
+    expect(qc.getQueryState(['financials', 'status'])?.isInvalidated).toBe(false)
+    expect(loadStockAnalysisHistory).not.toHaveBeenCalled()
+    expect(loadFinancialAnalysisHistory).not.toHaveBeenCalled()
+
+    // 退避重连后首次成功 open：即使 hasOpened 仍为 false，因 failCount > 0 也必须触发补刷失效
+    await act(async () => vi.advanceTimersByTime(5_000))
+    await act(async () => Stream.current.onopen?.())
+    expect(qc.getQueryState(['financials', 'status'])?.isInvalidated).toBe(true)
+    expect(qc.getQueryState(['unrelated'])?.isInvalidated).toBe(false)
+    expect(loadStockAnalysisHistory).toHaveBeenCalledTimes(1)
+    expect(loadFinancialAnalysisHistory).toHaveBeenCalledTimes(1)
+  } finally {
+    await act(async () => root.unmount())
+    qc.clear(); vi.unstubAllGlobals(); vi.useRealTimers()
+  }
+})
+
 it('discards out-of-order focus klineDailyLatest responses via monotonic seq', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.stubGlobal('EventSource', Stream)

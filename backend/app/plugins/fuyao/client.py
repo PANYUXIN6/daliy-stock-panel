@@ -45,6 +45,8 @@ _REALTIME_PATHS = frozenset({
 })
 _request_lock = threading.Lock()
 _next_request_at = 0.0
+_realtime_request_lock = threading.Lock()
+_next_realtime_request_at = 0.0
 # 五年净值批次在0.5秒间隔下触发HTTP 429；净值单独降频，不影响实时行情。
 _FUND_NAV_REQUEST_INTERVAL_S = 2.0
 _fund_nav_request_lock = threading.Lock()
@@ -59,12 +61,35 @@ def _wait_request_slot(cancel_event: threading.Event | None = None) -> None:
     with _request_lock:
         now = time.monotonic()
         target = max(now, _next_request_at)
-        _next_request_at = target + _REQUEST_INTERVAL_S
+        reserved = target + _REQUEST_INTERVAL_S
+        _next_request_at = reserved
     delay = target - now
     if delay > 0:
         if cancel_event is None:
             time.sleep(delay)
         elif cancel_event.wait(delay):
+            with _request_lock:
+                if _next_request_at == reserved:
+                    _next_request_at = target
+            raise CancelledError("扶摇取数已取消")
+
+
+def _wait_realtime_request_slot(cancel_event: threading.Event | None = None) -> None:
+    """实时快照独立节流预约，避免普通/长批次排队或取消空洞阻塞实时轮询。"""
+    global _next_realtime_request_at
+    with _realtime_request_lock:
+        now = time.monotonic()
+        target = max(now, _next_realtime_request_at)
+        reserved = target + _REQUEST_INTERVAL_S
+        _next_realtime_request_at = reserved
+    delay = target - now
+    if delay > 0:
+        if cancel_event is None:
+            time.sleep(delay)
+        elif cancel_event.wait(delay):
+            with _realtime_request_lock:
+                if _next_realtime_request_at == reserved:
+                    _next_realtime_request_at = target
             raise CancelledError("扶摇取数已取消")
 
 
@@ -74,12 +99,16 @@ def _wait_financial_request_slot(cancel_event: threading.Event | None = None) ->
     with _financial_request_lock:
         now = time.monotonic()
         target = max(now, _next_financial_request_at)
-        _next_financial_request_at = target + _FINANCIAL_REQUEST_INTERVAL_S
+        reserved = target + _FINANCIAL_REQUEST_INTERVAL_S
+        _next_financial_request_at = reserved
     delay = target - now
     if delay > 0:
         if cancel_event is None:
             time.sleep(delay)
         elif cancel_event.wait(delay):
+            with _financial_request_lock:
+                if _next_financial_request_at == reserved:
+                    _next_financial_request_at = target
             raise CancelledError("扶摇财务取数已取消")
 
 
@@ -143,13 +172,21 @@ class FuyaoClient:
         })
 
     # ---- 内部 ----
-    def _get(self, path: str, params: dict, *, cancel_event: threading.Event | None = None) -> dict:
+    def _get(
+        self,
+        path: str,
+        params: dict,
+        *,
+        cancel_event: threading.Event | None = None,
+        realtime: bool | None = None,
+    ) -> dict:
         """GET + 信封解包。code != 0 时抛 FuyaoError(含 code 与 message)。
 
-        限速等待与重试退避均在信号量之外完成，仅实际网络请求占槽；实时快照与长批次
-        使用独立槽位，防止财务/历史同步阻塞实时行情。
+        短间隔节流预约置于槽位信号量之内，防止慢请求释放时多等待线程同时突发；
+        实时快照使用独立槽位与节流预约，不受长批次排队或取消空洞阻塞。
         """
-        slots = _REALTIME_SLOTS if path in _REALTIME_PATHS else _REQUEST_SLOTS
+        is_realtime = (path in _REALTIME_PATHS) if realtime is None else realtime
+        slots = _REALTIME_SLOTS if is_realtime else _REQUEST_SLOTS
         is_financial = path.startswith("/api/a-share/financials/")
         # 全市场逐股采集会遇到偶发断流；只重试幂等 GET 的传输错误，
         # 每次仍经过共享限速。HTTP/业务限流及数据错误直接传播。
@@ -159,11 +196,14 @@ class FuyaoClient:
                 raise CancelledError("扶摇取数已取消")
             if is_financial:
                 _wait_financial_request_slot(cancel_event)
-            _wait_request_slot(cancel_event)
-            if cancel_event is not None and cancel_event.is_set():
-                raise CancelledError("扶摇取数已取消")
             try:
                 with slots:
+                    if is_realtime:
+                        _wait_realtime_request_slot(cancel_event)
+                    else:
+                        _wait_request_slot(cancel_event)
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise CancelledError("扶摇取数已取消")
                     return self._request(path, params)
             except FuyaoError as exc:
                 if (attempt >= 2 or not isinstance(exc.__cause__, (
@@ -212,7 +252,11 @@ class FuyaoClient:
         实测响应(2026-08): data={timestamp, total, item}; 官方文档示例为
         data={count, data}。两者都兼容, 以实测为准。
         """
-        data = self._get("/api/a-share/prices/snapshot", {"limit": limit, "offset": offset})
+        data = self._get(
+            "/api/a-share/prices/snapshot",
+            {"limit": limit, "offset": offset},
+            realtime=True,
+        )
         try:
             server_ts = int(data.get("timestamp") or 0)
         except (TypeError, ValueError):
@@ -266,7 +310,7 @@ class FuyaoClient:
         if not thscodes:
             return [], 0
         joined = ",".join(thscodes[:627])
-        data = self._get("/api/a-share-index/prices/snapshot", {"thscodes": joined})
+        data = self._get("/api/a-share-index/prices/snapshot", {"thscodes": joined}, realtime=True)
         try:
             server_ts = int(data.get("timestamp") or 0)
         except (TypeError, ValueError):
@@ -406,6 +450,7 @@ class FuyaoClient:
             "/api/a-share/prices/snapshot",
             {"thscodes": ",".join(thscodes[:100])},
             cancel_event=cancel_event,
+            realtime=False,
         )
         rows = data.get("item")
         return rows if isinstance(rows, list) else []

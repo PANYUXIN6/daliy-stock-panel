@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import calendar
 import json
+import logging
 import re
 import threading
 from collections.abc import Callable, Iterable
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -23,9 +24,11 @@ from app.services.financial_snapshot import read_table
 from app.services.fs_utils import atomic_write_text
 from app.tickflow.capabilities import Cap, CapabilitySet
 
+logger = logging.getLogger(__name__)
 _guard = threading.Lock()
 _flights: dict[tuple, Future] = {}
 _runtimes: dict[Path, tuple] = {}
+_PREPARE_BATCH_COMMIT_SIZE = 20
 _SYMBOL = re.compile(r"[0-9]{6}\.(SH|SZ|BJ)\Z")
 FACTOR_TABLES = {
     "gross_margin_latest": "income", "net_margin_latest": "income",
@@ -365,6 +368,171 @@ def _commit_prepared_batch(
     publish_data_update(data_dir, ["financials"])
 
 
+def _is_cancel_error(exc: BaseException | None, cancel_event) -> bool:
+    if cancel_event is not None and cancel_event.is_set():
+        return True
+    if exc is None:
+        return False
+    from app.services.pipeline_jobs import JobCancelledError
+    return isinstance(exc, (JobCancelledError, CancelledError))
+
+
+def _release_batch_flights(
+    table: str,
+    pending_flights: list[tuple[tuple, Future, str, int]],
+    exc: BaseException | None = None,
+) -> None:
+    items = list(pending_flights)
+    pending_flights.clear()
+    with _guard:
+        for flight_key, _fut, _sym, _nrows in items:
+            _flights.pop(flight_key, None)
+    for _flight_key, fut, sym, nrows in items:
+        if fut.done():
+            continue
+        if exc is not None:
+            fut.set_exception(exc)
+        else:
+            fut.set_result({
+                "symbol": sym, "table": table, "rows": nrows,
+                "reused": False, "complete": True, "missing_periods": [],
+            })
+
+
+def _fetch_validated_symbol(
+    table: str, symbol: str, source: str, capset: CapabilitySet, cancel_event,
+) -> pl.DataFrame:
+    fetched = financial_sync._fetch_table(
+        table, [symbol], capset, latest_only=False, cancel_event=cancel_event,
+    )
+    _check_cancel(cancel_event)
+    if preferences.get_financial_provider() != source:
+        raise ValueError("财务数据源已改变，请重新获取")
+    if fetched.is_empty():
+        raise ValueError("数据源未返回该股票的可用财务数据")
+    if not {"symbol", "period_end", "source"} <= set(fetched.columns):
+        raise ValueError("财务数据缺少股票代码、报告期或来源，未保存")
+    if (set(fetched["symbol"].to_list()) != {symbol}
+            or set(fetched["source"].to_list()) != {source}):
+        raise ValueError("财务数据超出请求的股票或数据源范围，未保存")
+    return fetched
+
+
+def _prepare_table_batch(
+    data_dir: Path,
+    capset: CapabilitySet,
+    table: str,
+    source: str,
+    pending: list[str],
+    *,
+    today: str,
+    before_write: Callable[[], None] | None,
+    cancel_event,
+    failures: list[str],
+) -> None:
+    """多股批量准备：维护 _flights 单飞去重，分段及非取消异常兜底提交已校验成果。"""
+    resolved_dir = data_dir.resolve()
+    path = data_dir / "financials" / table / "part.parquet"
+    batch_items: list[tuple[str, pl.DataFrame]] = []
+    pending_flights: list[tuple[tuple, Future, str, int]] = []
+    seen_symbols: set[str] = set()
+    waited_any = False
+
+    def _flush_batch() -> None:
+        if not batch_items:
+            _release_batch_flights(table, pending_flights)
+            return
+        items = list(batch_items)
+        batch_items.clear()
+        try:
+            _commit_prepared_batch(
+                data_dir, table, source, items,
+                today=today, before_write=before_write, cancel_event=cancel_event,
+            )
+        except BaseException as commit_exc:
+            _release_batch_flights(table, pending_flights, commit_exc)
+            raise
+        _release_batch_flights(table, pending_flights)
+
+    abort_exc: BaseException | None = None
+    try:
+        for raw_symbol in pending:
+            _check_cancel(cancel_event)
+            try:
+                symbol = validate_symbol(raw_symbol)
+            except ValueError as exc:
+                failures.append(f"{raw_symbol}: {exc}")
+                continue
+            if symbol in seen_symbols:
+                continue
+            seen_symbols.add(symbol)
+            flight_key = (resolved_dir, source, table, symbol, None, None, False)
+            with _guard:
+                existing_future = _flights.get(flight_key)
+                if existing_future is None:
+                    my_future: Future = Future()
+                    _flights[flight_key] = my_future
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                waited_any = True
+                try:
+                    existing_future.result()
+                except ValueError as exc:
+                    failures.append(f"{raw_symbol}: {exc}")
+                continue
+            try:
+                if waited_any:
+                    with financial_sync.financial_write_lock:
+                        saved = _receipt(data_dir, table, symbol, source)
+                        if saved.get("checked_on") == today and not saved.get("pending_periods"):
+                            source_rows = _source_rows(read_table(path), source, symbol)
+                            already_ready = not source_rows.is_empty()
+                        else:
+                            source_rows = pl.DataFrame()
+                            already_ready = False
+                    if already_ready:
+                        with _guard:
+                            _flights.pop(flight_key, None)
+                        my_future.set_result({
+                            "symbol": symbol, "table": table, "rows": len(source_rows),
+                            "reused": True, "complete": True, "missing_periods": [],
+                        })
+                        continue
+                fetched = _fetch_validated_symbol(table, symbol, source, capset, cancel_event)
+            except BaseException as exc:
+                with _guard:
+                    _flights.pop(flight_key, None)
+                if not my_future.done():
+                    my_future.set_exception(exc)
+                if isinstance(exc, ValueError):
+                    failures.append(f"{raw_symbol}: {exc}")
+                    continue
+                raise
+            batch_items.append((symbol, fetched))
+            pending_flights.append((flight_key, my_future, symbol, len(fetched)))
+            if len(batch_items) >= _PREPARE_BATCH_COMMIT_SIZE:
+                _flush_batch()
+    except BaseException as exc:
+        abort_exc = exc
+        raise
+    finally:
+        if batch_items and not _is_cancel_error(abort_exc, cancel_event):
+            try:
+                _flush_batch()
+            except BaseException as commit_exc:
+                if abort_exc is None:
+                    raise
+                logger.warning("财务批量准备异常后保底提交失败 (%s): %s", table, commit_exc)
+        elif pending_flights:
+            cancel_err = abort_exc
+            if cancel_err is None:
+                from app.services.pipeline_jobs import JobCancelledError
+                cancel_err = JobCancelledError("financial_demand")
+            _release_batch_flights(table, pending_flights, cancel_err)
+
+
 def prepare_tables(data_dir: Path, frame: pl.DataFrame, tables: Iterable[str], *,
                    cancel_event=None, before_write=None) -> None:
     tables = sorted(set(tables))
@@ -383,8 +551,14 @@ def prepare_tables(data_dir: Path, frame: pl.DataFrame, tables: Iterable[str], *
             before_write = require_current_session
     supported = supported_tables(capset)
     failures = []
-    symbols = sorted(frame["symbol"].unique().to_list())
-    resolved_dir = data_dir.resolve()
+    valid_symbols: set[str] = set()
+    invalid_symbols: set[str] = set()
+    for raw_symbol in frame["symbol"].unique().to_list():
+        try:
+            valid_symbols.add(validate_symbol(raw_symbol))
+        except ValueError:
+            invalid_symbols.add(raw_symbol)
+    symbols = sorted(valid_symbols) + sorted(invalid_symbols)
     for table in tables:
         # Whole-table readiness is evaluated once per batch, not once per stock.
         ready = set()
@@ -416,40 +590,11 @@ def prepare_tables(data_dir: Path, frame: pl.DataFrame, tables: Iterable[str], *
                 except ValueError as exc:
                     failures.append(f"{symbol}: {exc}")
             continue
-        # 多股批量准备：逐股拉取校验后按表一次性持锁合并提交，避免 N 次全表覆写。
-        batch_items: list[tuple[str, pl.DataFrame]] = []
-        for raw_symbol in pending:
-            _check_cancel(cancel_event)
-            try:
-                symbol = validate_symbol(raw_symbol)
-                flight_key = (resolved_dir, source, table, symbol, None, None, False)
-                with _guard:
-                    in_flight = flight_key in _flights
-                if in_flight:
-                    fetch_stock(data_dir, capset, symbol, table,
-                                before_write=before_write, cancel_event=cancel_event)
-                    continue
-                fetched = financial_sync._fetch_table(
-                    table, [symbol], capset, latest_only=False, cancel_event=cancel_event,
-                )
-                _check_cancel(cancel_event)
-                if preferences.get_financial_provider() != source:
-                    raise ValueError("财务数据源已改变，请重新获取")
-                if fetched.is_empty():
-                    raise ValueError("数据源未返回该股票的可用财务数据")
-                if not {"symbol", "period_end", "source"} <= set(fetched.columns):
-                    raise ValueError("财务数据缺少股票代码、报告期或来源，未保存")
-                if (set(fetched["symbol"].to_list()) != {symbol}
-                        or set(fetched["source"].to_list()) != {source}):
-                    raise ValueError("财务数据超出请求的股票或数据源范围，未保存")
-                batch_items.append((symbol, fetched))
-            except ValueError as exc:
-                failures.append(f"{raw_symbol}: {exc}")
-        if batch_items:
-            _commit_prepared_batch(
-                data_dir, table, source, batch_items,
-                today=today, before_write=before_write, cancel_event=cancel_event,
-            )
+        _prepare_table_batch(
+            data_dir, capset, table, source, pending,
+            today=today, before_write=before_write, cancel_event=cancel_event,
+            failures=failures,
+        )
     if failures:
         raise ValueError(f"财务数据准备未完成（{len(failures)}项）：" + "；".join(failures[:3]))
 

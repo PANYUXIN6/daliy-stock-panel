@@ -416,3 +416,65 @@ def test_regulatory_stance_cache_invalidates_on_announcement_snapshot_refresh(tm
     assert third["stance"] == "tight"
     assert third["halt_checks"][0]["is_matter_halt"] is False
     assert third["halt_checks"][0]["announcement_tag"] == "停牌核查"
+
+
+def test_regulatory_stance_cache_invalidates_on_older_partition_inplace_repair(tmp_path):
+    """回归 [P2 #18]: 4~90 个交易日内原位修补历史分区（不改变父目录 mtime）必须可靠失效缓存。"""
+    import os
+
+    days = _days(14)
+    _write_flat_sh_index(tmp_path, days)
+    _write_instruments(tmp_path, [("600010.SH", "测试股"), ("600000.SH", "基准股")])
+
+    # 初始：所有交易日均平盘无涨停无异动 -> stance=neutral, insufficient_sample=True
+    for d in days:
+        _write_15col_enriched(tmp_path, d, [
+            _bar15("600000.SH", d, 10.0),
+            _bar15("600010.SH", d, 10.0),
+        ])
+
+    repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        enriched_latest_date=lambda: date.fromisoformat(days[-1]),
+        get_enriched_latest=lambda: (pl.DataFrame(), None),
+    )
+    target = date.fromisoformat(days[-1])
+
+    first = get_regulatory_stance(repo, as_of=target)
+    assert first["stance"] == "neutral"
+    assert first["halt_checks"] == []
+
+    # 在距 as_of 6 个交易日之前（超出最近 3 日窗口）原位修补 enriched 分区 + 停牌文件：
+    # 600010.SH 在 days[5..7] 走 3 连板后于 days[8] 停牌（days[8] 距 days[13] 为 5 个交易日）
+    repaired_prices = {days[5]: (11.0, 1), days[6]: (12.1, 2), days[7]: (13.31, 3)}
+    for d_str, (px, boards) in repaired_prices.items():
+        part = tmp_path / "kline_daily_enriched" / f"date={d_str}" / "part.parquet"
+        prev_mt = part.stat().st_mtime_ns
+        _write_15col_enriched(tmp_path, d_str, [
+            _bar15("600000.SH", d_str, 10.0),
+            _bar15("600010.SH", d_str, px, boards_up=boards),
+        ])
+        st = part.stat()
+        if st.st_mtime_ns == prev_mt:
+            os.utime(part, ns=(st.st_atime_ns, prev_mt + 10_000_000))
+
+    # 原位覆写 days[8] 剔除 600010.SH 并标记停牌（同样早于最近 3 日窗口）
+    halt_day = days[8]
+    halt_part = tmp_path / "kline_daily_enriched" / f"date={halt_day}" / "part.parquet"
+    prev_halt_mt = halt_part.stat().st_mtime_ns
+    _write_15col_enriched(tmp_path, halt_day, [_bar15("600000.SH", halt_day, 10.0)])
+    st = halt_part.stat()
+    if st.st_mtime_ns == prev_halt_mt:
+        os.utime(halt_part, ns=(st.st_atime_ns, prev_halt_mt + 10_000_000))
+
+    ts_dir = tmp_path / "trading_status"
+    ts_dir.mkdir(parents=True, exist_ok=True)
+    (ts_dir / f"{halt_day}.json").write_text(
+        json.dumps([{"symbol": "600010.SH", "date": halt_day, "confirmed": True}]),
+        encoding="utf-8",
+    )
+
+    second = get_regulatory_stance(repo, as_of=target)
+    assert second["stance"] == "tight"
+    assert len(second["halt_checks"]) == 1
+    assert second["halt_checks"][0]["halt_date"] == halt_day

@@ -30,22 +30,25 @@ class _RuntimeBusBridge:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._clients: set[tuple[asyncio.AbstractEventLoop, asyncio.Event, collections.deque]] = set()
+        self._next_token = 0
+        self._clients: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Event, collections.deque]] = {}
         self._started = False
 
     def _ensure_started(self) -> None:
         if self._started:
             return
-        self._started = True
-        threading.Thread(target=self._run, daemon=True, name="intraday-sse-bridge").start()
-
-    def _run(self) -> None:
         from app.services.shared_runtime import runtime_bus
         updates = runtime_bus.subscribe()
+        self._started = True
+        threading.Thread(
+            target=self._run, args=(updates,), daemon=True, name="intraday-sse-bridge",
+        ).start()
+
+    def _run(self, updates) -> None:
         while True:
             event = updates.get()
             with self._lock:
-                targets = list(self._clients)
+                targets = list(self._clients.values())
             for loop, wake, buf in targets:
                 buf.append(event)
                 with contextlib.suppress(RuntimeError):
@@ -53,16 +56,18 @@ class _RuntimeBusBridge:
 
     def register(
         self, loop: asyncio.AbstractEventLoop, wake: asyncio.Event,
-    ) -> tuple[asyncio.AbstractEventLoop, asyncio.Event, collections.deque]:
-        client = (loop, wake, collections.deque(maxlen=200))
+    ) -> tuple[int, collections.deque]:
+        buf: collections.deque = collections.deque(maxlen=200)
         with self._lock:
-            self._clients.add(client)
+            self._next_token += 1
+            token = self._next_token
+            self._clients[token] = (loop, wake, buf)
             self._ensure_started()
-        return client
+        return token, buf
 
-    def unregister(self, client: tuple[asyncio.AbstractEventLoop, asyncio.Event, collections.deque]) -> None:
+    def unregister(self, token: int) -> None:
         with self._lock:
-            self._clients.discard(client)
+            self._clients.pop(token, None)
 
 
 _runtime_bridge = _RuntimeBusBridge()
@@ -196,16 +201,21 @@ async def quote_stream(request: Request):
 
         loop = asyncio.get_running_loop()
         wake = asyncio.Event()
+
+        def _signal_wake() -> None:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(wake.set)
+
         sub = qs.subscribe()
-        sub.set_wakeup(lambda: loop.call_soon_threadsafe(wake.set))
-        bus_client = _runtime_bridge.register(loop, wake)
-        updates_buf = bus_client[2]
+        bus_token: int | None = None
         last_session_check = time.monotonic()
         try:
+            sub.set_wakeup(_signal_wake)
+            bus_token, updates_buf = _runtime_bridge.register(loop, wake)
             while True:
                 now = time.monotonic()
                 if now - last_session_check >= _SSE_SESSION_CHECK_INTERVAL_S:
-                    if not await asyncio.to_thread(_session_valid, owner.session_token):
+                    if not await asyncio.to_thread(_session_valid, owner.session_token, owner.data_dir):
                         return
                     last_session_check = time.monotonic()
 
@@ -272,7 +282,8 @@ async def quote_stream(request: Request):
                             await asyncio.wait_for(wake.wait(), timeout=remaining)
         finally:
             sub.set_wakeup(None)
-            _runtime_bridge.unregister(bus_client)
+            if bus_token is not None:
+                _runtime_bridge.unregister(bus_token)
             qs.unsubscribe(sub)
 
     return EventSourceResponse(event_generator())

@@ -150,3 +150,64 @@ def test_index_live_write_without_monitor_rules(monkeypatch) -> None:
 
     assert repo.merge_calls == [("index", ["000001.SH"])]
     assert ("index", True, ["000001.SH"]) in flush_calls
+
+
+def test_mixed_batch_computes_index_change_fields_when_stock_has_them(monkeypatch) -> None:
+    """单批构帧中股票携带 change_pct/change_amount 而指数缺失时，指数仍按 last_price/prev_close 补算。"""
+    from datetime import datetime
+    from datetime import time as dt_time
+
+    import pytest
+
+    import app.services.quote_service as qs_module
+    from app.market_time import CN_TZ, cn_today
+    from app.services.quote_service import QuoteService
+
+    qs = QuoteService()
+    monkeypatch.setattr(qs_module, "_persist_last_fetch", lambda ms: None)
+    monkeypatch.setattr(qs, "_update_volume_delta", lambda *a, **k: None)
+    monkeypatch.setattr(qs, "_broadcast_quote_updated", lambda: None)
+
+    ts = int(datetime.combine(cn_today(), dt_time(10, 0), tzinfo=CN_TZ).timestamp() * 1000)
+    records = [
+        # 自定义源股票自带 change_pct/change_amount
+        {
+            "symbol": "600000.SH", "last_price": 10.5, "prev_close": 10.0,
+            "open": 10.1, "high": 10.6, "low": 10.0, "volume": 1000.0, "amount": 10500.0,
+            "change_pct": 0.05, "change_amount": 0.5, "timestamp": ts,
+        },
+        # 自定义源指数缺失 change_pct/change_amount，在单批构帧后会继承 null 列
+        {
+            "symbol": "000001.SH", "last_price": 3030.0, "prev_close": 3000.0,
+            "open": 3005.0, "high": 3040.0, "low": 2995.0, "volume": 50000.0, "amount": 1.5e8,
+            "timestamp": ts,
+        },
+        # 自带值指数应保留原始字段口径（小数 -> 百分数）
+        {
+            "symbol": "399001.SZ", "last_price": 10200.0, "prev_close": 10000.0,
+            "open": 10050.0, "high": 10250.0, "low": 10000.0, "volume": 40000.0, "amount": 1.2e8,
+            "change_pct": 0.025, "change_amount": 250.0, "timestamp": ts,
+        },
+        # prev_close == 0 不产生 inf
+        {
+            "symbol": "399006.SZ", "last_price": 2000.0, "prev_close": 0.0,
+            "open": 2000.0, "high": 2000.0, "low": 2000.0, "volume": 100.0, "amount": 2e5,
+            "timestamp": ts,
+        },
+    ]
+
+    qs._process_full_market_records(records, t0=0.0, now_ts=0.0)
+    cached = qs._index_quotes_cache
+    assert cached is not None and cached.height == 3
+
+    sh = cached.filter(pl.col("symbol") == "000001.SH")
+    assert sh["change_pct"][0] == pytest.approx(1.0)
+    assert sh["change_amount"][0] == pytest.approx(30.0)
+
+    sz = cached.filter(pl.col("symbol") == "399001.SZ")
+    assert sz["change_pct"][0] == pytest.approx(2.5)
+    assert sz["change_amount"][0] == pytest.approx(250.0)
+
+    cyb = cached.filter(pl.col("symbol") == "399006.SZ")
+    assert cyb["change_pct"][0] is None
+    assert cyb["change_amount"][0] == pytest.approx(2000.0)

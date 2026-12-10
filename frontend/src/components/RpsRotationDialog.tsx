@@ -81,6 +81,9 @@ export function RpsRotationDialog({ onClose, kind = 'concept' }: Props) {
   useEffect(() => {
     cancelAnalysis()
     setAnalyzing(false)
+    setAnalysis('')
+    setAnalysisMeta(null)
+    setAnalysisError('')
   }, [days, level, kind, cancelAnalysis])
 
   const runAnalysis = useCallback(async (daysParam: number, focusParam: string) => {

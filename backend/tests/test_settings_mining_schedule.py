@@ -21,7 +21,7 @@ def test_retired_mining_schedule_is_absent_and_cannot_be_enabled(private_owner):
             "mining_budget_profile": "balanced",
         })
         assert response.status_code == 404
-        assert preferences.get_mining_schedule() == legacy
+        assert {k: preferences.load().get(k) for k in legacy} == legacy
         # Existing enabled preferences must also stay out of the public response.
         preferences.save({"mining_schedule_enabled": True})
         result = client.get("/api/settings/preferences")

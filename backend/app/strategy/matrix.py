@@ -926,11 +926,6 @@ def rolling_mean(values: np.ndarray, window: int) -> np.ndarray:
     return _rolling_reduce(source, window, np.mean)
 
 
-def rolling_sum(values: np.ndarray, window: int) -> np.ndarray:
-    source = np.asarray(values, dtype=np.float32)
-    return _rolling_reduce(source, window, np.sum)
-
-
 def rolling_std(values: np.ndarray, window: int, *, ddof: int = 0) -> np.ndarray:
     source = np.asarray(values, dtype=np.float32)
     return _rolling_reduce(
@@ -1105,67 +1100,6 @@ def valid_rolling_sum(
     valid = np.asarray(valid_mask, dtype=bool) & np.isfinite(source)
     index = _resolve_valid_bar_index(source, valid, bar_index)
     return _valid_rolling_reduce(source, valid, window, _VALID_REDUCE_SUM, bar_index=index)
-
-
-def rolling_quantile(values: np.ndarray, window: int, quantile: float) -> np.ndarray:
-    source = np.asarray(values, dtype=np.float32)
-    q = float(quantile)
-    if not 0.0 <= q <= 1.0:
-        raise ValueError("rolling quantile must be in [0, 1]")
-    return _rolling_reduce(
-        source,
-        window,
-        lambda view, axis: np.quantile(view, q, axis=axis),
-        materialized_window_budget_bytes=_ROLLING_MATERIALIZED_WINDOW_BUDGET_BYTES,
-    )
-
-
-def ewm_adjust_false(
-    values: np.ndarray,
-    *,
-    span: int | None = None,
-    alpha: float | None = None,
-) -> np.ndarray:
-    """Pandas-compatible EWM mean for ``adjust=False, ignore_na=False``."""
-    if alpha is None:
-        if span is None or span <= 0:
-            raise ValueError("span must be positive when alpha is omitted")
-        alpha = 2.0 / (float(span) + 1.0)
-    if not 0.0 < float(alpha) <= 1.0:
-        raise ValueError("alpha must be in (0, 1]")
-
-    source = np.asarray(values, dtype=np.float32)
-    alpha_value = float(alpha)
-
-    def _compute() -> np.ndarray:
-        out = np.full(source.shape, np.nan, dtype=np.float32)
-        weighted = np.zeros(source.shape[1], dtype=np.float64)
-        old_weight = np.ones(source.shape[1], dtype=np.float64)
-        initialized = np.zeros(source.shape[1], dtype=bool)
-        decay = 1.0 - alpha_value
-
-        for time_id in range(source.shape[0]):
-            row = source[time_id].astype(np.float64, copy=False)
-            finite = np.isfinite(row)
-            continuing = finite & initialized
-            starting = finite & ~initialized
-
-            old_weight[initialized] *= decay
-            if continuing.any():
-                denominator = old_weight[continuing] + alpha_value
-                weighted[continuing] = (
-                    old_weight[continuing] * weighted[continuing]
-                    + alpha_value * row[continuing]
-                ) / denominator
-                old_weight[continuing] = 1.0
-            if starting.any():
-                weighted[starting] = row[starting]
-                old_weight[starting] = 1.0
-                initialized[starting] = True
-            out[time_id, initialized] = weighted[initialized].astype(np.float32)
-        return out
-
-    return _compute()
 
 
 @njit(cache=True, nogil=True, parallel=True)

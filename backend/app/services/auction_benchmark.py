@@ -140,13 +140,39 @@ def _read_day_bars(
         return pl.DataFrame()
 
 
+def _has_formal_enriched_partition(data_dir: Path, d: date_cls) -> bool:
+    """判断指定日期的 kline_daily_enriched 是否存在正式收盘数据（含 quote_ts 为空行）。"""
+    root = data_dir / "kline_daily_enriched" / f"date={d.isoformat()}"
+    try:
+        files = sorted(root.glob("*.parquet"))
+    except OSError:
+        return False
+    if not files:
+        return False
+    for f in files:
+        try:
+            schema = pl.read_parquet_schema(f)
+            lf = pl.scan_parquet(f)
+            if "quote_ts" in schema:
+                lf = lf.filter(pl.col("quote_ts").is_null())
+            if lf.limit(1).collect().height > 0:
+                return True
+        except (OSError, pl.exceptions.PolarsError):
+            continue
+    return False
+
+
 def _load_qfq_bars(data_dir: Path, dates: list[date_cls], symbols: list[str]) -> dict[tuple[str, date_cls], tuple[float, float]]:
-    """加载多日同基准前复权 (open, close)；优先消费 kline_daily_enriched，缺省时用 kline_daily + adj_factor。"""
+    """加载多日同基准前复权 (open, close)；全窗口均具备正式 enriched 时消费之，否则统一回退 kline_daily + adj_factor。"""
     if not dates or not symbols:
         return {}
-    use_enriched = any((data_dir / "kline_daily_enriched" / f"date={d.isoformat()}").is_dir() for d in dates)
+    use_enriched = all(_has_formal_enriched_partition(data_dir, d) for d in dates)
     folder = "kline_daily_enriched" if use_enriched else "kline_daily"
     frames = [df for d in dates if not (df := _read_day_bars(data_dir, folder, d, symbols)).is_empty()]
+    if not frames and not use_enriched:
+        # 仅存在部分日期正式 enriched 而本地无 kline_daily 时（如盘中快照混入次日目录），降级读取正式 enriched 分区
+        frames = [df for d in dates if not (df := _read_day_bars(data_dir, "kline_daily_enriched", d, symbols)).is_empty()]
+        use_enriched = True
     if not frames:
         return {}
     combined = pl.concat(frames).unique(subset=["symbol", "date"], keep="last", maintain_order=True)

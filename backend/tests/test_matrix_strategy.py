@@ -659,3 +659,80 @@ def test_strategy_engine_run_all_builds_one_shared_matrix():
     assert build.call_count == 1
     assert results["macd_golden"].total == 1
     assert results["macd_copy"].total == 1
+
+
+def _market_row(symbol: str, day: int, price: float, **overrides) -> dict:
+    return {
+        "symbol": symbol,
+        "name": symbol,
+        "date": date(2024, 1, 1) + timedelta(days=day),
+        "open": overrides.get("open", price),
+        "high": overrides.get("high", price),
+        "low": overrides.get("low", price),
+        "close": overrides.get("close", price),
+        "volume": overrides.get("volume", 100_000.0),
+        "signal_limit_up": overrides.get("signal_limit_up", False),
+        "signal_limit_down": overrides.get("signal_limit_down", False),
+    }
+
+
+def test_build_market_data_matrix_sparse_alignment_is_stable_readonly_and_not_forward_filled():
+    """补回 [P2 #22]: build_market_data_matrix 稀疏对齐、只读、不前向填充且与输入行序无关。"""
+    panel = pl.DataFrame([
+        _market_row("B", 1, 20.0),
+        _market_row("A", 2, 12.0),
+        _market_row("A", 0, 10.0),
+    ])
+    matrix = build_market_data_matrix(panel)
+
+    assert matrix.symbols == ("A", "B")
+    assert matrix.timestamp_labels == ("2024-01-01", "2024-01-02", "2024-01-03")
+    assert matrix.shape == (3, 2)
+    assert np.isnan(matrix.close[1, 0])
+    assert matrix.tradable[1, 0] == 0
+    assert matrix.close.flags.writeable is False
+    assert matrix.tradable.flags.writeable is False
+
+    reversed_matrix = build_market_data_matrix(panel.reverse())
+    np.testing.assert_allclose(matrix.close, reversed_matrix.close, equal_nan=True)
+    np.testing.assert_array_equal(matrix.tradable, reversed_matrix.tradable)
+
+
+def test_build_market_data_matrix_rejects_duplicate_timestamp_symbol():
+    """补回 [P2 #22]: 重复 (timestamp, symbol) 必须显式拒绝。"""
+    panel = pl.DataFrame([_market_row("A", 0, 10.0), _market_row("A", 0, 11.0)])
+    with pytest.raises(ValueError, match="unique timestamp/symbol"):
+        build_market_data_matrix(panel)
+
+
+def test_build_market_data_matrix_intraday_timestamps_share_daily_session_id():
+    """补回 [P2 #22]: 同日多根分钟 K 必须归并到同一个 session_id。"""
+    panel = pl.DataFrame({
+        "symbol": ["A", "A", "A"],
+        "datetime": [
+            "2024-01-01 09:30:00",
+            "2024-01-01 10:30:00",
+            "2024-01-02 09:30:00",
+        ],
+        "open": [10.0, 10.1, 10.2],
+        "high": [10.0, 10.1, 10.2],
+        "low": [10.0, 10.1, 10.2],
+        "close": [10.0, 10.1, 10.2],
+        "volume": [100.0, 100.0, 100.0],
+    }).with_columns(pl.col("datetime").str.to_datetime())
+
+    matrix = build_market_data_matrix(panel)
+    assert matrix.session_ids.tolist() == [0, 0, 1]
+
+
+def test_build_market_data_matrix_tradable_matches_suspension_rules():
+    """补回 [P2 #22]: 停牌判定契约（零量平价不可交易，零量有波动可交易，零价不可交易）。"""
+    panel = pl.DataFrame([
+        _market_row("A", 0, 10.0, volume=100.0),
+        _market_row("B", 0, 10.0, volume=0.0),
+        _market_row("C", 0, 10.0, volume=0.0, high=11.0, low=9.0),
+        _market_row("D", 0, 0.0, volume=100.0),
+    ])
+    matrix = build_market_data_matrix(panel)
+    tradable = dict(zip(matrix.symbols, matrix.tradable[0].tolist(), strict=True))
+    assert tradable == {"A": 1, "B": 0, "C": 1, "D": 0}

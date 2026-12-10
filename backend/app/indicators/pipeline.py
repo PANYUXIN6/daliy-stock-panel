@@ -2161,15 +2161,14 @@ def compute_enriched_today(
     rsv = pl.when(kdj_range > 0).then((pl.col("close") - kdj_ln) / kdj_range * 100)
     prev_k = pl.col("kdj_k")
     prev_d = pl.col("kdj_d")
-    k_today = (
-        pl.when(rsv.is_not_null())
-        .then(pl.when(prev_k.is_not_null()).then(rsv / 3 + prev_k * 2 / 3).otherwise(rsv))
-        .otherwise(prev_k)
+    # 与全量 compute_indicators (ewm_mean(..., ignore_nulls=True)) 及矩阵路径同口径：
+    # 9 日零振幅时 RSV 无定义 -> 当日 kdj_k/d/j 置空；次日突破时由 live_agg 携带的
+    # 最近非空 kdj_k/kdj_d 继续递推。
+    k_today = pl.when(rsv.is_not_null()).then(
+        pl.when(prev_k.is_not_null()).then(rsv / 3 + prev_k * 2 / 3).otherwise(rsv)
     )
-    d_today = (
-        pl.when(rsv.is_not_null() & k_today.is_not_null())
-        .then(pl.when(prev_d.is_not_null()).then(k_today / 3 + prev_d * 2 / 3).otherwise(k_today))
-        .otherwise(prev_d)
+    d_today = pl.when(rsv.is_not_null() & k_today.is_not_null()).then(
+        pl.when(prev_d.is_not_null()).then(k_today / 3 + prev_d * 2 / 3).otherwise(k_today)
     )
     df = df.with_columns([
         k_today.alias("kdj_k"),

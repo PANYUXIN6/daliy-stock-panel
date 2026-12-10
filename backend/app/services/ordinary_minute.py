@@ -53,7 +53,7 @@ def collection_pool(repo) -> dict[str, list[str]]:
 
 
 def collect_minutes(repo, capset, groups: dict[str, list[str]], start: datetime, end: datetime, on_progress=None, *, should_collect=None) -> int:
-    """按资产与provider路由采集并写现有分钟分区；调用方持采集锁。"""
+    """按资产与provider路由采集并写现有分钟分区；仅在写盘阶段持采集锁。"""
     import polars as pl
 
     from app.jobs.daily_pipeline import _refresh_single_view

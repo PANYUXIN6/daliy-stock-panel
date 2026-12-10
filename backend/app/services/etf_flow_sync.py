@@ -252,38 +252,37 @@ def sync_board(repo, capset, *, days: int = 22, full_history: bool = False, prog
         minute_days = [day for day in requested[1:] if not profiles.get(day, {}).get("complete")
                        or any(p["index_close"] is None for p in profiles.get(day, {}).get("points", []))
                        or day in sessions[-2:]]
-        # 以不超过20个交易日分段，复用现有分钟路由及写入互斥；空响应保留缺口。
+        # 以不超过20个交易日分段，复用现有分钟路由；collect_minutes 仅在写盘临界区持锁，空响应保留缺口。
         if ordinary_minute.minute_allowed(capset):
-            with ordinary_minute.MINUTE_COLLECTION_LOCK:
-                batches = []
-                for day in minute_days:
-                    if (not batches or len(batches[-1]) >= 20
-                            or (date.fromisoformat(day) - date.fromisoformat(batches[-1][0])).days > 27):
-                        batches.append([])
-                    batches[-1].append(day)
-                for offset, batch in enumerate(batches):
-                    report(70 + int(25 * offset / max(1, len(batches))),
-                           f"同步分钟行情 {batch[0]} 至 {batch[-1]}…")
-                    begin = datetime.combine(date.fromisoformat(batch[0]), time(9, 30), tzinfo=CN_TZ)
-                    end = min(now, datetime.combine(date.fromisoformat(batch[-1]), time(15), tzinfo=CN_TZ))
-                    if begin >= end:
-                        continue
-                    attempt(f"分钟行情 {batch[0]}至{batch[-1]}", lambda begin=begin, end=end, offset=offset, batch=batch: ordinary_minute.collect_minutes(
-                        repo, capset, {"etf": list(FOCUS_SYMBOLS), "index": ["000001.SH"]}, begin, end,
-                        on_progress=lambda *_: report(70 + int(25 * offset / max(1, len(batches))),
-                                                      f"采集分钟段 {batch[0]} 至 {batch[-1]}…"),
-                        should_collect=lambda: (check() is None),
-                    ), 0)
-                    for day in batch:
-                        check()
-                        session_date = date.fromisoformat(day)
-                        profile = etf_flow.minute_profile(
-                            repo.get_minute_batch(list(FOCUS_SYMBOLS), session_date, asset_type="etf", adjust=False),
-                            repo.get_minute("000001.SH", session_date, asset_type="index"), day)
-                        # 没有任何行情的日期不伪造分钟覆盖；已有有效结果保留。
-                        if profile["as_of"] is not None:
-                            profiles[day] = profile
-                    checkpoint()
+            batches = []
+            for day in minute_days:
+                if (not batches or len(batches[-1]) >= 20
+                        or (date.fromisoformat(day) - date.fromisoformat(batches[-1][0])).days > 27):
+                    batches.append([])
+                batches[-1].append(day)
+            for offset, batch in enumerate(batches):
+                report(70 + int(25 * offset / max(1, len(batches))),
+                       f"同步分钟行情 {batch[0]} 至 {batch[-1]}…")
+                begin = datetime.combine(date.fromisoformat(batch[0]), time(9, 30), tzinfo=CN_TZ)
+                end = min(now, datetime.combine(date.fromisoformat(batch[-1]), time(15), tzinfo=CN_TZ))
+                if begin >= end:
+                    continue
+                attempt(f"分钟行情 {batch[0]}至{batch[-1]}", lambda begin=begin, end=end, offset=offset, batch=batch: ordinary_minute.collect_minutes(
+                    repo, capset, {"etf": list(FOCUS_SYMBOLS), "index": ["000001.SH"]}, begin, end,
+                    on_progress=lambda *_: report(70 + int(25 * offset / max(1, len(batches))),
+                                                  f"采集分钟段 {batch[0]} 至 {batch[-1]}…"),
+                    should_collect=lambda: (check() is None),
+                ), 0)
+                for day in batch:
+                    check()
+                    session_date = date.fromisoformat(day)
+                    profile = etf_flow.minute_profile(
+                        repo.get_minute_batch(list(FOCUS_SYMBOLS), session_date, asset_type="etf", adjust=False),
+                        repo.get_minute("000001.SH", session_date, asset_type="index"), day)
+                    # 没有任何行情的日期不伪造分钟覆盖；已有有效结果保留。
+                    if profile["as_of"] is not None:
+                        profiles[day] = profile
+                checkpoint()
         else:
             errors.append("分钟数据能力不可用")
         report(97, "核验份额、净值和交易日覆盖…")

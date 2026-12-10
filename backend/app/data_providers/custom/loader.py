@@ -33,7 +33,7 @@ _LOAD_ERRORS: list[dict] = []
 # available=False 的插件不注册进 _PROVIDERS (不可切换), 但记录状态供 UI 显示安装提示。
 _PLUGIN_STATUS: dict[str, dict] = {}
 
-_NAME_RE = re.compile(r"^[a-z0-9_]+$")
+_NAME_RE = re.compile(r"^[a-z0-9_]+\Z")
 
 
 def plugins_dir() -> Path:

@@ -145,6 +145,7 @@ class JobStore:
         self._stage_started_at: dict[str, str] = {}
         self._pending_writes: dict[str, tuple[int, dict[str, Any]]] = {}
         self._write_seq: int = 0
+        self._flushed_seq: dict[str, int] = {}
         self._lock = threading.Lock()
         self._io_lock = threading.Lock()
         self._history: dict[str, tuple[tuple[datetime, int], dict]] | None = None
@@ -154,19 +155,24 @@ class JobStore:
 
     # ===== persistence =====
 
-    def _write_file(self, job: dict[str, Any]) -> None:
+    def _write_file(self, job: dict[str, Any], *, seq: int | None = None) -> None:
         """将 job 快照写入独立 JSON 文件(在锁外执行, 经 _io_lock 保序)。"""
-        path = self._store_dir / f"{job['id']}.json"
+        job_id = job["id"]
+        path = self._store_dir / f"{job_id}.json"
         payload = json.dumps(job, ensure_ascii=False, indent=None)
         with self._io_lock:
+            if seq is not None and seq <= self._flushed_seq.get(job_id, 0):
+                return
             try:
                 atomic_write_text(path, payload)
+                if seq is not None:
+                    self._flushed_seq[job_id] = seq
             except (OSError, UnicodeError, TypeError, ValueError):
                 logger.warning("failed to write job file %s", path, exc_info=True)
 
     def _flush_snapshot(self, job_id: str, seq: int, snapshot: dict[str, Any]) -> None:
         try:
-            self._write_file(snapshot)
+            self._write_file(snapshot, seq=seq)
         finally:
             with self._lock:
                 pending = self._pending_writes.get(job_id)
@@ -225,6 +231,7 @@ class JobStore:
             for _, _, oldest in entries[:max(0, to_remove)]:
                 try:
                     oldest.unlink()
+                    self._flushed_seq.pop(oldest.stem, None)
                     removed_ids.append(oldest.stem)
                 except OSError:
                     logger.warning("failed to delete old job file %s", oldest, exc_info=True)
@@ -337,6 +344,8 @@ class JobStore:
                     return self._active_id, False
 
             job_id = uuid.uuid4().hex[:10]
+            # 必须在释放 self._lock 暴露 _active_id 之前注册取消标志，避免并发 terminate 丢失取消信号
+            _register_cancel_flag(job_id)
             # last_progress_at 锚定创建时刻: pending 阶段(executor 排队/等重任务槽)
             # 也要有「已知存活」基准, 否则从未上报进度的排队任务永远不进 reap 视野。
             created_at = _now_iso()
@@ -370,7 +379,6 @@ class JobStore:
         # 清理旧文件与 pending 落盘均在 self._lock 外执行
         self._delete_oldest()
         self._flush_snapshot(job_id, seq, snapshot)
-        _register_cancel_flag(job_id)
         return job_id, True
 
     def start(self, job_id: str) -> None:
@@ -706,6 +714,7 @@ class JobStore:
             self._pending_writes.clear()
             self._active_id = None
         with self._io_lock:
+            self._flushed_seq.clear()
             for f in self._store_dir.glob("*.json"):
                 with suppress(OSError):
                     f.unlink()

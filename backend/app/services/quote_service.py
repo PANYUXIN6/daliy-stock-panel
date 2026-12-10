@@ -1225,27 +1225,40 @@ class QuoteService:
             return pl.DataFrame()
         df = df.select(keep)
         if fetched_ms is not None:
-            timestamp = (pl.col("timestamp").fill_null(fetched_ms) if "timestamp" in df.columns
+            timestamp = (pl.col("timestamp").cast(pl.Int64, strict=False).fill_null(fetched_ms)
+                         if "timestamp" in df.columns
                          else pl.lit(fetched_ms, dtype=pl.Int64))
             df = df.with_columns(timestamp.alias("timestamp"))
-        # 自定义源可能不提供 change_pct/change_amount, 按 last_price/prev_close 补算
-        # (TickFlow 路径在 _fetch_full_market_quotes 已算好, 此处只补缺失的)
-        if "change_pct" not in df.columns and "last_price" in df.columns and "prev_close" in df.columns:
+        # 自定义源可能不提供 change_pct/change_amount（或单批构帧从股票行继承全 null 列），
+        # 按 last_price/prev_close 补算缺失值；已有值原样保留。
+        if "last_price" in df.columns and "prev_close" in df.columns:
+            last_price = pl.col("last_price").cast(pl.Float64, strict=False)
+            prev_close = pl.col("prev_close").cast(pl.Float64, strict=False)
             # prev_close=0 → inf (非合法 JSON), prev_close=null → null; 用 when 守护
-            df = df.with_columns(
-                pl.when(pl.col("prev_close") != 0)
-                .then((pl.col("last_price") - pl.col("prev_close")) / pl.col("prev_close"))
+            computed_pct = (
+                pl.when(prev_close != 0)
+                .then((last_price - prev_close) / prev_close)
                 .otherwise(None)
-                .alias("change_pct")
             )
-        if "change_amount" not in df.columns and "last_price" in df.columns and "prev_close" in df.columns:
+            computed_amount = last_price - prev_close
+            pct_expr = (
+                pl.coalesce([pl.col("change_pct").cast(pl.Float64, strict=False), computed_pct])
+                if "change_pct" in df.columns
+                else computed_pct
+            )
+            amount_expr = (
+                pl.coalesce([pl.col("change_amount").cast(pl.Float64, strict=False), computed_amount])
+                if "change_amount" in df.columns
+                else computed_amount
+            )
             df = df.with_columns(
-                (pl.col("last_price") - pl.col("prev_close")).alias("change_amount")
+                pct_expr.alias("change_pct"),
+                amount_expr.alias("change_amount"),
             )
         # change_pct / amplitude: 小数 → 百分比 (统一指数展示口径)
         for col in ("change_pct", "amplitude"):
             if col in df.columns:
-                df = df.with_columns((pl.col(col).cast(pl.Float64) * 100).alias(col))
+                df = df.with_columns((pl.col(col).cast(pl.Float64, strict=False) * 100).alias(col))
         if "last_price" in df.columns and "close" not in df.columns:
             df = df.with_columns(pl.col("last_price").alias("close"))
         return df

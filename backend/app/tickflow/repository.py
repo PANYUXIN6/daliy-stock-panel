@@ -187,15 +187,29 @@ def _live_agg_window_start(dates: pl.Series, latest: date, calendar_start: date)
     return calendar_start
 
 
-def _last_available_rows(df: pl.DataFrame, cutoff: date) -> pl.DataFrame:
-    """从已按 symbol/date 排序的数据中取每只标的最后一条有效状态。"""
+def _last_available_rows(
+    df: pl.DataFrame,
+    cutoff: date,
+    *,
+    non_null_cols: tuple[str, ...] = (),
+) -> pl.DataFrame:
+    """从已按 symbol/date 排序的数据中取每只标的最后一条有效状态。
+
+    `non_null_cols` 中指定的列取 `<= cutoff` 的最近非空值，避免 KDJ 零振幅日
+    产出 null 后丢失前序 EWM 状态。
+    """
     if df.is_empty():
         return df
-    return (
-        df.filter(pl.col("date") <= cutoff)
-        .group_by("symbol", maintain_order=True)
-        .last()
-    )
+    filtered = df.filter(pl.col("date") <= cutoff)
+    if not non_null_cols:
+        return filtered.group_by("symbol", maintain_order=True).last()
+    non_null_set = set(non_null_cols)
+    exprs = [
+        (pl.col(c).drop_nulls().last().alias(c) if c in non_null_set else pl.col(c).last())
+        for c in filtered.columns
+        if c != "symbol"
+    ]
+    return filtered.group_by("symbol", maintain_order=True).agg(exprs)
 
 
 class DataStore:
@@ -936,7 +950,9 @@ class KlineRepository:
                 ]
                 existing_state = [c for c in state_cols if c in hist_all.columns]
                 state_source = _last_available_rows(
-                    hist_all.select("date", *existing_state), latest,
+                    hist_all.select("date", *existing_state),
+                    latest,
+                    non_null_cols=("kdj_k", "kdj_d"),
                 )
                 agg_a = state_source.select(existing_state)
                 # ema5~ema60 / macd_dea 等状态取自完整历史缓存; _ema12/_ema26 与 RSI 也必须
@@ -1166,7 +1182,9 @@ class KlineRepository:
         ]
         existing_state = [c for c in state_cols if c in df_with_indicators.columns]
         agg_a = _last_available_rows(
-            df_with_indicators.select("date", *existing_state), latest,
+            df_with_indicators.select("date", *existing_state),
+            latest,
+            non_null_cols=("kdj_k", "kdj_d"),
         ).select(existing_state)
 
         return df_hist, agg_a
@@ -1686,7 +1704,9 @@ class KlineRepository:
 
         # 复用 300 天预计算 enriched 历史缓存 (与单股 get_daily 同源同判据):
         # 自选迷你蜡烛窗口 (days≤60) 完全落在缓存内, 免整树 glob 扫描;
-        # 覆盖不足 (窗口早于缓存起点 / 晚于缓存末日 / 世代变更 / symbol 不在缓存) 时回退扫描路径。
+        # (hist_max, end] 无更新磁盘分区时 (如周末/节假日或盘中未落盘) 仍命中内存缓存;
+        # 覆盖不足 (窗口早于缓存起点 / (hist_max, end] 存在更新分区 / 世代变更 / symbol 不在缓存)
+        # 时回退扫描路径, 两条路径统一后置合并 cached 实时快照。
         df = pl.DataFrame()
         hist = self._enriched_history_cache
         generation_valid = False
@@ -1700,32 +1720,45 @@ class KlineRepository:
         if generation_valid and hist is not None:
             hist_min = self._enriched_history_start
             hist_max = hist["date"].max()
-            if hist_min is not None and hist_min <= start and hist_max is not None and hist_max >= end:
+            hist_covers_end = hist_max is not None and (
+                hist_max >= end
+                or not _partition_files_in_range(
+                    self.store.data_dir / "kline_daily_enriched",
+                    hist_max + timedelta(days=1),
+                    end,
+                )
+            )
+            if hist_min is not None and hist_min <= start and hist_covers_end:
                 df = hist.filter(
                     pl.col("symbol").is_in(symbols)
                     & (pl.col("date") >= start)
                     & (pl.col("date") <= end)
                 )
 
-        if not df.is_empty():
-            # 用实时缓存覆盖最新日 (与单股 get_daily 的覆盖逻辑同口径)
-            if cached is not None and not cached.is_empty() and cache_date and start <= cache_date <= end:
-                cached_part = self._filter_cached_batch(cached, symbols, None)
-                if not cached_part.is_empty():
-                    df = df.filter(pl.col("date") != cache_date)
-                    common_cols = [c for c in df.columns if c in cached_part.columns]
-                    df = pl.concat(
-                        [df.select(common_cols), cached_part.select(common_cols)],
-                        how="diagonal_relaxed",
-                    )
-            if columns and not df.is_empty():
-                existing = [c for c in columns if c in df.columns]
-                df = df.select(existing)
-            if not df.is_empty():
-                return df.sort(["symbol", "date"])
+        if df.is_empty():
+            # 回退 scan_parquet: 保留 symbol/date 供后续与实时快照对齐合并
+            scan_cols = list(dict.fromkeys(["symbol", "date", *columns])) if columns else None
+            df = self._scan_daily_batch(symbols, start, end, scan_cols)
 
-        # 回退 scan_parquet
-        return self._scan_daily_batch(symbols, start, end, columns)
+        # 内存命中与磁盘回退两条路径统一后置合并实时快照 (与单股 get_daily 同口径)
+        if cached is not None and not cached.is_empty() and cache_date and start <= cache_date <= end:
+            cached_part = self._filter_cached_batch(cached, symbols, None)
+            if not cached_part.is_empty():
+                if df.is_empty():
+                    df = cached_part
+                else:
+                    df = df.filter(pl.col("date") != cache_date)
+                    cached_aligned = cached_part.select([c for c in df.columns if c in cached_part.columns])
+                    df = pl.concat([df, cached_aligned], how="diagonal_relaxed")
+
+        if df.is_empty():
+            return df
+        if "symbol" in df.columns and "date" in df.columns:
+            df = df.sort(["symbol", "date"])
+        if columns:
+            existing = [c for c in columns if c in df.columns]
+            df = df.select(existing)
+        return df
 
     def get_index_daily(
         self,

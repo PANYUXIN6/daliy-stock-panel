@@ -1,7 +1,9 @@
 """Owner-bound domain instances over one shared market repository."""
 from __future__ import annotations
 
+import os
 import threading
+import time
 from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ from app.services.user_context import UserContext, current_user, user_data_dir, 
 
 _BG_ACTIVE_EPOCH_LOCK = threading.Lock()
 _BG_ACTIVE_EPOCH = 0
+_BG_ACTIVE_TTL_S = 5.0
 
 
 def invalidate_background_active_cache() -> None:
@@ -28,6 +31,49 @@ def _safe_stat_sig(path: Path) -> tuple[int, int] | None:
     return (st.st_mtime_ns, st.st_size)
 
 
+def _dir_files_sig(directory: Path, suffix: str = '.json') -> tuple | None:
+    """轻量扫描单层目录及其指定后缀文件 stat，不读文件内容。"""
+    dir_sig = _safe_stat_sig(directory)
+    if dir_sig is None:
+        return None
+    entries: list[tuple[str, tuple[int, int]]] = []
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                if not entry.name.endswith(suffix):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                entries.append((entry.name, (st.st_mtime_ns, st.st_size)))
+    except OSError:
+        return None
+    entries.sort()
+    return (dir_sig, tuple(entries))
+
+
+def _paper_accounts_sig(accounts_dir: Path) -> tuple | None:
+    """轻量扫描 paper/accounts 目录及其各子目录下的 account.json stat。"""
+    dir_sig = _safe_stat_sig(accounts_dir)
+    if dir_sig is None:
+        return None
+    entries: list[tuple[str, tuple[int, int] | None]] = []
+    try:
+        with os.scandir(accounts_dir) as it:
+            for entry in it:
+                try:
+                    if not entry.is_dir():
+                        continue
+                except OSError:
+                    continue
+                entries.append((entry.name, _safe_stat_sig(Path(entry.path) / 'account.json')))
+    except OSError:
+        return None
+    entries.sort()
+    return (dir_sig, tuple(entries))
+
+
 class UserRuntimeRegistry:
     def __init__(self, app_state):
         self.state = app_state
@@ -35,6 +81,7 @@ class UserRuntimeRegistry:
         self._runtimes: dict[str, SimpleNamespace] = {}
         self._bg_cache_epoch: int = -1
         self._bg_cache_sig: tuple | None = None
+        self._bg_cache_at: float = 0.0
         self._bg_cache_user_ids: tuple[str, ...] = ()
         self._bg_cache_result: list[SimpleNamespace] | None = None
 
@@ -42,6 +89,7 @@ class UserRuntimeRegistry:
         with self._lock:
             self._bg_cache_result = None
             self._bg_cache_sig = None
+            self._bg_cache_at = 0.0
 
     def get(self, user: UserContext):
         root = self.state.repo.store.data_dir
@@ -125,8 +173,8 @@ class UserRuntimeRegistry:
         per_user = tuple(
             (
                 uid,
-                _safe_stat_sig(root / 'users' / uid / 'user_data' / 'paper'),
-                _safe_stat_sig(root / 'users' / uid / 'user_data' / 'monitor_rules.json'),
+                _paper_accounts_sig(root / 'users' / uid / 'paper' / 'accounts'),
+                _dir_files_sig(root / 'users' / uid / 'user_data' / 'monitor_rules'),
                 _safe_stat_sig(root / 'users' / uid / 'user_data' / 'preferences.json'),
             )
             for uid in user_ids
@@ -142,8 +190,8 @@ class UserRuntimeRegistry:
     def background_active(self):
         """Keep offline tasks running without constructing idle users' engines.
 
-        使用轻量文件 stat 签名 + 全局失效版本缓存活跃列表, 避免实时行情每轮重复
-        查询 SQLite、加 user_scope 文件锁与全目录 glob 扫描。
+        使用轻量文件 stat 签名 + 短 TTL + 全局失效版本缓存活跃列表, 避免实时行情每轮重复
+        查询 SQLite、加 user_scope 文件锁与全目录 JSON 解析。
         """
         from app.services import auth, preferences
         from app.services.auth import AuthError
@@ -156,6 +204,7 @@ class UserRuntimeRegistry:
             preferences.get_strategy_monitor_enabled,
             preferences.get_strategy_monitor_ids,
         )
+        now = time.monotonic()
         with _BG_ACTIVE_EPOCH_LOCK:
             epoch = _BG_ACTIVE_EPOCH
         with self._lock:
@@ -163,9 +212,11 @@ class UserRuntimeRegistry:
             cached_epoch = self._bg_cache_epoch
             cached_sig = self._bg_cache_sig
             cached_user_ids = self._bg_cache_user_ids
+            cached_at = self._bg_cache_at
         if (
             cached_result is not None
             and cached_epoch == epoch
+            and (now - cached_at) < _BG_ACTIVE_TTL_S
             and self._background_active_sig(root, cached_user_ids, hooks) == cached_sig
         ):
             return list(cached_result)
@@ -193,6 +244,7 @@ class UserRuntimeRegistry:
             self._bg_cache_epoch = epoch
             self._bg_cache_user_ids = user_ids
             self._bg_cache_sig = sig
+            self._bg_cache_at = time.monotonic()
             self._bg_cache_result = list(result)
         return result
 

@@ -77,7 +77,7 @@ def report_view(report: dict) -> dict:
               'kind', 'mode', 'status', 'rule_version',
               'scope_version', 'selection_policy_version', 'disclaimer', 'summary', 'market', 'records', 'selected', 'limitations',
               'events', 'late_generation', 'recovery_note', 'storage_version', 'retention', 'as_of',
-              'wave_rule', 'dip_rule_version', 'regime_route', 'mindset_decision', 'market_eye_ref',
+              'wave_rule', 'wave_starts', 'dip_rule_version', 'regime_route', 'mindset_decision', 'market_eye_ref',
               'branches', 'attack_rule_version', 'variable_definitions', 'industry_status')
     result = {key: report[key] for key in fields if key in report}
     result['records'] = [row for row in report.get('records', []) if row.get('selected')]

@@ -16,7 +16,7 @@ import {
 } from '@/lib/useSharedQueries'
 import { routeCapUsable } from '@/lib/capability-labels'
 import { useUpdateQuoteInterval, useToggleRealtimeQuotes } from '@/lib/useSharedMutations'
-import { api, type EmailSmtpConfig } from '@/lib/api'
+import { ApiError, api, type EmailSmtpConfig } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { useCardFlash, cardFlashCls } from '@/lib/useCardFlash'
 import { toast } from '@/components/Toast'
@@ -155,6 +155,8 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
     onError: (e: unknown) => {
       setIntradayIntervalDraft(intradayInterval)
       setMinuteRefreshIntervalDraft(minuteRefreshInterval)
+      if (e instanceof ApiError) return
+      if (e instanceof DOMException && e.name === 'AbortError') return
       toast(e instanceof Error ? e.message : '监控配置保存失败', 'error')
     },
   })
@@ -318,7 +320,11 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
       // 修正后连板梯队数据变了, 刷新相关缓存
       qc.invalidateQueries({ queryKey: ['limit-ladder'] })
     },
-    onError: () => toast('修正请求失败', 'error'),
+    onError: (e: unknown) => {
+      if (e instanceof ApiError) return
+      if (e instanceof DOMException && e.name === 'AbortError') return
+      toast('修正请求失败', 'error')
+    },
   })
 
   useEffect(() => {

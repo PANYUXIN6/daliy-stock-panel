@@ -8,6 +8,9 @@ export interface AiCredits {
   resets_at: string
   role: 'guest' | 'admin'
   unlimited: boolean
+  using_personal_key?: boolean
+  requires_personal_key?: boolean
+  key_configured?: boolean
   monthly_points: number | null
   used_points: number
   reserved_points: number

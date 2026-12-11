@@ -148,16 +148,16 @@ it('only allows viewing login history for the admin account', async () => {
   expect(mocks.events).toHaveBeenLastCalledWith('admin-id', 0)
 })
 
-it('shows monthly points, reported input/output tokens and estimated cost without treating reservations as usage', async () => {
+it('shows reported input/output tokens and estimated cost without monthly point caps', async () => {
   mocks.list.mockResolvedValue({ users: [{ ...alice, ai_usage: usage({
-    used_points: 8, reserved_points: 3, remaining_points: 49,
+    unlimited: true, monthly_points: null, remaining_points: null,
     prompt_tokens: 12_500, completion_tokens: 3_500, total_tokens: 16_000,
     estimated_cost_cny: '0.053', unreported_calls: 1, unpriced_calls: 1, total_calls: 3,
   }) }], total: 1 })
   await render()
   const cell = [...host.querySelectorAll('td')].find(node => node.textContent?.includes('2026-10'))!
-  expect(cell.textContent).toContain('已用 8 / 60 点')
-  expect(cell.textContent).toContain('预留 3 点')
+  expect(cell.textContent).not.toContain('60 点')
+  expect(cell.textContent).not.toContain('预留')
   expect(cell.textContent).toContain('已上报 tokens：16,000')
   expect(cell.textContent).toContain('输入 12,500 · 输出 3,500')
   expect(cell.textContent).toContain('估算金额：¥0.053')
@@ -189,7 +189,7 @@ it('distinguishes zero usage from missing reports and unpriced calls while displ
   expect(row('mixed').textContent).not.toContain('估算金额：¥0.00')
   expect(row('mixed').textContent).toContain('1 次调用未上报用量')
   expect(row('mixed').textContent).toContain('1 次调用缺少可核算报价')
-  expect(row('admin').textContent).toContain('已用 0 点 · 不限额')
+  expect(row('admin').textContent).not.toContain('点')
   expect(row('admin').textContent).toContain('已上报 tokens：600')
   expect(row('admin').textContent).toContain('估算金额：¥0.0012')
   expect([...row('admin').querySelectorAll('button')].map(button => button.textContent)).toEqual(['登录记录'])

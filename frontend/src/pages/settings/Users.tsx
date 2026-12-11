@@ -85,8 +85,6 @@ function UserAiUsage({ usage }: { usage: AiUserUsage | undefined }) {
   const estimate = Number.isFinite(amount) ? amount.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 6 }) : null
   return <div className="min-w-[15rem] space-y-1 leading-relaxed">
     <div className="text-[10px] text-muted">{usage.period} · {usage.total_calls} 次模型调用</div>
-    <div className="font-medium text-foreground">已用 {tokens(usage.used_points)}{usage.unlimited ? ' 点 · 不限额' : ` / ${tokens(usage.monthly_points ?? 0)} 点`}</div>
-    {usage.reserved_points > 0 && <div className="text-muted">预留 {tokens(usage.reserved_points)} 点</div>}
     <div>已上报 tokens：{noReportedUsage ? '—' : tokens(usage.total_tokens)}</div>
     <div className="text-[10px] text-muted">输入 {noReportedUsage ? '—' : tokens(usage.prompt_tokens)} · 输出 {noReportedUsage ? '—' : tokens(usage.completion_tokens)}</div>
     <div>估算金额：{noPricedUsage || estimate === null ? '暂不可估算' : `¥${estimate}`}</div>

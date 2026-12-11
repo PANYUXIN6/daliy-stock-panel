@@ -7,9 +7,15 @@ import {
 } from 'lucide-react'
 import { useSettings } from '@/lib/useSharedQueries'
 import { api, type SettingsState } from '@/lib/api'
+import { useCurrentUser } from '@/lib/auth'
 import { QK } from '@/lib/queryKeys'
 import { useCardFlash, cardFlashCls } from '@/lib/useCardFlash'
 import { AssistantToolPermissions } from '@/components/settings/AssistantToolPermissions'
+import {
+  DEFAULT_DEEPSEEK_MODELS,
+  DEEPSEEK_MODEL_HINTS,
+  PersonalDeepSeekPanel,
+} from './PersonalDeepSeek'
 
 // 统一的输入框样式(与项目其他设置页一致)
 const INPUT_CLS =
@@ -32,13 +38,13 @@ const OPENAI_COMPAT_PROVIDER = 'openai_compat'
 const DEFAULT_OPENAI_MODEL = 'gpt-5.5'
 const DEFAULT_REASONING_EFFORT = 'high'
 
-type AiPreset = { label: string; provider?: string; url: string; model: string; website: string; websiteLabel: string; description: ReactNode; custom?: boolean; modelList?: boolean }
+type AiPreset = { label: string; provider?: string; url: string; model: string; website: string; websiteLabel: string; description: ReactNode; custom?: boolean; modelList?: boolean; staticModels?: boolean }
 
 const PRESETS: AiPreset[] = [
   { label: '自定义', url: '', model: '', website: '', websiteLabel: '', description: '不自动填充任何配置，手动填写 API 地址和模型，密钥由后端配置。', custom: true },
   { label: 'RunningHub', url: 'https://llm.runninghub.ai/v1', model: 'openai/gpt-6-astra-saver', website: 'https://www.runninghub.ai/zh-cn/call-api/llm/models', websiteLabel: 'www.runninghub.ai', modelList: true, description: 'RunningHub OpenAI 兼容接口，支持从模型列表选择模型。' },
   { label: 'OpenAI', provider: OPENAI_PROVIDER, url: 'https://api.openai.com/v1', model: DEFAULT_OPENAI_MODEL, website: 'https://platform.openai.com/', websiteLabel: 'platform.openai.com', description: 'OpenAI 官方接口，可单独配置模型支持的推理强度。' },
-  { label: 'DeepSeek', url: 'https://api.deepseek.com', model: 'deepseek-v4-pro', website: 'https://www.deepseek.com/', websiteLabel: 'deepseek.com', description: 'DeepSeek 官方 OpenAI 兼容接口。' },
+  { label: 'DeepSeek', url: 'https://api.deepseek.com', model: 'deepseek-chat', website: 'https://www.deepseek.com/', websiteLabel: 'deepseek.com', staticModels: true, description: 'DeepSeek 官方 OpenAI 兼容接口，支持下拉选择常用 DeepSeek 模型。' },
   { label: '通义千问', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-3.6plus', website: 'https://tongyi.aliyun.com/', websiteLabel: 'tongyi.aliyun.com', description: '阿里云 DashScope 兼容模式接口。' },
   { label: '智谱 GLM', url: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-5.2', website: 'https://open.bigmodel.cn/', websiteLabel: 'open.bigmodel.cn', description: '智谱 AI 官方 OpenAI 兼容接口。' },
   { label: 'Kimi', url: 'https://api.moonshot.cn/v1', model: 'kimi-k2.7-code', website: 'https://platform.moonshot.cn/', websiteLabel: 'platform.moonshot.cn', description: '月之暗面 Moonshot 官方 OpenAI 兼容接口，支持超长上下文。' },
@@ -51,6 +57,14 @@ const findPreset = (provider: string, baseUrl: string) => PRESETS.find(p => {
 }) ?? PRESETS[0]
 
 export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
+  const user = useCurrentUser()
+  if (user != null && user.role !== 'admin') {
+    return <PersonalDeepSeekPanel />
+  }
+  return <AdminSettingsAIPanel highlight={highlight} />
+}
+
+function AdminSettingsAIPanel({ highlight }: { highlight?: string } = {}) {
   const qc = useQueryClient()
   const settings = useSettings()
   const s = settings.data
@@ -190,9 +204,17 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
     if (isOpenAIProvider) directDrafts.current.openai.model = value
   }
 
-  // RunningHub 预设: 经后端代理拉取 /models 全量模型列表供下拉选择
-  // (浏览器直连会被 RunningHub 网关按 Origin 过滤, 只返回国产模型)
-  const fetchModelOptions = async () => {
+  // RunningHub / DeepSeek 预设的模型下拉列表
+  const hasModelDropdown = Boolean(selectedPreset?.modelList || selectedPreset?.staticModels)
+
+  const openModelDropdown = async () => {
+    if (selectedPreset?.staticModels) {
+      setModelsError('')
+      setModelFilter('')
+      setModelOptions(s?.deepseek_models?.length ? s.deepseek_models : [...DEFAULT_DEEPSEEK_MODELS])
+      setModelsOpen(v => !v)
+      return
+    }
     setModelsLoading(true)
     setModelsError('')
     setModelFilter('')
@@ -313,20 +335,22 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
                 </Field>
                 <Field label="模型">
                   <div ref={modelBoxRef} className="relative">
-                    <input type="text" value={model} onChange={e => handleModelChange(e.target.value)} placeholder="gpt-5.6-sol" className={`${INPUT_CLS} ${selectedPreset?.modelList ? 'pr-9' : ''}`} />
-                    {selectedPreset?.modelList && (
-                      <button type="button" onClick={fetchModelOptions} aria-label="获取模型列表"
+                    <input type="text" value={model} onChange={e => handleModelChange(e.target.value)} placeholder="gpt-5.6-sol" className={`${INPUT_CLS} ${hasModelDropdown ? 'pr-9' : ''}`} />
+                    {hasModelDropdown && (
+                      <button type="button" onClick={openModelDropdown} aria-label="选择模型"
                         className="absolute right-1.5 top-1/2 flex h-6 w-7 -translate-y-1/2 items-center justify-center rounded-md border border-border/40 bg-base text-muted transition-colors hover:border-accent/40 hover:text-accent">
                         {modelsLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ChevronDown className="h-3.5 w-3.5" />}
                       </button>
                     )}
-                    {selectedPreset?.modelList && modelsOpen && (
+                    {hasModelDropdown && modelsOpen && (
                       <div className="absolute z-20 mt-1 w-full rounded-lg border border-border/40 bg-base shadow-lg">
-                        <div className="border-b border-border/30 p-2">
-                          <input type="text" value={modelFilter} onChange={e => setModelFilter(e.target.value)}
-                            placeholder="搜索模型..." autoFocus
-                            className="h-7 w-full rounded-md bg-base px-2 text-xs ring-1 ring-border/30 focus:outline-none focus:ring-accent/40" />
-                        </div>
+                        {selectedPreset?.modelList && (
+                          <div className="border-b border-border/30 p-2">
+                            <input type="text" value={modelFilter} onChange={e => setModelFilter(e.target.value)}
+                              placeholder="搜索模型..." autoFocus
+                              className="h-7 w-full rounded-md bg-base px-2 text-xs ring-1 ring-border/30 focus:outline-none focus:ring-accent/40" />
+                          </div>
+                        )}
                         <div className="max-h-56 overflow-y-auto py-1">
                           {modelsLoading ? (
                             <div className="flex items-center justify-center gap-1.5 py-6 text-xs text-muted">
@@ -338,8 +362,11 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
                             <div className="px-3 py-4 text-center text-xs text-muted">{modelOptions.length ? '无匹配模型' : '未获取到模型'}</div>
                           ) : filteredModelOptions.map(id => (
                             <button key={id} type="button" onClick={() => { handleModelChange(id); setModelsOpen(false) }}
-                              className={`block w-full truncate px-3 py-1.5 text-left font-mono text-xs transition-colors hover:bg-accent/10 ${model === id ? 'text-accent' : 'text-secondary'}`}>
-                              {id}
+                              className={`flex w-full items-center justify-between gap-2 truncate px-3 py-1.5 text-left font-mono text-xs transition-colors hover:bg-accent/10 ${model === id ? 'text-accent' : 'text-secondary'}`}>
+                              <span className="truncate">{id}</span>
+                              {selectedPreset?.staticModels && DEEPSEEK_MODEL_HINTS[id] && (
+                                <span className="shrink-0 font-sans text-[10px] text-muted">{DEEPSEEK_MODEL_HINTS[id]}</span>
+                              )}
                             </button>
                           ))}
                         </div>

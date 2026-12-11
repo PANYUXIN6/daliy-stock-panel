@@ -702,10 +702,10 @@ export function Layout() {
           {/* AI 状态 — 收起时隐藏 */}
           {!railMode && (
             <div className="mt-2.5 border-t border-border/60 pt-1">
-              {user?.role === 'admin' && <AIConfigBadge
+              <AIConfigBadge
                 configured={settingsState?.ai_configured ?? settingsState?.has_ai_key}
                 model={settingsState?.ai_model}
-              />}
+              />
             </div>
           )}
         </div>

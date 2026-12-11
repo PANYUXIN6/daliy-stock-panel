@@ -68,18 +68,43 @@ def get_settings() -> dict:
     """返回当前配置概况，不返回密钥或其片段。"""
     from app.config import settings
     from app.services.ai_provider import (
+        DEEPSEEK_MODELS,
         ai_configured,
+        current_ai_base_url,
         current_ai_context_window,
         current_ai_max_output_tokens,
         current_ai_model,
+        current_ai_provider,
         current_ai_round_checkpoint,
         current_openai_model,
         current_openai_reasoning_effort,
     )
+    from app.services.user_context import current_user
+
+    user = current_user(required=False)
+    is_personal = user is not None and user.role != "admin"
+    ai_provider = current_ai_provider()
+    has_ai_key = bool(secrets_store.get_effective_ai_key())
+
+    if is_personal:
+        return {
+            "mode": tf_client.current_mode(),
+            "tier_label": tier_label(),
+            "ai_provider": ai_provider,
+            "ai_base_url": current_ai_base_url(),
+            "ai_api_key_masked": "",
+            "has_ai_key": has_ai_key,
+            "ai_configured": ai_configured(ai_provider),
+            "ai_model": current_ai_model(),
+            "ai_key_scope": "personal",
+            "deepseek_models": list(DEEPSEEK_MODELS),
+            "ai_max_output_tokens": current_ai_max_output_tokens(),
+            "ai_context_window": current_ai_context_window(),
+            "ai_round_checkpoint": current_ai_round_checkpoint(),
+        }
 
     key = secrets_store.get_tickflow_key()
-    ai_provider = secrets_store.get_ai_config("ai_provider", settings.ai_provider)
-    result = {
+    return {
         "mode": tf_client.current_mode(),
         "tickflow_api_key_masked": "",
         "has_tickflow_key": bool(key),
@@ -90,26 +115,20 @@ def get_settings() -> dict:
         "extras_caps": extras_caps(),
         # AI 配置
         "ai_provider": ai_provider,
-        "ai_base_url": secrets_store.get_ai_config("ai_base_url", settings.ai_base_url),
+        "ai_base_url": current_ai_base_url(),
         "ai_api_key_masked": "",
-        "has_ai_key": bool(secrets_store.get_ai_key()),
+        "has_ai_key": has_ai_key,
         "ai_configured": ai_configured(ai_provider),
         "ai_model": current_ai_model(),
         "ai_openai_model": current_openai_model(),
         "ai_reasoning_effort": current_openai_reasoning_effort(),
+        "ai_key_scope": "builtin",
+        "deepseek_models": list(DEEPSEEK_MODELS),
         "ai_user_agent": secrets_store.get_ai_config("ai_user_agent", settings.ai_user_agent),
         "ai_max_output_tokens": current_ai_max_output_tokens(),
         "ai_context_window": current_ai_context_window(),
         "ai_round_checkpoint": current_ai_round_checkpoint(),
     }
-
-    from app.services.user_context import current_user
-    user = current_user(required=False)
-    if user is not None and user.role != "admin":
-        readable = {"mode", "tier_label", "ai_provider", "has_ai_key", "ai_configured",
-                    "ai_model", "ai_max_output_tokens", "ai_context_window", "ai_round_checkpoint"}
-        return {key: value for key, value in result.items() if key in readable}
-    return result
 
 
 class SwitchEndpointIn(BaseModel):
@@ -241,6 +260,98 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
 def clear_ai_settings() -> dict:
     """保留旧路由并拒绝清除，防止网页破坏后端 AI 凭据。"""
     raise HTTPException(status_code=403, detail="AI 密钥由后端配置，不能在网页清空；请修改后端配置")
+
+
+class PersonalAiSettingsIn(BaseModel):
+    model: str | None = None
+    api_key: str | None = None
+
+
+def _require_personal_ai_account() -> None:
+    from app.services.user_context import current_user
+
+    user = current_user(required=False)
+    if user is None or user.role == "admin":
+        raise HTTPException(
+            status_code=403,
+            detail="管理员账号使用后端内置 AI 配置，请在后端 .env 管理 API Key",
+        )
+
+
+@router.put("/personal-ai")
+def save_personal_ai_settings(req: PersonalAiSettingsIn) -> dict:
+    """保存非管理员账号的个人 DeepSeek 模型与 API Key。"""
+    _require_personal_ai_account()
+    from app.services.ai_provider import (
+        DEEPSEEK_BASE_URL,
+        DEEPSEEK_MODELS,
+        OPENAI_COMPAT_PROVIDER,
+        ai_configured,
+        current_ai_model,
+    )
+
+    model: str | None = None
+    if req.model is not None:
+        model = req.model.strip()
+        if model not in DEEPSEEK_MODELS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的 DeepSeek 模型，可选: {', '.join(DEEPSEEK_MODELS)}",
+            )
+
+    api_key: str | None = None
+    if req.api_key is not None:
+        api_key = req.api_key.strip()
+        if not api_key:
+            raise HTTPException(status_code=400, detail="请输入有效的 DeepSeek API Key")
+        if (
+            len(api_key) > 512
+            or not api_key.isascii()
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in api_key)
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="DeepSeek API Key 格式无效，仅支持无空白的 ASCII 字符",
+            )
+
+    if model is not None or api_key is not None:
+        secrets_store.save_personal_ai(api_key=api_key, model=model)
+
+    has_key = bool(secrets_store.get_personal_ai_key())
+    return {
+        "ok": True,
+        "ai_provider": OPENAI_COMPAT_PROVIDER,
+        "ai_base_url": DEEPSEEK_BASE_URL,
+        "ai_model": current_ai_model(),
+        "has_ai_key": has_key,
+        "ai_configured": ai_configured(),
+        "ai_key_scope": "personal",
+        "deepseek_models": list(DEEPSEEK_MODELS),
+    }
+
+
+@router.delete("/personal-ai")
+def clear_personal_ai_settings() -> dict:
+    """清除非管理员账号的个人 DeepSeek API Key，保留已选模型。"""
+    _require_personal_ai_account()
+    from app.services.ai_provider import (
+        DEEPSEEK_BASE_URL,
+        DEEPSEEK_MODELS,
+        OPENAI_COMPAT_PROVIDER,
+        current_ai_model,
+    )
+
+    secrets_store.clear_personal_ai_key()
+    return {
+        "ok": True,
+        "ai_provider": OPENAI_COMPAT_PROVIDER,
+        "ai_base_url": DEEPSEEK_BASE_URL,
+        "ai_model": current_ai_model(),
+        "has_ai_key": False,
+        "ai_configured": False,
+        "ai_key_scope": "personal",
+        "deepseek_models": list(DEEPSEEK_MODELS),
+    }
 
 
 @router.get("/ai/sponsor-models")

@@ -78,6 +78,8 @@ def admin_required(path: str, method: str) -> bool:
             or path.startswith("/api/financials/sync/")
             or path == "/api/analysis-menus" or path.startswith("/api/analysis-menus/")):
         return True
+    if path == "/api/settings/personal-ai":
+        return False
     if path.startswith("/api/settings"):
         return path.removeprefix("/api/settings/preferences/") not in _PERSONAL_PREFERENCES
     # 概念／行业 AI 轮动分析向所有已登录用户开放。

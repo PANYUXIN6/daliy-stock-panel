@@ -155,11 +155,15 @@ async def chat_stream(
 ) -> AsyncIterator[str]:
     """执行一轮对话, 逐行 yield NDJSON 事件(见模块 __init__ 的协议注释)。"""
     if not ai_configured():
-        yield _line(_error_event(
-            "no_key",
-            "AI 未配置: 请先在设置页配置 AI 供应商和 API Key。",
-            _SETTINGS_HINT,
-        ))
+        from app import secrets_store
+        from app.services.ai_provider import PERSONAL_MISSING_KEY_MESSAGE
+
+        msg = (
+            PERSONAL_MISSING_KEY_MESSAGE
+            if secrets_store.is_personal_ai_user()
+            else "AI 未配置: 请先在后端 .env 配置 AI_API_KEY。"
+        )
+        yield _line(_error_event("no_key", msg, _SETTINGS_HINT))
         yield _line({"type": "done"})
         return
 

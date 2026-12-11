@@ -234,7 +234,7 @@ async def test_all_tools_can_be_disabled_without_sending_an_empty_tools_paramete
         captured.append(kwargs)
         return ModelStream()
 
-    monkeypatch.setattr(ai_provider.secrets_store, "get_ai_key", lambda: "test-key")
+    monkeypatch.setattr(ai_provider.secrets_store, "get_effective_ai_key", lambda: "test-key")
     monkeypatch.setattr(ai_provider, "_openai_client", lambda *a, **k: SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
     ))

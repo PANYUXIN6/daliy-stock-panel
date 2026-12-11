@@ -369,10 +369,15 @@ async def analyze_rotation_stream(
         from app.services.ai_provider import ai_configured, stream_ai_text
 
         if not ai_configured():
-            yield json.dumps({
-                "type": "error",
-                "message": "AI 未配置,请在「设置」页填写 API Key 与接口地址",
-            }, ensure_ascii=False)
+            from app import secrets_store
+            from app.services.ai_provider import PERSONAL_MISSING_KEY_MESSAGE
+
+            msg = (
+                PERSONAL_MISSING_KEY_MESSAGE
+                if secrets_store.is_personal_ai_user()
+                else "AI 未配置，请在后端 .env 配置 AI_API_KEY"
+            )
+            yield json.dumps({"type": "error", "message": msg}, ensure_ascii=False)
             return
 
         user_prompt = _build_user_prompt(signals, overview, days, dates, focus, kind)

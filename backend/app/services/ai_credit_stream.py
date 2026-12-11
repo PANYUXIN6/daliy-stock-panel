@@ -27,10 +27,11 @@ from app.services.user_context import current_user
 async def prepare_credit_task(request: Request, feature: str) -> CreditTask | None:
     """在响应开始前预留；身份始终来自服务端会话，而非客户端计费参数。"""
     actor = await run_in_threadpool(require_current_session)
-    if actor["role"] != "admin":
+    is_personal = actor["role"] != "admin"
+    if is_personal:
         reason = await run_in_threadpool(credit_configuration_reason)
         if reason:
-            raise CreditError(reason, 503, "AI_METERING_UNAVAILABLE")
+            raise CreditError(reason, 400, "AI_KEY_REQUIRED")
     owner = current_user()
     version_header = request.headers.get("x-ai-policy-version")
     version = None
@@ -48,6 +49,7 @@ async def prepare_credit_task(request: Request, feature: str) -> CreditTask | No
         feature,
         request_id=request.headers.get("x-ai-request-id"),
         expected_policy_version=version,
+        personal_key=is_personal,
     )
 
 

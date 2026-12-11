@@ -33,6 +33,19 @@ export const settingsEndpoints = {
       body: JSON.stringify(ai),
     }),
 
+  /** 非管理员保存个人 DeepSeek 模型与 API Key */
+  savePersonalAiSettings: (ai: { model?: string; api_key?: string }) =>
+    request<{ ok: boolean; ai_provider: string; ai_base_url: string; ai_model: string; has_ai_key: boolean; ai_configured: boolean; ai_key_scope: 'personal'; deepseek_models?: string[] }>('/api/settings/personal-ai', {
+      method: 'PUT',
+      body: JSON.stringify(ai),
+    }),
+
+  /** 非管理员清除个人 DeepSeek API Key */
+  clearPersonalAiKey: () =>
+    request<{ ok: boolean; ai_provider: string; ai_base_url: string; ai_model: string; has_ai_key: boolean; ai_configured: boolean; ai_key_scope: 'personal'; deepseek_models?: string[] }>('/api/settings/personal-ai', {
+      method: 'DELETE',
+    }),
+
   /** RunningHub 模型列表(后端代理, 规避其网关按 Origin 过滤) */
   sponsorModels: () =>
     request<{ models: string[] }>('/api/settings/ai/sponsor-models'),

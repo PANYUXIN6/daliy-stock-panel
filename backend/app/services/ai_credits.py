@@ -290,7 +290,6 @@ class CreditStore:
         ids = [user["id"] for user in users]
         placeholders = ",".join("?" for _ in ids)
         with self._connection() as db:
-            _version, policy = self._policy(db)
             # 两个按用户分组的查询，不把任务点数按模型调用数量重复累加。
             points = {row["user_id"]: row for row in db.execute(f"""
                 SELECT user_id,
@@ -312,18 +311,17 @@ class CreditStore:
             """, [period, *ids])}
         summaries = {}
         for user in users:
-            uid, role = user["id"], user["role"]
+            uid = user["id"]
             point = points.get(uid)
             call = calls.get(uid)
             used = point["used"] if point else 0
             reserved = point["reserved"] if point else 0
             prompt = call["prompt_tokens"] if call else 0
             completion = call["completion_tokens"] if call else 0
-            unlimited = role == "admin"
             summaries[uid] = {
-                "period": period, "monthly_points": None if unlimited else policy.monthly_points[role],
-                "used_points": used, "reserved_points": reserved, "unlimited": unlimited,
-                "remaining_points": None if unlimited else max(0, policy.monthly_points[role] - used - reserved),
+                "period": period, "monthly_points": None,
+                "used_points": used, "reserved_points": reserved, "unlimited": True,
+                "remaining_points": None,
                 "prompt_tokens": prompt, "completion_tokens": completion,
                 "total_tokens": prompt + completion,
                 "estimated_cost_cny": cny(call["cost"] if call else 0),
@@ -352,35 +350,39 @@ class CreditStore:
             return "AI 故障补偿预算不足或有任务处理中，请稍后重试或联系管理员", 429, "AI_COST_LIMIT"
         return None
 
-    def status(self, owner: UserContext, *, now: float | None = None) -> dict:
+    def status(self, owner: UserContext, *, now: float | None = None, personal_key: bool = False) -> dict:
         user = _actor(owner, now)
         role = user["role"]
         period, resets = _month(now)
         with self._connection() as db:
             version, policy = self._policy(db)
             totals = self._totals(db, owner.id, period)
-            unlimited = role == "admin"
+            using_personal_key = personal_key and role != "admin"
+            unlimited = role == "admin" or using_personal_key
             features = {}
             for feature in FEATURES:
+                points = 0 if using_personal_key else policy.feature_points[feature]
                 reason = None if unlimited else self._budget_reason(
                     db, owner.id, period, policy, role, totals, policy.feature_points[feature],
                 )
                 text = reason[0] if reason else None
-                features[feature] = {"points": policy.feature_points[feature], "available": text is None, "reason": text}
+                features[feature] = {"points": points, "available": text is None, "reason": text}
             return {
                 "policy_version": version, "period": period, "resets_at": resets,
                 "role": role, "unlimited": unlimited,
+                "using_personal_key": using_personal_key,
                 "monthly_points": None if unlimited else policy.monthly_points[role],
                 "used_points": totals["used"], "reserved_points": totals["reserved"],
                 "remaining_points": None if unlimited else max(0, policy.monthly_points[role] - totals["used"] - totals["reserved"]),
-                "cost_limits_enabled": policy.enforce_cost_limits,
+                "cost_limits_enabled": False if using_personal_key else policy.enforce_cost_limits,
                 "cost_limit_cny": None if unlimited or not policy.enforce_cost_limits else cny(policy.monthly_points[role] * policy.cost_per_point_micros + policy.failure_budget_micros[role]),
                 "cost_used_cny": cny(totals["reported_cost"]),
                 "features": features,
             }
 
     def begin_task(self, owner: UserContext, feature: str, request_id: str | None = None,
-                   expected_policy_version: int | None = None, *, now: float | None = None) -> CreditTask:
+                   expected_policy_version: int | None = None, *, now: float | None = None,
+                   personal_key: bool = False) -> CreditTask:
         user = _actor(owner, now)
         if feature not in FEATURES:
             raise CreditError("未知 AI 计费入口", 400, "AI_FEATURE_INVALID")
@@ -397,8 +399,9 @@ class CreditStore:
             if duplicate:
                 raise CreditError("本次 AI 请求已处理或正在处理，请勿重复发送", 409, "AI_REQUEST_ALREADY_USED")
             totals = self._totals(db, owner.id, period)
-            points = 0 if user["role"] == "admin" else policy.feature_points[feature]
-            reason = None if user["role"] == "admin" else self._budget_reason(db, owner.id, period, policy, user["role"], totals, points)
+            charge_free = user["role"] == "admin" or personal_key
+            points = 0 if charge_free else policy.feature_points[feature]
+            reason = None if charge_free else self._budget_reason(db, owner.id, period, policy, user["role"], totals, points)
             if reason:
                 raise CreditError(*reason)
             task_id = uuid.uuid4().hex

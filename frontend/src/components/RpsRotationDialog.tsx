@@ -324,7 +324,7 @@ export function RpsRotationDialog({ onClose, kind = 'concept' }: Props) {
                     : analysis
                       ? <><RefreshCw className="h-3 w-3" />重新分析</>
                       : <><Sparkles className="h-3 w-3" />生成分析</>}
-                  {!analyzing && <> · {quota.priceLabel}</>}
+                  {!analyzing && quota.priceLabel && <> · {quota.priceLabel}</>}
                 </button>
               </div>
             </div>
@@ -341,7 +341,7 @@ export function RpsRotationDialog({ onClose, kind = 'concept' }: Props) {
                     disabled={!quota.available}
                     title={quota.reason || undefined}
                     className="ml-auto text-accent hover:underline shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
-                  >重试 · {quota.priceLabel}</button>
+                  >重试{quota.priceLabel ? ` · ${quota.priceLabel}` : ''}</button>
                 </div>
               ) : analysis || analyzing ? (
                 <div className="px-4 py-2.5 text-[12px] leading-relaxed">

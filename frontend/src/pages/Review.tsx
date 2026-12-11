@@ -292,7 +292,7 @@ export function Review() {
               {isGenerating ? (
                 <><RefreshCw className="h-3.5 w-3.5 animate-spin" />生成中…</>
               ) : (
-                <><Sparkles className="h-3.5 w-3.5" />生成复盘 · {quota.priceLabel}</>
+                <><Sparkles className="h-3.5 w-3.5" />生成复盘{quota.priceLabel ? ` · ${quota.priceLabel}` : ''}</>
               )}
             </button>
           </div>
@@ -737,7 +737,7 @@ function ReportPanel({
           title={generationReason || undefined}
           className="mt-1 inline-flex items-center gap-1.5 rounded-btn bg-accent/15 px-3 py-1.5 text-xs text-accent transition-colors hover:bg-accent/20 disabled:opacity-50 disabled:cursor-not-allowed"
         >
-          <RefreshCw className="h-3.5 w-3.5" />重新生成 · {generationPrice}
+          <RefreshCw className="h-3.5 w-3.5" />重新生成{generationPrice ? ` · ${generationPrice}` : ''}
         </button>
       </div>
     )

@@ -53,9 +53,11 @@ export function useAiFeature(feature: AiFeature, enabled = true) {
   const query = useAiCredits(enabled)
   const credits = query.data
   const access = credits?.features[feature]
+  const usingPersonalKey = Boolean(credits?.using_personal_key)
+  const needsKeyConfig = Boolean(credits && credits.key_configured === false)
   const available = Boolean(access?.available) && !query.isError
   const reason = query.isError ? 'AI 额度读取失败，请刷新重试' : access?.reason || (!credits ? '正在读取 AI 额度' : !available ? '当前 AI 额度不可用' : null)
-  const priceLabel = credits?.unlimited ? '不限额' : access ? `${access.points} 点` : '额度加载中'
-  const balanceLabel = credits?.unlimited ? '管理员不限额，不扣点' : credits ? `本月剩余 ${credits.remaining_points ?? 0} / ${credits.monthly_points ?? 0} 点` : ''
-  return { ...query, available, reason, priceLabel, balanceLabel }
+  const priceLabel = (usingPersonalKey || credits?.unlimited) ? '' : access ? `${access.points} 点` : '额度加载中'
+  const balanceLabel = (usingPersonalKey || credits?.unlimited) ? '' : credits ? `本月剩余 ${credits.remaining_points ?? 0} / ${credits.monthly_points ?? 0} 点` : ''
+  return { ...query, available, reason, priceLabel, balanceLabel, usingPersonalKey, needsKeyConfig }
 }

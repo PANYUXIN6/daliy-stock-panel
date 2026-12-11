@@ -166,6 +166,7 @@ function DialogFooter({
   activeDisclaimer,
   quota,
   onStartNew,
+  onNavigateConfig,
 }: {
   feature: AiFeature
   themeTokens: ThemeTokens
@@ -178,6 +179,7 @@ function DialogFooter({
   activeDisclaimer: string
   quota: { available: boolean; reason?: string | null; priceLabel: string }
   onStartNew: () => void
+  onNavigateConfig?: () => void
 }) {
   return (
     <div className="border-t border-border/50 bg-surface/60 px-5 py-3">
@@ -206,7 +208,7 @@ function DialogFooter({
             className={cn('inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-gradient-to-r border text-xs font-medium transition-all shrink-0 disabled:opacity-40 disabled:cursor-not-allowed', themeTokens.submitBtn)}
             title={quota.reason || '以此关注点重新生成新报告'}
           >
-            <RefreshCw className="h-3.5 w-3.5" />重新生成 · {quota.priceLabel}
+            <RefreshCw className="h-3.5 w-3.5" />重新生成{quota.priceLabel ? ` · ${quota.priceLabel}` : ''}
           </button>
         ) : (
           <button
@@ -216,11 +218,11 @@ function DialogFooter({
             title={quota.reason || (focus.trim() ? '按关注重点重新分析' : '重新分析')}
           >
             {isWorking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : phase === 'done' ? <RefreshCw className="h-3.5 w-3.5" /> : <Send className="h-3.5 w-3.5" />}
-            {phase === 'done' ? '重新分析' : '分析'} · {quota.priceLabel}
+            {phase === 'done' ? '重新分析' : '分析'}{quota.priceLabel ? ` · ${quota.priceLabel}` : ''}
           </button>
         )}
       </div>
-      <AiCreditHint feature={feature} className="mt-1.5" />
+      <AiCreditHint feature={feature} className="mt-1.5" onNavigateConfig={onNavigateConfig} />
       <p className="mt-1.5 text-[10px] text-muted/50 leading-relaxed">
         {isHistory
           ? '历史报告为静态记录;修改关注重点后将作为新任务重新生成。报告仅供参考,不构成投资建议。'
@@ -324,7 +326,7 @@ export function StreamingAnalysisDialog({
           </div>
 
           <DialogBody scrollRef={scrollRef} phase={phase} content={content} error={error} themeTokens={themeTokens} ActiveIcon={ActiveIcon} loadingTitle={loadingTitle} loadingSubtitle={loadingSubtitle} onRetry={handleStartNew} />
-          <DialogFooter feature={feature} themeTokens={themeTokens} phase={phase} isHistory={isHistory} isWorking={isWorking} focus={focus} onFocusChange={setFocus} doneFocusPlaceholder={doneFocusPlaceholder} activeDisclaimer={activeDisclaimer} quota={quota} onStartNew={handleStartNew} />
+          <DialogFooter feature={feature} themeTokens={themeTokens} phase={phase} isHistory={isHistory} isWorking={isWorking} focus={focus} onFocusChange={setFocus} doneFocusPlaceholder={doneFocusPlaceholder} activeDisclaimer={activeDisclaimer} quota={quota} onStartNew={handleStartNew} onNavigateConfig={onClose} />
         </motion.div>
       </motion.div>
     </AnimatePresence>

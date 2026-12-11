@@ -66,11 +66,14 @@ def _validate_destination(model: str, base_url: str) -> None:
 
 
 def credit_configuration_reason() -> str | None:
-    """可用性只依赖配置；缺少价格不能阻断已有模型。"""
-    from app.services.ai_provider import ai_configured
+    """可用性只依赖当前账号可用的 AI 配置；缺少价格不能阻断已有模型。"""
+    from app import secrets_store
+    from app.services.ai_provider import PERSONAL_MISSING_KEY_MESSAGE, ai_configured
 
     if not ai_configured():
-        return "AI 服务尚未配置，请联系管理员"
+        if secrets_store.is_personal_ai_user():
+            return PERSONAL_MISSING_KEY_MESSAGE
+        return "AI 服务尚未配置，请在后端 .env 配置 AI_API_KEY"
     return None
 
 

@@ -44,6 +44,8 @@ export interface SettingsState {
   ai_model: string
   ai_openai_model?: string
   ai_reasoning_effort?: string
+  ai_key_scope?: 'builtin' | 'personal'
+  deepseek_models?: string[]
   ai_user_agent: string
   ai_max_output_tokens?: number
   ai_context_window?: number

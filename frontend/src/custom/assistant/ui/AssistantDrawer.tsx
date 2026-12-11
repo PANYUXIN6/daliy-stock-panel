@@ -113,9 +113,16 @@ function DrawerPanel({
 
   useEffect(() => {
     let cancelled = false
-    fetchAssistantStatus().then(s => { if (!cancelled) setStatus(s) }).catch(() => {})
-    fetchAssistantSuggests().then(list => { if (!cancelled) setSuggests(list) }).catch(() => {})
-    return () => { cancelled = true }
+    const load = () => {
+      fetchAssistantStatus().then(s => { if (!cancelled) setStatus(s) }).catch(() => {})
+      fetchAssistantSuggests().then(list => { if (!cancelled) setSuggests(list) }).catch(() => {})
+    }
+    load()
+    window.addEventListener('ai-config-changed', load)
+    return () => {
+      cancelled = true
+      window.removeEventListener('ai-config-changed', load)
+    }
   }, [])
 
   // 窗口缩放后重新夹取宽度, 保证面板不越出视口。
@@ -378,16 +385,19 @@ function EmptyState({ status, suggests }: { status: AssistantStatus | null; sugg
       <div className="rounded-card border border-warning/30 bg-warning/5 p-4 text-sm">
         <div className="flex items-center gap-1.5 font-medium text-warning">
           <Settings2 className="h-4 w-4" />
-          AI 未配置
+          {isAdmin ? 'AI 未配置' : 'DeepSeek API Key 未配置'}
         </div>
-        <p className="mt-1.5 text-secondary">AI 助手需要先配置 AI 供应商和 API Key 才能对话。</p>
+        <p className="mt-1.5 text-secondary">
+          {isAdmin
+            ? 'AI 助手需要先在后端配置 AI 供应商和 API Key 才能对话。'
+            : '使用 AI 助手前，请先在设置页配置你的 DeepSeek API Key。'}
+        </p>
         <button
           type="button"
-          disabled={!isAdmin}
-          onClick={() => navigate('/settings?tab=ai')}
+          onClick={() => { closeAssistant(); navigate('/settings?tab=ai') }}
           className="mt-2 cursor-pointer rounded-btn bg-accent px-3 py-1.5 text-xs text-white transition-colors duration-150 ease-smooth hover:bg-accent/90"
         >
-          {isAdmin ? '去设置页配置' : '请联系管理员配置'}
+          {isAdmin ? '去设置页查看' : '去配置 DeepSeek API Key'}
         </button>
       </div>
     )
@@ -456,7 +466,7 @@ function EmptyState({ status, suggests }: { status: AssistantStatus | null; sugg
                   type="button"
                   onClick={() => sendMessage(suggest.prompt)}
                   disabled={!quota.available}
-                  title={quota.reason || `提问 · ${quota.priceLabel}`}
+                  title={quota.reason || (quota.priceLabel ? `提问 · ${quota.priceLabel}` : '提问')}
                   className="max-w-full shrink-0 cursor-pointer rounded-card border border-border bg-base/60 px-3 py-2 text-left text-xs text-secondary transition-all duration-150 ease-smooth hover:border-accent/40 hover:bg-elevated hover:text-foreground disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   {suggest.label}
@@ -472,6 +482,7 @@ function EmptyState({ status, suggests }: { status: AssistantStatus | null; sugg
 
 function InputArea({ sending, blocked }: { sending: boolean; blocked: boolean }) {
   const quota = useAiFeature('assistant')
+  const isAdmin = useCurrentUser()?.role === 'admin'
   const [text, setText] = useState('')
   const { draft } = useAssistantStore()
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -513,7 +524,9 @@ function InputArea({ sending, blocked }: { sending: boolean; blocked: boolean })
           value={text}
           rows={1}
           disabled={blocked}
-          placeholder={blocked ? '请先在设置页配置 AI' : '提问, Enter 发送 / Shift+Enter 换行'}
+          placeholder={blocked
+            ? (isAdmin ? '请先在后端配置 AI API Key 或切换兼容模型' : '请先在「设置 → AI 设置」配置 DeepSeek API Key')
+            : '提问, Enter 发送 / Shift+Enter 换行'}
           onChange={e => { setText(e.target.value); autoGrow() }}
           onKeyDown={onKeyDown}
           className="max-h-36 min-h-[38px] flex-1 resize-none bg-transparent px-3 py-2 text-sm text-foreground outline-none placeholder:text-muted disabled:cursor-not-allowed"
@@ -533,7 +546,7 @@ function InputArea({ sending, blocked }: { sending: boolean; blocked: boolean })
             type="button"
             onClick={submit}
             disabled={!canSend}
-            title={quota.reason || `发送 · ${quota.priceLabel}`}
+            title={quota.reason || (quota.priceLabel ? `发送 · ${quota.priceLabel}` : '发送')}
             aria-label="发送"
             className="mr-1.5 mb-1.5 flex h-8 w-8 cursor-pointer items-center justify-center rounded-btn bg-accent text-white transition-all duration-150 ease-smooth hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-40"
           >
@@ -541,7 +554,7 @@ function InputArea({ sending, blocked }: { sending: boolean; blocked: boolean })
           </button>
         )}
       </div>
-      <AiCreditHint feature="assistant" className="mt-1.5 px-1" />
+      <AiCreditHint feature="assistant" className="mt-1.5 px-1" onNavigateConfig={closeAssistant} />
       <div className="mt-1.5 px-1 text-[10px] text-muted">
         ⌘K / Ctrl+K 呼出 · 左缘可拖拽调宽 · 回答基于本地数据, 不构成投资建议
       </div>

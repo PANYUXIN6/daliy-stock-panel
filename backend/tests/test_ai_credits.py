@@ -369,7 +369,7 @@ def test_legacy_schema_migration_preserves_rows_without_claiming_reserved_cost(t
     now = datetime.fromisoformat("2026-10-20T12:00:00+08:00").timestamp()
     users = [{"id": user_id, "role": "guest"}]
     usage = migrated.usage_for_users(users, now=now)[user_id]
-    assert usage["used_points"] == 3 and usage["remaining_points"] == 57
+    assert usage["used_points"] == 3 and usage["unlimited"] is True and usage["remaining_points"] is None
     assert usage["total_tokens"] == 1100
     assert usage["total_calls"] == 2
     assert usage["unreported_calls"] == usage["unpriced_calls"] == 1

@@ -24,8 +24,11 @@ def _admin():
 @router.get("")
 def credits():
     owner = current_user()
-    status = get_credit_store(owner.data_dir).status(owner)
-    reason = None if status["unlimited"] else credit_configuration_reason()
+    is_personal = owner.role != "admin"
+    status = get_credit_store(owner.data_dir).status(owner, personal_key=is_personal)
+    reason = credit_configuration_reason()
+    status["key_configured"] = reason is None
+    status["requires_personal_key"] = is_personal
     if reason:
         for feature in status["features"].values():
             feature.update(available=False, reason=reason)

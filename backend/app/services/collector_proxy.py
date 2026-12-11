@@ -97,8 +97,12 @@ async def proxy_middleware(request: Request, call_next):
             and request.method in {'POST', 'PUT', 'PATCH', 'DELETE'}
             and response.status_code < 400):
         path = request.url.path
-        is_shared_cfg = any(_under(path, prefix) for prefix in ('/api/settings', '/api/capabilities'))
-        is_personal_cfg = any(_under(path, prefix) for prefix in (
+        is_personal_settings = _under(path, '/api/settings/personal-ai')
+        is_shared_cfg = (
+            not is_personal_settings
+            and any(_under(path, prefix) for prefix in ('/api/settings', '/api/capabilities'))
+        )
+        is_personal_cfg = is_personal_settings or any(_under(path, prefix) for prefix in (
             '/api/strategies', '/api/monitor-rules', '/api/watchlist',
         ))
         if any(_under(path, prefix) for prefix in (

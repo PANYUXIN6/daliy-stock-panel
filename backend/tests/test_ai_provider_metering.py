@@ -316,11 +316,6 @@ def real_credit_task(tmp_path, monkeypatch, request):
     from app.config import settings
 
     monkeypatch.setattr(settings, "data_dir", tmp_path)
-    monkeypatch.setattr(ai_provider.secrets_store, "get_ai_key", lambda: "test-key")
-    config = {"ai_model": "deepseek-flash", "ai_base_url": "https://api.deepseek.com/v1"}
-    monkeypatch.setattr(
-        ai_provider.secrets_store, "get_ai_config", lambda key, default="": config.get(key, default),
-    )
     auth = AuthStore(tmp_path)
     admin = auth.bootstrap("admin", "admin-initial-secret")
     user = auth.create_user("guest", "temporary-secret", actor_id=admin["id"])
@@ -332,6 +327,7 @@ def real_credit_task(tmp_path, monkeypatch, request):
         with store._connection(True) as db:
             db.execute("UPDATE credit_policy SET rules=?", (CreditPolicy(enforce_cost_limits=True).model_dump_json(),))
     with user_scope(owner):
+        ai_provider.secrets_store.save_personal_ai(api_key="test-key", model="deepseek-v4-flash")
         task = store.begin_task(owner, "assistant", "provider-integration")
         with credit_task_scope(task):
             yield task

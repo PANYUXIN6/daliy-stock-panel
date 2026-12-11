@@ -51,7 +51,7 @@ export function Settings() {
   const [searchParams, setSearchParams] = useSearchParams()
   const tabParam = searchParams.get('tab') as TabKey | null
   const user = useCurrentUser()
-  const tabs = TABS.filter(t => user?.role === 'admin' || ['menus', 'account'].includes(t.key))
+  const tabs = TABS.filter(t => user?.role === 'admin' || ['menus', 'account', 'ai'].includes(t.key))
   const activeTab = tabs.find((t) => t.key === tabParam) ?? tabs[0]
   const forbidden = tabParam && !tabs.some(t => t.key === tabParam)
   const highlight = searchParams.get('highlight') ?? ''

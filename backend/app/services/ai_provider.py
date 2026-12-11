@@ -27,6 +27,16 @@ OPENAI_PROVIDER = "openai"
 CODEX_CLI_PROVIDER = "codex_cli"
 OPENAI_DEFAULT_REASONING_EFFORT = "high"
 
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_DEFAULT_MODEL = "deepseek-chat"
+DEEPSEEK_MODELS: tuple[str, ...] = (
+    "deepseek-chat",
+    "deepseek-reasoner",
+    "deepseek-v4-flash",
+    "deepseek-v4-pro",
+)
+PERSONAL_MISSING_KEY_MESSAGE = "DeepSeek API Key 未配置，请先在「设置 → AI 设置」配置"
+
 
 Message = dict[str, str]
 
@@ -82,10 +92,21 @@ def build_focus_instruction(focus: str, *, report_name: str = "分析报告") ->
 
 
 def current_ai_provider() -> str:
+    if secrets_store.is_personal_ai_user():
+        return OPENAI_COMPAT_PROVIDER
     return secrets_store.get_ai_config("ai_provider", settings.ai_provider) or OPENAI_COMPAT_PROVIDER
 
 
+def current_ai_base_url() -> str:
+    if secrets_store.is_personal_ai_user():
+        return DEEPSEEK_BASE_URL
+    return secrets_store.get_ai_config("ai_base_url", settings.ai_base_url)
+
+
 def current_openai_model() -> str:
+    if secrets_store.is_personal_ai_user():
+        selected = secrets_store.get_personal_ai_model(DEEPSEEK_DEFAULT_MODEL)
+        return selected if selected in DEEPSEEK_MODELS else DEEPSEEK_DEFAULT_MODEL
     return secrets_store.get_ai_config("ai_model", settings.ai_model)
 
 
@@ -98,8 +119,7 @@ def current_reasoning_context_key(
 ) -> str:
     """推理只属于产生它的供应商、协议、端点和模型；不向浏览器暴露端点。"""
     identity = [current_ai_provider(), protocol, model if model is not None else current_ai_model(),
-                normalize_openai_base_url(base_url if base_url is not None else
-                    secrets_store.get_ai_config("ai_base_url", settings.ai_base_url))]
+                normalize_openai_base_url(base_url if base_url is not None else current_ai_base_url())]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
@@ -221,6 +241,8 @@ def codex_cli_available() -> bool:
 
 
 def ai_configured(provider: str | None = None) -> bool:
+    if secrets_store.is_personal_ai_user():
+        return bool(secrets_store.get_personal_ai_key())
     provider = provider or current_ai_provider()
     if is_codex_cli_provider(provider):
         return False
@@ -315,12 +337,14 @@ async def _run_openai_message_once(
     _run_openai_once 只取 .content; 工具循环需要 .tool_calls 以回填 role:tool,
     故在此返回完整消息对象。tools 非空时以 tools= 透传, 否则走纯文本路径。
     """
-    ai_key = secrets_store.get_ai_key()
+    ai_key = secrets_store.get_effective_ai_key()
     if not ai_key:
+        if secrets_store.is_personal_ai_user():
+            raise RuntimeError(PERSONAL_MISSING_KEY_MESSAGE)
         raise RuntimeError("AI API Key 未配置, 请在后端 .env 配置 AI_API_KEY 并重启服务")
 
     model = current_ai_model()
-    base_url = secrets_store.get_ai_config("ai_base_url", settings.ai_base_url)
+    base_url = current_ai_base_url()
     req_messages = prepare_tool_messages(messages, model=model, base_url=base_url)
     kwargs = _openai_kwargs(temperature=temperature, max_tokens=max_tokens, tools=tools)
     transport_retries = 0
@@ -413,12 +437,14 @@ async def open_openai_stream(
     统一封装客户端构建、400 不支持参数降级重试、首包前受控传输重试、
     usage 自动提取、CancelScope 屏蔽关闭流与计量结算。
     """
-    ai_key = secrets_store.get_ai_key()
+    ai_key = secrets_store.get_effective_ai_key()
     if not ai_key:
+        if secrets_store.is_personal_ai_user():
+            raise RuntimeError(PERSONAL_MISSING_KEY_MESSAGE)
         raise RuntimeError(missing_key_message)
 
     model = current_ai_model()
-    base_url = secrets_store.get_ai_config("ai_base_url", settings.ai_base_url)
+    base_url = current_ai_base_url()
     req_messages = (
         prepare_tool_messages(messages, model=model, base_url=base_url)
         if prepare_messages
@@ -593,7 +619,7 @@ def _openai_client(api_key: str, timeout: float, *, base_url: str | None = None)
     return AsyncOpenAI(
         api_key=api_key,
         base_url=normalize_openai_base_url(
-            base_url if base_url is not None else secrets_store.get_ai_config("ai_base_url", settings.ai_base_url),
+            base_url if base_url is not None else current_ai_base_url(),
         ),
         timeout=timeout,
         # 受控任务的每个网络请求单独记录用量，禁用 SDK 的隐藏重试。
@@ -744,6 +770,8 @@ def _format_openai_error(exc: Exception) -> str:
         return "AI 服务连接失败, 请检查 AI Base URL / 网络"
     if status == 401:
         # 认证错误可能包含供应商回显的完整或部分密钥，不把详情交给网页。
+        if secrets_store.is_personal_ai_user():
+            return "AI 服务请求失败(401): DeepSeek API Key 无效或无权限，请在「设置 → AI 设置」检查你的 API Key"
         return "AI 服务请求失败(401): API Key 无效或无权限, 请检查后端 AI_API_KEY 配置"
 
     detail = _openai_error_detail(exc)
@@ -800,9 +828,9 @@ def _looks_like_html(text: str, content_type: str) -> bool:
 
 
 def _compact_error_text(text: str) -> str:
-    key = secrets_store.get_ai_key()
-    if key:
-        text = text.replace(key, "[已隐藏密钥]")
+    for secret in {secrets_store.get_effective_ai_key(), secrets_store.get_ai_key()}:
+        if secret:
+            text = text.replace(secret, "[已隐藏密钥]")
     text = _ANSI_RE.sub("", text)
     text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"\s+", " ", text).strip()

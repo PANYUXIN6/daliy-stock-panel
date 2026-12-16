@@ -72,14 +72,6 @@ export const aiEndpoints = {
   financialReportsList: () =>
     request<{ reports: AiFinancialReport[] }>('/api/financials/reports'),
 
-  financialReportSave: (r: {
-    symbol: string; name?: string; focus?: string; content: string
-    periods?: number; summary?: string
-  }) =>
-    request<{ ok: boolean; report: AiFinancialReport }>('/api/financials/reports', {
-      method: 'POST', body: JSON.stringify(r),
-    }),
-
   financialReportDelete: (reportId: string) =>
     request<{ ok: boolean }>(`/api/financials/reports/${encodeURIComponent(reportId)}`, { method: 'DELETE' }),
 
@@ -125,15 +117,6 @@ export const aiEndpoints = {
 
   stockAnalysisReportsList: () =>
     request<{ reports: AiStockReport[] }>('/api/stock-analysis/reports'),
-
-  stockAnalysisReportSave: (r: {
-    symbol: string; name?: string; focus?: string; content: string
-    summary?: string; close?: number | null
-    levels?: Record<LevelType, PriceLevel[]>
-  }) =>
-    request<{ ok: boolean; report: AiStockReport }>('/api/stock-analysis/reports', {
-      method: 'POST', body: JSON.stringify(r),
-    }),
 
   stockAnalysisReportDelete: (reportId: string) =>
     request<{ ok: boolean }>(`/api/stock-analysis/reports/${encodeURIComponent(reportId)}`, { method: 'DELETE' }),
@@ -190,15 +173,6 @@ export const aiEndpoints = {
     request<AuctionBenchmarkPayload>(
       `/api/market-recap/auction-benchmark${date ? `?date=${encodeURIComponent(date)}` : ''}`,
     ),
-
-  reviewReportSave: (r: {
-    as_of: string; focus?: string; content: string
-    summary?: string; emotion_score?: number | null; emotion_label?: string
-    push?: boolean
-  }) =>
-    request<{ ok: boolean; report: AiReviewReport }>('/api/market-recap/reports', {
-      method: 'POST', body: JSON.stringify(r),
-    }),
 
   reviewReportDelete: (reportId: string) =>
     request<{ ok: boolean }>(`/api/market-recap/reports/${encodeURIComponent(reportId)}`, { method: 'DELETE' }),

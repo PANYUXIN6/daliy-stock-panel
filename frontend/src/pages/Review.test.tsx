@@ -8,12 +8,11 @@ import { Review } from './Review'
 import { resetReview, setViewingReport } from '@/lib/reviewStore'
 import { AuthContext } from '@/lib/auth'
 import { creditsFixture, guestUser } from '@/test/aiCredits'
-const mocks = vi.hoisted(() => ({ publication: vi.fn(), generate: vi.fn(), save: vi.fn(), credits: vi.fn() }))
+const mocks = vi.hoisted(() => ({ publication: vi.fn(), generate: vi.fn(), credits: vi.fn() }))
 vi.mock('@/lib/api', () => ({ api: {
   reviewPublication: mocks.publication,
   dragonTiger: async () => ({ state: 'no_data', stocks: [] }),
   reviewReportsList: async () => ({ reports: [{ id: 'old', as_of: '2026-10-08', content: '历史报告', created_at: '2026-10-08T16:00:00' }] }),
-  reviewReportSave: mocks.save,
   aiCredits: mocks.credits,
 }, friendlyStreamError: (s: string) => s }))
 vi.mock('@/lib/useSharedQueries', () => ({ usePreferences: () => ({ data: {} }) }))
@@ -39,11 +38,10 @@ it('shows unpublished status while keeping history and manual AI generation avai
     expect(host.textContent).toContain('当日复盘尚未更新')
     expect(host.textContent).toContain('2026-10-08')
     expect(mocks.generate).not.toHaveBeenCalled()
-    const button = [...host.querySelectorAll('button')].find(b => b.textContent?.startsWith('生成复盘 ·'))!
+    const button = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('生成复盘'))!
     expect(button.disabled).toBe(false)
     await act(async () => button.click()); await settle()
     expect(mocks.generate).toHaveBeenCalledTimes(1)
-    expect(mocks.save).not.toHaveBeenCalled()
   } finally { await act(async () => root.unmount()); qc.clear() }
 })
 

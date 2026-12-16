@@ -20,7 +20,6 @@ def local_financials(tmp_path, monkeypatch, authenticated_actor):
     app.include_router(financials.router)
     app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
     app.state.capabilities = CapabilitySet()
-    app.state.financial_scheduler = SimpleNamespace(last_sync={}, run_now=lambda *args: pytest.fail("浏览不采集"))
     monkeypatch.setattr(financial_sync, "_financial_is_custom", lambda: False)
     monkeypatch.setattr(pipeline_jobs, "job_store", pipeline_jobs.JobStore(store_dir=tmp_path / "jobs"))
 
@@ -47,8 +46,6 @@ def test_local_financial_table_reads_without_provider(local_financials, table, p
     status = client.get("/api/financials/status").json()
     assert status["available"] is True
     assert status["tables"][table] == {"rows": 2, "symbols": 2}
-    execution = client.get("/api/financials/execution-status").json()
-    assert execution["syncing"] is False and execution["active_job_id"] is None
     assert client.post(f"/api/financials/sync/{table}").status_code == 403
 
 
@@ -113,7 +110,6 @@ def test_web_financial_profile_and_reports_survive_collector_offline(tmp_path, m
     output.parent.mkdir(parents=True)
     pl.DataFrame({"symbol": ["600000.SH"], "roe": [12.5]}).write_parquet(output)
     monkeypatch.setattr(ai_reports, "list_reports", lambda: [{"id": "saved", "content": "已保存报告"}])
-    monkeypatch.setattr(financials, "_active_financial_job", lambda: pytest.fail("网页不得回答采集进程任务状态"))
 
     with TestClient(app) as client:
         profile = client.get("/api/financials/status")
@@ -122,4 +118,4 @@ def test_web_financial_profile_and_reports_survive_collector_offline(tmp_path, m
         assert profile.json()["tables"]["metrics"] == {"rows": 1, "symbols": 1}
         assert client.get("/api/financials/metrics").json()["data"] == [{"symbol": "600000.SH", "roe": 12.5}]
         assert client.get("/api/financials/reports").json()["reports"][0]["id"] == "saved"
-        assert client.get("/api/financials/execution-status").status_code == 503
+        assert client.get("/api/financials/collection-options").status_code == 503

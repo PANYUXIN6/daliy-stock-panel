@@ -30,6 +30,7 @@ node_modules/
 # ===== Vite =====
 frontend/dist/
 frontend/.vite/
+frontend/vite.config.d.ts
 backend/static/
 backend/app/static/
 

@@ -30,7 +30,6 @@ type TabDef = {
   label: string
   icon: ComponentType<{ className?: string }>
   panel: ComponentType<{ highlight?: string }>
-  badge?: string
 }
 
 const TABS: readonly TabDef[] = [
@@ -97,7 +96,7 @@ export function Settings() {
               </button>
 
               {/* Tab 按钮列表 — 收起时只显示图标 */}
-              {tabs.map(({ key, label, icon: Icon, badge }) => (
+              {tabs.map(({ key, label, icon: Icon }) => (
                 <button
                   key={key}
                   onClick={() => setSearchParams({ tab: key }, { replace: true })}
@@ -112,11 +111,6 @@ export function Settings() {
                 >
                   <Icon className="h-3.5 w-3.5 shrink-0" />
                   {!collapsed && <span>{label}</span>}
-                  {!collapsed && badge && (
-                    <span className="ml-auto inline-flex items-center rounded-full border border-amber-400/30 bg-amber-400/10 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-amber-400 shrink-0">
-                      {badge}
-                    </span>
-                  )}
                 </button>
               ))}
             </div>
@@ -131,9 +125,7 @@ export function Settings() {
             className="min-w-0 flex-1"
           >
             <Suspense fallback={<div className="py-12 text-center text-xs text-muted">加载中…</div>}>
-              {forbidden ? <p role="alert" className="text-sm text-secondary">此设置不可用或仅管理员可访问。</p> : activeTab.key === 'monitoring'
-                ? <SettingsMonitoringPanel highlight={highlight} />
-                : <activeTab.panel highlight={highlight} />}
+              {forbidden ? <p role="alert" className="text-sm text-secondary">此设置不可用或仅管理员可访问。</p> : <activeTab.panel highlight={highlight} />}
             </Suspense>
           </motion.div>
         </div>

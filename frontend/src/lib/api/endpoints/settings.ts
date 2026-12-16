@@ -176,11 +176,6 @@ export const settingsEndpoints = {
       method: 'PUT',
       body: JSON.stringify(cfg),
     }),
-  updatePipelineRegimeEnabled: (enabled: boolean) =>
-    request<{ pipeline_regime_enabled: boolean }>('/api/settings/preferences/pipeline-regime-enabled', {
-      method: 'PUT',
-      body: JSON.stringify({ pipeline_regime_enabled: enabled }),
-    }),
   updateRegimeBatchParams: (params: { batch_days?: number; warmup_days?: number }) =>
     request<{ regime_batch_days: number; regime_warmup_days: number }>('/api/settings/preferences/regime-batch-params', {
       method: 'PUT',

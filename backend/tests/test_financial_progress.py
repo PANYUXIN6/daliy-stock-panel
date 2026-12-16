@@ -73,25 +73,6 @@ def test_financial_batch_progress_prevents_false_stall_and_cancel_stops_next_bat
     assert store.get(job_id)["status"] == "failed"
 
 
-def test_cancelled_financial_batch_keeps_previous_table(custom, tmp_path):
-    path = tmp_path / "financials" / "income" / "part.parquet"
-    path.parent.mkdir(parents=True)
-    old = pl.DataFrame({"symbol": ["old"], "period_end": ["2025-12-31"], "net_income": [1.]})
-    old.write_parquet(path)
-    fetch = Mock(side_effect=lambda table, symbols, latest_only: pl.DataFrame({
-        "symbol": symbols, "period_end": ["2026-06-30"] * len(symbols), "net_income": [2.] * len(symbols),
-    }))
-    custom(SimpleNamespace(get_financials=fetch))
-    def progress(done, total):
-        if done == 1:
-            raise JobCancelledError("test")
-    with pytest.raises(JobCancelledError):
-        financial_sync._sync_history_table_for_symbols("income", [str(i) for i in range(205)],
-                                                       tmp_path, CapabilitySet(), on_progress=progress)
-    assert fetch.call_count == 1
-    assert pl.read_parquet(path).equals(old)
-
-
 def test_empty_custom_table_stays_empty(custom):
     fetch = Mock(return_value=pl.DataFrame())
     custom(SimpleNamespace(get_financials=fetch))
@@ -110,17 +91,12 @@ def test_version_source_tracks_request_even_if_route_changes(custom, monkeypatch
     assert pl.read_parquet(tmp_path / "financials/versions/metrics/part.parquet")["source"].item() == "test"
 
 
-def test_failed_batch_does_not_overwrite_table_with_partial_results(custom, tmp_path):
-    path = tmp_path / "financials" / "income" / "part.parquet"
-    path.parent.mkdir(parents=True)
-    old = pl.DataFrame({"symbol": ["old"], "net_income": [1.]})
-    old.write_parquet(path)
+def test_failed_batch_propagates_error_without_partial_result(custom):
     fetch = Mock(side_effect=[pl.DataFrame({"symbol": ["new"]}), RuntimeError("batch failed")])
     custom(SimpleNamespace(get_financials=fetch))
     with pytest.raises(RuntimeError, match="batch failed"):
-        financial_sync._sync_table("income", [str(i) for i in range(205)], tmp_path, CapabilitySet())
+        financial_sync._fetch_table("income", [str(i) for i in range(205)], CapabilitySet())
     assert fetch.call_count == 2
-    assert pl.read_parquet(path).equals(old)
 
 
 @pytest.mark.parametrize("batch,expected", [(60, [60, 60, 60, 25]), (200, [200, 5]), (None, [205])])

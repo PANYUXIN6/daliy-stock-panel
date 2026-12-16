@@ -145,23 +145,27 @@ def test_sync_rechecks_old_periods_preserves_versions_and_publishes(tmp_path, mo
         _row(roe=20., bps=6.),
     ])
     clock = ["2025-09-01T08:00:00+08:00"]
+    today = [date(2025, 9, 1)]
     frames, calls, published = [baseline], [], []
     monkeypatch.setattr(preferences, "get_financial_provider", lambda: "fuyao")
-    def fetch(table, symbols, capset, latest_only):
+    monkeypatch.setattr(financial_sync, "_financial_is_custom", lambda: True)
+    def fetch(table, symbols, capset, latest_only, **kwargs):
         calls.append(latest_only)
-        return frames[0]
+        return frames[0].with_columns(pl.lit("fuyao").alias("source"))
     def capture(table, frame, data_dir):
         return _record(data_dir, table, frame, clock[0])
     monkeypatch.setattr(financial_sync, "_fetch_table", fetch)
-    monkeypatch.setattr(financial_sync, "_financial_batch_policy", lambda: None)
     monkeypatch.setattr(financial_sync, "_record_table", capture)
     monkeypatch.setattr(shared_runtime, "publish_data_update", lambda root, datasets: published.append(datasets))
-    sync = financial_sync._sync_history_table_for_symbols
-    assert sync("metrics", ["600519.SH"], tmp_path, CapabilitySet()) == 2
+    from app.services import financial_demand
+
+    monkeypatch.setattr(financial_demand, "cn_today", lambda: today[0])
+    financial_demand.fetch_stock(tmp_path, CapabilitySet(), "600519.SH", "metrics")
     before = _values(tmp_path, ["2025-08-18"], ["roe_latest"])["roe_latest"].item()
     frames[0] = _row(updated="2025-09-15", roe=None)  # 新完整行不能逐列补上旧 BPS/ROE
     clock[0] = "2025-09-15T08:00:00+08:00"
-    assert sync("metrics", ["600519.SH"], tmp_path, CapabilitySet()) == 2
+    today[0] = date(2025, 9, 15)
+    financial_demand.fetch_stock(tmp_path, CapabilitySet(), "600519.SH", "metrics")
     assert calls == [False, False]  # 已有股票也重查旧报告期
     result = _values(tmp_path, ["2025-08-18", "2025-09-16"], ["roe_latest", "pb_latest"])
     assert before == 20.

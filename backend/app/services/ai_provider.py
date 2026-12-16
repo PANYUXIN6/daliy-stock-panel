@@ -378,8 +378,6 @@ async def _run_openai_message_once(
             return resp.choices[0].message
         except Exception as exc:
             retry_kwargs = _openai_retry_kwargs(exc, request_kwargs)
-            if permit and permit.strict and retry_kwargs is not None and "extra_body" not in retry_kwargs:
-                retry_kwargs = None
             if retry_kwargs is not None:
                 kwargs = retry_kwargs
                 continue
@@ -495,8 +493,6 @@ async def open_openai_stream(
                 if isinstance(exc, Exception)
                 else None
             )
-            if permit and permit.strict and retry_kwargs is not None and "extra_body" not in retry_kwargs:
-                retry_kwargs = None
             if retry_kwargs is not None:
                 if "stream_options" in request_kwargs and "stream_options" not in retry_kwargs:
                     include_usage = False

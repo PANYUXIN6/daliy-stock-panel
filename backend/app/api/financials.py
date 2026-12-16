@@ -103,18 +103,6 @@ def financial_status(request: Request):
     }
 
 
-@router.get("/execution-status")
-def financial_execution_status(request: Request):
-    """执行状态由采集进程回答，与本地数据是否可读分开。"""
-    scheduler = getattr(request.app.state, "financial_scheduler", None)
-    active_job_id = _active_financial_job()
-    return {
-        "last_sync": scheduler.last_sync if scheduler else {},
-        "syncing": bool(active_job_id),
-        "active_job_id": active_job_id,
-    }
-
-
 @router.get("/metrics")
 def get_metrics(request: Request, symbol: str | None = None):
     """查询核心财务指标。"""
@@ -178,13 +166,6 @@ def _table_data(request: Request, table: str, symbol: str | None) -> dict:
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
     return result
-
-
-def _active_financial_job() -> str | None:
-    from app.services.pipeline_jobs import job_store
-    job_id = job_store.active_id()
-    job = job_store.get(job_id) if job_id else None
-    return job_id if job and str(job.get("request_key") or "").startswith("financial:") else None
 
 
 @router.post("/sync/{table}")

@@ -292,7 +292,7 @@ export function Review() {
               {isGenerating ? (
                 <><RefreshCw className="h-3.5 w-3.5 animate-spin" />生成中…</>
               ) : (
-                <><Sparkles className="h-3.5 w-3.5" />生成复盘{quota.priceLabel ? ` · ${quota.priceLabel}` : ''}</>
+                <><Sparkles className="h-3.5 w-3.5" />生成复盘</>
               )}
             </button>
           </div>
@@ -342,7 +342,6 @@ export function Review() {
                   onDownload={downloadContent}
                   onRegenerate={generate}
                   generationAllowed={quota.available}
-                  generationPrice={quota.priceLabel}
                   generationReason={quota.reason}
                   reportEndRef={reportEndRef}
                 />
@@ -707,7 +706,7 @@ function MarketSummaryBar({ data }: { data: OverviewMarket }) {
 // ================================================================
 function ReportPanel({
   phase, content, error, isGenerating, viewing, reportDate, onCopy, onDownload, onRegenerate, reportEndRef,
-  generationAllowed, generationPrice, generationReason,
+  generationAllowed, generationReason,
 }: {
   phase: ReviewPhase
   content: string
@@ -719,7 +718,6 @@ function ReportPanel({
   onDownload: () => void
   onRegenerate: () => void
   generationAllowed: boolean
-  generationPrice: string
   generationReason: string | null
   reportEndRef: React.RefObject<HTMLDivElement>
 }) {
@@ -737,7 +735,7 @@ function ReportPanel({
           title={generationReason || undefined}
           className="mt-1 inline-flex items-center gap-1.5 rounded-btn bg-accent/15 px-3 py-1.5 text-xs text-accent transition-colors hover:bg-accent/20 disabled:opacity-50 disabled:cursor-not-allowed"
         >
-          <RefreshCw className="h-3.5 w-3.5" />重新生成{generationPrice ? ` · ${generationPrice}` : ''}
+          <RefreshCw className="h-3.5 w-3.5" />重新生成
         </button>
       </div>
     )

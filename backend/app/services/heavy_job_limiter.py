@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import ClassVar, Literal
 
-HeavyJobKind = Literal["normal", "mining", "exclusive"]
+HeavyJobKind = Literal["normal", "exclusive"]
 
 
 def _minimum_available_bytes() -> int:
@@ -42,7 +42,7 @@ class HeavyJobCancelledError(RuntimeError):
 class HeavyJobLimiter:
     """FIFO weighted capacity; exclusive jobs reserve the entire process budget."""
 
-    _WEIGHTS: ClassVar[dict[HeavyJobKind, int]] = {"normal": 1, "mining": 2}
+    _WEIGHTS: ClassVar[dict[HeavyJobKind, int]] = {"normal": 1}
 
     def __init__(self, capacity: int = 2, *, cancel_poll_interval: float = 0.05) -> None:
         if capacity <= 0:
@@ -52,7 +52,7 @@ class HeavyJobLimiter:
         self.capacity = capacity
         self._cancel_poll_interval = cancel_poll_interval
         self._used = 0
-        self._acquired = {"normal": 0, "mining": 0, "exclusive": 0}
+        self._acquired = {"normal": 0, "exclusive": 0}
         self._condition = threading.Condition()
         self._waiters: deque[object] = deque()
         self._local = threading.local()

@@ -209,16 +209,6 @@ export interface EveningReportStatus {
   last_attempt_at?: string | null
   missing_dependencies?: string[]
 }
-export type EveningIntradaySlotName = '0925' | '1430'
-export interface EveningIntradaySlot {
-  date: string
-  slot: EveningIntradaySlotName
-  status: 'ready' | 'waiting'
-  generated_at?: string | null
-  market_eye: Record<string, unknown> | null
-  decision: Record<string, unknown> | null
-  payload: Record<string, unknown> | null
-}
 export type WaveMode = 'causal' | 'retrospective'
 export type IndexCode = '000001.SH' | '399006.SZ'
 export type WaveLabel = { regime: string; wave: string; pattern: string; manual: boolean; start?: string; end?: string }

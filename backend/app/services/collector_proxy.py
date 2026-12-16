@@ -8,7 +8,6 @@ from fastapi.responses import JSONResponse, StreamingResponse
 # 这些 POST 是纯查询，不因 HTTP 方法而变成采集命令。
 _LOCAL_POSTS = {
     '/api/kline/instruments/names', '/api/kline/daily-batch', '/api/kline/minute-batch',
-    '/api/events/ticket',
 }
 # 执行/持有进程内状态的模块：其 GET 也必须由实际所有者回答。
 _OWNER_PREFIXES = (
@@ -19,7 +18,7 @@ _OWNER_PREFIXES = (
     '/api/ai/credits',
     '/api/screener/run-status', '/api/screener/tasks', '/api/evening-report/status',
 )
-_OWNER_READS = {'/api/auction-board/status', '/api/data/status', '/api/data/integrity', '/api/financials/execution-status', '/api/financials/collection-options', '/api/screener/cached',
+_OWNER_READS = {'/api/auction-board/status', '/api/data/status', '/api/data/integrity', '/api/financials/collection-options', '/api/screener/cached',
                 '/api/screener/scoring-columns', '/api/screener/cached-summary', '/api/screener/strategies'}
 _WRITE_PREFIXES = (
     '/api/auction-board', '/api/kline', '/api/index', '/api/etf-flow', '/api/intraday', '/api/data', '/api/watchlist',

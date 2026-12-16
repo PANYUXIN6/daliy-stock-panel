@@ -16,12 +16,10 @@ from app.services import trading_day
     ('/data-sources/reload', None),
     ('/data-sources', {'name': 'example', 'datasets': {}}),
 ])
-def test_source_save_updates_collector_capabilities_scheduler_and_calendar(tmp_path, monkeypatch, endpoint, payload):
+def test_source_save_updates_collector_capabilities_and_calendar(tmp_path, monkeypatch, endpoint, payload):
     app = FastAPI()
     app.include_router(api.router)
     app.state.datastore = SimpleNamespace(data_dir=tmp_path)
-    scheduler = Mock()
-    app.state.financial_scheduler = scheduler
     capabilities = object()
     monkeypatch.setattr(api, 'detect_capabilities', lambda **kwargs: capabilities)
     monkeypatch.setattr(api, 'list_data_sources', lambda: {})
@@ -36,7 +34,6 @@ def test_source_save_updates_collector_capabilities_scheduler_and_calendar(tmp_p
     response = TestClient(app).post('/api/settings' + endpoint, json=payload)
     assert response.status_code == 200, response.text
     assert app.state.capabilities is capabilities
-    scheduler.update_capabilities.assert_called_once_with(capabilities)
     sync.assert_called_once_with(tmp_path)
 
 

@@ -11,8 +11,7 @@ vi.mock('@/lib/api', () => ({ api: { users: mocks.list, loginEvents: mocks.event
 vi.mock('@/components/Toast', () => ({ toast: mocks.toast }))
 const alice = { id: 'a', username: 'alice', role: 'guest', is_active: true, is_shared: false, must_change_password: false, login_count: 9, last_login_at: null, last_login_ip: null }
 function usage(values: Partial<AiUserUsage> = {}): AiUserUsage {
-  return { period: '2026-10', monthly_points: 60, used_points: 0, reserved_points: 0,
-    remaining_points: 60, unlimited: false, prompt_tokens: 0, completion_tokens: 0,
+  return { period: '2026-10', prompt_tokens: 0, completion_tokens: 0,
     total_tokens: 0, estimated_cost_cny: '0', unreported_calls: 0, unpriced_calls: 0,
     total_calls: 0, ...values }
 }
@@ -150,7 +149,6 @@ it('only allows viewing login history for the admin account', async () => {
 
 it('shows reported input/output tokens and estimated cost without monthly point caps', async () => {
   mocks.list.mockResolvedValue({ users: [{ ...alice, ai_usage: usage({
-    unlimited: true, monthly_points: null, remaining_points: null,
     prompt_tokens: 12_500, completion_tokens: 3_500, total_tokens: 16_000,
     estimated_cost_cny: '0.053', unreported_calls: 1, unpriced_calls: 1, total_calls: 3,
   }) }], total: 1 })
@@ -171,7 +169,7 @@ it('distinguishes zero usage from missing reports and unpriced calls while displ
     { ...alice, id: 'missing', username: 'missing', ai_usage: usage({ total_calls: 2, unreported_calls: 2 }) },
     { ...alice, id: 'unpriced', username: 'unpriced', ai_usage: usage({ total_calls: 1, unpriced_calls: 1, prompt_tokens: 800, completion_tokens: 200, total_tokens: 1000 }) },
     { ...alice, id: 'mixed', username: 'mixed', ai_usage: usage({ total_calls: 2, unreported_calls: 1, unpriced_calls: 1, prompt_tokens: 800, completion_tokens: 200, total_tokens: 1000 }) },
-    { ...alice, id: 'admin', username: 'admin', role: 'admin', ai_usage: usage({ unlimited: true, monthly_points: null, remaining_points: null, total_calls: 1, prompt_tokens: 500, completion_tokens: 100, total_tokens: 600, estimated_cost_cny: '0.0012' }) },
+    { ...alice, id: 'admin', username: 'admin', role: 'admin', ai_usage: usage({ total_calls: 1, prompt_tokens: 500, completion_tokens: 100, total_tokens: 600, estimated_cost_cny: '0.0012' }) },
   ], total: 5 })
   await render()
   const rows = [...host.querySelectorAll('tbody tr')]

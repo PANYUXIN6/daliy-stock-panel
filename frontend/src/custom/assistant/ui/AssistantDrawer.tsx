@@ -466,7 +466,7 @@ function EmptyState({ status, suggests }: { status: AssistantStatus | null; sugg
                   type="button"
                   onClick={() => sendMessage(suggest.prompt)}
                   disabled={!quota.available}
-                  title={quota.reason || (quota.priceLabel ? `提问 · ${quota.priceLabel}` : '提问')}
+                  title={quota.reason || '提问'}
                   className="max-w-full shrink-0 cursor-pointer rounded-card border border-border bg-base/60 px-3 py-2 text-left text-xs text-secondary transition-all duration-150 ease-smooth hover:border-accent/40 hover:bg-elevated hover:text-foreground disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   {suggest.label}
@@ -546,7 +546,7 @@ function InputArea({ sending, blocked }: { sending: boolean; blocked: boolean })
             type="button"
             onClick={submit}
             disabled={!canSend}
-            title={quota.reason || (quota.priceLabel ? `发送 · ${quota.priceLabel}` : '发送')}
+            title={quota.reason || '发送'}
             aria-label="发送"
             className="mr-1.5 mb-1.5 flex h-8 w-8 cursor-pointer items-center justify-center rounded-btn bg-accent text-white transition-all duration-150 ease-smooth hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-40"
           >

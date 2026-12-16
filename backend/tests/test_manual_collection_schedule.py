@@ -51,18 +51,15 @@ def test_scheduler_registers_beijing_postmarket_and_keeps_maintenance(tmp_path, 
             instruments = scheduler.get_job("pre_market_instruments")
             assert str(instruments.trigger).endswith("hour='9', minute='10']")
 
-            # 时间偏好立即更新既有 job；盘口时间接口不另起写入任务。
+            # 时间偏好立即更新既有 job，不另起写入任务。
             app = FastAPI()
             app.include_router(settings_api.router)
             app.state.scheduler = scheduler
             app.state.capabilities = capset
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                for path, hour, minute in [
-                    ("pipeline-schedule", 17, 5), ("depth-finalize-time", 15, 5),
-                ]:
-                    response = await client.put(f"/api/settings/preferences/{path}", json={"hour": hour, "minute": minute})
-                    assert response.status_code == 200, response.text
-                    assert response.json() == {"hour": hour, "minute": minute}
+                response = await client.put("/api/settings/preferences/pipeline-schedule", json={"hour": 17, "minute": 5})
+                assert response.status_code == 200, response.text
+                assert response.json() == {"hour": 17, "minute": 5}
             assert {job.id for job in scheduler.get_jobs()} == ids
             assert str(scheduler.get_job("daily_pipeline").trigger).endswith("hour='17', minute='5']")
         finally:

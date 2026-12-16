@@ -11,22 +11,15 @@ from app.services.user_context import UserContext, user_scope
 
 
 class CreditTaskStub:
-    def __init__(self, *, strict=False):
-        self.policy = SimpleNamespace(
-            enforce_cost_limits=strict,
-            allowed_models=("deepseek-flash",),
-            input_micros_per_million=2_000_000,
-            cached_input_micros_per_million=40_000,
-            output_micros_per_million=8_000_000,
-        )
+    def __init__(self):
         self.reservations = []
         self.settlements = []
 
     def reserve_call(self, input_tokens_upper, requested_max_tokens):
         reservation = SimpleNamespace(
             id=str(len(self.reservations)),
-            max_tokens=512 if self.policy.enforce_cost_limits else requested_max_tokens,
-            reserved_micros=10_000 if self.policy.enforce_cost_limits else 0,
+            max_tokens=requested_max_tokens,
+            reserved_micros=0,
         )
         self.reservations.append((input_tokens_upper, requested_max_tokens, reservation))
         return reservation
@@ -51,42 +44,15 @@ def _prepare(**overrides):
     return ai_metering.prepare_metered_call(**(kwargs | overrides))
 
 
-@pytest.mark.parametrize("overrides", [
-    {"base_url": "https://api.deepseek.com.example/v1"},
-    {"base_url": "http://api.deepseek.com/v1"},
-    {"base_url": "https://api.deepseek.com:8443/v1"},
-    {"base_url": "https://api.deepseek.com/proxy/v1"},
-    {"model": "unpriced-model"},
-    {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]},
-    {"messages": [{"role": "user", "content": "hello", "audio": {"data": "unmetered"}}]},
-    {"tools": [{"type": "web_search"}]},
-])
-def test_unpriced_or_nontext_requests_are_refused_before_reservation(credit_task, overrides):
-    credit_task.policy.enforce_cost_limits = True
-    with pytest.raises(CreditError):
-        _prepare(**overrides)
-    assert credit_task.reservations == []
-
-
 def test_non_admin_cannot_call_an_unmetered_model(monkeypatch, tmp_path):
     monkeypatch.setattr(ai_metering, "current_credit_task", lambda: None)
     with (
         user_scope(UserContext("a" * 32, "guest", tmp_path)),
-        pytest.raises(CreditError, match="未绑定点数任务"),
+        pytest.raises(CreditError, match="未绑定用量任务"),
     ):
         _prepare()
     with user_scope(UserContext("b" * 32, "admin", tmp_path)):
         assert _prepare() is None
-
-
-def test_all_message_and_tool_bytes_are_included_in_the_upper_bound():
-    messages = [{"role": "user", "content": "📈营收增长"}]
-    base = ai_metering.text_input_tokens_upper(messages, None)
-    history = [*messages, {"role": "tool", "tool_call_id": "call", "content": "结果" * 100}]
-    tools = [{"type": "function", "function": {"name": "financials", "description": "财务" * 100}}]
-    expanded = ai_metering.text_input_tokens_upper(history, tools)
-    assert base >= len("📈营收增长".encode())
-    assert expanded >= base + len(("结果" * 100 + "财务" * 100).encode())
 
 
 def test_usage_counts_cache_and_reasoning_once_and_settles_idempotently(credit_task):
@@ -140,8 +106,9 @@ def test_usage_cache_details_and_rounding_up(credit_task):
 
 @pytest.mark.parametrize("overrides", [
     {"base_url": "https://unpriced.example/v1"},
+    {"base_url": "https://api.deepseek.com.example/v1"},
+    {"base_url": "http://api.deepseek.com/v1"},
     {"model": "unpriced-model"},
-    {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]},
 ])
 def test_unpriced_requests_keep_usage_without_blocking_generation(credit_task, overrides):
     permit = _prepare(**overrides)

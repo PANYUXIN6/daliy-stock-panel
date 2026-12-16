@@ -99,8 +99,15 @@ it('refreshes only current Beijing-day strategy details and coalesces quote even
   vi.setSystemTime(new Date('2026-10-22T02:00:00Z'))
   vi.stubGlobal('EventSource', Stream)
   const qc = new QueryClient()
-  const current = [QK.screenerCached('2026-10-22'), QK.screenerCachedResult('a', '2026-10-22')]
-  const unchanged = [QK.screenerCached('2026-10-21'), QK.screenerCachedResult('a', '2026-10-21'), QK.screenerCachedSummary, QK.screenerCached()]
+  const current = [
+    QK.screenerSnapshot('stock', 'all', '2026-10-22', ''),
+    QK.screenerSnapshot('stock', 'a', '2026-10-22', ''),
+  ]
+  const unchanged = [
+    QK.screenerSnapshot('stock', 'all', '2026-10-21', ''),
+    QK.screenerSnapshot('stock', 'a', '2026-10-21', ''),
+    QK.screenerSnapshot('stock', 'all', '', ''),
+  ]
   const keys = [...current, ...unchanged]
   const reset = () => keys.forEach(key => qc.setQueryData(key, { value: Date.now() }))
   reset()
@@ -132,7 +139,7 @@ it('respects screener refresh opt-out and cancels delayed invalidation when disa
   vi.setSystemTime(new Date('2026-10-21T16:30:00Z')) // 北京已是 22 日。
   vi.stubGlobal('EventSource', Stream)
   const qc = new QueryClient()
-  const key = QK.screenerCachedResult('a', '2026-10-22')
+  const key = QK.screenerSnapshot('stock', 'a', '2026-10-22', '')
   qc.setQueryData(key, {})
   const root = createRoot(document.createElement('div'))
   let mounted = true
@@ -173,7 +180,7 @@ it.each(['regime', 'config'])('%s 外部更新在关闭实时刷新时也撤销�
   const keys = [
     QK.overviewMarket(), QK.overviewMarket('2026-10-16'),
     QK.regimeObservations('2026-10-16'), QK.regimeHistory(250),
-    QK.regimeLatest, QK.regimeStates(250), QK.regimePhases(),
+    QK.regimeStates(250), QK.regimePhases(),
     QK.regimeCoverage, QK.regimeMainline('concept'),
   ]
   for (const key of [...keys, QK.etfReference()]) qc.setQueryData(key, { value: 1 })

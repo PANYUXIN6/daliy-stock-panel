@@ -7,7 +7,7 @@ import { api } from '@/lib/api'
 import { RpsRotationDialog } from './RpsRotationDialog'
 
 vi.mock('@/lib/useAiCredits', () => ({
-  useAiFeature: () => ({ available: true, priceLabel: '5 点', reason: '' }),
+  useAiFeature: () => ({ available: true, reason: '' }),
 }))
 vi.mock('@/components/AiCreditHint', () => ({ AiCreditHint: () => null }))
 vi.mock('@/components/financials/MarkdownRenderer', () => ({ MarkdownRenderer: ({ content }: { content: string }) => <div>{content}</div> }))

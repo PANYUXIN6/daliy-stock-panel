@@ -3,7 +3,6 @@ import { storage } from '@/lib/storage'
 import { applyPageScale, ZOOM_DEFAULT, ZOOM_MAX, ZOOM_MIN } from './pageScale'
 
 export { getPageScale, ZOOM_DEFAULT, ZOOM_MAX, ZOOM_MIN, ZOOM_STEP } from './pageScale'
-export const applyPageZoom = applyPageScale
 
 export function getPageZoom(): number {
   const value = storage.pageZoom.get(ZOOM_DEFAULT)

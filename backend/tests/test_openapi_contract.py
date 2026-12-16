@@ -17,8 +17,6 @@ from app.services import api_gateway
 # 变更此表 = 契约变更, 请在 commit message 与 changelog 中明示。
 EXPECTED_OPEN_ENDPOINTS: set[str] = {
     "GET /api/alerts",
-    "GET /api/events",
-    "POST /api/events/ticket",
     "GET /api/ext-data",
     "POST /api/ext-data/{config_id}/ingest",
     "GET /api/ext-data/{config_id}/rows",

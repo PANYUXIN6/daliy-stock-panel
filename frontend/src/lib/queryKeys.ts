@@ -11,12 +11,10 @@ export const QK = {
   indexWaves: (start: string, end: string) => ['index-waves', start, end] as const,
   indexWaveRoot: ['index-waves'] as const,
   eveningBacktestRoot: ['evening-backtest'] as const,
-  userEveningBacktests: (userId: string) => ['evening-backtest', userId] as const,
   eveningBacktest: (userId: string, params: object) => ['evening-backtest', userId, params] as const,
   eveningReportRoot: ['evening-report'] as const,
   eveningReport: (date: string, version = '', mode = 'live') => ['evening-report', 'report', mode, date, version] as const,
   eveningReportStatus: (date = '') => ['evening-report', 'status', date] as const,
-  eveningIntradaySlot: (date: string, slot: '0925' | '1430') => ['evening-intraday-slot', date, slot] as const,
   eveningPersonalRoot: (userId: string) => ['evening-personal', userId] as const,
   eveningPersonal: (userId: string, date: string, version: string) => ['evening-personal', userId, 'report', date, version] as const,
   eveningHistory: (userId: string, month: string) => ['evening-personal', userId, 'history', month] as const,
@@ -48,7 +46,6 @@ export const QK = {
   // Watchlist
   watchlist:            ['watchlist'] as const,
   watchlistGroups:      ['watchlist-groups'] as const,
-  watchlistQuotes:      ['watchlist-quotes'] as const,
   watchlistEnriched:    (ext?: string) => ['watchlist-enriched', ext] as const,
   // 异动边缘总览 (开启监控时才查询, 参数为 min_closeness/limit)
   auctionRoot: ['auction-board'] as const,
@@ -71,16 +68,11 @@ export const QK = {
   instrumentSearch:     (q: string, assetTypes?: string) => ['instrument-search', q, assetTypes ?? 'stock'] as const,
 
   // Screener
-  screener:             ['screener'] as const,
   screenerStrategies:   (assetType: string = 'stock', timeframe: '1d' | '1m' | 'all' = '1d') => ['screener-strategies', assetType, timeframe] as const,
   screenerTasksRoot: ['screener-tasks'] as const,
   screenerTasks: (asset: string, asOf: string) => ['screener-tasks', asset, asOf] as const,
   screenerSnapshot: (asset: string, strategyId: string, asOf: string, ext: string) => ['screener-cached', 'manual', asset, strategyId, asOf, ext] as const,
-  screenerCachedSummary: ['screener-cached', 'summary'] as const,
   screenerCachedRoot:    ['screener-cached'] as const,
-  screenerRunStatus:     (runId: string) => ['screener-run-status', runId] as const,
-  screenerCachedResult: (strategyId: string, asOf?: string, ext?: string) => ['screener-cached', 'strategy', strategyId, asOf ?? '', ext ?? ''] as const,
-  screenerCached:       (asOf?: string, ext?: string) => ['screener-cached', 'all', asOf ?? '', ext ?? ''] as const,
   screenerKlineBatch:   (symbols: string) => ['screener-kline-batch', symbols] as const,
   marketSnapshot:       ['market-snapshot'] as const,
   limitLadder:          (asOf?: string) => ['limit-ladder', asOf] as const,
@@ -125,7 +117,6 @@ export const QK = {
 
   // Schema
   extDataSchemaAll:     ['ext-data-schema-all'] as const,
-  extSeriesAll:         ['ext-series'] as const,
   extSeries:            (columns: string, date?: string | null, symbols?: string) => ['ext-series', columns, date ?? '', symbols ?? ''] as const,
   tableSchema:          (table: string) => ['table-schema', table] as const,
 
@@ -141,7 +132,6 @@ export const QK = {
 
   // 模拟盘 (多账户: 键按账户隔离; paperAll 作账户无关失效前缀)
   paperAll:             ['paper'] as const,
-  paperAccounts:        ['paper', 'accounts'] as const,
   paperOverview:        (acc: string) => ['paper', 'overview', acc] as const,
   paperOrders:          (acc: string) => ['paper', 'orders', acc] as const,
   paperTrades:          (acc: string) => ['paper', 'trades', acc] as const,
@@ -165,7 +155,6 @@ export const QK = {
   // 市场环境(Regime) — 日级离线计算, 后台重算完成后随 data_updated 失效
   regimeHistory:        (limit?: number, start?: string, end?: string) => ['regime-history', limit ?? 0, start ?? '', end ?? ''] as const,
   regimeObservations:   (date: string) => ['regime-observations', date] as const,
-  regimeLatest:         ['regime-latest'] as const,
   regimeStates:         (days: number) => ['regime-states', days] as const,
   regimeCoverage:       ['regime-coverage'] as const,
   regimePhases:         (start?: string, end?: string) => ['regime-phases', start ?? '', end ?? ''] as const,
@@ -176,8 +165,6 @@ export const QK = {
   // 板块切换的指数叠加线 (核心四只, 默认上证) — 分钟取当日, 日K取昨收基准
   sectorRotationIndexMinute: (symbol: string, date?: string) => ['sector-rotation-index-minute', symbol, date ?? ''] as const,
   sectorRotationIndexDaily:  (symbol: string) => ['sector-rotation-index-daily', symbol] as const,
-  // 扩展表 schema 清单（与 extDataSchemaAll 共享同一缓存键，消除平行重复请求）
-  extSchemaAll:         ['ext-data-schema-all'] as const,
 } as const
 
 /** 单股单日分钟落盘后，只刷新该股票的单日、多日和包含它的批量查询。 */
@@ -230,7 +217,7 @@ export const DATASET_QUERY_PREFIXES: Record<string, readonly string[]> = {
   financials: ['financials', 'earnings-breakout'],
   regime: ['overview-market', 'regime-history', 'regime-observations', 'regime-latest', 'regime-states', 'regime-coverage', 'regime-phases', 'regime-mainline'],
   mainline: ['regime-mainline', 'regime-phases'],
-  ext_data: ['ext-series', 'sector-review', 'ext-data', 'ext-data-rows', 'ext-data-schema-all', 'ext-schema-all', 'dimension-members', 'dimension-intraday', 'market-snapshot', 'watchlist-enriched', 'kline', 'kline-latest', 'kline-batch', 'screener-kline-batch', 'screener-cached', 'rps-rotation', 'sector-rotation'],
+  ext_data: ['ext-series', 'sector-review', 'ext-data', 'ext-data-rows', 'ext-data-schema-all', 'dimension-members', 'dimension-intraday', 'market-snapshot', 'watchlist-enriched', 'kline', 'kline-latest', 'kline-batch', 'screener-kline-batch', 'screener-cached', 'rps-rotation', 'sector-rotation'],
   review: ['review-publication', 'review-reports'],
   dragon_tiger: ['dragon-tiger'],
   auction_snapshot: ['auction-board'],

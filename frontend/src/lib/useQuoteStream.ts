@@ -130,10 +130,9 @@ export function useQuoteStream(
       lastScreenerRefresh = Date.now()
       const today = cnToday()
       void qc.invalidateQueries({
-        predicate: ({ queryKey }) => queryKey[0] === QK.screenerCachedRoot[0] && (
-          (queryKey[1] === 'all' && queryKey[2] === today)
-          || (queryKey[1] === 'strategy' && queryKey[3] === today)
-        ),
+        predicate: ({ queryKey }) => queryKey[0] === QK.screenerCachedRoot[0]
+          && queryKey[1] === 'manual'
+          && queryKey[4] === today,
       })
     }
 

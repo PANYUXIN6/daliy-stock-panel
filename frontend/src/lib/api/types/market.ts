@@ -252,15 +252,6 @@ export interface WatchlistImportResult {
   unmatched_count: number
 }
 
-export interface Quote {
-  symbol: string
-  price?: number
-  pct?: number
-  close?: number
-  change_pct?: number
-  [key: string]: any
-}
-
 export interface IndexInstrument {
   symbol: string
   name?: string | null
@@ -341,31 +332,7 @@ export interface ScreenerResultSummary {
   verification?: EarningsGapVerificationSummary
 }
 
-export interface ScreenerCachedSummary {
-  as_of: string | null
-  results: Record<string, ScreenerResultSummary>
-  today_ever_counts: Record<string, number>
-  updated_at: number | null
-}
-
 export type ScreenerRunPhase = 'queued' | 'waiting' | 'running' | 'cancelling' | 'cancelled' | 'done'
-
-/** 日线任务提交后立即返回；通过 run_id 查询计算状态。 */
-export interface ScreenerRunAllSummary {
-  phase?: ScreenerRunPhase
-  run_id?: string
-  as_of: string | null
-  results: Record<string, ScreenerResultSummary>
-  /** 尚未算完的策略 (后台继续, 逐个写入缓存) */
-  pending?: string[]
-  /** 全部算完时为 true */
-  complete?: boolean
-  /** 后台执行出错时的错误信息 (部分结果仍会返回) */
-  error?: string | null
-  errors?: Record<string, string>
-  /** 本次执行起点 (Unix ms, 后端时钟), 用于判断缓存结果是否属于本轮 */
-  started_at?: number | null
-}
 
 export interface ScreenerRunStatus {
   phase?: ScreenerRunPhase
@@ -381,7 +348,11 @@ export interface ScreenerRunStatus {
 export interface ScreenerTaskStatus extends ScreenerRunStatus {
   metadata: { strategy_id: string; asset_type: 'stock' | 'etf'; timeframe: '1d' | '1m'; as_of: string }
 }
-export interface ScreenerTasksSummary extends ScreenerCachedSummary {
+export interface ScreenerTasksSummary {
+  as_of: string | null
+  results: Record<string, ScreenerResultSummary>
+  today_ever_counts: Record<string, number>
+  updated_at: number | null
   tasks: Record<string, ScreenerTaskStatus>
 }
 

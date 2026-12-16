@@ -195,9 +195,9 @@ class TestMainlineFilterPreferences:
         path = tmp_path / "preferences.json"
         monkeypatch.setattr(preferences, "_path", lambda: path)
         assert preferences.get_sentiment_exclude_st() is True  # 默认剔除
-        assert preferences.set_sentiment_exclude_st(False) is False
+        got = preferences.set_mainline_filter_config({"exclude_st": False})
+        assert got["exclude_st"] is False
         assert preferences.get_sentiment_exclude_st() is False
-        # 经主线过滤配置部分更新同样生效
         got = preferences.set_mainline_filter_config({"exclude_st": True})
         assert got["exclude_st"] is True
 

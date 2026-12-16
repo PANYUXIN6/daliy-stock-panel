@@ -241,14 +241,12 @@ export interface Preferences {
   pipeline_regime_enabled: boolean
   regime_batch_days: number
   regime_warmup_days: number
-  pipeline_index_symbols: string
   pipeline_schedule: { hour: number; minute: number }
   instruments_schedule: { hour: number; minute: number }
   enriched_batch_size: number
   index_daily_batch_size: number
   limit_ladder_monitor_enabled: boolean
   depth_polling_interval: number
-  depth_finalize_time: { hour: number; minute: number }
   review_schedule: { enabled: boolean; hour: number; minute: number }
   review_push_channels: string[]
   review_push_mode?: 'auto' | 'manual'
@@ -265,7 +263,6 @@ export interface Preferences {
   wecom_bot_id?: string
   wecom_bot_secret?: string
   wecom_bot_enabled?: boolean
-  webhook_enabled_default?: boolean
   webhook_default_channels?: string[]
   nav_order: string[]
   nav_hidden: string[]
@@ -308,11 +305,6 @@ export interface User {
 }
 export interface AiUserUsage {
   period: string
-  monthly_points: number | null
-  used_points: number
-  reserved_points: number
-  remaining_points: number | null
-  unlimited: boolean
   prompt_tokens: number
   completion_tokens: number
   total_tokens: number

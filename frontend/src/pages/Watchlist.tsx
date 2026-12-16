@@ -37,7 +37,7 @@ import { ExtensionSlot } from '@/extensions/ExtensionSlot'
 
 // 分时列开放排序 (StockDataTable 实例级白名单; 表头眼睛/刷新按钮已 stopPropagation)
 const INTRADAY_SORTABLE_KEYS = new Set(['intraday'])
-import { ColumnCustomizer } from '@/components/ColumnCustomizer'
+import { ListColumnCustomizer } from '@/components/ListColumnCustomizer'
 import { StockDataTable } from '@/components/stock-table/StockDataTable'
 import { VIRTUAL_LIST_THRESHOLD, useParentScroll } from '@/components/virtual-list/useParentScroll'
 import { useTableSort } from '@/components/stock-table/useTableSort'
@@ -2070,11 +2070,15 @@ export function Watchlist() {
       </AnimatePresence>
 
       {/* 列自定义侧栏 */}
-      <ColumnCustomizer
+      <ListColumnCustomizer
         columns={columns}
+        groups={COLUMN_GROUPS}
         onChange={handleColumnsChange}
         open={customizerOpen}
         onClose={() => setCustomizerOpen(false)}
+        title="自定义列"
+        builtinSectionLabel="内置列"
+        extColumnAlign="right"
       />
 
       <StockPreviewDialog

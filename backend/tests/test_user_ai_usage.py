@@ -77,18 +77,13 @@ def test_user_list_aggregates_points_tokens_and_cost_including_refunded_failures
     rows = {user["username"]: user for user in listed(env, "")["users"]}
     guest = rows["guest_alpha"]["ai_usage"]
     assert guest == {
-        "period": "2026-10", "monthly_points": None, "used_points": 3,
-        "reserved_points": 3, "remaining_points": None, "unlimited": True,
+        "period": "2026-10",
         "prompt_tokens": 3000, "completion_tokens": 300, "total_tokens": 3300,
         "estimated_cost_cny": "0.018000", "unreported_calls": 0,
         "unpriced_calls": 0, "total_calls": 2,
     }
     assert rows["guest_alpha"]["is_active"] is False
     beta = rows["guest_beta"]["ai_usage"]
-    assert beta["unlimited"] is True
-    assert beta["monthly_points"] is None
-    assert beta["used_points"] == 5
-    assert beta["remaining_points"] is None
     assert beta["total_tokens"] == 4600
     assert beta["estimated_cost_cny"] == "0.032000"
     assert pending.period == "2026-10"
@@ -111,9 +106,7 @@ def test_search_pagination_queries_usage_once_for_only_the_returned_users(usage_
     assert [user["username"] for user in payload["users"]] == ["guest_empty"]
     assert calls == [[env.empty["id"]]]
     usage = payload["users"][0]["ai_usage"]
-    assert usage["unlimited"] is True
-    assert usage["monthly_points"] is None and usage["remaining_points"] is None
-    assert usage["used_points"] == usage["reserved_points"] == usage["total_calls"] == 0
+    assert usage["total_calls"] == 0
     assert usage["prompt_tokens"] == usage["completion_tokens"] == usage["total_tokens"] == 0
     assert usage["unreported_calls"] == usage["unpriced_calls"] == 0
     assert usage["estimated_cost_cny"] == "0.000000"
@@ -128,12 +121,11 @@ def test_monthly_usage_uses_beijing_month_and_late_failure_stays_in_old_month(us
     env.clock["now"] = datetime.fromisoformat("2026-10-31T16:01:00+00:00").timestamp()
     fresh = listed(env, "guest_alpha")["users"][0]["ai_usage"]
     assert fresh["period"] == "2026-11"
-    assert fresh["used_points"] == fresh["reserved_points"] == fresh["total_tokens"] == 0
+    assert fresh["total_tokens"] == 0
     assert fresh["estimated_cost_cny"] == "0.000000"
     record_call(env, "guest_alpha", prompt=2000, completion=300, cost=6400)
     old_pending.finish("failed")
     current = listed(env, "guest_alpha")["users"][0]["ai_usage"]
-    assert current["used_points"] == 3
     assert current["total_tokens"] == 2300
     assert current["estimated_cost_cny"] == "0.006400"
 
@@ -143,7 +135,6 @@ def test_unreported_and_unpriced_calls_are_explicit_in_admin_summary(usage_env):
     record_call(env, "guest_alpha", prompt=None, completion=None, cost=None, outcome="failed", usage_reported=False)
     record_call(env, "guest_alpha", prompt=300, completion=50, cost=None)
     usage = listed(env, "guest_alpha")["users"][0]["ai_usage"]
-    assert usage["used_points"] == 3
     assert usage["prompt_tokens"] == 300
     assert usage["completion_tokens"] == 50
     assert usage["total_tokens"] == 350
@@ -159,16 +150,11 @@ def test_admin_usage_is_counted_without_debit_and_guest_uses_guest_quota(usage_e
     record_call(env, "guest_beta", feature="stock_analysis")
     rows = {user["username"]: user for user in listed(env, "")["users"]}
     admin = rows["admin"]["ai_usage"]
-    assert admin["unlimited"]
-    assert admin["monthly_points"] is None and admin["remaining_points"] is None
-    assert admin["used_points"] == 0
     assert admin["total_tokens"] == 1100
     assert admin["estimated_cost_cny"] == "0.002800"
     guest = rows["guest_beta"]
     assert guest["role"] == "guest"
-    assert guest["ai_usage"]["unlimited"] is True
-    assert guest["ai_usage"]["monthly_points"] is None
-    assert guest["ai_usage"]["remaining_points"] is None
+    assert guest["ai_usage"]["total_tokens"] == 1100
 
 
 @pytest.mark.parametrize("name,expected", [(None, 401), ("guest_alpha", 403), ("guest_beta", 403)])

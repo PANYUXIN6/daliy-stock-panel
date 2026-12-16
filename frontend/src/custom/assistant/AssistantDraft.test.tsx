@@ -15,7 +15,7 @@ vi.mock('./client', async original => ({
   fetchAssistantStatus: async () => ({ supports_tools: true }),
   fetchAssistantSuggests: async () => [],
 }))
-vi.mock('@/lib/useAiCredits', () => ({ useAiFeature: () => ({ available: true, priceLabel: '3 点' }) }))
+vi.mock('@/lib/useAiCredits', () => ({ useAiFeature: () => ({ available: true }) }))
 
 afterEach(() => { closeAssistant(); vi.clearAllMocks() })
 

@@ -38,8 +38,6 @@ def install(monkeypatch):
     monkeypatch.setattr(financial_sync, "_financial_is_custom", lambda: True)
     monkeypatch.setattr(financial_sync, "datetime", ObservationTime)
     monkeypatch.setattr(shared_runtime, "publish_data_update", lambda *args: None)
-    monkeypatch.setattr(financial_sync, "_get_symbols", Mock(side_effect=AssertionError("不能扫描全市场")))
-    monkeypatch.setattr(preferences, "set_financial_sync_time", Mock(side_effect=AssertionError("不能标记全量完成")))
 
     def apply(fetch):
         provider = SimpleNamespace(
@@ -97,7 +95,6 @@ def test_candidate_only_merge_preserves_other_stocks_checkpoint_and_observation_
     bootstrap = history.filter((pl.col("symbol") == "600001.SH") & (pl.col("period_end") == "2026-09-30"))
     assert bootstrap["available_date"].item() == "2026-10-16"
     assert not (tmp_path / "financials/universe.json").exists()
-    assert preferences.set_financial_sync_time.call_count == 0
 
 
 def test_missing_and_failed_candidates_do_not_stop_other_symbols(tmp_path, install):
@@ -254,11 +251,13 @@ def test_unavailable_fuyao_financial_capability_cannot_fall_through_to_other_pro
     fetch.assert_not_called()
 
 
-def test_scheduler_restart_never_treats_candidate_parquet_mtime_as_full_sync(tmp_path, install, monkeypatch):
-    install(lambda table, symbols, latest_only: income_rows(symbols[0]))
-    financial_sync.sync_candidate_income(["600000.SH"], tmp_path, CapabilitySet())
-    monkeypatch.setattr(preferences, "get_financial_sync_times", lambda: {})
-    scheduler = financial_sync.FinancialScheduler()
-    scheduler.start(tmp_path, CapabilitySet())
-    assert scheduler.last_sync == {}
-    preferences.set_financial_sync_time.assert_not_called()
+def test_cooldown_is_cancellable_and_non_resumable_sources_do_not_retry(install, monkeypatch):
+    install(lambda *args: pl.DataFrame())
+    cancel = Event()
+    cancel.set()
+    notices = []
+    with pytest.raises(JobCancelledError):
+        financial_sync.wait_financial_rate_limit(1, notices.append, cancel)
+    assert notices and 0 < notices[0] <= 600
+    monkeypatch.setattr(financial_sync, "_financial_batch_policy", lambda: None)
+    assert financial_sync.wait_financial_rate_limit(1, notices.append) is False

@@ -13,7 +13,6 @@ from .base import ToolContext, ToolSpec, count_rows, parameters
 from .common import (
     ENRICHED_UNITS,
     _clamp,
-    _clean_obj,
     _clean_value,
     _quotes_map,
     _rows,
@@ -537,11 +536,7 @@ def _get_sync_status(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             {k: _clean_value(j.get(k)) for k in keys if j.get(k) is not None}
             for j in job_store.list_recent(limit=5)
         ]
-    fs = ctx.financial_scheduler
-    if fs is not None:
-        out["financial_syncing"] = bool(getattr(fs, "is_syncing", False))
-        out["financial_last_sync"] = _clean_obj(getattr(fs, "last_sync", None) or {})
-    if not active_id and not out.get("financial_syncing"):
+    if not active_id:
         out["note"] = "当前没有正在运行的数据任务。"
     return out
 
@@ -550,8 +545,6 @@ def _summarize_get_sync_status(result):
     active = result.get("active_job")
     if active:
         return f"进行中: {active.get('stage', '-')} {active.get('progress', 0)}%"
-    if result.get("financial_syncing"):
-        return "财务表同步中"
     return "当前无同步任务"
 
 

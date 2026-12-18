@@ -415,6 +415,7 @@ def build_0925_slot(
     sh_gap, cyb_gap = _extract_index_gaps(auction_frame, index_quotes)
     prev_sent = (prev_eye or {}).get("sentiment") or {}
     prev_breadth = (prev_eye or {}).get("breadth") or {}
+    limit_up_median_20d = prev_sent.get("limit_up_median_20d")
     snapshot = {
         "version": market_eye.VERSION,
         "trade_date": day_str,
@@ -427,6 +428,7 @@ def build_0925_slot(
             "phase": prev_sent.get("phase") or "unknown",
             "sentiment_state": prev_sent.get("sentiment_state"),
             "limit_up": prev_sent.get("limit_up"),
+            "limit_up_median_20d": limit_up_median_20d,
             "limit_down": prev_sent.get("limit_down"),
             "loss_effect_trend": prev_sent.get("loss_effect_trend") or "unknown",
             **auc_sent,
@@ -438,7 +440,10 @@ def build_0925_slot(
             "prev_lu_valid": auc_sent["prev_lu_valid"],
         },
     }
-    decision = evening_report_mindset.evaluate_mindset(snapshot)
+    decision = evening_report_mindset.evaluate_mindset(
+        snapshot,
+        limit_up_median_20d=limit_up_median_20d,
+    )
 
     quote_map = {r["symbol"]: r for r in auction_frame.iter_rows(named=True)} if not auction_frame.is_empty() else {}
     graded = [
@@ -879,6 +884,7 @@ def build_1430_slot(
         live_frame, prev_lu, day, nuclear_watch=prev_lu | recent_ge2, st_symbols=st_symbols,
     )
     prev_sent = (prev_eye or {}).get("sentiment") or {}
+    limit_up_median_20d = prev_sent.get("limit_up_median_20d")
     snapshot = {
         "version": market_eye.VERSION,
         "trade_date": day_str,
@@ -890,11 +896,15 @@ def build_1430_slot(
         "sentiment": {
             "phase": prev_sent.get("phase") or "unknown",
             "sentiment_state": prev_sent.get("sentiment_state"),
+            "limit_up_median_20d": limit_up_median_20d,
             "loss_effect_trend": prev_sent.get("loss_effect_trend") or "unknown",
             **live_sent,
         },
     }
-    decision = evening_report_mindset.evaluate_mindset(snapshot)
+    decision = evening_report_mindset.evaluate_mindset(
+        snapshot,
+        limit_up_median_20d=limit_up_median_20d,
+    )
     allow_screen = decision.get("pre_ok") is not False and not decision.get("no_open")
     gem_hits, pullback_hits = (
         _screen_1430_candidates(

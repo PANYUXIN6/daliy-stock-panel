@@ -43,6 +43,15 @@ def _actor(owner: UserContext, now: float | None = None) -> dict:
     return session["user"]
 
 
+def _admin_owner(data_dir: Path, owner_id: str, now: float | None = None) -> dict:
+    if not owner_id:
+        raise AuthError("后台 AI 任务缺少有效管理员身份", 403, "ADMIN_REQUIRED")
+    user = get_store(data_dir).get_user(owner_id, now=now)
+    if not user or not user["is_active"] or user["role"] != "admin":
+        raise AuthError("仅已启用的管理员可执行后台 AI 任务", 403, "ADMIN_REQUIRED")
+    return user
+
+
 @dataclass(frozen=True)
 class CallReservation:
     id: str
@@ -227,6 +236,28 @@ class CreditStore:
             "features": {feature: {"available": True, "reason": None} for feature in FEATURES},
         }
 
+    def _create_task_row(
+        self,
+        db: sqlite3.Connection,
+        user_id: str,
+        feature: str,
+        request_id: str,
+        period: str,
+        now: float | None,
+    ) -> CreditTask:
+        duplicate = db.execute(
+            "SELECT 1 FROM credit_tasks WHERE user_id=? AND request_id=?",
+            (user_id, request_id),
+        ).fetchone()
+        if duplicate:
+            raise CreditError("本次 AI 请求已处理或正在处理，请勿重复发送", 409, "AI_REQUEST_ALREADY_USED")
+        task_id = uuid.uuid4().hex
+        db.execute("""
+            INSERT INTO credit_tasks(id,user_id,request_id,period,feature,points,policy_version,
+                policy_json,budget_micros,state,created_at) VALUES(?,?,?,?,?,0,1,'{}',0,'pending',?)
+        """, (task_id, user_id, request_id, period, feature, time.time() if now is None else now))
+        return CreditTask(self, task_id, user_id, period, feature)
+
     def begin_task(self, owner: UserContext, feature: str, request_id: str | None = None,
                    *, now: float | None = None) -> CreditTask:
         _actor(owner, now)
@@ -238,15 +269,28 @@ class CreditStore:
         period, _reset = _month(now)
         with self._connection(True) as db:
             _actor(owner, now)  # Recheck under the ledger lock, including during account deletion.
-            duplicate = db.execute("SELECT 1 FROM credit_tasks WHERE user_id=? AND request_id=?", (owner.id, request_id)).fetchone()
-            if duplicate:
-                raise CreditError("本次 AI 请求已处理或正在处理，请勿重复发送", 409, "AI_REQUEST_ALREADY_USED")
-            task_id = uuid.uuid4().hex
-            db.execute("""
-                INSERT INTO credit_tasks(id,user_id,request_id,period,feature,points,policy_version,
-                    policy_json,budget_micros,state,created_at) VALUES(?,?,?,?,?,0,1,'{}',0,'pending',?)
-            """, (task_id, owner.id, request_id, period, feature, time.time() if now is None else now))
-            return CreditTask(self, task_id, owner.id, period, feature)
+            return self._create_task_row(db, owner.id, feature, request_id, period, now)
+
+    def begin_admin_background_task(
+        self,
+        owner_id: str,
+        feature: str,
+        request_id: str | None = None,
+        *,
+        now: float | None = None,
+    ) -> CreditTask:
+        """为管理员后台任务创建用量记账任务；不依赖 HTTP session_token。"""
+        _admin_owner(self.data_dir, owner_id, now)
+        if feature not in FEATURES:
+            raise CreditError("未知 AI 入口", 400, "AI_FEATURE_INVALID")
+        if request_id is None:
+            request_id = uuid.uuid4().hex
+        if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", request_id):
+            raise CreditError("无效 AI 请求标识", 400, "AI_REQUEST_INVALID")
+        period, _reset = _month(now)
+        with self._connection(True) as db:
+            _admin_owner(self.data_dir, owner_id, now)
+            return self._create_task_row(db, owner_id, feature, request_id, period, now)
 
     def recover_interrupted(self) -> int:
         """仅持有执行者锁的 collector 在启动时退款；未上报用量仍为未知。"""

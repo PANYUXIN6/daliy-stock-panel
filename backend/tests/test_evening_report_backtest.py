@@ -165,7 +165,7 @@ def test_api_isolates_pools_and_revalues_archived_support_on_split(
             "trade_date": DAYS[1],
             "records": [row, {**row, "symbol": "600002.SH", "observation": {
                 **row["observation"], "pool": {"id": "C"}, "attack": {"grade": "A2"}}}],
-            "mode": "sandbox", "selection_policy_version": "mainline-track-v3",
+            "mode": "sandbox", "selection_policy_version": "mainline-track-v4",
             "status": "complete",
             "coverage": {"missing": 0},
         },
@@ -412,7 +412,7 @@ def test_track_excludes_observations_and_pool_splits_slow_climb_grades(private_o
     atomic_json(sandbox_path(tmp_path, DAYS[0]), {
         "trade_date": DAYS[0], "market": {"phase": "repair"}, "audit": {},
         "selected": [s for s, *_ in syms], "records": recs,
-        "mode": "sandbox", "selection_policy_version": "mainline-track-v3",
+        "mode": "sandbox", "selection_policy_version": "mainline-track-v4",
         "status": "complete", "coverage": {"missing": 0},
     })
 
@@ -433,3 +433,516 @@ def test_track_excludes_observations_and_pool_splits_slow_climb_grades(private_o
     assert {g["group"]: g["count"] for g in pool_auto["groups"]} == {
         "B 低吸": 1, "C 观察": 1, "S 趋势慢爬(T0)": 1, "S 观察(T1/T2)": 1, "W 创业板洗盘": 1,
     }
+
+
+def test_sandbox_causal_v4_backfill_and_zero_future_leak(tmp_path, monkeypatch):
+    from datetime import date, timedelta
+    from types import SimpleNamespace
+
+    import polars as pl
+
+    from app.indicators.pipeline import ENRICHED_STORAGE_COLS
+    from app.services import evening_report_inputs, regulatory_stance
+    from app.services.evening_report_sandbox import _causal_limit_up_median_20d
+
+    cal = [(date(2026, 7, 1) + timedelta(days=i)).isoformat() for i in range(30)]
+    # 写入 25 日 enriched parquet：前 20 日每日 2 只非 ST 涨停（外加 1 只 ST 涨停和 1 只盘中脏行 quote_ts!=None）；
+    # 第 25 日（未来日）写 10 只涨停，验证因果补算绝不泄漏未来日
+    for i, day_s in enumerate(cal):
+        d_obj = date.fromisoformat(day_s)
+        rows = []
+        lu_cnt = 10 if i >= 22 else 2
+        for k in range(lu_cnt):
+            rows.append({
+                "symbol": f"600{k:03d}.SH", "date": d_obj, "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0,
+                "volume": 1e6, "amount": 1e8, "raw_close": 10.0, "raw_high": 10.0, "raw_low": 10.0,
+                "turnover_rate": 4.0, "consecutive_limit_ups": 1, "consecutive_limit_downs": 0, "quote_ts": None,
+            })
+        # ST 股与盘中脏行
+        rows.append({
+            "symbol": "600999.SH", "date": d_obj, "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0,
+            "volume": 1e6, "amount": 1e8, "raw_close": 10.0, "raw_high": 10.0, "raw_low": 10.0,
+            "turnover_rate": 4.0, "consecutive_limit_ups": 1, "consecutive_limit_downs": 0, "quote_ts": None,
+        })
+        rows.append({
+            "symbol": "600888.SH", "date": d_obj, "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0,
+            "volume": 1e6, "amount": 1e8, "raw_close": 10.0, "raw_high": 10.0, "raw_low": 10.0,
+            "turnover_rate": 4.0, "consecutive_limit_ups": 1, "consecutive_limit_downs": 0, "quote_ts": 1700000000,
+        })
+        df = pl.DataFrame(rows).with_columns(
+            pl.col("consecutive_limit_ups").cast(pl.UInt32),
+            pl.col("consecutive_limit_downs").cast(pl.UInt32),
+            pl.col("quote_ts").cast(pl.Int64),
+        ).select(ENRICHED_STORAGE_COLS)
+        p = tmp_path / "kline_daily_enriched" / f"date={day_s}" / "part.parquet"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        df.write_parquet(p)
+
+    non_st = {f"600{k:03d}.SH" for k in range(12)} | {"600888.SH"}
+    cache: dict[str, float | None] = {}
+    # pos=5 (<10 有效前日) -> None；pos=22 (D-20..D-1 每日仅 2 只非 ST 正式涨停，不含未来 10 只) -> 2.0
+    assert _causal_limit_up_median_20d(tmp_path, cal, 5, {}, cache, non_st) is None
+    assert _causal_limit_up_median_20d(tmp_path, cal, 22, {}, cache, non_st) == pytest.approx(2.0)
+
+    # 验证 load_inputs(..., replay=True) 强制传 live_as_of_frame=None 给 get_regulatory_stance_for_dir
+    recorded_calls = []
+
+    def spy_stance(data_dir, as_of, *, window=25, live_as_of_frame=None):
+        recorded_calls.append((as_of, window, live_as_of_frame))
+        return {"abnormal_ecology": {"regime": "neutral", "stance_10d": "neutral"}}
+
+    monkeypatch.setattr(regulatory_stance, "get_regulatory_stance_for_dir", spy_stance)
+    monkeypatch.setattr(
+        evening_report_inputs, "_history",
+        lambda *_a, **_kw: (pl.DataFrame({
+            "symbol": ["600000.SH"], "date": [date.fromisoformat(cal[20])], "close": [10.0],
+            "change_pct": [0.01], "consecutive_limit_ups": [0], "amount": [5e8], "formal": [True],
+        }), []),
+    )
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), get_minute_by_dates=lambda *_a, **_kw: pl.DataFrame())
+    old_evidence = {
+        "date": cal[20], "cutoff": cal[20] + "T16:00:00+08:00", "calendar": {"days": cal},
+        "market": {"phase": "rally", "state": "strong"}, "industry_status": "missing",
+        "classifications": [{"kind": "concept", "source": "concept", "memberships": [
+            {"symbol": "600000.SH", "sector_id": "S1", "sector_name": "S1", "source": "concept"}
+        ]}],
+        "classification_comparisons": [], "stock_generation": "g1",
+        "metadata": [{"symbol": "600000.SH", "name": "股0", "type": "stock", "exchange": "SH",
+                      "board": "main", "security_type": "a_share", "is_st": False, "is_current": True}],
+        "active_symbols": ["600000.SH"], "halted_symbols": [], "halted_evidence": [],
+        # 故意写入脏旧 readiness 的 abnormal_ecology，replay=True 必须忽略并重算且 live_as_of_frame=None
+        "abnormal_ecology": {"regime": "stale_from_readiness"},
+    }
+    inp = evening_report_inputs.load_inputs(repo, date.fromisoformat(cal[20]), old_evidence, replay=True)
+    assert recorded_calls == [(date.fromisoformat(cal[20]), 25, None)]
+    assert inp.abnormal_ecology == {"regime": "neutral", "stance_10d": "neutral"}
+
+
+def test_sandbox_high_low_switch_prefers_regime_history_and_preserves_zero_denom_none(tmp_path):
+    from datetime import date
+
+    import polars as pl
+
+    from app.indicators.pipeline import ENRICHED_STORAGE_COLS
+    from app.services import regime_builder
+    from app.services.evening_report_sandbox import _backfill_high_low_switch_fields
+
+    days = ["2026-10-15", "2026-10-16"]
+    d_prev, d_curr = date.fromisoformat(days[0]), date.fromisoformat(days[1])
+    members = [
+        {"symbol": "600001.SH", "name": "股1", "is_st": False},
+        {"symbol": "600002.SH", "name": "股2", "is_st": False},
+    ]
+
+    # 写入 D-1/D 正式行情：0 核按钮、0 低位触板，并混入一条盘中脏行（quote_ts!=None）验证被严格过滤
+    for d_obj, day_s in ((d_prev, days[0]), (d_curr, days[1])):
+        rows = [
+            {
+                "symbol": s, "date": d_obj, "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1,
+                "volume": 1e6, "amount": 1e8, "raw_close": 10.1, "raw_high": 10.2, "raw_low": 9.9,
+                "turnover_rate": 2.0, "consecutive_limit_ups": 0, "consecutive_limit_downs": 0, "quote_ts": None,
+            }
+            for s in ("600001.SH", "600002.SH")
+        ]
+        if d_obj == d_curr:
+            rows.append({
+                "symbol": "600001.SH", "date": d_obj, "open": 11.0, "high": 11.11, "low": 10.0, "close": 11.11,
+                "volume": 1e6, "amount": 1e8, "raw_close": 11.11, "raw_high": 11.11, "raw_low": 10.0,
+                "turnover_rate": 2.0, "consecutive_limit_ups": 1, "consecutive_limit_downs": 0, "quote_ts": 1700000000,
+            })
+        df = pl.DataFrame(rows).with_columns(
+            pl.col("consecutive_limit_ups").cast(pl.UInt32),
+            pl.col("consecutive_limit_downs").cast(pl.UInt32),
+            pl.col("quote_ts").cast(pl.Int64),
+        ).select(ENRICHED_STORAGE_COLS)
+        p = tmp_path / "kline_daily_enriched" / f"date={day_s}" / "part.parquet"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        df.write_parquet(p)
+
+    # 1) 旧版 readiness.market 缺三字段时，优先使用同日同口径已重算 regime_history 并同步刷新 evidence
+    legacy_market = {
+        "phase": "rally", "state": "strong", "method_version": regime_builder.VERSION, "exclude_st": True,
+        "nuclear_button_count": 4,
+        "sentiment": {"classification": {"evidence": {"nuclear_button_count": 4}}},
+    }
+    recomputed_reg = {
+        days[1]: {
+            "date": d_curr, "is_complete_day": True, "method_version": regime_builder.VERSION, "exclude_st": True,
+            "nuclear_button_count": 4, "nuclear_ge3_ratio": 0.90,
+            "low_board_touched_count": 7, "low_board_seal_rate": 0.85,
+        }
+    }
+    filled_reg = _backfill_high_low_switch_fields(tmp_path, days, 1, legacy_market, recomputed_reg, members)
+    assert filled_reg["nuclear_ge3_ratio"] == pytest.approx(0.90)
+    assert filled_reg["low_board_touched_count"] == 7
+    assert filled_reg["low_board_seal_rate"] == pytest.approx(0.85)
+    ev = filled_reg["sentiment"]["classification"]["evidence"]
+    assert ev["nuclear_ge3_ratio"] == pytest.approx(0.90)
+    assert ev["low_board_touched_count"] == 7
+    assert ev["low_board_seal_rate"] == pytest.approx(0.85)
+    assert "nuclear_ge3_ratio" not in legacy_market
+
+    # 2) regime_history 处于非完整日或旧口径时必须拒绝，回退 D-1/D 正式行情且严格保留零分母合法 None
+    for bad_reg in (
+        {days[1]: {**recomputed_reg[days[1]], "is_complete_day": False}},
+        {days[1]: {**recomputed_reg[days[1]], "method_version": "legacy-v0"}},
+    ):
+        filled_fb = _backfill_high_low_switch_fields(tmp_path, days, 1, legacy_market, bad_reg, members)
+        assert filled_fb["low_board_touched_count"] == 0
+        assert "low_board_seal_rate" in filled_fb and filled_fb["low_board_seal_rate"] is None
+        assert "nuclear_ge3_ratio" in filled_fb and filled_fb["nuclear_ge3_ratio"] is None
+        ev_fb = filled_fb["sentiment"]["classification"]["evidence"]
+        assert ev_fb["low_board_touched_count"] == 0
+        assert ev_fb["low_board_seal_rate"] is None and ev_fb["nuclear_ge3_ratio"] is None
+
+    # 3) 已存在的零分母合法 None（nuclear_button_count==0 / low_board_touched_count==0）原样保留且不触发回填覆盖
+    zero_valid_market = {
+        "phase": "rally", "state": "strong", "method_version": regime_builder.VERSION, "exclude_st": True,
+        "nuclear_button_count": 0, "nuclear_ge3_ratio": None,
+        "low_board_touched_count": 0, "low_board_seal_rate": None,
+    }
+    preserved = _backfill_high_low_switch_fields(tmp_path, days, 1, zero_valid_market, recomputed_reg, members)
+    assert preserved is zero_valid_market
+    assert preserved["nuclear_ge3_ratio"] is None and preserved["low_board_seal_rate"] is None
+    assert preserved["low_board_touched_count"] == 0
+
+
+def test_sandbox_replay_backfills_high_low_switch_keeps_core_cap_in_b_pool(tmp_path, monkeypatch):
+    from datetime import date, timedelta
+    from types import SimpleNamespace
+
+    import polars as pl
+
+    from app.indicators.pipeline import ENRICHED_STORAGE_COLS
+    from app.services import evening_report_sandbox, regime_builder
+    from app.services.evening_report_mindset import mindset_from_market
+    from app.services.evening_report_store import EveningReportStore, atomic_json, read_json
+
+    n_days = 65
+    cal = [(date(2026, 6, 1) + timedelta(days=i)).isoformat() for i in range(n_days)]
+    day_s = cal[-1]
+    day_obj = date.fromisoformat(day_s)
+    atomic_json(tmp_path / "calendar/trading_days.json", {"days": cal, "start": cal[0], "end": day_s})
+
+    nuc_syms = [f"60000{i}.SH" for i in range(1, 5)]
+    low_syms = [f"60001{i}.SH" for i in range(6)]
+    core_sym = "600100.SH"
+    all_syms = [*nuc_syms, *low_syms, core_sym]
+    meta_rows = [
+        {"symbol": s, "name": f"股{idx}", "type": "stock", "exchange": "SH", "board": "main",
+         "security_type": "a_share", "is_st": False, "is_current": True, "listing_date": "2020-01-01", "as_of": day_s}
+        for idx, s in enumerate(all_syms)
+    ]
+    inst_p = tmp_path / "instruments/instruments.parquet"
+    inst_p.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(meta_rows).write_parquet(inst_p)
+
+    core_curve = [10.0] * (n_days - 10) + [10.4, 10.8, 11.3, 11.8, 12.4, 13.0, 13.6, 13.3, 13.0, 12.9]
+    for i, d_str in enumerate(cal):
+        d_obj = date.fromisoformat(d_str)
+        raw_rows, enr_rows = [], []
+        for s in all_syms:
+            o = h = lo = c = 10.0
+            vol, amt, lu, ld = 1e6, 2e8, 0, 0
+            if s == core_sym:
+                c = core_curve[i]
+                if i == n_days - 1:
+                    o, lo, h, vol, amt = 12.75, 12.65, 13.0, 1.0e6, 2.5e9
+                else:
+                    o, lo, h, vol, amt = c, c - 0.1, c + 0.1, (2.5e6 if i >= n_days - 10 else 2.0e6), 3.0e9
+            elif s in nuc_syms:
+                if i == n_days - 4:
+                    o = h = lo = c = 11.0
+                    lu = 1
+                elif i == n_days - 3:
+                    o = h = lo = c = 12.1
+                    lu = 2
+                elif i == n_days - 2:
+                    o = h = lo = c = 13.31
+                    lu = 3
+                elif i == n_days - 1:
+                    o, h, lo, c, ld = 12.5, 12.5, 11.98, 11.98, 1
+            elif s in low_syms and i == n_days - 1:
+                if s == low_syms[-1]:
+                    o, lo, h, c, lu = 10.2, 10.1, 11.0, 10.5, 0  # 低位炸板
+                else:
+                    o, lo, h, c, lu = 10.5, 10.4, 11.0, 11.0, 1  # 低位封板
+            raw_rows.append({"symbol": s, "date": d_obj, "open": o, "high": h, "low": lo, "close": c,
+                             "volume": vol, "amount": amt, "quote_ts": None})
+            enr_rows.append({"symbol": s, "date": d_obj, "open": o, "high": h, "low": lo, "close": c,
+                             "volume": vol, "amount": amt, "raw_close": c, "raw_high": h, "raw_low": lo,
+                             "turnover_rate": 3.0, "consecutive_limit_ups": lu, "consecutive_limit_downs": ld,
+                             "quote_ts": None})
+        p_raw = tmp_path / "kline_daily" / f"date={d_str}" / "part.parquet"
+        p_raw.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(raw_rows).with_columns(pl.col("quote_ts").cast(pl.Int64)).write_parquet(p_raw)
+        p_enr = tmp_path / "kline_daily_enriched" / f"date={d_str}" / "part.parquet"
+        p_enr.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(enr_rows).with_columns(
+            pl.col("consecutive_limit_ups").cast(pl.UInt32),
+            pl.col("consecutive_limit_downs").cast(pl.UInt32),
+            pl.col("quote_ts").cast(pl.Int64),
+        ).select(ENRICHED_STORAGE_COLS).write_parquet(p_enr)
+        p_idx = tmp_path / "kline_index_daily" / f"date={d_str}" / "part.parquet"
+        p_idx.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame([
+            {"symbol": code, "date": d_obj, "open": 3000.0, "high": 3010.0, "low": 2990.0,
+             "close": 3000.0, "volume": 1e9, "amount": 1e11, "quote_ts": None}
+            for code in ("000001.SH", "000002.SH", "399006.SZ")
+        ]).with_columns(pl.col("quote_ts").cast(pl.Int64)).write_parquet(p_idx)
+
+    # 写入旧版 readiness.market：触发核按钮熔断但缺少高低切三字段（未补齐时心法会被错降为 no_open）
+    legacy_market = {
+        "phase": "rally", "state": "strong", "method_version": regime_builder.VERSION, "exclude_st": True,
+        "limit_up": 55, "limit_down": 5, "previous_limit_up_valid": 20,
+        "prev_lu_red_rate": 0.55, "prev_lu_big_loss_rate": 0.15, "nuclear_button_count": 4,
+        "sentiment": {"classification": {
+            "phase": "rally", "sentiment_state": "warm",
+            "evidence": {
+                "limit_up": 55, "limit_down": 5, "prev_lu_red_rate": 0.55, "prev_lu_big_loss_rate": 0.15,
+                "nuclear_button_count": 4, "previous_limit_up_premium": {"valid": 20},
+            },
+        }},
+    }
+    assert mindset_from_market(legacy_market)["tier"] == "no_open"
+    EveningReportStore(tmp_path).save_readiness(day_s, {
+        "date": day_s, "complete": True, "market": legacy_market, "metadata": meta_rows,
+        "active_symbols": all_syms, "halted_symbols": [], "halted_evidence": [],
+    })
+    classifications = [{"kind": "concept", "source": "concept", "memberships": [
+        *[{"symbol": s, "sector_id": "S1", "sector_name": "主线低位", "source": "concept"} for s in [*low_syms, core_sym]],
+        *[{"symbol": s, "sector_id": "S2", "sector_name": "高位核按钮", "source": "concept"} for s in nuc_syms],
+    ]}]
+    monkeypatch.setattr(evening_report_sandbox, "_classifications", lambda _reader: classifications)
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), get_minute_by_dates=lambda *_a, **_kw: pl.DataFrame())
+    res = evening_report_sandbox.replay(repo, day_obj, day_obj, lambda *_a, **_kw: None)
+    assert res["days"] == 1
+    snap = read_json(evening_report_sandbox.sandbox_path(tmp_path, day_s))
+    assert snap is not None and snap["status"] == "complete"
+    assert snap["regime_route"]["tier"] == "defensive_converge"
+    assert snap["regime_route"]["flags"]["high_low_switch_tolerate"] is True
+    core_rec = next(r for r in snap["records"] if r["symbol"] == core_sym)
+    assert core_rec["observation"]["niche"]["id"] == "core_cap"
+    assert core_rec["observation"]["pool"]["id"] == "B"
+
+
+def test_sandbox_replay_d3_d2_ge2_nuclear_blocks_false_high_low_switch(tmp_path, monkeypatch):
+    """P2-2 回归：D-3/D-2 曾二板今日跌停股必须计入核按钮分母(3/4=75%<85%)，防止误放行高低切。"""
+    from datetime import date, timedelta
+    from types import SimpleNamespace
+
+    import polars as pl
+
+    from app.indicators.pipeline import ENRICHED_STORAGE_COLS
+    from app.services import evening_report_sandbox, regime_builder
+    from app.services.evening_report_store import EveningReportStore, atomic_json, read_json
+
+    n_days = 65
+    cal = [(date(2026, 6, 1) + timedelta(days=i)).isoformat() for i in range(n_days)]
+    day_s = cal[-1]
+    day_obj = date.fromisoformat(day_s)
+    atomic_json(tmp_path / "calendar/trading_days.json", {"days": cal, "start": cal[0], "end": day_s})
+
+    ge3_syms = [f"60000{i}.SH" for i in range(1, 4)]  # 3 只 D-1 三板、D 日跌停
+    d2_ge2_sym = "600004.SH"  # D-2 二板、D-1 非涨停、D 日跌停 -> 真实分母为 4、ratio=3/4=75%
+    low_syms = [f"60001{i}.SH" for i in range(6)]
+    core_sym = "600100.SH"
+    all_syms = [*ge3_syms, d2_ge2_sym, *low_syms, core_sym]
+    meta_rows = [
+        {"symbol": s, "name": f"股{idx}", "type": "stock", "exchange": "SH", "board": "main",
+         "security_type": "a_share", "is_st": False, "is_current": True, "listing_date": "2020-01-01", "as_of": day_s}
+        for idx, s in enumerate(all_syms)
+    ]
+    inst_p = tmp_path / "instruments/instruments.parquet"
+    inst_p.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(meta_rows).write_parquet(inst_p)
+
+    core_curve = [10.0] * (n_days - 10) + [10.4, 10.8, 11.3, 11.8, 12.4, 13.0, 13.6, 13.3, 13.0, 12.9]
+    for i, d_str in enumerate(cal):
+        d_obj = date.fromisoformat(d_str)
+        raw_rows, enr_rows = [], []
+        for s in all_syms:
+            o = h = lo = c = 10.0
+            vol, amt, lu, ld = 1e6, 2e8, 0, 0
+            if s == core_sym:
+                c = core_curve[i]
+                if i == n_days - 1:
+                    o, lo, h, vol, amt = 12.75, 12.65, 13.0, 1.0e6, 2.5e9
+                else:
+                    o, lo, h, vol, amt = c, c - 0.1, c + 0.1, (2.5e6 if i >= n_days - 10 else 2.0e6), 3.0e9
+            elif s in ge3_syms:
+                if i == n_days - 4:
+                    o = h = lo = c = 11.0
+                    lu = 1
+                elif i == n_days - 3:
+                    o = h = lo = c = 12.1
+                    lu = 2
+                elif i == n_days - 2:
+                    o = h = lo = c = 13.31
+                    lu = 3
+                elif i == n_days - 1:
+                    o, h, lo, c, ld = 12.5, 12.5, 11.98, 11.98, 1
+            elif s == d2_ge2_sym:
+                if i == n_days - 4:
+                    o = h = lo = c = 11.0
+                    lu = 1
+                elif i == n_days - 3:
+                    o = h = lo = c = 12.1
+                    lu = 2
+                elif i == n_days - 2:
+                    o, h, lo, c = 12.0, 12.2, 11.8, 11.9  # D-1 未涨停
+                elif i == n_days - 1:
+                    o, h, lo, c, ld = 11.2, 11.2, 10.71, 10.71, 1
+            elif s in low_syms and i == n_days - 1:
+                if s == low_syms[-1]:
+                    o, lo, h, c, lu = 10.2, 10.1, 11.0, 10.5, 0
+                else:
+                    o, lo, h, c, lu = 10.5, 10.4, 11.0, 11.0, 1
+            raw_rows.append({"symbol": s, "date": d_obj, "open": o, "high": h, "low": lo, "close": c,
+                             "volume": vol, "amount": amt, "quote_ts": None})
+            enr_rows.append({"symbol": s, "date": d_obj, "open": o, "high": h, "low": lo, "close": c,
+                             "volume": vol, "amount": amt, "raw_close": c, "raw_high": h, "raw_low": lo,
+                             "turnover_rate": 3.0, "consecutive_limit_ups": lu, "consecutive_limit_downs": ld,
+                             "quote_ts": None})
+        for table, rows, is_enr in (("kline_daily", raw_rows, False), ("kline_daily_enriched", enr_rows, True)):
+            p = tmp_path / table / f"date={d_str}" / "part.parquet"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            df = pl.DataFrame(rows).with_columns(pl.col("quote_ts").cast(pl.Int64))
+            if is_enr:
+                df = df.with_columns(
+                    pl.col("consecutive_limit_ups").cast(pl.UInt32),
+                    pl.col("consecutive_limit_downs").cast(pl.UInt32),
+                ).select(ENRICHED_STORAGE_COLS)
+            df.write_parquet(p)
+        p_idx = tmp_path / "kline_index_daily" / f"date={d_str}" / "part.parquet"
+        p_idx.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame([
+            {"symbol": code, "date": d_obj, "open": 3000.0, "high": 3010.0, "low": 2990.0,
+             "close": 3000.0, "volume": 1e9, "amount": 1e11, "quote_ts": None}
+            for code in ("000001.SH", "000002.SH", "399006.SZ")
+        ]).with_columns(pl.col("quote_ts").cast(pl.Int64)).write_parquet(p_idx)
+
+    legacy_market = {
+        "phase": "rally", "state": "strong", "method_version": regime_builder.VERSION, "exclude_st": True,
+        "limit_up": 55, "limit_down": 5, "previous_limit_up_valid": 20,
+        "prev_lu_red_rate": 0.55, "prev_lu_big_loss_rate": 0.15, "nuclear_button_count": 4,
+        "sentiment": {"classification": {
+            "phase": "rally", "sentiment_state": "warm",
+            "evidence": {
+                "limit_up": 55, "limit_down": 5, "prev_lu_red_rate": 0.55, "prev_lu_big_loss_rate": 0.15,
+                "nuclear_button_count": 4, "previous_limit_up_premium": {"valid": 20},
+            },
+        }},
+    }
+    EveningReportStore(tmp_path).save_readiness(day_s, {
+        "date": day_s, "complete": True, "market": legacy_market, "metadata": meta_rows,
+        "active_symbols": all_syms, "halted_symbols": [], "halted_evidence": [],
+    })
+    classifications = [{"kind": "concept", "source": "concept", "memberships": [
+        *[{"symbol": s, "sector_id": "S1", "sector_name": "主线低位", "source": "concept"} for s in [*low_syms, core_sym]],
+        *[{"symbol": s, "sector_id": "S2", "sector_name": "高位核按钮", "source": "concept"} for s in [*ge3_syms, d2_ge2_sym]],
+    ]}]
+    monkeypatch.setattr(evening_report_sandbox, "_classifications", lambda _reader: classifications)
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), get_minute_by_dates=lambda *_a, **_kw: pl.DataFrame())
+    res = evening_report_sandbox.replay(repo, day_obj, day_obj, lambda *_a, **_kw: None)
+    assert res["days"] == 1
+    snap = read_json(evening_report_sandbox.sandbox_path(tmp_path, day_s))
+    assert snap is not None and snap["status"] == "complete"
+    assert snap["regime_route"]["tier"] == "no_open"
+    assert snap["regime_route"]["flags"].get("high_low_switch_tolerate") is not True
+    core_rec = next(r for r in snap["records"] if r["symbol"] == core_sym)
+    assert core_rec["observation"]["niche"]["id"] == "core_cap"
+    assert core_rec["observation"]["pool"]["id"] == "C"
+    assert (core_rec["observation"].get("dip") or {}).get("status") in (None, "none")
+    assert not core_rec["observation"].get("next_day_plan")
+
+
+def test_backfill_high_low_switch_uses_frozen_nuclear_count_and_keeps_d3_symbol(tmp_path):
+    """核实已冻结 nuclear_button_count 路径（零分母、缺 D-3..D-2 兜底、不合法分母拒用）与 D-3 标的保留。"""
+    from datetime import date
+
+    import polars as pl
+
+    from app.indicators.pipeline import ENRICHED_STORAGE_COLS
+    from app.services import regime_builder
+    from app.services.evening_report_sandbox import _backfill_high_low_switch_fields
+
+    days = ["2026-10-13", "2026-10-14", "2026-10-15", "2026-10-16"]
+    members = [{"symbol": f"60000{i}.SH", "name": f"股{i}", "is_st": False} for i in range(1, 5)]
+
+    def _write_day(day_s: str, rows: list[dict]) -> None:
+        df = pl.DataFrame(rows).with_columns(
+            pl.col("consecutive_limit_ups").cast(pl.UInt32),
+            pl.col("consecutive_limit_downs").cast(pl.UInt32),
+            pl.col("quote_ts").cast(pl.Int64),
+        ).select(ENRICHED_STORAGE_COLS)
+        p = tmp_path / "kline_daily_enriched" / f"date={day_s}" / "part.parquet"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        df.write_parquet(p)
+
+    # 先只写 D-1 和 D（缺失 D-3/D-2）：3 只三板股次日跌停
+    for d_s, lu, ld, c in ((days[2], 3, 0, 13.31), (days[3], 0, 1, 11.98)):
+        d_obj = date.fromisoformat(d_s)
+        _write_day(d_s, [
+            {"symbol": f"60000{i}.SH", "date": d_obj, "open": c, "high": c, "low": c, "close": c,
+             "volume": 1e6, "amount": 1e8, "raw_close": c, "raw_high": c, "raw_low": c,
+             "turnover_rate": 3.0, "consecutive_limit_ups": lu, "consecutive_limit_downs": ld, "quote_ts": None}
+            for i in range(1, 4)
+        ])
+
+    # 1) 冻结 nuclear_button_count == 0：直接确定 nuclear_ge3_ratio = None（即使 low_board 已存在也不需扫盘）
+    m_zero = {
+        "method_version": regime_builder.VERSION, "exclude_st": True,
+        "nuclear_button_count": 0, "low_board_touched_count": 5, "low_board_seal_rate": 0.8,
+        "sentiment": {"classification": {"evidence": {"nuclear_button_count": 0}}},
+    }
+    res_zero = _backfill_high_low_switch_fields(tmp_path, days, 3, m_zero, {}, members)
+    assert "nuclear_ge3_ratio" in res_zero and res_zero["nuclear_ge3_ratio"] is None
+    assert res_zero["sentiment"]["classification"]["evidence"]["nuclear_ge3_ratio"] is None
+
+    # 2) D-3..D-2 缺失但 D-1/D 完整：冻结 nuclear_button_count == 4 (>= ge3=3) -> ratio = 3/4 = 0.75
+    m_frozen_4 = {
+        "method_version": regime_builder.VERSION, "exclude_st": True, "nuclear_button_count": 4,
+        "sentiment": {"classification": {"evidence": {"nuclear_button_count": 4}}},
+    }
+    res_f4 = _backfill_high_low_switch_fields(tmp_path, days, 3, m_frozen_4, {}, members)
+    assert res_f4["nuclear_ge3_ratio"] == pytest.approx(0.75)
+    assert res_f4["low_board_touched_count"] == 0 and res_f4["low_board_seal_rate"] is None
+
+    # 3) 冻结分母 < ge3 分子（2 < 3）：拒绝合成非法比例 >1，保持缺失（fail-closed）
+    m_frozen_bad = {"method_version": regime_builder.VERSION, "exclude_st": True, "nuclear_button_count": 2}
+    res_bad = _backfill_high_low_switch_fields(tmp_path, days, 3, m_frozen_bad, {}, members)
+    assert "nuclear_ge3_ratio" not in res_bad
+
+    # 4) 补齐 D-3/D-2：600004.SH 在 D-3 二板、D-1 缺行（停牌未入 prev_frame）、D 日跌停 -> D-3..D 完整重算得 3/4 = 0.75
+    for idx_d, d_s in ((0, days[0]), (1, days[1])):
+        d_obj = date.fromisoformat(d_s)
+        rows = [
+            {"symbol": f"60000{i}.SH", "date": d_obj, "open": 11.0, "high": 11.0, "low": 11.0, "close": 11.0,
+             "volume": 1e6, "amount": 1e8, "raw_close": 11.0, "raw_high": 11.0, "raw_low": 11.0,
+             "turnover_rate": 3.0, "consecutive_limit_ups": idx_d + 1, "consecutive_limit_downs": 0, "quote_ts": None}
+            for i in range(1, 4)
+        ]
+        if idx_d == 0:
+            rows.append({
+                "symbol": "600004.SH", "date": d_obj, "open": 12.1, "high": 12.1, "low": 12.1, "close": 12.1,
+                "volume": 1e6, "amount": 1e8, "raw_close": 12.1, "raw_high": 12.1, "raw_low": 12.1,
+                "turnover_rate": 3.0, "consecutive_limit_ups": 2, "consecutive_limit_downs": 0, "quote_ts": None,
+            })
+        _write_day(d_s, rows)
+    # 给 D 日追加 600004.SH 跌停行（D-1 无此股）
+    d_curr_obj = date.fromisoformat(days[3])
+    _write_day(days[3], [
+        *[
+            {"symbol": f"60000{i}.SH", "date": d_curr_obj, "open": 11.98, "high": 11.98, "low": 11.98, "close": 11.98,
+             "volume": 1e6, "amount": 1e8, "raw_close": 11.98, "raw_high": 11.98, "raw_low": 11.98,
+             "turnover_rate": 3.0, "consecutive_limit_ups": 0, "consecutive_limit_downs": 1, "quote_ts": None}
+            for i in range(1, 4)
+        ],
+        {"symbol": "600004.SH", "date": d_curr_obj, "open": 10.89, "high": 10.89, "low": 10.89, "close": 10.89,
+         "volume": 1e6, "amount": 1e8, "raw_close": 10.89, "raw_high": 10.89, "raw_low": 10.89,
+         "turnover_rate": 3.0, "consecutive_limit_ups": 0, "consecutive_limit_downs": 1, "quote_ts": None},
+    ])
+    m_no_frozen = {"method_version": regime_builder.VERSION, "exclude_st": True}
+    res_d3 = _backfill_high_low_switch_fields(tmp_path, days, 3, m_no_frozen, {}, members)
+    assert res_d3["nuclear_ge3_ratio"] == pytest.approx(0.75)

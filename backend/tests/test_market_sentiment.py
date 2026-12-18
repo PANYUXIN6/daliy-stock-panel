@@ -204,3 +204,335 @@ def test_missing_whole_market_day_cannot_bridge_promotion_and_trigger_cold(tmp_p
     assert result["previous_limit_up_complete"] is None
     assert result["promo_pool"] is None and result["promo_rate"] is None
     assert classify_sentiment(result, [])["sentiment_state"] == "unknown"
+
+
+def test_cohort_nuclear_ge3_ratio_and_low_board_seal_rate():
+    d0, d1, d2 = date(2026, 10, 12), date(2026, 10, 13), date(2026, 10, 14)
+    rows = []
+    # 5 nuclear buttons on d2: 4 had D-1 consec >= 3 (ratio = 0.80), 1 had D-1 consec = 1
+    for i in range(5):
+        sym = f"6001{i:02d}.SH"
+        prev_c = 3 if i < 4 else 1
+        rows.append({"symbol": sym, "date": d0, "close": 9.0, "high": 9.0, "raw_high": 9.0, "raw_low": 8.5,
+                     "volume": 100.0, "change_pct": 0.0, "signal_limit_up": False, "signal_limit_down": False,
+                     "signal_broken_limit_up": False, "consecutive_limit_ups": 0})
+        rows.append({"symbol": sym, "date": d1, "close": 10.0, "high": 10.0, "raw_high": 10.0, "raw_low": 9.5,
+                     "volume": 100.0, "change_pct": 0.10, "signal_limit_up": True, "signal_limit_down": False,
+                     "signal_broken_limit_up": False, "consecutive_limit_ups": prev_c})
+        rows.append({"symbol": sym, "date": d2, "close": 9.0, "high": 9.5, "raw_high": 9.5, "raw_low": 9.0,
+                     "volume": 100.0, "change_pct": -0.10, "signal_limit_up": False, "signal_limit_down": True,
+                     "signal_broken_limit_up": False, "consecutive_limit_ups": 0})
+    # 8 low-board (D-1 consec in {0, 1}) touching limit-up on d2: 6 sealed, 2 broken -> 0.75
+    # plus 2 high-board (D-1 consec == 2) broken on d2: must NOT enter low_board denominator
+    for i in range(10):
+        sym = f"6002{i:02d}.SH"
+        prev_c = 0 if i < 4 else (1 if i < 8 else 2)
+        sealed = i < 6
+        broken = 6 <= i < 10
+        rows.append({"symbol": sym, "date": d0, "close": 9.0, "high": 9.0, "raw_high": 9.0, "raw_low": 8.5,
+                     "volume": 100.0, "change_pct": 0.0, "signal_limit_up": False, "signal_limit_down": False,
+                     "signal_broken_limit_up": False, "consecutive_limit_ups": 0})
+        rows.append({"symbol": sym, "date": d1, "close": 10.0, "high": 10.0, "raw_high": 10.0, "raw_low": 9.5,
+                     "volume": 100.0, "change_pct": 0.10 if prev_c > 0 else 0.01, "signal_limit_up": prev_c > 0,
+                     "signal_limit_down": False, "signal_broken_limit_up": False, "consecutive_limit_ups": prev_c})
+        rows.append({"symbol": sym, "date": d2, "close": 11.0 if sealed else 10.5, "high": 11.0,
+                     "raw_high": 11.0, "raw_low": 10.0, "volume": 100.0, "change_pct": 0.10 if sealed else 0.05,
+                     "signal_limit_up": sealed, "signal_limit_down": False, "signal_broken_limit_up": broken,
+                     "consecutive_limit_ups": (prev_c + 1) if sealed else 0})
+    res = cohort_performance(pl.DataFrame(rows), [d0, d1, d2]).to_dicts()[-1]
+    assert res["nuclear_button_count"] == 5
+    assert res["nuclear_ge3_ratio"] == pytest.approx(0.80)
+    assert res["low_board_touched_count"] == 8
+    assert res["low_board_seal_rate"] == pytest.approx(0.75)
+
+    ev = classify_sentiment(daily(**res), [])["evidence"]
+    assert ev["nuclear_ge3_ratio"] == pytest.approx(0.80)
+    assert ev["low_board_touched_count"] == 8
+    assert ev["low_board_seal_rate"] == pytest.approx(0.75)
+
+    # nuclear_button_count == 0 -> nuclear_ge3_ratio must be None; 0 low-board touches -> count=0, rate=None
+    zero_rows = [
+        {**r, "signal_limit_down": False, "signal_limit_up": (r["date"] == d1 and r["consecutive_limit_ups"] > 0),
+         "signal_broken_limit_up": False}
+        for r in rows
+    ]
+    res_zero = cohort_performance(pl.DataFrame(zero_rows), [d0, d1, d2]).to_dicts()[-1]
+    assert res_zero["nuclear_button_count"] == 0
+    assert res_zero["nuclear_ge3_ratio"] is None
+    assert res_zero["low_board_touched_count"] == 0
+    assert res_zero["low_board_seal_rate"] is None
+    ev_zero = classify_sentiment(daily(**res_zero), [])["evidence"]
+    assert ev_zero["nuclear_ge3_ratio"] is None
+    assert ev_zero["low_board_touched_count"] == 0
+    assert ev_zero["low_board_seal_rate"] is None
+
+
+def test_regime_limit_up_median_20d_and_detect_stale_no_loop(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from app.services import preferences
+
+    monkeypatch.setattr(preferences, "get_sentiment_exclude_st", lambda: True)
+    (tmp_path / "kline_daily_enriched").mkdir(parents=True)
+    base = date(2026, 8, 3)
+    rows = []
+    for i in range(25):
+        d = base + timedelta(days=i)
+        prev_d = (base + timedelta(days=i - 1)).isoformat() if i > 0 else None
+        # Day 12 is incomplete -> must be skipped by rolling D-20..D-1 median
+        complete = i != 12
+        rows.append({
+            "date": d,
+            "previous_trade_date": prev_d,
+            "method_version": sentiment_observations.VERSION,
+            "sentiment_inputs_version": INPUT_VERSION,
+            "exclude_st": True,
+            "is_complete_day": complete,
+            "limit_up": float(20 + i * 2),
+            "max_consecutive": 3,
+            "first_board": 20,
+            "ge2_count": 5,
+            "promo_rate": 0.25,
+            "seal_rate": 0.72,
+            "previous_limit_up_valid": 15,
+            "prev_lu_red_rate": 0.55,
+            "prev_lu_big_loss_rate": 0.10,
+            "nuclear_button_count": 0,
+            "nuclear_ge3_ratio": None,
+            "low_board_touched_count": 0 if i == 5 else 12,
+            "low_board_seal_rate": None if i == 5 else 0.75,
+        })
+    df = pl.DataFrame(rows, schema_overrides={"nuclear_ge3_ratio": pl.Float64, "low_board_seal_rate": pl.Float64})
+    regime_builder.upsert_regime_history(tmp_path, df)
+    # load_regime_history computes limit_up_median_20d on legacy parquet without the column
+    loaded = regime_builder.load_regime_history(tmp_path).sort("date")
+    assert loaded["limit_up_median_20d"][9] is None  # only 9 prior days -> < 10 -> None
+    assert loaded["limit_up_median_20d"][10] == pytest.approx(29.0)  # median(20,22,...,38)
+    # Day 22 prior window is D-20..D-1 = i in [2..21], excluding incomplete i=12 -> 19 valid days
+    expected_22 = sorted([float(20 + k * 2) for k in range(2, 22) if k != 12])[9]
+    assert loaded["limit_up_median_20d"][22] == pytest.approx(expected_22)
+
+    # refresh_phase_labels persists limit_up_median_20d
+    assert regime_builder.refresh_phase_labels(tmp_path) == 25
+    reloaded = regime_builder.load_regime_history(tmp_path).sort("date")
+    assert reloaded["limit_up_median_20d"][10] == pytest.approx(29.0)
+    assert reloaded["limit_up_median_20d"][22] == pytest.approx(expected_22)
+
+    # detect_stale_dates must NOT loop on legitimate None (nuclear_button_count == 0 or low_board_touched == 0)
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    assert regime_builder.detect_stale_dates(tmp_path, repo) == []
+
+    # Missing low_board_touched_count -> stale; nuclear_button_count > 0 with missing nuclear_ge3_ratio -> stale
+    mutated = reloaded.with_columns(
+        pl.when(pl.col("date") == base + timedelta(days=3))
+        .then(None)
+        .otherwise(pl.col("low_board_touched_count"))
+        .alias("low_board_touched_count"),
+        pl.when(pl.col("date") == base + timedelta(days=4))
+        .then(2)
+        .otherwise(pl.col("nuclear_button_count"))
+        .alias("nuclear_button_count"),
+    )
+    regime_builder.atomic_write_parquet(mutated, regime_builder.regime_path(tmp_path))
+    assert regime_builder.detect_stale_dates(tmp_path, repo) == [base + timedelta(days=3), base + timedelta(days=4)]
+
+
+def test_mindset_v4_relative_median_index_distortion_and_rebound_order():
+    from app.services.evening_report_mindset import ROUTES, evaluate_mindset
+
+    base_sent = {
+        "phase": "unclassified",
+        "sentiment_state": "warm",
+        "limit_up": 40,
+        "limit_down": 5,
+        "prev_lu_valid": 20,
+        "prev_lu_red_rate": 0.60,
+        "prev_lu_big_loss_rate": 0.10,
+        "nuclear_button_count": 0,
+        "loss_effect_trend": "neutral",
+    }
+    # 1) Relative 20d limit_up median replaces fixed 35 ONLY in unclassified + strong_state; None falls back to 35
+    below_med = evaluate_mindset(
+        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**base_sent, "limit_up_median_20d": 50.0}},
+    )
+    assert below_med["tier"] == "trend_divergence"
+    fallback_35 = evaluate_mindset(
+        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**base_sent, "limit_up": 34, "limit_up_median_20d": None}},
+    )
+    assert fallback_35["tier"] == "trend_divergence"
+    above_fallback = evaluate_mindset(
+        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**base_sent, "limit_up": 36, "limit_up_median_20d": None}},
+    )
+    assert above_fallback["tier"] == "active_rotation"
+    # Rally phase ignores limit_up_median_20d
+    rally_low = evaluate_mindset(
+        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**base_sent, "phase": "rally", "limit_up": 20, "limit_up_median_20d": 60.0}},
+    )
+    assert rally_low["tier"] == "active_rotation"
+
+    # 2) index_distortion: triggers -0.2 on active_rotation / ignite_repair; missing style_spread -> None
+    distort_ctx = {"sh_above_ma5": True, "cyb_above_ma5_days_10d": 2, "rebound_status": None}
+    neg_spread = {"pools": {"large_cap_20b": {"count": 10, "return_5d": -0.02}}}
+    distorted = evaluate_mindset(
+        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**base_sent, "phase": "rally"}},
+        style_spread=neg_spread,
+        index_context=distort_ctx,
+    )
+    assert distorted["flags"]["index_distortion"] is True
+    assert distorted["position_cap"] == pytest.approx(0.8)
+    assert "上证护盘失真-0.2" in distorted["position_cap_deductions"]
+
+    missing_spread = evaluate_mindset(
+        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**base_sent, "phase": "rally"}},
+        style_spread=None,
+        index_context=distort_ctx,
+    )
+    assert missing_spread["flags"]["index_distortion"] is None
+    assert missing_spread["position_cap"] == pytest.approx(1.0)
+
+    # 3) rebound_status pending/falsified downgrades active_rotation -> conservative BEFORE ROUTES & deductions
+    pending = evaluate_mindset(
+        {
+            "slot": "close",
+            "breadth": {"state": "strong"},
+            "sentiment": {**base_sent, "phase": "rally", "loss_effect_trend": "neutral"},
+            "index_waves": {"000001.SH": {"regime": "下杀", "pattern": "推动"}},
+        },
+        style_spread=neg_spread,
+        index_context={**distort_ctx, "rebound_status": "rebound_pending"},
+    )
+    assert pending["rebound_status"] == "rebound_pending"
+    assert pending["tier"] == "conservative"
+    assert pending["a_min_grade"] == "A1"
+    assert pending["open_tracks"]["mainline_A"] == list(ROUTES["conservative"][0])
+    assert pending["open_tracks"]["gem_washout"] is False
+    assert pending["open_tracks"]["slow_climb"] == ["T0"]
+    # Base 0.4 - 0.2 (down wave) = 0.2; conservative does NOT trigger active_rotation 0.8 or index_distortion
+    assert pending["position_cap"] == pytest.approx(0.2)
+    assert "上证护盘失真-0.2" not in pending["position_cap_deductions"]
+
+    confirmed = evaluate_mindset(
+        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**base_sent, "phase": "ignite"}},
+        index_context={"sh_above_ma5": False, "cyb_above_ma5_days_10d": 5, "rebound_status": "confirmed"},
+    )
+    assert confirmed["rebound_status"] == "confirmed"
+    assert confirmed["tier"] == "ignite_repair"
+    assert confirmed["a_min_grade"] == "A2"
+
+    # 0925/1430 slots force index_distortion=None and rebound_status=None
+    for slot in ("0925", "1430"):
+        intra = evaluate_mindset(
+            {"slot": slot, "breadth": {"state": "strong"}, "sentiment": {**base_sent, "phase": "rally"}},
+            style_spread=neg_spread,
+            index_context={**distort_ctx, "rebound_status": "falsified"},
+        )
+        assert intra["flags"]["index_distortion"] is None
+        assert intra["rebound_status"] is None
+        assert intra["tier"] == "active_rotation"
+
+
+def test_mindset_v4_high_low_switch_nuclear_tolerance_and_hard_guards():
+    from app.services.evening_report_mindset import evaluate_mindset
+
+    tol_sent = {
+        "phase": "rally",
+        "sentiment_state": "warm",
+        "limit_up": 55,
+        "limit_down": 10,
+        "prev_lu_valid": 20,
+        "prev_lu_red_rate": 0.50,
+        "prev_lu_big_loss_rate": 0.20,
+        "nuclear_button_count": 4,
+        "nuclear_ge3_ratio": 0.80,
+        "low_board_touched_count": 5,
+        "low_board_seal_rate": 0.75,
+        "loss_effect_trend": "neutral",
+    }
+    # Satisfies all tolerance thresholds -> exempted to defensive_converge (base 0.3, still deducts down wave)
+    ok = evaluate_mindset({
+        "slot": "close",
+        "breadth": {"state": "strong"},
+        "sentiment": tol_sent,
+        "index_waves": {"000001.SH": {"regime": "下杀", "pattern": "推动"}},
+    })
+    assert ok["pre_ok"] is True
+    assert ok["pre_ok_reasons"] == []
+    assert ok["tier"] == "defensive_converge"
+    assert ok["flags"]["high_low_switch_tolerate"] is True
+    assert ok["position_cap"] == pytest.approx(0.1)  # 0.3 - 0.2
+
+    # Missing any threshold -> no tolerance
+    for patch in ({"nuclear_ge3_ratio": 0.79}, {"low_board_touched_count": 4}, {"low_board_seal_rate": 0.74}):
+        denied = evaluate_mindset({"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**tol_sent, **patch}})
+        assert denied["pre_ok"] is False and denied["tier"] == "no_open" and denied["flags"]["high_low_switch_tolerate"] is False
+
+    # Must NEVER override hard no_open or other circuit breakers
+    hard_cases = [
+        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**tol_sent, "limit_down": 20}},
+        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**tol_sent, "phase": "ice"}},
+        {"slot": "close", "breadth": {"state": "weak"}, "sentiment": {**tol_sent, "phase": "ebb"}},
+        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**tol_sent, "sentiment_state": "cold"}},
+        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**tol_sent, "prev_lu_red_rate": 0.30, "prev_lu_big_loss_rate": 0.30}},
+        {
+            "slot": "0925",
+            "breadth": {"state": "strong"},
+            "sentiment": tol_sent,
+            "auction": {"sh_gap": -0.02, "cyb_gap": -0.02, "prev_lu_auction_premium": -0.015},
+        },
+    ]
+    for snap in hard_cases:
+        res = evaluate_mindset(snap)
+        assert res["tier"] == "no_open"
+        assert res["pre_ok"] is False
+        assert res["flags"]["high_low_switch_tolerate"] is False
+
+
+def test_intraday_0925_and_1430_pass_through_limit_up_median_20d(tmp_path):
+    import json
+
+    from app.services import evening_report_intraday, market_eye
+
+    prev_day, cur_day = "2026-10-14", "2026-10-15"
+    (tmp_path / "calendar").mkdir(parents=True)
+    (tmp_path / "calendar" / "trading_days.json").write_text(json.dumps({"days": [prev_day, cur_day]}))
+    market_eye.save_snapshot(tmp_path, {
+        "version": market_eye.VERSION,
+        "trade_date": prev_day,
+        "slot": "close",
+        "breadth": {"state": "strong"},
+        "sentiment": {
+            "phase": "unclassified",
+            "sentiment_state": "warm",
+            "limit_up": 40,
+            "limit_up_median_20d": 55.0,
+            "limit_down": 2,
+            "loss_effect_trend": "neutral",
+        },
+        "index_waves": {},
+    })
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+
+    # 0925 slot: limit_up=40 < limit_up_median_20d=55.0 -> trend_divergence (instead of active_rotation under fixed 35)
+    doc_0925 = evening_report_intraday.build_0925_slot(
+        repo, date.fromisoformat(cur_day), pl.DataFrame(), send_brief=False,
+    )
+    assert doc_0925["market_eye"]["sentiment"]["limit_up_median_20d"] == pytest.approx(55.0)
+    assert doc_0925["decision"]["tier"] == "trend_divergence"
+    assert doc_0925["decision"]["rebound_status"] is None
+    assert doc_0925["decision"]["flags"]["index_distortion"] is None
+
+    # 1430 slot: live_frame has strong breadth and 40 limit-ups < limit_up_median_20d=55.0 -> trend_divergence
+    live_rows = [
+        {"symbol": f"6000{i:02d}.SH", "name": f"股{i}", "close": 11.0, "raw_close": 11.0, "prev_close": 10.0,
+         "high": 11.0, "low": 10.5, "volume": 1000.0, "change_pct": 0.10, "signal_limit_up": i < 40,
+         "signal_limit_down": False}
+        for i in range(50)
+    ]
+    doc_1430 = evening_report_intraday.build_1430_slot(
+        repo, None, date.fromisoformat(cur_day), live_frame=pl.DataFrame(live_rows), send_brief=False,
+    )
+    assert doc_1430 is not None
+    assert doc_1430["market_eye"]["sentiment"]["limit_up_median_20d"] == pytest.approx(55.0)
+    assert doc_1430["decision"]["tier"] == "trend_divergence"
+    assert doc_1430["decision"]["rebound_status"] is None
+    assert doc_1430["decision"]["flags"]["index_distortion"] is None

@@ -359,3 +359,96 @@ async def test_response_cancelled_before_first_iteration_releases_reservation(tm
     with store._connection() as db:
         state = db.execute("SELECT state FROM credit_tasks WHERE id=?", (task.id,)).fetchone()["state"]
     assert state == "failed"
+
+
+async def test_charged_stream_counts_stage_done_as_valid_result(tmp_path, monkeypatch):
+    from app.services import ai_credit_stream
+    from app.services.ai_credits import CreditStore
+
+    owner = _real_guest_owner(tmp_path)
+    store = CreditStore(tmp_path)
+    monkeypatch.setattr(ai_credit_stream, "credit_task_scope", lambda _task: nullcontext())
+
+    ok_task = store.begin_task(owner, "market_recap", request_id="req-stage-done-ok")
+
+    async def stage_events():
+        yield json.dumps({"type": "stage_start", "stage": "index_style", "index": 1})
+        yield json.dumps({"type": "stage_done", "stage": "index_style", "output": {"verdict_tag": "偏弱"}, "elapsed_ms": 12})
+        yield json.dumps({"type": "done", "as_of": "2026-10-20", "status": "completed"})
+
+    lines = [json.loads(line) async for line in ai_credit_stream.charged_stream(ok_task, stage_events())]
+    assert not any(ev["type"] == "error" for ev in lines)
+    assert lines[-1]["type"] == "done"
+    with store._connection() as db:
+        state = db.execute("SELECT state FROM credit_tasks WHERE id=?", (ok_task.id,)).fetchone()["state"]
+    assert state == "success"
+
+    empty_task = store.begin_task(owner, "market_recap", request_id="req-stage-done-empty")
+
+    async def empty_events():
+        yield json.dumps({"type": "stage_start", "stage": "index_style", "index": 1})
+        yield json.dumps({"type": "done", "as_of": "2026-10-20", "status": "failed"})
+
+    empty_lines = [json.loads(line) async for line in ai_credit_stream.charged_stream(empty_task, empty_events())]
+    assert any(ev["type"] == "error" and ev["code"] == "AI_EMPTY_RESULT" for ev in empty_lines)
+    with store._connection() as db:
+        empty_state = db.execute("SELECT state FROM credit_tasks WHERE id=?", (empty_task.id,)).fetchone()["state"]
+    assert empty_state == "failed"
+
+
+def test_recap_pipeline_auto_run_route_admin_gate_and_ai_key_check(tmp_path, monkeypatch):
+    from app import secrets_store
+    from app.api import settings as settings_api
+    from app.config import settings
+    from app.services import preferences
+    from app.services.auth import AuthStore
+    from app.services.auth_access import install_auth_middleware
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    preferences._invalidate_cache()
+    ai_key = {"value": ""}
+    monkeypatch.setattr(secrets_store, "get_ai_key", lambda: ai_key["value"])
+    monkeypatch.setattr(settings_api, "_realtime_allowed", lambda: False)
+    monkeypatch.setattr(settings_api, "_minute_history_days", lambda: None)
+
+    store = AuthStore(tmp_path)
+    admin = store.bootstrap("admin", "initial-secret")
+    admin_token, _ = store.login("admin", "initial-secret", "test", "")
+    store.create_user("guest", "temporary-secret")
+    token, _ = store.login("guest", "temporary-secret", "test", "")
+    guest_token, _ = store.change_password(token, "temporary-secret", "changed-secret")
+
+    app = FastAPI()
+    app.state.auth_store = store
+    app.include_router(settings_api.router)
+    install_auth_middleware(app)
+
+    with TestClient(app) as client:
+        # 非管理员：PUT 返 403，GET /preferences 不透出管理员块
+        client.cookies.set("tf_session", guest_token)
+        denied = client.put("/api/settings/preferences/recap-pipeline-auto-run", json={"enabled": True})
+        assert denied.status_code == 403
+        guest_prefs = client.get("/api/settings/preferences")
+        assert guest_prefs.status_code == 200
+        assert "recap_pipeline_auto_run" not in guest_prefs.json()
+
+        # 管理员：缺 AI Key 开启返 400
+        client.cookies.set("tf_session", admin_token)
+        missing_key = client.put("/api/settings/preferences/recap-pipeline-auto-run", json={"enabled": True})
+        assert missing_key.status_code == 400
+
+        # 配置 AI Key 后开启成功并记录 owner_id，且 GET /preferences 管理员块透出
+        ai_key["value"] = "sk-test-key"
+        enabled = client.put("/api/settings/preferences/recap-pipeline-auto-run", json={"enabled": True})
+        assert enabled.status_code == 200
+        assert enabled.json() == {"enabled": True, "owner_id": admin["id"]}
+
+        admin_prefs = client.get("/api/settings/preferences")
+        assert admin_prefs.status_code == 200
+        assert admin_prefs.json()["recap_pipeline_auto_run"] == {"enabled": True, "owner_id": admin["id"]}
+
+        # 即使 AI Key 清空也允许关闭开关
+        ai_key["value"] = ""
+        disabled = client.put("/api/settings/preferences/recap-pipeline-auto-run", json={"enabled": False})
+        assert disabled.status_code == 200
+        assert disabled.json() == {"enabled": False, "owner_id": admin["id"]}

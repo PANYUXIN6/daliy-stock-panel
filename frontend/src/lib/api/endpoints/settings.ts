@@ -13,6 +13,7 @@ import type {
   PluginKeyResult,
   Preferences,
   ProviderField,
+  RecapPipelineAutoRunConfig,
   SettingsState,
   UserRole,
   WecomBotStatus,
@@ -300,6 +301,11 @@ export const settingsEndpoints = {
     request<{ review_push_channels: string[]; review_push_mode: 'auto' | 'manual' }>('/api/settings/preferences/review-push', {
       method: 'PUT',
       body: JSON.stringify({ channels, mode: mode ?? null }),
+    }),
+  updateRecapPipelineAutoRun: (enabled: boolean) =>
+    request<RecapPipelineAutoRunConfig>('/api/settings/preferences/recap-pipeline-auto-run', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
     }),
   updateDepthPollingInterval: (interval: number) =>
     request<{ depth_polling_interval: number }>('/api/settings/preferences/depth-polling-interval', {

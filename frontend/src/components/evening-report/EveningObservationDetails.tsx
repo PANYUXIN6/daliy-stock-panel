@@ -12,7 +12,7 @@ const variableNames: Record<string, string> = {
   breakout_20d_close: '突破此前20日最高收盘', prior_highest_close: '此前20日最高收盘', limit_up_price: '当日涨停价',
   raw_close: '报告日收盘价', amount_day: '当日成交额', amount_median_20d: '20日成交额中位数',
   change_pct: '当日涨跌幅', return_3d: '3日涨幅', return_5d: '5日涨幅', return_10d: '10日涨幅', return_20d: '20日涨幅',
-  identity_score: '辨识度', space_score: '空间分', high_proximity: '距60日高点比例', acceleration_5_20: '5/20日加速比',
+  identity_score: '辨识度', effective_identity_score: '广义辨识度', space_score: '空间分', high_proximity: '距60日高点比例', acceleration_5_20: '5/20日加速比',
   limit_up_count_20d: '20日涨停次数', consecutive_limit_ups: '连续涨停', ma5: '5日均线', ma10: '10日均线', ma20: '20日均线', bull_bear_line: '多空线',
   distance_ma5: '距5日均线', distance_ma10: '距10日均线', distance_ma20: '距20日均线', distance_bull_bear: '距多空线',
   daily_amplitude: '日振幅',
@@ -22,6 +22,7 @@ const variableNames: Record<string, string> = {
   first_pullback_active: '首波观察窗口有效', atr14_pct: '14日ATR占收盘比',
   low_vs_previous: '较前一交易日低点', pullback_volume_mean: '回调均量', impulse_volume_mean: '上涨段均量',
   pullback_volume_ratio: '回调与上涨段均量比', close_vs_open: '收盘相对开盘涨幅', relative_lead_score: '综合领先分',
+  beta_pos: '顺风弹性(Beta+)', beta_neg: '逆风弹性(Beta-)', bypass_stalled: '绕异动次日滞涨', asymmetric_weakness: '只跟跌不跟涨',
 }
 const dipCheckLabels: Record<string, string> = {
   ...variableNames,
@@ -38,6 +39,8 @@ function variableValue(key: string, value: unknown, unit?: string) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return String(value)
   if (key.startsWith('return_') || key.startsWith('distance_') || ['change_pct', 'upper_shadow', 'close_position', 'high_proximity', 'pullback_10d', 'daily_amplitude', 'intraday_drawdown', 'first_wave_pullback', 'first_impulse_return', 'retrace_pct', 'provisional_retrace_pct', 'atr14_pct', 'low_vs_previous', 'close_vs_open'].includes(key)) return fmtPct(value)
   if (unit === '倍' || key === 'amount_ratio_20d') return value.toFixed(2) + '倍'
+  if (key === 'beta_pos' || key === 'beta_neg') return value.toFixed(2)
+  if (key === 'effective_identity_score') return `${Number(value.toFixed(1))}分`
   if (key.startsWith('amount') || key === 'start_amount') return `${fmtVolume(value)}元`
   if (unit === '元') return `${fmtPrice(value)}元`
   return `${Number(value.toFixed(3))}${unit === '分' || unit === '次' ? unit : ''}`
@@ -63,11 +66,23 @@ export function EveningObservationDetails({ observation, definitions = {} }: { o
     const value = key in observation.values ? observation.values[key] : variable.value
     return { key, variable, value }
   })
+  const minuteCoverage = observation.attack?.minute_coverage
+  const minuteMetrics = minuteCoverage ? [
+    `${minuteCoverage.bars}/240 根`,
+    typeof minuteCoverage.vwap_hold_ratio === 'number' && Number.isFinite(minuteCoverage.vwap_hold_ratio)
+      ? `均价站稳 ${(minuteCoverage.vwap_hold_ratio * 100).toFixed(1)}%`
+      : typeof minuteCoverage.positive_amount_ratio === 'number' && Number.isFinite(minuteCoverage.positive_amount_ratio)
+        ? `阳额占比 ${(minuteCoverage.positive_amount_ratio * 100).toFixed(1)}%`
+        : null,
+    typeof minuteCoverage.volume_ratio_5m === 'number' && Number.isFinite(minuteCoverage.volume_ratio_5m)
+      ? `5m量比 ${minuteCoverage.volume_ratio_5m.toFixed(2)}倍`
+      : null,
+  ].filter(Boolean).join(' · ') : ''
   return <div className="space-y-4 text-sm leading-6">
     <p>{boardLabels[observation.board ?? '']} · {observation.primary_branch?.name} · {observation.pool?.reason}</p>
     <EveningAllocationRank observation={observation} />
     {observation.niche && <p>分歧日超额 {fmtPct(observation.niche.evidence?.divergence)} · 首次涨停或突破 {observation.niche.evidence?.first ?? '—'}</p>}
-    {observation.attack && <p>进攻等级 {observation.attack.grade ?? '未确认'} · 量能 {attackStatus[observation.attack.checks.amount_ratio]} · 驻留 {attackStatus[observation.attack.checks.residency]} · 分钟验证 {attackStatus[observation.attack.checks.minute]}（{observation.attack.minute_coverage.bars}/240 根）</p>}
+    {observation.attack && <p>进攻等级 {observation.attack.grade ?? '未确认'} · 量能 {attackStatus[observation.attack.checks.amount_ratio]} · 驻留 {attackStatus[observation.attack.checks.residency]} · 分钟验证 {attackStatus[observation.attack.checks.minute]}（{minuteMetrics}）</p>}
     {observation.gem_washout && <p>创业板首板洗盘 · 纯度分 {observation.gem_washout.purity_score.toFixed(2)} · 较首板量比 {(observation.gem_washout.vol_ratio_d1 * 100).toFixed(0)}% · 距5日均线 {fmtPct(observation.gem_washout.dist_ma5)}</p>}
     {observation.slow_climb && <p>趋势慢爬 · 等级 {observation.slow_climb.grade} · 20日对数斜率 {(observation.slow_climb.slope * 100).toFixed(2)}% · R² {observation.slow_climb.r2.toFixed(3)} · 20日最大回撤 {fmtPct(observation.slow_climb.max_drawdown_20d)}</p>}
     {abnormal?.next_day_headroom?.status === 'known' && <p className={abnormal.next_day_headroom.d1_limit_triggers_severe ? 'text-warning' : 'text-secondary'}>次日异动空间：{abnormal.next_day_headroom.d1_limit_triggers_severe ? '次日涨停将触发严重异动' : '次日涨停未触严重异动'} · 安全涨幅空间 {fmtPct(abnormal.next_day_headroom.severe_headroom_pct)}（约束窗口 {abnormal.next_day_headroom.binding_window ?? '—'}）</p>}

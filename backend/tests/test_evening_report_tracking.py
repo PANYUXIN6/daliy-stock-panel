@@ -443,3 +443,33 @@ def test_same_day_regeneration_replaces_tracking_without_duplicating_or_drifting
     assert day1_rows[0]['appearance_seq'] == 2
     assert tracking.personal_report(history.root, day1, old_day1['version'])['ready'] is False
     assert tracking.personal_report(history.root, day1, new_day1['version'])['ready'] is True
+
+
+def test_v3_tracking_db_auto_renames_and_rebuilds_v4_database(history):
+    import sqlite3
+
+    path = tracking._shared_path(history.root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execute("INSERT INTO meta VALUES('selection_policy', 'mainline-track-v3')")
+        db.execute("CREATE TABLE legacy_note(val TEXT)")
+        db.execute("INSERT INTO legacy_note VALUES('v3-snapshot')")
+    v3_bytes = path.read_bytes()
+
+    # 只读接口不触发迁移也不泄露旧 v3 数据
+    assert tracking.personal_history(history.root)['records'] == []
+    assert tracking.personal_overview(history.root)['episode_count'] == 0
+    assert path.read_bytes() == v3_bytes
+    assert not path.with_name('tracking.mainline-track-v3.sqlite3').exists()
+
+    # 首次写入自动将 v3 库重命名为 tracking.mainline-track-v3.sqlite3 并重建 v4 空库后写入新数据
+    history.publish(0)
+    tracking.refresh_tracking(history.root, history.inputs)
+    archived = path.with_name('tracking.mainline-track-v3.sqlite3')
+    assert archived.is_file() and archived.read_bytes() == v3_bytes
+    with sqlite3.connect(path) as db:
+        policy = db.execute("SELECT value FROM meta WHERE key='selection_policy'").fetchone()
+    assert policy == ('mainline-track-v4',)
+    rows = tracking.personal_history(history.root)['records']
+    assert len(rows) == 1 and rows[0]['symbol'] == SYMBOL

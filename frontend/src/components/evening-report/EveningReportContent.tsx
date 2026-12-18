@@ -1,7 +1,16 @@
 import { AbnormalBadge } from '@/components/AbnormalMove'
-import { useId, useState, type ReactNode } from 'react'
+import { useId, useState, type MouseEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import type { EveningRecord, EveningReport, EveningPersonalRecord, MarketSentimentClassification } from '@/lib/api'
+import { Link, useInRouterContext } from 'react-router-dom'
+import type {
+  EveningRecord,
+  EveningReport,
+  EveningPersonalRecord,
+  MarketSentimentClassification,
+  RecapPipelineBadge,
+  RecapPipelineSummary,
+  StageId,
+} from '@/lib/api'
 import type { ColumnConfig } from '@/lib/list-columns'
 import { fmtPct, fmtPrice, fmtVolume, priceColorClass } from '@/lib/format'
 import { StockDataTable } from '@/components/stock-table/StockDataTable'
@@ -54,9 +63,41 @@ function sortValue(row: EveningRecord, column: ColumnConfig) {
 }
 function riskNotes(row: EveningRecord) { return uniqueReasons(row.observation.risks ?? []) }
 
+const shadowToneClasses: Record<RecapPipelineBadge['tone'], string> = {
+  positive: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20',
+  warning: 'border-warning/40 bg-warning/10 text-warning hover:bg-warning/20',
+  danger: 'border-danger/40 bg-danger/10 text-danger hover:bg-danger/20',
+  neutral: 'border-accent/35 bg-accent/10 text-accent hover:bg-accent/20',
+}
+
+function ShadowBadge({ badge, date, fallbackStage }: {
+  badge: RecapPipelineBadge
+  date: string
+  fallbackStage: StageId
+}) {
+  const inRouter = useInRouterContext()
+  const stage = badge.stage || fallbackStage
+  const href = `/review?date=${encodeURIComponent(date)}&stage=${encodeURIComponent(stage)}`
+  const title = badge.stale_upstream
+    ? `${badge.reason}（上游已更新，结论可能过期 · 点击查看白盒依据）`
+    : `${badge.reason}（点击查看白盒依据）`
+  const cls = `inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-tight transition-colors ${shadowToneClasses[badge.tone] ?? shadowToneClasses.neutral}`
+  const onClick = (e: MouseEvent) => { e.stopPropagation() }
+  const content = (
+    <>
+      <span>AI {badge.tag}</span>
+      {badge.stale_upstream && <span className="opacity-75">· 过期</span>}
+    </>
+  )
+  return inRouter
+    ? <Link to={href} title={title} onClick={onClick} data-shadow-badge={stage} className={cls}>{content}</Link>
+    : <a href={href} title={title} onClick={onClick} data-shadow-badge={stage} className={cls}>{content}</a>
+}
+
 /** 浏览筛选和排序仅处理归档中的最终名单；历史回看表现由外层按需加载。 */
-export function EveningReportContent({ report, waveBadges, renderActions, reportNotes, onOpenStock, onOpenDetails, personalRecords = [] }: {
+export function EveningReportContent({ report, recapSummary, waveBadges, renderActions, reportNotes, onOpenStock, onOpenDetails, personalRecords = [] }: {
   report: EveningReport
+  recapSummary?: RecapPipelineSummary | null
   waveBadges?: ReactNode
   reportNotes?: string[]
   renderActions?: (row: EveningRecord, selected: EveningRecord[], closeDetails: () => void) => ReactNode
@@ -64,6 +105,8 @@ export function EveningReportContent({ report, waveBadges, renderActions, report
   onOpenDetails?: () => void
   personalRecords?: EveningPersonalRecord[]
 }) {
+  const activeRecapSummary = recapSummary?.status === 'ok' ? recapSummary : null
+  const summaryDate = activeRecapSummary?.date || report.trade_date || report.date
   const selected = selectedReportStocks(report)
   const [filters, setFilters] = useState({ ...emptyEveningFilters })
   const [detail, setDetail] = useState<string | null>(null)
@@ -87,12 +130,16 @@ export function EveningReportContent({ report, waveBadges, renderActions, report
     const observation = row.observation
     const plan = observation.next_day_plan
     const className = 'px-3 py-3 align-top'
-    if (column.id === 'stock') return <td className={`${className} sticky left-0 z-[1] w-32 min-w-32 max-w-32 bg-surface sm:w-40 sm:min-w-40 sm:max-w-40`} data-report-stock={row.symbol}>
-      <button className="block max-w-[104px] truncate text-left font-semibold text-foreground underline-offset-4 hover:text-accent hover:underline focus-visible:outline-accent sm:max-w-40" onClick={() => onOpenStock ? onOpenStock(row, visible) : openDetails(row.symbol)} aria-label={`${row.name}查看当前行情`}>{row.name}</button>
-      <div className="mt-1 font-mono text-xs text-muted">{row.symbol}</div><div className="mt-1 text-[11px] text-secondary">{boardLabels[observation.board ?? ''] ?? '交易板块待核验'}</div>
-      <div className="mt-1 text-[11px] text-secondary sm:hidden">{observation.niche?.label} · {observation.pool?.reason}</div>
-      <button className="mt-1 min-h-8 text-xs font-medium text-accent underline-offset-4 hover:underline" aria-haspopup="dialog" onClick={() => openDetails(row.symbol)}>查看详情</button>
-    </td>
+    if (column.id === 'stock') {
+      const stockBadge = activeRecapSummary?.stock_badges?.[row.symbol]
+      return <td className={`${className} sticky left-0 z-[1] w-32 min-w-32 max-w-32 bg-surface sm:w-40 sm:min-w-40 sm:max-w-40`} data-report-stock={row.symbol}>
+        <button className="block max-w-[104px] truncate text-left font-semibold text-foreground underline-offset-4 hover:text-accent hover:underline focus-visible:outline-accent sm:max-w-40" onClick={() => onOpenStock ? onOpenStock(row, visible) : openDetails(row.symbol)} aria-label={`${row.name}查看当前行情`}>{row.name}</button>
+        <div className="mt-1 font-mono text-xs text-muted">{row.symbol}</div><div className="mt-1 text-[11px] text-secondary">{boardLabels[observation.board ?? ''] ?? '交易板块待核验'}</div>
+        {stockBadge && <div className="mt-1"><ShadowBadge badge={stockBadge} date={summaryDate} fallbackStage="core_expectation" /></div>}
+        <div className="mt-1 text-[11px] text-secondary sm:hidden">{observation.niche?.label} · {observation.pool?.reason}</div>
+        <button className="mt-1 min-h-8 text-xs font-medium text-accent underline-offset-4 hover:underline" aria-haspopup="dialog" onClick={() => openDetails(row.symbol)}>查看详情</button>
+      </td>
+    }
     if (column.id === 'theme') {
       const trackLabel = observation.pool?.id === 'W' ? '创业板首板洗盘' : observation.pool?.id === 'S' ? `趋势慢爬 · ${observation.slow_climb?.grade ?? ''}` : null
       return <td className={className}><div>{observation.primary_branch?.name ?? trackLabel ?? '—'}</div><div className="text-xs text-secondary">{observation.niche?.label ?? trackLabel ?? '生态位待核验'}</div></td>
@@ -124,6 +171,7 @@ export function EveningReportContent({ report, waveBadges, renderActions, report
     {route && <section aria-label="周期路由" className={`rounded-lg border p-4 ${route.no_open ? 'border-warning/50 bg-warning/5' : 'border-border bg-surface'}`}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <h3 className="font-semibold">{route.reason}</h3>
+        {activeRecapSummary?.mindset_badge && <ShadowBadge badge={activeRecapSummary.mindset_badge} date={summaryDate} fallbackStage="index_style" />}
         {route.pre_ok !== undefined && <span className={`text-xs ${route.pre_ok === false ? 'font-medium text-warning' : 'text-secondary'}`}>盘前准入：{route.pre_ok === true ? '通过' : route.pre_ok === false ? '熔断' : '样本待核验'}</span>}
         {typeof route.position_cap === 'number' && <span className="text-xs text-secondary">参考总仓位上限：{(route.position_cap * 100).toFixed(0)}%</span>}
       </div>
@@ -138,9 +186,13 @@ export function EveningReportContent({ report, waveBadges, renderActions, report
     </section>}
     {classification ? <SentimentClassification data={classification} /> : <p className="text-xs text-muted">情绪分类资料暂不可用。</p>}
     <EveningFilters value={filters} onChange={setFilters} themes={themes} />
-    <ol className="flex flex-wrap gap-2" aria-label="入围分支">{branches.map(b => <li key={b.id} className="rounded border border-border px-3 py-1.5 text-xs">
-      <strong>{b.rank} · {b.name}</strong> · {b.is_persistent ? '持续主线' : '新晋分支'} · {b.selected_count === 0 ? '已入围，0只入选' : `入选 ${b.selected_count} 只`}
-    </li>)}</ol>
+    <ol className="flex flex-wrap gap-2" aria-label="入围分支">{branches.map(b => {
+      const branchBadge = activeRecapSummary?.branch_badges?.[b.id]
+      return <li key={b.id} className="inline-flex flex-wrap items-center gap-1.5 rounded border border-border px-3 py-1.5 text-xs">
+        <span><strong>{b.rank} · {b.name}</strong> · {b.is_persistent ? '持续主线' : '新晋分支'} · {b.selected_count === 0 ? '已入围，0只入选' : `入选 ${b.selected_count} 只`}</span>
+        {branchBadge && <ShadowBadge badge={branchBadge} date={summaryDate} fallbackStage="branch_verdict" />}
+      </li>
+    })}</ol>
     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-secondary"><span role="status">当前显示 {visible.length} / 本报告 {selected.length} 只</span><button className={eveningControl} disabled={!sort.sort} onClick={sort.reset}>恢复原报告顺序</button></div>
     {selected.length === 0 ? <div className="rounded-lg border border-border bg-surface px-5 py-6">
       <p className="font-medium text-foreground">暂无符合条件的观察股票</p>

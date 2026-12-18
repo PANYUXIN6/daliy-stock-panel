@@ -723,6 +723,34 @@ def set_review_push_mode(mode: str) -> str:
     return mode
 
 
+def get_recap_pipeline_auto_run() -> dict:
+    """晚报发布后自动执行四步白盒复盘的全局开关 {"enabled": False, "owner_id": None}。"""
+    raw = load().get("recap_pipeline_auto_run")
+    if not isinstance(raw, dict):
+        return {"enabled": False, "owner_id": None}
+    owner = raw.get("owner_id")
+    owner_id = owner.strip() if isinstance(owner, str) and owner.strip() else None
+    return {"enabled": bool(raw.get("enabled", False)), "owner_id": owner_id}
+
+
+def set_recap_pipeline_auto_run(enabled: bool, *, owner_id: str | None = None) -> dict:
+    """保存晚报发布后自动执行四步白盒复盘开关（全局偏好，仅管理员可写）。"""
+    from app.services.user_context import current_user
+
+    if owner_id is not None:
+        resolved_owner = owner_id.strip() or None
+    else:
+        actor = current_user(required=False)
+        resolved_owner = (
+            actor.id
+            if actor is not None
+            else get_recap_pipeline_auto_run().get("owner_id")
+        )
+    cfg = {"enabled": bool(enabled), "owner_id": resolved_owner}
+    save({"recap_pipeline_auto_run": cfg})
+    return cfg
+
+
 
 # ===== 实时监控 =====
 

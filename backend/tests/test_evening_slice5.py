@@ -404,7 +404,7 @@ def test_0925_auction_reads_next_day_headroom_contract():
 def test_regime_detect_stale_backfills_missing_tail_sentiment(tmp_path: Path):
     from app.services import regime_builder
 
-    # 写入一份缺少新尾险字段（值全为空）的旧版完整日 regime 归档
+    # 新 schema 下仅首日尾险字段为空、次日完整：应仅回填首日而不重复重算次日
     old = pl.DataFrame({
         "date": [date(2026, 12, 3), date(2026, 12, 4)],
         "method_version": [regime_builder.VERSION, regime_builder.VERSION],
@@ -414,6 +414,9 @@ def test_regime_detect_stale_backfills_missing_tail_sentiment(tmp_path: Path):
         "prev_lu_red_rate": [None, 0.6],
         "prev_lu_big_loss_rate": [None, 0.1],
         "nuclear_button_count": [None, 1],
+        "nuclear_ge3_ratio": [None, 0.5],
+        "low_board_seal_rate": [None, 0.8],
+        "low_board_touched_count": [None, 8],
     })
     p = regime_builder.regime_path(tmp_path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -424,6 +427,30 @@ def test_regime_detect_stale_backfills_missing_tail_sentiment(tmp_path: Path):
     stale = regime_builder.detect_stale_dates(tmp_path, repo)
     assert date(2026, 12, 3) in stale
     assert date(2026, 12, 4) not in stale
+
+
+def test_regime_detect_stale_marks_legacy_schema_without_high_low_switch_cols(tmp_path: Path):
+    from app.services import regime_builder
+
+    # 缺少 nuclear_ge3_ratio / low_board_seal_rate / low_board_touched_count 的旧 schema 必须整体判过期回填
+    legacy = pl.DataFrame({
+        "date": [date(2026, 12, 3), date(2026, 12, 4)],
+        "method_version": [regime_builder.VERSION, regime_builder.VERSION],
+        "exclude_st": [True, True],
+        "is_complete_day": [True, True],
+        "previous_limit_up_valid": [30, 35],
+        "prev_lu_red_rate": [0.5, 0.6],
+        "prev_lu_big_loss_rate": [0.15, 0.1],
+        "nuclear_button_count": [0, 1],
+    })
+    p = regime_builder.regime_path(tmp_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_parquet(p)
+    (tmp_path / "kline_daily_enriched").mkdir(parents=True, exist_ok=True)
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+
+    stale = regime_builder.detect_stale_dates(tmp_path, repo)
+    assert stale == [date(2026, 12, 3), date(2026, 12, 4)]
 
 
 def test_no_open_pool_reason_preserves_specific_circuit_breaker():

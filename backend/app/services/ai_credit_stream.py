@@ -87,7 +87,8 @@ async def charged_stream(task: CreditTask | None, events: AsyncIterator[str]) ->
                 if kind == "error":
                     failed = True
                 elif ((kind == "delta" and event.get("content", "").strip())
-                      or (kind == "tool_result" and event.get("ok"))):
+                      or (kind == "tool_result" and event.get("ok"))
+                      or kind == "stage_done"):
                     result_seen = True
                 elif kind == "done":
                     if not failed and not result_seen:

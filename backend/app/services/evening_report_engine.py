@@ -39,6 +39,10 @@ class EveningInputs:
     high_dump_symbols_d1: set[str] = field(default_factory=set)
     high_dump_seats_today: dict[str, list[str]] = field(default_factory=dict)
     financial_risks: dict[str, dict] = field(default_factory=dict)
+    style_spread: dict | None = None
+    index_context: dict | None = None
+    limit_up_median_20d: float | None = None
+    abnormal_ecology: dict | None = None
 
 
 def build_report(inputs: EveningInputs, cancel_check: Callable | None = None) -> dict:
@@ -91,6 +95,7 @@ def build_report(inputs: EveningInputs, cancel_check: Callable | None = None) ->
             "scope_version": SCOPE_VERSION, "wave_rule": {"version": WAVE_VERSION, "window_sessions": 250, "parameters": PARAMETERS},
             "dip_rule_version": DIP_VERSION, "attack_rule_version": ATTACK_VERSION, "regime_route": result["route"],
             "mindset_decision": result["route"], "market_eye_ref": inputs.market_eye_ref,
+            "abnormal_ecology": inputs.abnormal_ecology,
             "summary": summary + no_open_note, "branches": branches,
             "market": inputs.market, "provenance": inputs.provenance, "industry_status": inputs.provenance.get("industry_status"),
             "statistics": stats, "selected": selected, "records": candidates, "calculations": rows,

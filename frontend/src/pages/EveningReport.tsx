@@ -2,7 +2,7 @@ import { useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { RefreshCw, RotateCcw } from 'lucide-react'
-import { api, type EveningReport as Report, type EveningRecord, type EveningReportStatus, type IndexCode } from '@/lib/api'
+import { api, type EveningReport as Report, type EveningRecord, type EveningReportStatus, type IndexCode, type RecapPipelineSummary } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { eveningPerformanceQueryOptions, refreshEveningPerformance } from '@/lib/useSharedQueries'
 import { useCurrentUser } from '@/lib/auth'
@@ -56,6 +56,12 @@ export function EveningReport() {
   const fallbackPreviousDate = !chosenDate && latest.data && latest.data.status !== 'published' ? (latest.data.latest_published_date ?? '') : ''
   const reportDay = chosenDate || (latest.data?.status === 'published' ? latest.data.date : fallbackPreviousDate || latest.data?.date) || ''
   const report = useQuery({ queryKey: QK.eveningReport(reportDay, version), queryFn: ({ signal }) => api.eveningReport(reportDay, version, signal), enabled: !!reportDay })
+  const recapSummary = useQuery({
+    queryKey: QK.recapPipelineSummary(reportDay),
+    queryFn: () => api.recapPipelineSummary(reportDay),
+    enabled: !!reportDay,
+    staleTime: 15_000,
+  })
   const selectedStatus = useQuery({
     queryKey: QK.eveningReportStatus(chosenDate),
     queryFn: ({ signal }) => api.eveningReportStatus(chosenDate, signal),
@@ -65,7 +71,7 @@ export function EveningReport() {
   const status = !chosenDate || chosenDate === latest.data?.date ? latest : selectedStatus
   const data = report.data && 'records' in report.data ? report.data : undefined
   const displayStatus = report.data?.status === 'missing' ? report.data as EveningReportStatus : status.data ?? (report.data && !data ? report.data as EveningReportStatus : undefined)
-  const refresh = () => { void qc.invalidateQueries({ queryKey: QK.eveningReportRoot }); void qc.invalidateQueries({ queryKey: QK.indexWaveRoot }); if (user) void qc.invalidateQueries({ queryKey: QK.eveningPersonalRoot(user.id) }) }
+  const refresh = () => { void qc.invalidateQueries({ queryKey: QK.eveningReportRoot }); void qc.invalidateQueries({ queryKey: QK.indexWaveRoot }); if (reportDay) void qc.invalidateQueries({ queryKey: QK.recapPipelineSummary(reportDay) }); if (user) void qc.invalidateQueries({ queryKey: QK.eveningPersonalRoot(user.id) }) }
   const job = useCollectorJob((submittedJob?.date === statusDay ? submittedJob.id : null) ?? (user?.role === 'admin' ? status.data?.job_id ?? null : null), refresh)
   const rebuild = useMutation({
     mutationFn: ({ date, force = false }: { date: string; force?: boolean }) => api.eveningReportRebuild(date, force),
@@ -151,12 +157,12 @@ export function EveningReport() {
       {job.data && <div role="status">任务：{job.data.outcome === 'cancelled' ? '已取消' : job.data.status === 'succeeded' ? '已完成' : job.data.status === 'failed' ? '失败' : '生成中'} · {job.data.progress}% · {job.message}{job.data.error && <p className="text-danger">{job.data.error}</p>}{job.running && <button className={`${control} ml-3`} disabled={job.cancel.isPending} onClick={() => job.cancel.mutate()}>取消生成</button>}</div>}
       {(job.isError || job.cancel.isError) && <p role="alert" className="text-danger">任务操作失败：{job.error?.message ?? job.cancel.error?.message}</p>}
     </div></details>}
-    {data && <ReportContent key={`${user?.id}:${data.date}:${data.version}`} report={data} />}
+    {data && <ReportContent key={`${user?.id}:${data.date}:${data.version}`} report={data} recapSummary={recapSummary.data ?? null} />}
   </div>
 }
 
 type AddState = { pending: boolean; group: string | null; error?: string }
-function ReportContent({ report }: { report: Report }) {
+function ReportContent({ report, recapSummary }: { report: Report; recapSummary?: RecapPipelineSummary | null }) {
   const qc = useQueryClient()
   const user = useCurrentUser()
   const personalKey = QK.eveningPersonal(user?.id ?? '', report.date, report.version)
@@ -199,7 +205,7 @@ function ReportContent({ report }: { report: Report }) {
       {waves.isError && <p role="alert" className="text-xs text-danger">指数波浪读取失败：{waves.error.message}<button className={`${control} ml-2`} onClick={() => void waves.refetch()}>重试波浪图</button></p>}
       {waves.data && <div className="grid gap-3 lg:grid-cols-2">{(Object.keys(indexNames) as IndexCode[]).map(code =>
         <IndexWaveChart key={code} symbol={code} rows={waves.data[code] ?? []} asOf={report.date} />)}</div>}
-    </div>} report={report} renderActions={actions} onOpenStock={open} personalRecords={records}
+    </div>} report={report} recapSummary={recapSummary} renderActions={actions} onOpenStock={open} personalRecords={records}
       onOpenDetails={user ? () => void refreshEveningPerformance(qc, personalKey) : undefined} />
     {watchlist.isError && <p role="alert" className="text-xs text-danger">自选状态加载失败，暂不能添加：{watchlist.error.message}<button className="ml-2 underline" onClick={() => void watchlist.refetch()}>重试加载自选</button></p>}
     <StockPreviewDialog symbol={preview?.symbol ?? null} name={preview?.name} navList={preview?.list} onNavigate={(symbol, name) => setPreview(previous => previous ? { ...previous, symbol, name } : null)} onClose={() => setPreview(null)} />

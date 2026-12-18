@@ -250,6 +250,7 @@ export interface Preferences {
   review_schedule: { enabled: boolean; hour: number; minute: number }
   review_push_channels: string[]
   review_push_mode?: 'auto' | 'manual'
+  recap_pipeline_auto_run?: RecapPipelineAutoRunConfig
   sse_refresh_pages: Record<string, boolean>
   strategy_monitor_enabled: boolean
   strategy_monitor_ids: string[]
@@ -272,6 +273,11 @@ export interface Preferences {
   minute_intraday_refresh: boolean
   minute_intraday_refresh_interval: number
   monitor_ext_fields: { concept: MonitorExtFieldItem | null; industry: MonitorExtFieldItem | null }
+}
+
+export interface RecapPipelineAutoRunConfig {
+  enabled: boolean
+  owner_id: string | null
 }
 
 export interface EmailSmtpConfig {

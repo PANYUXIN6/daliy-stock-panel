@@ -109,3 +109,72 @@ def test_missing_historical_fill_bar_does_not_invent_a_known_open_gap():
     _position_details(inputs, [row], inputs.calendar)
     assert row["observation"]["price_gaps"]["status"] == "unknown"
     assert row["observation"]["price_gaps"]["intervals"] == []
+
+
+def test_bypass_stalled_parentheses_precedence_and_asymmetric_beta():
+    from app.services.evening_report_observation import (
+        compute_asymmetric_beta,
+        compute_bypass_stalled,
+    )
+
+    # 显式括号优先级：D-1 绕异动但 D 日依然 headroom_tight=True 时必须判 False（不能因 or 优先级误判 True）
+    assert compute_bypass_stalled(True, False, True, 0.01, 0.30) is False
+    assert compute_bypass_stalled(True, False, False, 0.01, 0.30) is True
+    assert compute_bypass_stalled(False, True, False, 0.01, 0.40) is True
+    assert compute_bypass_stalled(False, True, False, 0.025, 0.40) is False
+    assert compute_bypass_stalled(False, True, False, 0.01, 0.55) is False
+    assert compute_bypass_stalled(True, False, None, 0.01, 0.30) is None
+    assert compute_bypass_stalled(None, None, False, 0.01, 0.30) is None
+    assert compute_bypass_stalled(True, False, False, None, 0.30) is None
+
+    # beta_pos / beta_neg / asymmetric_weakness 正常计算与零/小分母降级 None
+    days = [f"2026-06-{i + 1:02d}" for i in range(10)]
+    branch_chg = {
+        days[0]: 0.02, days[1]: 0.01, days[2]: 0.03, days[3]: 0.02, days[4]: 0.02,
+        days[5]: -0.02, days[6]: -0.03, days[7]: -0.01, days[8]: -0.02, days[9]: -0.02,
+    }
+    weak_stock = {
+        days[0]: 0.005, days[1]: 0.002, days[2]: 0.008, days[3]: 0.005, days[4]: 0.005,
+        days[5]: -0.04, days[6]: -0.06, days[7]: -0.02, days[8]: -0.04, days[9]: -0.04,
+    }
+    bp, bn, asym = compute_asymmetric_beta(weak_stock, branch_chg, days)
+    assert bp == pytest.approx(0.25) and bn == pytest.approx(2.0) and asym is True
+
+    strong_stock = {d: branch_chg[d] * (1.5 if branch_chg[d] > 0 else 0.5) for d in days}
+    bp2, bn2, asym2 = compute_asymmetric_beta(strong_stock, branch_chg, days)
+    assert bp2 == pytest.approx(1.5) and bn2 == pytest.approx(0.5) and asym2 is False
+
+    # 分母过小（mean(r_b+) < 0.005）或上涨/下跌日不足 3 日均返回 (None, None, None)
+    tiny_branch = {d: (0.002 if branch_chg[d] > 0 else branch_chg[d]) for d in days}
+    assert compute_asymmetric_beta(weak_stock, tiny_branch, days) == (None, None, None)
+    few_down = {d: (0.02 if i < 8 else -0.02) for i, d in enumerate(days)}
+    assert compute_asymmetric_beta(weak_stock, few_down, days) == (None, None, None)
+
+
+def test_build_report_wires_v4_inputs_abnormal_ecology_and_variable_definitions():
+    inputs = observation_inputs()
+    inputs.market = {"phase": "rally", "state": "strong"}
+    inputs.style_spread = {"pools": {"large_cap_20b": {"return_5d": -0.02}}}
+    inputs.index_context = {"sh_above_ma5": True, "cyb_above_ma5_days_10d": 1, "rebound_status": "confirmed"}
+    inputs.limit_up_median_20d = 42.0
+    inputs.abnormal_ecology = {
+        "regime": "multi_wave_tolerant", "stance_10d": "loose",
+        "severe_sample_count": 4, "severe_5d_limit_down_rate": 0.0,
+        "severe_5d_new_high_rate": 0.75, "severe_3d_avg_premium": 0.08,
+        "dodge_sample_count": 1, "dodge_3d_avg_premium": None,
+    }
+    report = build_report(inputs)
+    assert report["abnormal_ecology"] == inputs.abnormal_ecology
+    assert report["mindset_decision"]["rebound_status"] == "confirmed"
+    assert report["mindset_decision"]["flags"]["index_distortion"] is True
+    assert report["mindset_decision"]["position_cap"] == pytest.approx(0.8)
+    vdefs = report["variable_definitions"]
+    for key in ("effective_identity_score", "bypass_stalled", "beta_pos", "beta_neg", "asymmetric_weakness"):
+        assert key in vdefs
+    # 验证非 selected 但 comparison_eligible=True 的可比候选也携带 abnormal_move（供 Phase 2 环节 4 对照表消费）
+    unselected_comparable = [
+        r for r in report["records"]
+        if not r["selected"] and (r["observation"].get("decision") or {}).get("comparison_eligible")
+    ]
+    assert unselected_comparable
+    assert all("abnormal_move" in r["observation"] for r in unselected_comparable)

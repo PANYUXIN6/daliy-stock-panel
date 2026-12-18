@@ -5,11 +5,12 @@ import polars as pl
 
 from app.services.evening_report_rules import compare, dip_stop_price, finite, ratio
 
-VERSION = "attack-rule-v3"
+VERSION = "attack-rule-v4"
 REASONS = {
     "regime_no_open": "周期禁止开仓", "abnormal_restricted": "严重异动或处于重点监控期",
     "abnormal_headroom_tight": "次日触及严重异动红线或空间受限",
     "financial_risk_excluded": "财务硬排雷剔除出可交易池",
+    "branch_mid_collapse": "分支中位股亏钱效应扩散，接力/补涨降级观察",
     "branch_climax_divergence": "前日一致秒板次日炸板分歧，非总龙仅放行A1",
     "one_word_no_turnover": "一字板无换手", "attack_not_confirmed": "突破承接未确认",
     "regime_niche_closed": "周期路由未开放", "position_not_ready": "位置尚未就绪",
@@ -58,7 +59,10 @@ def _reference(v, position):
 
 
 def minute_checks(frame, day, position, reference):
-    unknown = {"status": "unavailable", "bars": 0, "coverage": 0., "positive_amount_ratio": None, "volume_ratio_5m": None}
+    unknown = {
+        "status": "unavailable", "bars": 0, "coverage": 0.,
+        "positive_amount_ratio": None, "vwap_hold_ratio": None, "volume_ratio_5m": None,
+    }
     required = {"datetime", "close", "open", "high", "volume", "amount"}
     if frame is None or not required <= set(frame.columns):
         return unknown
@@ -79,26 +83,69 @@ def minute_checks(frame, day, position, reference):
     if volume <= 0 or amount <= 0:
         return unknown
     positive = frame.filter(pl.col("close") > pl.col("open"))["amount"].sum() / amount
+    frame = frame.with_columns(
+        pl.col("volume").cast(pl.Float64).cum_sum().alias("_cum_vol"),
+        (pl.col("close").cast(pl.Float64) * pl.col("volume").cast(pl.Float64)).cum_sum().alias("_cum_pv"),
+    ).with_columns(
+        pl.when(pl.col("_cum_vol") > 0)
+        .then(pl.col("_cum_pv") / pl.col("_cum_vol"))
+        .otherwise(None)
+        .alias("_vwap_qfq")
+    )
     field = "high" if position == "promotion" else "close"
     crossing = pl.col(field) >= reference if position == "promotion" else pl.col(field) > reference
     hits = frame.with_row_index("i").filter(crossing)
-    start = 0 if frame["open"][0] > reference else None
-    if start is None and len(hits):
-        start = min(n - 5, max(0, hits["i"][0] - 2))
-    amplification = frame["volume"].slice(start, 5).sum() / (volume / 48) if start is not None else 0.
-    passed = positive >= .55 and amplification >= 2.
-    return {**unknown, "status": "pass" if passed else "fail", "positive_amount_ratio": positive,
-            "volume_ratio_5m": amplification}
+    if frame["open"][0] > reference:
+        idx0 = 0
+        start = 0
+    elif len(hits):
+        idx0 = int(hits["i"][0])
+        start = min(n - 5, max(0, idx0 - 2))
+    else:
+        return {
+            **unknown, "status": "fail", "positive_amount_ratio": positive,
+            "vwap_hold_ratio": None, "volume_ratio_5m": 0.,
+        }
+    amplification = frame["volume"].slice(start, 5).sum() / (volume / 48)
+    tail = frame.slice(idx0)
+    valid_tail = tail.filter(pl.col("_vwap_qfq").is_not_null())
+    vwap_hold_ratio = (
+        valid_tail.filter(pl.col("close") >= pl.col("_vwap_qfq") - 1e-12).height / len(valid_tail)
+        if len(valid_tail) > 0
+        else None
+    )
+    if len(tail) < 5 or vwap_hold_ratio is None:
+        return {
+            **unknown, "status": "unavailable", "positive_amount_ratio": positive,
+            "vwap_hold_ratio": vwap_hold_ratio, "volume_ratio_5m": amplification,
+        }
+    passed = compare(vwap_hold_ratio, .60) is True and compare(amplification, 2.) is True
+    return {
+        **unknown, "status": "pass" if passed else "fail", "positive_amount_ratio": positive,
+        "vwap_hold_ratio": vwap_hold_ratio, "volume_ratio_5m": amplification,
+    }
 
 
 def attack_grade(v, minute, board):
     r = _amount_ratio(v)
-    pos, shadow = v.get("close_position"), v.get("upper_shadow")
+    pos, shadow, atr14_pct = v.get("close_position"), v.get("upper_shadow"), v.get("atr14_pct")
     pass_max, edge_max = (6., 8.) if board == "chinext" else (3.8, 5.)
-    shadow_pass, shadow_edge = (.04, .06) if board == "chinext" else (.025, .04)
+    base_shadow_pass, base_shadow_edge = (.04, .06) if board == "chinext" else (.025, .04)
+    if finite(atr14_pct) and atr14_pct >= 0:
+        shadow_pass = max(base_shadow_pass, 0.50 * atr14_pct)
+        shadow_edge = max(base_shadow_edge, 0.75 * atr14_pct)
+    else:
+        shadow_pass, shadow_edge = base_shadow_pass, base_shadow_edge
     if v.get("signal_limit_up"):
         pass_max = edge_max = float("inf")
-    amount = "unknown" if r is None else "pass" if 1.3 <= r <= pass_max else "edge" if 1.1 <= r <= edge_max else "fail"
+    if r is None or not finite(r):
+        amount = "unknown"
+    elif (1.3 <= r <= pass_max) or (pass_max < r <= edge_max and compare(pos, .75) is True):
+        amount = "pass"
+    elif 1.1 <= r <= edge_max:
+        amount = "edge"
+    else:
+        amount = "fail"
     if v.get("signal_limit_up"):
         residence = "pass"
     elif pos is None or shadow is None:
@@ -220,14 +267,20 @@ def dragon_watch(record):
     }
 
 
-def assign_pools(records, route, minute_loader, day):
+def assign_pools(records, route, minute_loader, day, abnormal_ecology: dict | None = None):
     positions = {}
+    exempt_symbols: set[str] = set()
+    is_multi_wave = (abnormal_ecology or {}).get("regime") == "multi_wave_tolerant"
 
     def assign(obs, pool, reason, text=None):
         obs["pool"] = {"id": pool, "reason_code": reason, "reason": text or REASONS[reason], "no_open": route["no_open"]}
 
     def fallback(obs, reason):
-        if obs["niche"]["id"] in route["pools"]["B"] and (obs.get("dip") or {}).get("status") == "full":
+        degraded_block = (
+            (obs.get("primary_branch") or {}).get("rotation_degraded") is True
+            and obs["niche"]["id"] in ("relay", "catch_up")
+        )
+        if not degraded_block and obs["niche"]["id"] in route["pools"]["B"] and (obs.get("dip") or {}).get("status") == "full":
             assign(obs, "B", "dip_full")
         else:
             assign(obs, "C", reason)
@@ -237,6 +290,9 @@ def assign_pools(records, route, minute_loader, day):
         abnormal = obs.get("abnormal_move") or {}
         v, niche = obs["values"], obs["niche"]["id"]
         position = attack_position(v, obs.get("wave") or {}, niche, day, route["pools"]["A"])
+        is_tight = headroom_tight(abnormal, obs.get("board"))
+        dragon_headroom_exempt = is_tight and is_multi_wave and niche == "dragon"
+        branch_degraded = (obs.get("primary_branch") or {}).get("rotation_degraded") is True
         if route["no_open"]:
             assign(obs, "C", "regime_no_open", route.get("reason") or REASONS["regime_no_open"])
         elif (obs.get("financial_risk") or {}).get("excluded") is True:
@@ -245,13 +301,19 @@ def assign_pools(records, route, minute_loader, day):
             assign(obs, "C", "abnormal_restricted")
         elif v.get("one_word_limit_up"):
             assign(obs, "C", "one_word_no_turnover")
-        elif headroom_tight(abnormal, obs.get("board")):
+        elif is_tight and not dragon_headroom_exempt:
             fallback(obs, "abnormal_headroom_tight")
+        elif branch_degraded and niche in ("relay", "catch_up"):
+            assign(obs, "C", "branch_mid_collapse")
         elif position and _allowed(niche, obs, route):
             if _reference(v, position):
                 positions[row["symbol"]] = position
+                if dragon_headroom_exempt:
+                    exempt_symbols.add(row["symbol"])
             else:
-                fallback(obs, "position_not_ready")
+                fallback(obs, "abnormal_headroom_tight" if dragon_headroom_exempt else "position_not_ready")
+        elif dragon_headroom_exempt:
+            fallback(obs, "abnormal_headroom_tight")
         elif (obs.get("dip") or {}).get("status") == "full" and niche in route["pools"]["B"]:
             assign(obs, "B", "dip_full")
         elif niche in route["pools"]["B"]:
@@ -271,13 +333,20 @@ def assign_pools(records, route, minute_loader, day):
             reference = raw_reference * adjustment if raw_reference and adjustment else None
             minute = minute_checks(frames.get((row["symbol"],)), day, position, reference)
             attack = attack_grade(v, minute, board=obs["board"])
+            if row["symbol"] in exempt_symbols and attack["grade"] == "A1":
+                attack = {**attack, "grade": "A2"}
             obs["attack"] = {**attack, "position": position}
             branch_climax = (obs.get("primary_branch") or {}).get("intraday_climax_divergence") is True
             require_a1 = route["a_min_grade"] == "A1" or (branch_climax and obs["niche"]["id"] != "dragon")
             if attack["grade"] and (not require_a1 or attack["grade"] == "A1"):
                 assign(obs, "A", "attack_confirmed")
             else:
-                reason = "branch_climax_divergence" if (attack["grade"] == "A2" and branch_climax and obs["niche"]["id"] != "dragon") else "attack_not_confirmed"
+                if row["symbol"] in exempt_symbols:
+                    reason = "abnormal_headroom_tight"
+                elif attack["grade"] == "A2" and branch_climax and obs["niche"]["id"] != "dragon":
+                    reason = "branch_climax_divergence"
+                else:
+                    reason = "attack_not_confirmed"
                 fallback(obs, reason)
         plan = next_day_plan(row)
         if plan:

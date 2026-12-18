@@ -552,6 +552,7 @@ def get_preferences() -> dict:
             "review_schedule": preferences.get_review_schedule(),
             "review_push_channels": preferences.get_review_push_channels(),
             "review_push_mode": preferences.get_review_push_mode(),
+            "recap_pipeline_auto_run": preferences.get_recap_pipeline_auto_run(),
         })
         return result
 
@@ -1912,3 +1913,26 @@ def update_review_push(req: ReviewPushIn) -> dict:
     if req.mode is not None:
         mode = preferences.set_review_push_mode(req.mode)
     return {"review_push_channels": saved, "review_push_mode": mode}
+
+
+class RecapPipelineAutoRunIn(BaseModel):
+    enabled: bool
+
+
+@router.put("/preferences/recap-pipeline-auto-run")
+def update_recap_pipeline_auto_run(req: RecapPipelineAutoRunIn) -> dict:
+    """保存晚报发布后自动执行四步白盒复盘的全局开关（仅管理员）。"""
+    from app.services import preferences
+    from app.services.user_context import current_user
+
+    user = current_user(required=False)
+    if user is not None and user.role != "admin":
+        raise HTTPException(status_code=403, detail="此操作仅限管理员")
+
+    if req.enabled and not secrets_store.get_ai_key():
+        raise HTTPException(
+            status_code=400,
+            detail="四步白盒复盘依赖 AI，请先在后端配置 AI API Key 后再开启盘后自动研判",
+        )
+
+    return preferences.set_recap_pipeline_auto_run(req.enabled)

@@ -1,0 +1,382 @@
+"""四步白盒流水线（recap_pipeline.py）核心契约与状态机单元测试。"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from app import secrets_store
+from app.jobs import daily_pipeline
+from app.services import auth, recap_memories, recap_pipeline, recap_slices
+from app.services.ai_credits import CreditStore, current_credit_task
+from app.services.recap_memories import STAGE_IDS
+from app.services.recap_pipeline import PipelineRunningError, UpstreamStageMissingError
+
+
+def _valid_stage_json(stage: str, *, suffix: str = "") -> str:
+    base = {
+        "stage": stage,
+        "verdict_tag": f"{stage[:6]}结论{suffix}"[:24],
+        "summary_80c": f"{stage} 客观结论摘要{suffix}"[:80],
+        "key_points": [f"{stage} 关键证据 1"],
+        "cited_memory_ids": ["M01", "M04", "M05", "M06", "M_HALLUCINATED"],
+    }
+    if stage == "branch_verdict":
+        base["branch_verdicts"] = [
+            {
+                "sector_id": "S1",
+                "sector_name": "AI算力",
+                "tag": "真主线扩张",
+                "reason": "晋级率高且中位健康",
+            },
+            {
+                "sector_id": "S2",
+                "sector_name": "机器人",
+                "tag": "主线证伪降级轮动",
+                "reason": "中位大面扩散",
+            },
+        ]
+    elif stage == "core_expectation":
+        base["stock_warnings"] = [
+            {
+                "symbol": "000001.SZ",
+                "name": "算力龙",
+                "tag": "主动卡位偏强",
+                "reason": "逆势封板且无异动束缚",
+            }
+        ]
+    return json.dumps(base, ensure_ascii=False)
+
+
+def _patch_slices(monkeypatch, *, available: bool = True):
+    monkeypatch.setattr(
+        recap_slices,
+        "check_slice_availability",
+        lambda _dir, _day: {
+            "evening_report_available": available,
+            "degraded_without_evening_report": not available,
+        },
+    )
+    monkeypatch.setattr(
+        recap_slices,
+        "build_stage_slice",
+        lambda _dir, day, stage: (
+            {"as_of": day, "stage_marker": stage, "sample": 1},
+            {
+                "evening_report_available": available,
+                "degraded_without_evening_report": not available,
+            },
+        ),
+    )
+
+
+async def test_stateless_4_stage_run_snapshots_and_cited_id_filter(tmp_path, monkeypatch):
+    _patch_slices(monkeypatch)
+    published: list[list[str]] = []
+    monkeypatch.setattr(
+        recap_pipeline,
+        "publish_data_update",
+        lambda _dir, datasets, **_kw: published.append(list(datasets)),
+    )
+    monkeypatch.setattr(
+        recap_memories,
+        "publish_data_update",
+        lambda _dir, datasets, **_kw: None,
+    )
+
+    recorded_messages: list[list[dict]] = []
+
+    async def fake_generate(messages, **_kwargs):
+        recorded_messages.append(list(messages))
+        idx = len(recorded_messages) - 1
+        stage = STAGE_IDS[idx]
+        # 包一层 Markdown fence 测试剥离
+        return f"```json\n{_valid_stage_json(stage)}\n```"
+
+    monkeypatch.setattr(recap_pipeline.ai_provider, "generate_ai_text", fake_generate)
+
+    events = [
+        json.loads(line)
+        async for line in recap_pipeline.stream_pipeline_run(tmp_path, "2026-10-20")
+    ]
+    assert len(recorded_messages) == 4
+    # 断言每步均严格全新 2-message 上下文，且上游只传 verdict_tag/summary_80c
+    for idx, msgs in enumerate(recorded_messages):
+        assert [m["role"] for m in msgs] == ["system", "user"]
+        user_content = msgs[1]["content"]
+        assert "关键证据" not in user_content
+        if idx > 0:
+            prev_stage = STAGE_IDS[idx - 1]
+            assert prev_stage in user_content
+
+    done_events = [e for e in events if e["type"] == "stage_done"]
+    assert [e["stage"] for e in done_events] == list(STAGE_IDS)
+    assert events[-1] == {"type": "done", "as_of": "2026-10-20", "status": "completed"}
+    assert all(ds == ["review"] for ds in published)
+
+    # 校验 cited_memory_ids 仅保留当次注入快照内合法 ID（过滤 M_HALLUCINATED 及跨环节 ID）
+    archive = recap_pipeline.get_archive(tmp_path, "2026-10-20")
+    assert archive is not None
+    assert archive["status"] == "completed"
+    assert archive["stages"]["index_style"]["output"]["cited_memory_ids"] == ["M01"]
+    assert archive["stages"]["abnormal_ecology"]["output"]["cited_memory_ids"] == ["M04"]
+    assert archive["stages"]["branch_verdict"]["output"]["cited_memory_ids"] == ["M05"]
+    assert archive["stages"]["core_expectation"]["output"]["cited_memory_ids"] == ["M06"]
+
+    # 修改记忆卡不影响历史归档快照
+    snap_before = archive["stages"]["index_style"]["injected_memories_snapshot"]
+    recap_memories.update_memory("M01", {"title": "已修改的新标题"}, data_dir=tmp_path)
+    recap_memories.delete_memory("M02", data_dir=tmp_path)
+    reloaded = recap_pipeline.get_archive(tmp_path, "2026-10-20")
+    assert reloaded["stages"]["index_style"]["injected_memories_snapshot"] == snap_before
+
+    # 摘要徽章
+    summary = recap_pipeline.build_summary(tmp_path, "2026-10-20")
+    assert summary["status"] == "ok"
+    assert summary["mindset_badge"]["stage"] == "index_style"
+    assert summary["branch_badges"]["S1"]["tone"] == "positive"
+    assert summary["branch_badges"]["S2"]["tone"] == "danger"
+    assert summary["stock_badges"]["000001.SZ"]["stage"] == "core_expectation"
+
+
+async def test_rerun_requires_upstream_and_marks_downstream_stale(tmp_path, monkeypatch):
+    _patch_slices(monkeypatch)
+    monkeypatch.setattr(recap_pipeline, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(recap_memories, "publish_data_update", lambda *_a, **_kw: None)
+
+    # 尚无归档时重跑第 2 步 -> UPSTREAM_STAGE_MISSING
+    with pytest.raises(UpstreamStageMissingError) as missing:
+        recap_pipeline.validate_rerun_prerequisites(tmp_path, "2026-10-20", "abnormal_ecology")
+    assert missing.value.code == "UPSTREAM_STAGE_MISSING"
+
+    # 先跑完 4 步
+    idx_counter = {"n": 0}
+
+    async def run_all(_msgs, **_kw):
+        s = STAGE_IDS[idx_counter["n"]]
+        idx_counter["n"] += 1
+        return _valid_stage_json(s)
+
+    monkeypatch.setattr(recap_pipeline.ai_provider, "generate_ai_text", run_all)
+    _ = [line async for line in recap_pipeline.stream_pipeline_run(tmp_path, "2026-10-20")]
+
+    # 重跑第 2 步（reuse_slice=True）
+    slice_calls = {"n": 0}
+
+    def fail_if_called(*_a, **_kw):
+        slice_calls["n"] += 1
+        return {"rebuilt": True}, {"evening_report_available": True, "degraded_without_evening_report": False}
+
+    monkeypatch.setattr(recap_slices, "build_stage_slice", fail_if_called)
+    monkeypatch.setattr(
+        recap_pipeline.ai_provider,
+        "generate_ai_text",
+        lambda _msgs, **_kw: _async_return(_valid_stage_json("abnormal_ecology", suffix="重跑")),
+    )
+
+    rerun_events = [
+        json.loads(line)
+        async for line in recap_pipeline.stream_pipeline_rerun(
+            tmp_path, "2026-10-20", "abnormal_ecology", reuse_slice=True,
+        )
+    ]
+    assert slice_calls["n"] == 0
+    assert any(e["type"] == "stage_done" and e["stage"] == "abnormal_ecology" for e in rerun_events)
+
+    archive = recap_pipeline.get_archive(tmp_path, "2026-10-20")
+    assert archive["stages"]["index_style"]["stale_upstream"] is False
+    assert archive["stages"]["abnormal_ecology"]["stale_upstream"] is False
+    assert "重跑" in archive["stages"]["abnormal_ecology"]["output"]["verdict_tag"]
+    # 下游 3/4 保留旧结果并标 stale_upstream=True
+    assert archive["stages"]["branch_verdict"]["stale_upstream"] is True
+    assert archive["stages"]["branch_verdict"]["output"] is not None
+    assert archive["stages"]["core_expectation"]["stale_upstream"] is True
+    assert archive["stages"]["core_expectation"]["output"] is not None
+
+
+async def _async_return(value):
+    return value
+
+
+async def test_schema_retry_failure_emits_stage_schema_invalid_and_partial_status(tmp_path, monkeypatch):
+    _patch_slices(monkeypatch)
+    monkeypatch.setattr(recap_pipeline, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(recap_memories, "publish_data_update", lambda *_a, **_kw: None)
+
+    responses = [
+        _valid_stage_json("index_style"),
+        "broken json 1",
+        "broken json 2",
+    ]
+
+    async def fake_gen(_msgs, **_kw):
+        return responses.pop(0)
+
+    monkeypatch.setattr(recap_pipeline.ai_provider, "generate_ai_text", fake_gen)
+
+    events = [
+        json.loads(line)
+        async for line in recap_pipeline.stream_pipeline_run(tmp_path, "2026-10-20")
+    ]
+    err = next(e for e in events if e["type"] == "error")
+    assert err["stage"] == "abnormal_ecology"
+    assert err["code"] == "STAGE_SCHEMA_INVALID"
+    assert events[-1] == {"type": "done", "as_of": "2026-10-20", "status": "partial"}
+
+    archive = recap_pipeline.get_archive(tmp_path, "2026-10-20")
+    assert archive["status"] == "partial"
+    assert archive["stages"]["index_style"]["status"] == "done"
+    assert archive["stages"]["abnormal_ecology"]["status"] == "error"
+    # 完成 index_style 时摘要仍返回 status="ok"
+    summary = recap_pipeline.build_summary(tmp_path, "2026-10-20")
+    assert summary["status"] == "ok"
+    assert summary["branch_badges"] == {}
+    assert summary["stock_badges"] == {}
+
+
+async def test_same_day_concurrency_and_background_admin_idempotency(tmp_path, monkeypatch):
+    _patch_slices(monkeypatch)
+    monkeypatch.setattr(recap_pipeline, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(recap_memories, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(secrets_store, "get_ai_key", lambda: "sk-test-admin")
+
+    accounts = auth.AuthStore(tmp_path)
+    admin = accounts.bootstrap("admin", "initial-password")
+    credit_store = CreditStore(tmp_path)
+
+    # 模拟同日并发锁已被占用
+    assert recap_pipeline.try_acquire_run("2026-10-20") is True
+    try:
+        with pytest.raises(PipelineRunningError) as conflict:
+            async for _ in recap_pipeline.stream_pipeline_run(tmp_path, "2026-10-20"):
+                pass
+        assert conflict.value.code == "PIPELINE_ALREADY_RUNNING"
+        # 后台任务同日冲突静默跳过
+        skipped = await recap_pipeline.run_admin_background_pipeline(tmp_path, "2026-10-20", admin["id"])
+        assert skipped == {"status": "skipped", "reason": "already_running"}
+    finally:
+        recap_pipeline.release_run("2026-10-20")
+
+    # 正常后台运行：通过 begin_admin_background_task 记账，不推送外部渠道
+    pushed_calls: list = []
+    monkeypatch.setattr(daily_pipeline, "push_review_channels", lambda *a, **kw: pushed_calls.append(a))
+
+    llm_calls = {"n": 0}
+
+    async def metered_llm(_msgs, **_kw):
+        task = current_credit_task()
+        assert task is not None
+        call = task.reserve_call(800, 400)
+        task.settle_call(call.id, 2000, prompt_tokens=500, completion_tokens=100)
+        stage = STAGE_IDS[llm_calls["n"]]
+        llm_calls["n"] += 1
+        return _valid_stage_json(stage)
+
+    monkeypatch.setattr(recap_pipeline.ai_provider, "generate_ai_text", metered_llm)
+
+    res1 = await recap_pipeline.run_admin_background_pipeline(tmp_path, "2026-10-20", admin["id"])
+    assert res1["status"] == "completed"
+    assert llm_calls["n"] == 4
+    assert pushed_calls == []
+
+    usage = credit_store.usage_for_users([accounts.get_user(admin["id"])])[admin["id"]]
+    assert usage["total_calls"] == 4
+    assert usage["total_tokens"] == 2400
+
+    # 同日再次后台触发幂等跳过，不再调用 LLM 或新增账单
+    res2 = await recap_pipeline.run_admin_background_pipeline(tmp_path, "2026-10-20", admin["id"])
+    assert res2 == {"status": "skipped", "reason": "already_completed"}
+    assert llm_calls["n"] == 4
+
+
+def test_push_pipeline_report_delegates_to_push_review_channels(tmp_path, monkeypatch):
+    monkeypatch.setattr(recap_pipeline, "publish_data_update", lambda *_a, **_kw: None)
+    assert recap_pipeline.push_pipeline_report(tmp_path, "2026-10-20") is None
+
+    recap_pipeline._save_archive(
+        tmp_path,
+        "2026-10-20",
+        {
+            "as_of": "2026-10-20",
+            "status": "completed",
+            "updated_at": "2026-10-20T16:10:00+08:00",
+            "evening_report_available": True,
+            "degraded_without_evening_report": False,
+            "stages": {
+                "index_style": {
+                    "status": "done",
+                    "output": json.loads(_valid_stage_json("index_style")),
+                    "stale_upstream": False,
+                }
+            },
+        },
+    )
+    captured: list[tuple] = []
+    monkeypatch.setattr(
+        daily_pipeline,
+        "push_review_channels",
+        lambda content, meta, **kw: captured.append((content, meta, kw)) or {
+            "pushed": True,
+            "channels": [{"channel": "feishu", "status": "sent"}],
+        },
+    )
+    res = recap_pipeline.push_pipeline_report(tmp_path, "2026-10-20")
+    assert res == {"pushed": True, "channels": [{"channel": "feishu", "status": "sent"}]}
+    assert "2026-10-20 四步白盒复盘简报" in captured[0][0]
+
+
+async def test_already_acquired_generators_never_release_caller_lock_and_owner_token_isolates_handoff(
+    tmp_path, monkeypatch
+):
+    _patch_slices(monkeypatch)
+    monkeypatch.setattr(recap_pipeline, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(recap_memories, "publish_data_update", lambda *_a, **_kw: None)
+
+    counter = {"n": 0}
+
+    async def fake_generate(_msgs, **_kw):
+        stage = STAGE_IDS[counter["n"] % len(STAGE_IDS)]
+        counter["n"] += 1
+        return _valid_stage_json(stage)
+
+    monkeypatch.setattr(recap_pipeline.ai_provider, "generate_ai_text", fake_generate)
+
+    as_of = "2026-10-20"
+    owner_a = recap_pipeline.acquire_run(as_of)
+    assert owner_a is not None
+    try:
+        run_events = [
+            json.loads(line)
+            async for line in recap_pipeline.stream_pipeline_run(
+                tmp_path, as_of, already_acquired=True,
+            )
+        ]
+        assert run_events[-1]["type"] == "done"
+        # already_acquired=True 时，生成器结束不得提前释放外层持有的锁
+        assert recap_pipeline.is_date_running(as_of) is True
+        assert recap_pipeline.acquire_run(as_of) is None
+
+        rerun_events = [
+            json.loads(line)
+            async for line in recap_pipeline.stream_pipeline_rerun(
+                tmp_path, as_of, "abnormal_ecology", already_acquired=True,
+            )
+        ]
+        assert rerun_events[-1]["type"] == "done"
+        assert recap_pipeline.is_date_running(as_of) is True
+    finally:
+        assert recap_pipeline.release_run(as_of, owner=owner_a) is True
+
+    # A 释放后 B 拿到锁；A 延迟重复释放不得误释 B 的锁，C 必须被拒，B 释放后 C 才能进入
+    owner_b = recap_pipeline.acquire_run(as_of)
+    assert owner_b is not None
+    try:
+        assert recap_pipeline.release_run(as_of, owner=owner_a) is False
+        assert recap_pipeline.is_date_running(as_of) is True
+        assert recap_pipeline.acquire_run(as_of) is None
+    finally:
+        assert recap_pipeline.release_run(as_of, owner=owner_b) is True
+
+    owner_c = recap_pipeline.acquire_run(as_of)
+    assert owner_c is not None
+    assert recap_pipeline.release_run(as_of, owner=owner_c) is True

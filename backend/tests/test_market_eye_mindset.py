@@ -95,7 +95,7 @@ def test_mindset_gateway_pre_ok_tiers_and_position_cap(tmp_path):
     )
     assert "pre_ok" not in snap and "position_cap" not in snap and "open_tracks" not in snap
     save_snapshot(tmp_path, snap)
-    assert load_snapshot(tmp_path, "2026-10-15", "close")["version"] == "market-eye-v1"
+    assert load_snapshot(tmp_path, "2026-10-15", "close")["version"] == "market-eye-v2"
     dec = evaluate_mindset(snap)
     assert dec["pre_ok"] is False and dec["tier"] == "no_open" and dec["position_cap"] == 0.0
 
@@ -327,6 +327,8 @@ def test_save_ready_close_snapshot_populates_style_space_and_mainline(tmp_path):
     save_ready(tmp_path, day_obj, cov, observations, {"phase": "rally", "state": "strong"})
     snap = load_snapshot(tmp_path, cal[-1], "close")
     assert snap is not None
+    assert snap["version"] == "market-eye-v2"
+    assert "index_context" in snap and "abnormal_ecology" in snap
     assert snap["style_spread"]["leading_style"] == "chinext_20cm"
     assert snap["style_spread"]["pools"]["chinext_20cm"]["count"] == 1
     assert snap["style_spread"]["pools"]["main_boards"]["count"] == 1
@@ -337,6 +339,8 @@ def test_save_ready_close_snapshot_populates_style_space_and_mainline(tmp_path):
     assert len(snap["mainline_branches"]) == 1
     assert snap["mainline_branches"][0]["id"] == "S1"
     assert snap["mainline_branches"][0]["score"] > 0
+    assert "mid_health" in snap["mainline_branches"][0]
+    assert snap["mainline_branches"][0]["rotation_degraded"] is False
 
 
 def _d10_contrarian_bar(b: int, m: int, i: int) -> tuple[float, float, int]:
@@ -469,3 +473,129 @@ def test_save_ready_close_snapshot_includes_d10_benchmark_return_for_d1_persiste
     save_ready(tmp_path, day_obj, cov, obs, {"phase": "rally", "state": "strong"})
     snap_without_d11 = load_snapshot(tmp_path, cal[-1], "close")
     assert next(b for b in snap_without_d11["mainline_branches"] if b["id"] == "B11")["is_persistent"] is False
+
+
+def test_compute_index_context_warmup_quote_ts_and_rebound_state_machine(tmp_path):
+    from app.services.market_eye import compute_index_context
+
+    cal = [(date(2026, 7, 1) + timedelta(days=i)).isoformat() for i in range(32)]
+
+    def write_bars(bars_by_code):
+        for i, day_s in enumerate(cal):
+            d_obj = date.fromisoformat(day_s)
+            rows = []
+            for code, seq in bars_by_code.items():
+                o, h, lo, c = seq[i]
+                rows.append({
+                    "symbol": code, "date": d_obj, "open": o, "high": h, "low": lo, "close": c,
+                    "volume": 1e9, "amount": 1e11, "quote_ts": None,
+                })
+                # 注入同日盘中脏行（quote_ts 非空），必须被严格过滤不污染正式 OHLC
+                rows.append({
+                    "symbol": code, "date": d_obj, "open": o * 2, "high": h * 2, "low": lo * 0.5, "close": c * 2,
+                    "volume": 1e9, "amount": 1e11, "quote_ts": 1700000000,
+                })
+            p = tmp_path / "kline_index_daily" / f"date={day_s}" / "part.parquet"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame(rows).with_columns(pl.col("quote_ts").cast(pl.Int64)).write_parquet(p)
+
+    # 下跌通道基线：前 29 日逐日缓跌（close < ma20），D-2 (i=29) 在下跌通道
+    base = [(100.0 - i * 0.5, 100.5 - i * 0.5, 99.5 - i * 0.5, 100.0 - i * 0.5) for i in range(32)]
+    c29 = base[29][3]  # 85.5
+    # D-1 (i=30) 双指数同时触发深 V：low/c29 - 1 = -3.5% <= -2.5%, close_pos = 0.85 >= 0.70, chg = +1.0% >= 0.5%
+    deep_v_d1 = (c29 * 0.99, c29 * 1.018, c29 * 0.965, c29 * 1.01)  # mid = (0.99+1.01)/2 * c29 = c29
+    c30 = deep_v_d1[3]
+
+    # 1) D-1 与 D 连续深 V -> rebound_pending
+    deep_v_d0 = (c30 * 0.99, c30 * 1.018, c30 * 0.965, c30 * 1.01)
+    sh_seq = [*base[:30], deep_v_d1, deep_v_d0]
+    cyb_seq = [*base[:30], deep_v_d1, deep_v_d0]
+    write_bars({"000001.SH": sh_seq, "399006.SZ": cyb_seq})
+    ctx_pending = compute_index_context(tmp_path, cal, cal[-1], {cal[-2]: 1e12, cal[-1]: 1e12})
+    assert ctx_pending["rebound_status"] == "rebound_pending"
+    assert ctx_pending["sh_above_ma5"] is True
+    assert ctx_pending["sh_above_ma5_days_10d"] is not None and ctx_pending["cyb_above_ma5_days_10d"] is not None
+
+    # 2) D-1 双指数深 V，D 均守住中位（>= c29）且量能 >= 90% -> confirmed；缺 total_amount -> None；缩量 <90% -> falsified
+    hold_d0 = (c30, c30 * 1.01, c30 * 0.995, c29 * 1.005)
+    write_bars({"000001.SH": [*base[:30], deep_v_d1, hold_d0], "399006.SZ": [*base[:30], deep_v_d1, hold_d0]})
+    assert compute_index_context(tmp_path, cal, cal[-1], {cal[-2]: 1e12, cal[-1]: 9e11})["rebound_status"] == "confirmed"
+    assert compute_index_context(tmp_path, cal, cal[-1], {cal[-2]: 1e12})["rebound_status"] is None
+    assert compute_index_context(tmp_path, cal, cal[-1], {cal[-2]: 1e12, cal[-1]: 8.5e11})["rebound_status"] == "falsified"
+
+    # 3) 双指数一真一假（SH 守住中位、CYB 跌破中位）-> falsified
+    fail_d0 = (c30, c30 * 1.005, c29 * 0.98, c29 * 0.99)
+    write_bars({"000001.SH": [*base[:30], deep_v_d1, hold_d0], "399006.SZ": [*base[:30], deep_v_d1, fail_d0]})
+    assert compute_index_context(tmp_path, cal, cal[-1], {cal[-2]: 1e12, cal[-1]: 1e12})["rebound_status"] == "falsified"
+
+
+def test_mindset_v4_distortion_rebound_order_high_low_switch_and_intraday_slots(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from app.services.evening_report_intraday import build_0925_slot, build_1430_slot
+
+    # 1) index_distortion 缺 style_spread 降级 None；满足时在 active_rotation 扣 -0.2
+    idx_ctx = {"sh_above_ma5": True, "cyb_above_ma5_days_10d": 1, "rebound_status": None}
+    no_style = mindset_from_market({"phase": "rally", "state": "strong"}, index_context=idx_ctx, style_spread=None)
+    assert no_style["flags"]["index_distortion"] is None and no_style["position_cap"] == 1.0
+    with_style = mindset_from_market(
+        {"phase": "rally", "state": "strong"},
+        index_context=idx_ctx,
+        style_spread={"pools": {"large_cap_20b": {"return_5d": -0.02}}},
+    )
+    assert with_style["flags"]["index_distortion"] is True
+    assert with_style["position_cap"] == pytest.approx(0.8)
+    assert "上证护盘失真-0.2" in with_style["position_cap_deductions"]
+
+    # 2) rebound_status 先降 conservative(0.4, A1) 再扣仓(-0.2) -> 0.2
+    reb = mindset_from_market(
+        {"phase": "rally", "state": "strong", "loss_effect_trend": "expanding"},
+        index_context={"sh_above_ma5": False, "cyb_above_ma5_days_10d": 5, "rebound_status": "rebound_pending"},
+    )
+    assert reb["tier"] == "conservative" and reb["a_min_grade"] == "A1"
+    assert reb["rebound_status"] == "rebound_pending" and reb["position_cap"] == pytest.approx(0.2)
+
+    # 3) 高低切核按钮容错：纯核按钮熔断豁免 -> defensive_converge(0.3)；但不覆写 limit_down>=20 / ice / ebb+weak / 0925 熔断
+    base_hl = {
+        "phase": "rally", "state": "strong", "limit_down": 5, "previous_limit_up_valid": 20,
+        "prev_lu_red_rate": 0.55, "prev_lu_big_loss_rate": 0.15, "nuclear_button_count": 4,
+        "nuclear_ge3_ratio": 0.85, "low_board_touched_count": 6, "low_board_seal_rate": 0.80,
+    }
+    ok_hl = mindset_from_market(base_hl)
+    assert ok_hl["pre_ok"] is True and ok_hl["tier"] == "defensive_converge"
+    assert ok_hl["position_cap"] == pytest.approx(0.3) and ok_hl["flags"]["high_low_switch_tolerate"] is True
+    for bad_override in ({"limit_down": 20}, {"phase": "ice"}, {"phase": "ebb", "state": "weak"}):
+        blocked = mindset_from_market({**base_hl, **bad_override})
+        assert blocked["tier"] == "no_open" and blocked["flags"]["high_low_switch_tolerate"] is False
+
+    # 4) 0925 / 1430 槽透传 prev_eye.sentiment.limit_up_median_20d 且不触发 index_distortion / rebound_status
+    (tmp_path / "calendar").mkdir(parents=True)
+    (tmp_path / "calendar" / "trading_days.json").write_text(json.dumps({"days": ["2026-10-15", "2026-10-16"]}))
+    prev_snap = build_close_snapshot(
+        "2026-10-15",
+        market={
+            "phase": "unclassified", "state": "strong", "limit_up": 40, "limit_up_median_20d": 50.0,
+            "limit_down": 2, "previous_limit_up_valid": 15, "prev_lu_red_rate": 0.6,
+            "prev_lu_big_loss_rate": 0.1, "nuclear_button_count": 0, "loss_effect_trend": "neutral",
+        },
+        style_spread={"pools": {"large_cap_20b": {"return_5d": -0.05}}},
+        index_context={"sh_above_ma5": True, "cyb_above_ma5_days_10d": 0, "rebound_status": "rebound_pending"},
+    )
+    save_snapshot(tmp_path, prev_snap)
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    s0925 = build_0925_slot(repo, date(2026, 10, 16), pl.DataFrame(), send_brief=False)
+    assert s0925["market_eye"]["sentiment"]["limit_up_median_20d"] == pytest.approx(50.0)
+    # limit_up=40 < limit_up_median_20d=50.0 -> trend_divergence（旧固定35则会落入 active_rotation）
+    assert s0925["decision"]["tier"] == "trend_divergence"
+    assert s0925["decision"]["rebound_status"] is None and s0925["decision"]["flags"]["index_distortion"] is None
+
+    live_rows = [
+        {"symbol": f"600{i:03d}.SH", "close": 11.0 if i < 40 else 10.2, "prev_close": 10.0,
+         "open": 10.1, "high": 11.0 if i < 40 else 10.3, "low": 10.0, "amount": 1e8, "volume": 1e6}
+        for i in range(50)
+    ]
+    s1430 = build_1430_slot(repo, None, date(2026, 10, 16), live_frame=pl.DataFrame(live_rows), send_brief=False)
+    assert s1430 is not None
+    assert s1430["market_eye"]["sentiment"]["limit_up_median_20d"] == pytest.approx(50.0)
+    assert s1430["decision"]["rebound_status"] is None and s1430["decision"]["flags"]["index_distortion"] is None

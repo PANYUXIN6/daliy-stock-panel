@@ -38,7 +38,7 @@ def test_three_tiers_keep_comparable_snapshots_and_audit_denominators(tmp_path, 
     saved = store.save(inputs.trade_date, payload, {'stock_generation': 'current'})
     assert payload == original  # Projection cannot mutate the live continuation state.
     assert saved['storage_version'] == SCHEMA_VERSION
-    assert saved['selection_policy_version'] == 'mainline-track-v3'
+    assert saved['selection_policy_version'] == 'mainline-track-v4'
     assert saved == store.get(inputs.trade_date)
     expected = {r['symbol']: r for r in payload['calculations']
                 if r['selected'] or r['observation']['decision']['comparison_eligible']}
@@ -211,3 +211,99 @@ def test_earliest_plain_json_and_v2_packed_originals_remain_readable(tmp_path):
         assert store.get(day, view=True) is None
         assert store.get(day) is None
         assert store._path(day).exists() and store.dates() == []
+
+
+def test_archive_report_view_and_assistant_catalog_expose_v4_fields(tmp_path):
+    from app.custom.assistant.catalog.evening_report import (
+        explain_evening_stock,
+        get_evening_report,
+    )
+    from app.services.evening_report_store import report_view
+    from scripts.export_evening_baseline import (
+        build_current_groups,
+        evaluation_segments,
+        is_tradable_sample,
+    )
+
+    store = EveningReportStore(tmp_path)
+    day = '2026-10-15'
+    ecology = {
+        'regime': 'multi_wave_tolerant',
+        'stance_10d': 'loose',
+        'severe_sample_count': 4,
+        'severe_5d_limit_down_rate': 0.0,
+        'severe_5d_new_high_rate': 0.75,
+        'severe_3d_avg_premium': 0.08,
+        'dodge_sample_count': 2,
+        'dodge_3d_avg_premium': 0.02,
+    }
+    payload = {
+        'trade_date': day,
+        'next_trade_date': '2026-10-16',
+        'rule_version': 'evening-v4',
+        'attack_rule_version': 'attack-rule-v4',
+        'abnormal_ecology': ecology,
+        'branches': [{
+            'id': 'S1', 'name': '主线甲', 'rank': 1, 'score': 92.0, 'is_persistent': True,
+            'mid_health': {'mid_sample_count': 3, 'mid_big_loss_rate': 0.0, 'mid_avg_change': 0.02, 'rotation_degraded': False},
+            'rotation_degraded': False,
+        }],
+        'selected': ['600001.SH'],
+        'audit': {},
+        'records': [{
+            'symbol': '600001.SH', 'name': '龙头甲', 'selected': True,
+            'observation': {
+                'track': 'mainline',
+                'primary_branch': {'id': 'S1', 'name': '主线甲', 'rotation_degraded': False},
+                'niche': {'id': 'dragon', 'rank': 1},
+                'pool': {'id': 'A', 'reason_code': 'attack_confirmed'},
+                'attack': {'grade': 'A2', 'minute_coverage': {'status': 'pass', 'vwap_hold_ratio': 0.85, 'positive_amount_ratio': 0.62, 'volume_ratio_5m': 2.5}},
+                'values': {
+                    'effective_identity_score': 63.0, 'bypass_stalled': False,
+                    'beta_pos': 1.4, 'beta_neg': 0.8, 'asymmetric_weakness': False,
+                    'internal_noise': 123,
+                },
+                'eligibility': {'inputs': {}},
+                'data_completeness': {'missing_fields': []},
+                'decision': {'comparison_eligible': True, 'comparison_group': 'S1:dragon', 'rank_within_niche': 1, 'steps': []},
+            },
+        }],
+    }
+    saved = store.save(day, payload, {'stock_generation': 'g1'})
+    assert saved['abnormal_ecology'] == ecology
+    assert store.get(day, view=False)['abnormal_ecology'] == ecology
+    assert store.get(day, view=True)['abnormal_ecology'] == ecology
+    assert report_view(saved)['abnormal_ecology'] == ecology
+    assert 'abnormal_ecology' not in report_view({'records': [], 'statistics': {}, 'provenance': {}})
+
+    ctx = SimpleNamespace(data_dir=tmp_path, report_date=day)
+    summary_res = get_evening_report({'date': day}, ctx)
+    assert summary_res['abnormal_ecology'] == ecology
+    assert summary_res['selection_policy_version'] == 'mainline-track-v4'
+    assert summary_res['branches'][0]['mid_health']['mid_sample_count'] == 3
+    assert summary_res['branches'][0]['rotation_degraded'] is False
+    rec = summary_res['records'][0]
+    assert rec['attack']['minute_coverage']['vwap_hold_ratio'] == pytest.approx(0.85)
+    assert rec['values'] == {
+        'effective_identity_score': 63.0, 'bypass_stalled': False,
+        'beta_pos': 1.4, 'beta_neg': 0.8, 'asymmetric_weakness': False,
+    }
+    stock_res = explain_evening_stock({'date': day, 'symbol': '600001.SH'}, ctx)
+    assert stock_res['abnormal_ecology'] == ecology
+
+    # 验证基线脚本 A+B+W+S(T0) 综合可交易池切分与样本外分段
+    samples = [
+        {'track': 'A', 'attack_grade': 'A1'},
+        {'track': 'B'},
+        {'track': 'W'},
+        {'track': 'S', 'slow_climb_grade': 'T0'},
+        {'track': 'S', 'slow_climb_grade': 'T1'},
+        {'track': 'C'},
+    ]
+    assert [is_tradable_sample(s) for s in samples] == [True, True, True, True, False, False]
+    groups = build_current_groups(samples)
+    assert len(groups['A+B+W+S(T0)']) == 4
+    assert len(groups['S(T0)']) == 1 and len(groups['W']) == 1 and len(groups['A1']) == 1
+    segs = evaluation_segments(['2026-08-28', '2026-08-31', '2026-09-01', '2026-09-02'], 'all', oos_start='2026-09-01')
+    assert [label for label, _ in segs] == ['全部', '样本内', '样本外']
+    assert segs[1][1] == ['2026-08-28', '2026-08-31'] and segs[2][1] == ['2026-09-01', '2026-09-02']

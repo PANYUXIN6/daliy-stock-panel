@@ -30,16 +30,21 @@ def _num(value) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
 
-def _compute_pre_ok(sentiment: dict, slot: str, auction: dict | None) -> tuple[bool | None, list[str]]:
+def _compute_pre_ok(sentiment: dict, slot: str, auction: dict | None) -> tuple[bool | None, list[str], bool]:
     reasons: list[str] = []
     valid = _num(sentiment.get("prev_lu_valid"))
     red = _num(sentiment.get("prev_lu_red_rate"))
     big_loss = _num(sentiment.get("prev_lu_big_loss_rate"))
     nuclear = _num(sentiment.get("nuclear_button_count"))
+    nuclear_triggered = False
+    red_loss_triggered = False
+    auction_triggered = False
     if valid is not None and valid >= 10:
         if nuclear is not None and nuclear >= 4 and (nuclear / valid) >= 0.10:
+            nuclear_triggered = True
             reasons.append("核按钮扩散触发熔断")
         if red is not None and big_loss is not None and red < 0.35 and big_loss >= 0.25:
+            red_loss_triggered = True
             reasons.append("昨涨停低红盘且高大面触发熔断")
     if slot == "0925" and isinstance(auction, dict):
         sh_gap = _num(auction.get("sh_gap"))
@@ -49,39 +54,100 @@ def _compute_pre_ok(sentiment: dict, slot: str, auction: dict | None) -> tuple[b
             sh_gap is not None and cyb_gap is not None and prem is not None
             and sh_gap <= -0.015 and cyb_gap <= -0.015 and prem <= -0.010
         ):
+            auction_triggered = True
             reasons.append("09:25 双指数深幅低开且昨涨停负溢价熔断")
+    nuclear_only = nuclear_triggered and not red_loss_triggered and not auction_triggered
     if reasons:
-        return False, reasons
+        return False, reasons, nuclear_only
     if valid is None or valid < 10 or red is None or big_loss is None:
-        return None, []
-    return True, []
+        return None, [], False
+    return True, [], False
 
 
-def evaluate_mindset(snapshot: dict) -> dict:
+def _compute_index_distortion(
+    slot: str,
+    index_context: dict | None,
+    style_spread: dict | None,
+) -> bool | None:
+    if slot != "close":
+        return None
+    if not isinstance(index_context, dict) or not isinstance(style_spread, dict):
+        return None
+    sh_above_ma5 = index_context.get("sh_above_ma5")
+    cyb_days = index_context.get("cyb_above_ma5_days_10d")
+    pools = style_spread.get("pools")
+    large_cap = pools.get("large_cap_20b") if isinstance(pools, dict) else None
+    large_ret = _num(large_cap.get("return_5d")) if isinstance(large_cap, dict) else None
+    if (
+        not isinstance(sh_above_ma5, bool)
+        or isinstance(cyb_days, bool)
+        or not isinstance(cyb_days, (int, float))
+        or not math.isfinite(cyb_days)
+        or large_ret is None
+    ):
+        return None
+    return bool(sh_above_ma5 and cyb_days <= 2 and large_ret < 0)
+
+
+def evaluate_mindset(
+    snapshot: dict,
+    *,
+    style_spread: dict | None = None,
+    index_context: dict | None = None,
+    limit_up_median_20d: float | None = None,
+) -> dict:
     """纯函数心法网关：只消费客观盘眼事实，输出 cycle_tier / pre_ok / position_cap / open_tracks。"""
     slot = snapshot.get("slot") or "close"
     sentiment = snapshot.get("sentiment") or {}
     breadth = snapshot.get("breadth") or {}
     index_waves = snapshot.get("index_waves") or {}
+    eff_style_spread = style_spread if style_spread is not None else snapshot.get("style_spread")
+    eff_index_context = index_context if index_context is not None else snapshot.get("index_context")
+    eff_lu_med = (
+        _num(limit_up_median_20d)
+        if limit_up_median_20d is not None
+        else _num(sentiment.get("limit_up_median_20d"))
+    )
+    lu_threshold = eff_lu_med if eff_lu_med is not None else 35.0
     phase = sentiment.get("phase") or "unknown"
     state = breadth.get("state") or "unavailable"
     sentiment_state = sentiment.get("sentiment_state")
     limit_up = _num(sentiment.get("limit_up"))
     limit_down = _num(sentiment.get("limit_down"))
     loss_trend = sentiment.get("loss_effect_trend") or "unknown"
-    pre_ok, pre_reasons = _compute_pre_ok(sentiment, slot, snapshot.get("auction"))
+    pre_ok, pre_reasons, nuclear_only = _compute_pre_ok(sentiment, slot, snapshot.get("auction"))
 
     strong_state = state in ("strong", "lean_strong", "range")
     down_limit_breach = limit_down is not None and limit_down >= 20
-    if (
+    hard_no_open = (
         phase == "ice"
         or (phase == "ebb" and not strong_state)
         or sentiment_state == "cold"
-        or pre_ok is False
         or down_limit_breach
-    ):
+    )
+    nuclear_ge3_ratio = _num(sentiment.get("nuclear_ge3_ratio"))
+    low_board_touched = _num(sentiment.get("low_board_touched_count"))
+    low_board_seal = _num(sentiment.get("low_board_seal_rate"))
+    high_low_switch_tolerate = (
+        nuclear_only
+        and not hard_no_open
+        and nuclear_ge3_ratio is not None
+        and nuclear_ge3_ratio >= 0.80
+        and low_board_touched is not None
+        and low_board_touched >= 5
+        and low_board_seal is not None
+        and low_board_seal >= 0.75
+    )
+
+    if high_low_switch_tolerate:
+        pre_ok = True
+        pre_reasons = []
+        tier = "defensive_converge"
+    elif hard_no_open or pre_ok is False:
         tier = "no_open"
-    elif (phase == "ebb" and strong_state) or (phase == "unclassified" and strong_state and limit_up is not None and limit_up < 35):
+    elif (phase == "ebb" and strong_state) or (
+        phase == "unclassified" and strong_state and limit_up is not None and limit_up < lu_threshold
+    ):
         tier = "trend_divergence"
     elif phase == "climax" or sentiment_state == "hot_fragile" or (phase == "unclassified" and state in ("lean_weak", "weak")):
         tier = "defensive_converge"
@@ -90,6 +156,15 @@ def evaluate_mindset(snapshot: dict) -> dict:
     elif phase == "rally" or (phase == "unclassified" and strong_state):
         tier = "active_rotation"
     else:
+        tier = "conservative"
+
+    raw_rebound = eff_index_context.get("rebound_status") if isinstance(eff_index_context, dict) else None
+    rebound_status = (
+        raw_rebound
+        if slot == "close" and raw_rebound in ("rebound_pending", "confirmed", "falsified")
+        else None
+    )
+    if rebound_status in ("rebound_pending", "falsified") and tier in ("active_rotation", "ignite_repair"):
         tier = "conservative"
 
     attack, dip, reason = ROUTES[tier]
@@ -115,6 +190,7 @@ def evaluate_mindset(snapshot: dict) -> dict:
 
     cap = 0.0 if (tier == "no_open" or pre_ok is False) else _BASE_POSITION_CAP[tier]
     deductions: list[str] = []
+    index_distortion = _compute_index_distortion(slot, eff_index_context, eff_style_spread)
     wave_items = [w for w in index_waves.values() if isinstance(w, dict) and w.get("regime")]
     if tier == "active_rotation" and cap > 0 and wave_items and any(w.get("regime") != "上升" for w in wave_items):
         cap = 0.8
@@ -125,6 +201,9 @@ def evaluate_mindset(snapshot: dict) -> dict:
     if cap > 0 and loss_trend == "expanding":
         cap -= 0.2
         deductions.append("亏钱效应扩散-0.2")
+    if index_distortion is True and tier in ("active_rotation", "ignite_repair") and cap > 0:
+        cap -= 0.2
+        deductions.append("上证护盘失真-0.2")
     cap = round(max(0.0, cap), 2)
 
     return {
@@ -143,16 +222,33 @@ def evaluate_mindset(snapshot: dict) -> dict:
         "a_min_grade": "A1" if tier == "conservative" else "A2",
         "no_open": tier == "no_open",
         "reason": reason,
+        "rebound_status": rebound_status,
+        "flags": {
+            "index_distortion": index_distortion,
+            "high_low_switch_tolerate": high_low_switch_tolerate,
+        },
     }
 
 
-def mindset_from_market(market: dict | None, *, index_waves: dict | None = None) -> dict:
+def mindset_from_market(
+    market: dict | None,
+    *,
+    index_waves: dict | None = None,
+    style_spread: dict | None = None,
+    index_context: dict | None = None,
+    limit_up_median_20d: float | None = None,
+) -> dict:
     """兼容从现行 market 字典构造盘眼输入并调用 evaluate_mindset。"""
     market = market or {}
     sentiment_obj = market.get("sentiment") or {}
     classification = sentiment_obj.get("classification") or market.get("classification") or {}
     evidence = classification.get("evidence") or {}
     prem = evidence.get("previous_limit_up_premium") or {}
+    lu_med = (
+        limit_up_median_20d
+        if limit_up_median_20d is not None
+        else evidence.get("limit_up_median_20d", market.get("limit_up_median_20d"))
+    )
     snapshot = {
         "slot": "close",
         "breadth": {"state": market.get("state") or "unavailable"},
@@ -160,13 +256,19 @@ def mindset_from_market(market: dict | None, *, index_waves: dict | None = None)
             "phase": market.get("phase") or classification.get("phase") or "unknown",
             "sentiment_state": classification.get("sentiment_state"),
             "limit_up": evidence.get("limit_up", market.get("limit_up")),
+            "limit_up_median_20d": lu_med,
             "limit_down": evidence.get("limit_down", market.get("limit_down")),
             "prev_lu_valid": prem.get("valid", market.get("previous_limit_up_valid")),
             "prev_lu_red_rate": evidence.get("prev_lu_red_rate", market.get("prev_lu_red_rate")),
             "prev_lu_big_loss_rate": evidence.get("prev_lu_big_loss_rate", market.get("prev_lu_big_loss_rate")),
             "nuclear_button_count": evidence.get("nuclear_button_count", market.get("nuclear_button_count")),
+            "nuclear_ge3_ratio": evidence.get("nuclear_ge3_ratio", market.get("nuclear_ge3_ratio")),
+            "low_board_seal_rate": evidence.get("low_board_seal_rate", market.get("low_board_seal_rate")),
+            "low_board_touched_count": evidence.get("low_board_touched_count", market.get("low_board_touched_count")),
             "loss_effect_trend": evidence.get("loss_effect_trend", market.get("loss_effect_trend") or "unknown"),
         },
         "index_waves": index_waves or market.get("index_waves") or {},
+        "style_spread": style_spread if style_spread is not None else market.get("style_spread"),
+        "index_context": index_context if index_context is not None else market.get("index_context"),
     }
     return evaluate_mindset(snapshot)

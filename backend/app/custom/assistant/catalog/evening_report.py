@@ -14,11 +14,13 @@ SKILLS = (
     SkillSpec(
         "evening_report",
         "晚报名单、波次与低吸",
-        "查阅盘后盘眼心法决策、主线分支、生态位、五池（A/B/C/W/S）与次日预案。",
-        "心法网关（mindset_decision）输出 6 档周期路由、pre_ok 开仓闸门、position_cap 仓位上限与开放轨道。"
-        "主线按宽度、梯队、6日持续性（含逆势率）和容量（含龙虎榜）选前五分支，唯一归属后按流动性、五生态位与配额入 A/B/C 池；"
+        "查阅盘后盘眼心法决策、异动生态、主线分支、生态位、五池（A/B/C/W/S）与次日预案。",
+        "心法网关（mindset_decision）输出 6 档周期路由、pre_ok 开仓闸门、position_cap 仓位上限、开放轨道、深V确认状态（rebound_status）及护盘失真/高低切容错标记（flags）。"
+        "主线按宽度、梯队、6日持续性（含逆势率）和容量（含龙虎榜）选前五分支，并附分支中位健康度（mid_health）与轮动降级标记（rotation_degraded，触发时接力/补涨硬降 C 池 branch_mid_collapse）；"
+        "五生态位结合广义辨识度（effective_identity_score）与总龙相对超额筛选，配额后入 A/B/C 池；A 池结合量比驻留联动、ATR 自适应上影及前复权分钟均价驻留（attack.minute_coverage.vwap_hold_ratio）分级，"
+        "多波容忍异动生态（abnormal_ecology.regime == multi_wave_tolerant）下总龙豁免异动空间受限进 A 池且封顶 A2；"
         "横向两轨包含 W 创业板首板次日洗盘轨与 S 趋势慢爬轨（T0/T1/T2，仅 T0 给低吸预案）。"
-        "A/B/W/S(T0) 均引用归档中的参考价、支撑价与止损价；C 池记录观察原因及符合条件的总龙 dragon_watch，并核对财报硬排雷 financial_risk 与异动状态 abnormal_move。",
+        "A/B/W/S(T0) 均引用归档中的参考价、支撑价与止损价；C 池记录观察原因及符合条件的总龙 dragon_watch，并核对财报硬排雷 financial_risk、异动状态 abnormal_move 与个股只读预期差字段（bypass_stalled、beta_pos、beta_neg、asymmetric_weakness）。",
     ),
 )
 
@@ -42,7 +44,11 @@ def _report(args, ctx, *, view: bool = False):
         else ("missing" if status["status"] == "published" else status["status"]),
         "today_status": current,
         "price_basis": {"wave/ma": "qfq", "raw_close": "raw"},
-        "units": {"return_5d/20d/high_proximity": "ratio", "amount": "CNY"},
+        "units": {
+            "return_5d/20d/high_proximity/vwap_hold_ratio/beta_pos/beta_neg": "ratio",
+            "effective_identity_score": "score",
+            "amount": "CNY",
+        },
     }
     if report and day < today:
         meta["note"] = f"依据 {day} 已发布定稿。"
@@ -53,12 +59,30 @@ def _pick(row, keys):
     return {key: row[key] for key in keys if key in row}
 
 
+_BRANCH_FIELDS = (
+    "id", "name", "rank", "score", "is_persistent", "dims", "pct",
+    "mid_health", "rotation_degraded", "intraday_climax_divergence",
+    "early_seal_ratio", "staggered_seal_score", "broken_rate", "micro_status",
+)
+_CANDIDATE_VALUE_FIELDS = (
+    "effective_identity_score", "bypass_stalled", "beta_pos", "beta_neg", "asymmetric_weakness",
+)
+
+
+def _branch(branch):
+    return _pick(branch, _BRANCH_FIELDS)
+
+
 def _candidate(row):
     obs = row.get("observation", {})
-    return {**_pick(row, ("symbol", "name", "selected")), **_pick(obs, (
+    picked = {**_pick(row, ("symbol", "name", "selected")), **_pick(obs, (
         "track", "primary_branch", "niche", "pool", "quota", "attack", "dip",
         "gem_washout", "slow_climb", "dragon_watch", "financial_risk",
         "abnormal_move", "next_day_plan", "risks"))}
+    v4_values = _pick(obs.get("values") or {}, _CANDIDATE_VALUE_FIELDS)
+    if v4_values:
+        picked["values"] = v4_values
+    return picked
 
 
 def get_evening_report(args, ctx):
@@ -67,8 +91,9 @@ def get_evening_report(args, ctx):
         return meta
     return {
         **meta,
-        **_pick(report, ("summary", "market", "wave_starts", "version", "rule_version")),
-        **_pick(report, ("branches", "regime_route", "mindset_decision", "market_eye_ref", "statistics")),
+        **_pick(report, ("summary", "market", "wave_starts", "version", "rule_version", "selection_policy_version")),
+        **_pick(report, ("regime_route", "mindset_decision", "market_eye_ref", "abnormal_ecology", "statistics")),
+        "branches": [_branch(b) for b in report.get("branches", [])],
         "records": [_candidate(row) for row in report["records"] if row.get("selected")],
     }
 
@@ -94,6 +119,7 @@ def explain_evening_stock(args, ctx):
         quota_holders = [r for r in peers if r["selected"]]
         return {
             **meta,
+            **_pick(report, ("abnormal_ecology", "selection_policy_version")),
             **_candidate(row),
             "observation": obs,
             "competitors": peers[:3],

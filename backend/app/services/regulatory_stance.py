@@ -34,6 +34,7 @@ from app.tickflow.sector_review_reader import fingerprint
 logger = logging.getLogger(__name__)
 
 WINDOW_DAYS = 10
+ECOLOGY_WINDOW_DAYS = 25
 _SCAN_WARMUP_DAYS = 15
 HIGH_BOARD_HALT_MIN_BOARDS = 3
 HIGH_BOARD_HALT_MIN_10D_GAIN = 0.45
@@ -121,6 +122,73 @@ def _summarize_cohort(samples: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def evaluate_abnormal_ecology(
+    *,
+    stance_10d: str,
+    severe_events_20d: list[dict[str, Any]],
+    dodge_events_20d: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """按零未来函数滞后窗口指标与严格 if/elif 优先级判定异动生态体制。"""
+    severe_valid_5d = [e for e in severe_events_20d if e.get("has_5d_data")]
+    severe_sample_count = len(severe_valid_5d)
+    severe_5d_limit_down_rate = (
+        round(sum(1 for e in severe_valid_5d if e.get("has_5d_limit_down")) / severe_sample_count, 6)
+        if severe_sample_count
+        else None
+    )
+    nh_valid = [e for e in severe_valid_5d if e.get("has_5d_new_high") is not None]
+    severe_5d_new_high_rate = (
+        round(sum(1 for e in nh_valid if e.get("has_5d_new_high")) / len(nh_valid), 6)
+        if nh_valid
+        else None
+    )
+    severe_3d_vals = [
+        float(e["t3_return"]) for e in severe_events_20d if _finite(e.get("t3_return")) is not None
+    ]
+    severe_3d_avg_premium = (
+        round(sum(severe_3d_vals) / len(severe_3d_vals), 6) if severe_3d_vals else None
+    )
+    dodge_3d_vals = [
+        float(e["t3_return"]) for e in dodge_events_20d if _finite(e.get("t3_return")) is not None
+    ]
+    dodge_sample_count = len(dodge_3d_vals)
+    dodge_3d_avg_premium = (
+        round(sum(dodge_3d_vals) / dodge_sample_count, 6) if dodge_sample_count else None
+    )
+
+    if stance_10d == "tight":
+        regime = "strict"
+    elif (
+        stance_10d == "loose"
+        and severe_sample_count >= 3
+        and severe_5d_limit_down_rate is not None
+        and severe_5d_limit_down_rate <= 0.20
+        and severe_5d_new_high_rate is not None
+        and severe_5d_new_high_rate >= 0.40
+    ):
+        regime = "multi_wave_tolerant"
+    elif (
+        dodge_sample_count >= 3
+        and dodge_3d_avg_premium is not None
+        and dodge_3d_avg_premium > 0.03
+        and (severe_3d_avg_premium is None or dodge_3d_avg_premium > severe_3d_avg_premium)
+    ):
+        regime = "bypass_preferred"
+    else:
+        regime = "neutral"
+
+    return {
+        "regime": regime,
+        "stance_10d": stance_10d,
+        "severe_sample_count": severe_sample_count,
+        "severe_5d_limit_down_rate": severe_5d_limit_down_rate,
+        "severe_5d_new_high_rate": severe_5d_new_high_rate,
+        "severe_3d_avg_premium": severe_3d_avg_premium,
+        "dodge_sample_count": dodge_sample_count,
+        "dodge_3d_avg_premium": dodge_3d_avg_premium,
+    }
+
+
 def evaluate_regulatory_stance(
     *,
     as_of: str,
@@ -131,6 +199,9 @@ def evaluate_regulatory_stance(
     recent_5d_dodge_limit_downs: list[dict[str, Any]],
     max_boards_today: int,
     peak_boards_3d: int,
+    severe_events_20d: list[dict[str, Any]] | None = None,
+    dodge_events_20d: list[dict[str, Any]] | None = None,
+    dodge_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """根据三组客观证据确定性输出监管尺度(tight/neutral/loose)与情绪信号。"""
     reg_halts = [h for h in halt_checks if not h.get("is_matter_halt")]
@@ -241,6 +312,12 @@ def evaluate_regulatory_stance(
         signal_code = "normal"
         signal_summary = "近期无高标触线样本（常态观察）"
 
+    abnormal_ecology = evaluate_abnormal_ecology(
+        stance_10d=stance,
+        severe_events_20d=severe_events_20d or [],
+        dodge_events_20d=dodge_events_20d or [],
+    )
+
     return {
         "as_of": as_of,
         "window_days": len(window_days),
@@ -260,8 +337,10 @@ def evaluate_regulatory_stance(
         },
         "halt_checks": halt_checks,
         "severe_tolerance": severe_tolerance,
+        "dodge_events": list(dodge_events or []),
         "pattern_premiums": pattern_premiums,
         "recent_5d_dodge_limit_downs": recent_5d_dodge_limit_downs,
+        "abnormal_ecology": abnormal_ecology,
     }
 
 
@@ -326,7 +405,7 @@ def _scan_window_bars(
             pl.col("symbol").cast(pl.String).str.to_uppercase().alias("symbol"),
             pl.col("date").cast(pl.String).str.slice(0, 10).alias("date"),
             "open", "high", "low", "close", "raw_close", "raw_high", "raw_low",
-            "turnover_rate", "volume", "consecutive_limit_ups", "consecutive_limit_downs",
+            "turnover_rate", "volume", "amount", "consecutive_limit_ups", "consecutive_limit_downs",
             "quote_ts",
         ).collect()
         if not disk_df.is_empty():
@@ -377,7 +456,7 @@ def _scan_window_bars(
         live_cols = (
             "symbol", "date", "name", "open", "high", "low", "close",
             "raw_close", "raw_high", "raw_low", "change_pct", "turnover_rate",
-            "volume", "momentum_10d", "signal_limit_up", "signal_limit_down",
+            "volume", "amount", "momentum_10d", "signal_limit_up", "signal_limit_down",
             "consecutive_limit_ups", "consecutive_limit_downs", "quote_ts",
         )
         lcols = [c for c in live_cols if c in live_as_of_frame.columns]
@@ -453,6 +532,7 @@ def _ingest_window_frame(
             "change_pct": chg,
             "turnover_rate": _finite(row.get("turnover_rate")),
             "volume": _finite(row.get("volume")),
+            "amount": _finite(row.get("amount")),
             "momentum_10d": mom10,
             "signal_limit_up": is_lu,
             "signal_limit_down": is_ld,
@@ -507,11 +587,15 @@ def _build_regulatory_stance(
             max_boards_today=0, peak_boards_3d=0,
         )
 
-    replay_days = calendar[-(LOOKBACK + 1):]
-    window_days = calendar[-window:]
-    scan_days = calendar[-(window + 1):]
+    stance_window = min(window, WINDOW_DAYS)
+    eco_window = max(window, ECOLOGY_WINDOW_DAYS)
+    replay_days = calendar[-(max(LOOKBACK, eco_window + _SCAN_WARMUP_DAYS) + 1):]
+    window_days = calendar[-stance_window:]
+    scan_days = calendar[-(eco_window + 1):]
     history_days = calendar[-(len(scan_days) + _SCAN_WARMUP_DAYS):]
     window_set = set(window_days)
+    severe_eco_set = set(calendar[-25:-5])
+    dodge_eco_set = set(calendar[-23:-3])
     meta = _load_meta(root)
 
     # 停复牌证据
@@ -573,6 +657,8 @@ def _build_regulatory_stance(
         scan_days=scan_days,
         window_days=window_days,
         window_set=window_set,
+        severe_eco_set=severe_eco_set,
+        dodge_eco_set=dodge_eco_set,
         day_bars=day_bars,
         day_counts=day_counts,
         day_max_boards=day_max_boards,
@@ -600,6 +686,8 @@ def _extract_and_evaluate(
     scan_days: list[str],
     window_days: list[str],
     window_set: set[str],
+    severe_eco_set: set[str],
+    dodge_eco_set: set[str],
     day_bars: dict[tuple[str, str], dict[str, Any]],
     day_counts: dict[str, int],
     day_max_boards: dict[str, int],
@@ -611,6 +699,9 @@ def _extract_and_evaluate(
 ) -> dict[str, Any]:
     halt_checks: list[dict[str, Any]] = []
     severe_events: list[dict[str, Any]] = []
+    dodge_events_10d: list[dict[str, Any]] = []
+    severe_events_20d: list[dict[str, Any]] = []
+    dodge_events_20d: list[dict[str, Any]] = []
     pattern_samples: dict[str, list[dict[str, Any]]] = {
         "high_board_relay": [],
         "dodge_abnormal": [],
@@ -619,6 +710,7 @@ def _extract_and_evaluate(
     recent_5d_dodge_limit_downs: list[dict[str, Any]] = []
     recent_5d_set = set(window_days[-5:])
     seen_halts: set[tuple[str, str]] = set()
+    badge_cache: dict[tuple[str, str], tuple[list[dict], dict | None]] = {}
 
     def _is_halted_on(sym: str, d_str: str) -> bool:
         if d_str in halts.get(sym, ()):
@@ -629,8 +721,13 @@ def _extract_and_evaluate(
         return bool(bar and bar.get("volume") == 0 and bar.get("change_pct") == 0)
 
     def _badges_for_day(sym: str, d_str: str, prev_d: str | None) -> tuple[list[dict], dict | None]:
+        key = (sym, d_str)
+        cached = badge_cache.get(key)
+        if cached is not None:
+            return cached
         trace = traces_by_sym.get(sym, {}).get(d_str)
         if not trace:
+            badge_cache[key] = ([], None)
             return [], None
         prev_st, _cur_st, res = trace
         bar = day_bars.get((sym, d_str))
@@ -651,22 +748,44 @@ def _extract_and_evaluate(
             close_pct=bar.get("change_pct") if bar else None,
             high_pct=high_pct,
         )
+        badge_cache[key] = (badges, res)
         return badges, res
+
+    def _t3_return(sym: str, idx: int, cur_bar: dict[str, Any] | None) -> float | None:
+        if not cur_bar or idx + 3 >= len(scan_days):
+            return None
+        t3_d = scan_days[idx + 3]
+        if _is_halted_on(sym, t3_d):
+            return None
+        t3_bar = day_bars.get((sym, t3_d))
+        cur_c = cur_bar.get("close")
+        t3_c = t3_bar.get("close") if t3_bar else None
+        if cur_c and cur_c > 0 and t3_c and t3_c > 0:
+            return t3_c / cur_c - 1.0
+        return None
 
     for sym, sym_traces in traces_by_sym.items():
         name = sym_names.get(sym) or meta.get(sym, {}).get("name")
-        for idx in range(1, len(scan_days)):
-            prev_d = scan_days[idx - 1]
+        sym_max_boards_10d = max(
+            (day_bars[(sym, d)]["boards"] for d in window_days if (sym, d) in day_bars),
+            default=0,
+        )
+        for idx in range(len(scan_days)):
+            prev_d = scan_days[idx - 1] if idx >= 1 else None
             cur_d = scan_days[idx]
-            if cur_d not in window_set:
+            in_stance = cur_d in window_set
+            in_severe_eco = cur_d in severe_eco_set
+            in_dodge_eco = cur_d in dodge_eco_set
+            if not (in_stance or in_severe_eco or in_dodge_eco):
                 continue
-            prev_bar = day_bars.get((sym, prev_d))
+            prev_bar = day_bars.get((sym, prev_d)) if prev_d else None
             cur_bar = day_bars.get((sym, cur_d))
-            prev_trace = sym_traces.get(prev_d)
+            prev_trace = sym_traces.get(prev_d) if prev_d else None
             cur_trace = sym_traces.get(cur_d)
+            cur_pos_severe = positive_severe_reasons(cur_trace[2]) if cur_trace else []
 
-            # 1) 高标停牌核查检测
-            if prev_bar and _is_halted_on(sym, cur_d) and not _is_halted_on(sym, prev_d):
+            # 1) 高标停牌核查检测（近 10 日 stance 口径）
+            if in_stance and prev_d and prev_bar and _is_halted_on(sym, cur_d) and not _is_halted_on(sym, prev_d):
                 prev_res = prev_trace[2] if prev_trace else None
                 w10 = (prev_res.get("windows") or {}).get("10d") if prev_res else None
                 gain_10d = prev_bar.get("momentum_10d")
@@ -698,30 +817,90 @@ def _extract_and_evaluate(
                         "is_active_halt": still_halted,
                     })
 
-            # 2) 严重异动触发及 T+1 容忍度统计
-            if cur_trace:
-                cur_res = cur_trace[2]
-                pos_severe_reasons = positive_severe_reasons(cur_res)
-                if pos_severe_reasons:
+            # 2) 严重异动触发及 T+1 容忍度统计（近 10 日 stance 口径）
+            if in_stance and cur_pos_severe:
+                t1_d = scan_days[idx + 1] if idx + 1 < len(scan_days) else None
+                t1_bar = day_bars.get((sym, t1_d)) if t1_d else None
+                t1_halted = _is_halted_on(sym, t1_d) if t1_d else False
+                severe_events.append({
+                    "symbol": sym,
+                    "name": name,
+                    "trigger_date": cur_d,
+                    "reasons": cur_pos_severe,
+                    "trigger_boards": cur_bar["boards"] if cur_bar else 0,
+                    "max_consecutive_limit_ups": sym_max_boards_10d,
+                    "amount": cur_bar.get("amount") if cur_bar else None,
+                    "t1_date": t1_d,
+                    "t1_halted": t1_halted,
+                    "t1_open_pct": _bar_open_pct(t1_bar, cur_bar) if not t1_halted else None,
+                    "t1_close_pct": t1_bar.get("change_pct") if t1_bar and not t1_halted else None,
+                    "t1_limit_up": bool(t1_bar and t1_bar.get("signal_limit_up") and not t1_halted),
+                    "t1_limit_down": bool(t1_bar and t1_bar.get("signal_limit_down") and not t1_halted),
+                })
+
+            # 2a) 近 10 个交易日窗口内绕异动事件明细（独立留痕，不改变既有 10 日 stance 与 25 日 ecology 口径）
+            if in_stance and cur_trace and cur_bar and not _is_halted_on(sym, cur_d) and not cur_pos_severe:
+                cur_badges_10d, _ = _badges_for_day(sym, cur_d, prev_d)
+                dodge_codes = sorted(
+                    {b["code"] for b in cur_badges_10d} & {"dodge_severe", "dodge_same_dir", "dodge_ordinary"}
+                )
+                if dodge_codes:
                     t1_d = scan_days[idx + 1] if idx + 1 < len(scan_days) else None
                     t1_bar = day_bars.get((sym, t1_d)) if t1_d else None
                     t1_halted = _is_halted_on(sym, t1_d) if t1_d else False
-                    severe_events.append({
+                    dodge_events_10d.append({
                         "symbol": sym,
                         "name": name,
-                        "trigger_date": cur_d,
-                        "reasons": pos_severe_reasons,
-                        "trigger_boards": cur_bar["boards"] if cur_bar else 0,
+                        "event_date": cur_d,
+                        "badges": dodge_codes,
+                        "event_boards": cur_bar["boards"],
+                        "max_consecutive_limit_ups": sym_max_boards_10d,
+                        "amount": cur_bar.get("amount"),
                         "t1_date": t1_d,
                         "t1_halted": t1_halted,
-                        "t1_open_pct": _bar_open_pct(t1_bar, cur_bar) if not t1_halted else None,
                         "t1_close_pct": t1_bar.get("change_pct") if t1_bar and not t1_halted else None,
-                        "t1_limit_up": bool(t1_bar and t1_bar.get("signal_limit_up") and not t1_halted),
                         "t1_limit_down": bool(t1_bar and t1_bar.get("signal_limit_down") and not t1_halted),
                     })
 
-            # 3) 昨日(prev_d)战法模式 → 今日(cur_d) T+1 赚钱效应
-            if prev_bar and (cur_d == as_of_s or cur_d in recent_5d_set):
+            # 2b) [D-24..D-5] 正向严重异动滞后窗口指标（零未来函数）
+            if in_severe_eco and cur_pos_severe and cur_bar and not _is_halted_on(sym, cur_d):
+                future_5 = scan_days[idx + 1 : idx + 6]
+                valid_5 = [
+                    day_bars[(sym, d)]
+                    for d in future_5
+                    if not _is_halted_on(sym, d) and (sym, d) in day_bars
+                ]
+                has_5d_data = bool(valid_5)
+                cur_high = cur_bar.get("high")
+                valid_5_highs = [b["high"] for b in valid_5 if b.get("high") is not None and b["high"] > 0]
+                has_5d_new_high = (
+                    (max(valid_5_highs) > cur_high)
+                    if (cur_high is not None and cur_high > 0 and valid_5_highs)
+                    else None
+                )
+                severe_events_20d.append({
+                    "symbol": sym,
+                    "trigger_date": cur_d,
+                    "has_5d_data": has_5d_data,
+                    "has_5d_limit_down": any(b.get("signal_limit_down") for b in valid_5) if has_5d_data else False,
+                    "has_5d_new_high": has_5d_new_high,
+                    "t3_return": _t3_return(sym, idx, cur_bar),
+                })
+
+            # 2c) [D-22..D-3] 绕严异/绕同向组 3 日溢价（零未来函数）
+            if in_dodge_eco and cur_trace and cur_bar and not _is_halted_on(sym, cur_d) and not cur_pos_severe:
+                cur_badges, _ = _badges_for_day(sym, cur_d, prev_d)
+                if {b["code"] for b in cur_badges} & {"dodge_severe", "dodge_same_dir"}:
+                    t3_ret = _t3_return(sym, idx, cur_bar)
+                    if t3_ret is not None:
+                        dodge_events_20d.append({
+                            "symbol": sym,
+                            "date": cur_d,
+                            "t3_return": t3_ret,
+                        })
+
+            # 3) 昨日(prev_d)战法模式 → 今日(cur_d) T+1 赚钱效应（近 10 日 stance 口径）
+            if in_stance and prev_d and prev_bar and (cur_d == as_of_s or cur_d in recent_5d_set):
                 prev_prev_d = scan_days[idx - 2] if idx >= 2 else None
                 prev_badges, _ = _badges_for_day(sym, prev_d, prev_prev_d)
                 badge_codes = {b["code"] for b in prev_badges}
@@ -753,6 +932,7 @@ def _extract_and_evaluate(
 
     halt_checks.sort(key=lambda h: (h["halt_date"], h["symbol"]), reverse=True)
     severe_events.sort(key=lambda e: (e["trigger_date"], e["symbol"]), reverse=True)
+    dodge_events_10d.sort(key=lambda e: (e["event_date"], e["symbol"]), reverse=True)
     recent_5d_dodge_limit_downs.sort(key=lambda x: (x["date"], x["symbol"]), reverse=True)
     for key in pattern_samples:
         pattern_samples[key].sort(key=lambda x: (-(x.get("prev_boards") or 0), x["symbol"]))
@@ -767,6 +947,9 @@ def _extract_and_evaluate(
         recent_5d_dodge_limit_downs=recent_5d_dodge_limit_downs,
         max_boards_today=day_max_boards.get(as_of_s, 0),
         peak_boards_3d=peak_3d,
+        severe_events_20d=severe_events_20d,
+        dodge_events_20d=dodge_events_20d,
+        dodge_events=dodge_events_10d,
     )
 
 
@@ -840,38 +1023,23 @@ def _partition_table_signature(root: Path, table: str, days: list[str]) -> tuple
     return tuple(sig)
 
 
-def get_regulatory_stance(
-    repo: Any,
-    as_of: date | None = None,
+def get_regulatory_stance_for_dir(
+    data_dir: Path,
+    as_of: date,
     *,
-    window: int = WINDOW_DAYS,
+    window: int = ECOLOGY_WINDOW_DAYS,
+    live_as_of_frame: pl.DataFrame | None = None,
 ) -> dict[str, Any]:
-    """带指纹缓存读取指定交易日的监管尺度与战法模式赚钱效应。"""
-    from app.services.screener import ScreenerService
-
-    svc = ScreenerService(repo)
-    target = as_of or svc.latest_date()
-    if target is None:
-        return evaluate_regulatory_stance(
-            as_of="", window_days=[], halt_checks=[], severe_events=[],
-            pattern_samples={}, recent_5d_dodge_limit_downs=[],
-            max_boards_today=0, peak_boards_3d=0,
-        )
-
-    root = Path(repo.store.data_dir)
-    target_s = target.isoformat()
+    """基于 data_dir 的带指纹缓存入口，供 market_eye、在线晚报、沙盒回放与复盘切片共享。"""
+    root = Path(data_dir)
+    target_s = as_of.isoformat()
     calendar = _resolve_calendar(root, target_s)
-    replay_days = calendar[-(LOOKBACK + 1):]
-    live_frame: pl.DataFrame | None = None
+    eco_window = max(window, ECOLOGY_WINDOW_DAYS)
+    replay_days = calendar[-(max(LOOKBACK, eco_window + _SCAN_WARMUP_DAYS) + 1):]
     live_sig: Any = None
-    try:
-        latest_df, latest_day = repo.get_enriched_latest()
-        if latest_day == target and not latest_df.is_empty():
-            live_frame = latest_df
-            if "quote_ts" in latest_df.columns:
-                live_sig = latest_df["quote_ts"].max()
-    except Exception:  # noqa: BLE001
-        live_frame = None
+    if live_as_of_frame is not None and not live_as_of_frame.is_empty():
+        q_max = live_as_of_frame["quote_ts"].max() if "quote_ts" in live_as_of_frame.columns else None
+        live_sig = ("live", live_as_of_frame.height, q_max)
 
     ann_dir = root / "announcements" / "stocks"
     dir_mtimes = (
@@ -893,7 +1061,7 @@ def get_regulatory_stance(
         *(root / "trading_status" / f"{d}.json" for d in replay_days),
     ]
     cache_key = (
-        str(root),
+        str(root.resolve()),
         target_s,
         window,
         live_sig,
@@ -908,9 +1076,43 @@ def get_regulatory_stance(
             _stance_cache.move_to_end(cache_key)
             return cached
 
-    result = _build_regulatory_stance(root, target, window=window, live_as_of_frame=live_frame)
+    result = _build_regulatory_stance(root, as_of, window=window, live_as_of_frame=live_as_of_frame)
     with _stance_lock:
         _stance_cache[cache_key] = result
         if len(_stance_cache) > 16:
             _stance_cache.popitem(last=False)
     return result
+
+
+def get_regulatory_stance(
+    repo: Any,
+    as_of: date | None = None,
+    *,
+    window: int = WINDOW_DAYS,
+) -> dict[str, Any]:
+    """带指纹缓存读取指定交易日的监管尺度与战法模式赚钱效应。"""
+    from app.services.screener import ScreenerService
+
+    svc = ScreenerService(repo)
+    target = as_of or svc.latest_date()
+    if target is None:
+        return evaluate_regulatory_stance(
+            as_of="", window_days=[], halt_checks=[], severe_events=[],
+            pattern_samples={}, recent_5d_dodge_limit_downs=[],
+            max_boards_today=0, peak_boards_3d=0,
+        )
+
+    live_frame: pl.DataFrame | None = None
+    try:
+        latest_df, latest_day = repo.get_enriched_latest()
+        if latest_day == target and not latest_df.is_empty():
+            live_frame = latest_df
+    except Exception:  # noqa: BLE001
+        live_frame = None
+
+    return get_regulatory_stance_for_dir(
+        Path(repo.store.data_dir),
+        target,
+        window=window,
+        live_as_of_frame=live_frame,
+    )

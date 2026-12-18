@@ -1,0 +1,622 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { RecapPipelineStreamEvent } from '@/lib/api'
+import { PipelineStageCard } from './PipelineStageCard'
+import {
+  getArchiveFingerprint,
+  getRecapPipelineState,
+  getStageFingerprint,
+  markRecapPipelineSyncBaseline,
+  resetRecapPipelineStore,
+  startRecapPipelineRerun,
+  startRecapPipelineRun,
+  type PipelineStageRuntime,
+} from '@/lib/recapPipelineStore'
+import type { RecapPipelineArchive } from '@/lib/api'
+
+const streamMocks = vi.hoisted(() => ({
+  runStream: vi.fn(),
+  rerunStream: vi.fn(),
+}))
+
+vi.mock('@/lib/api', () => ({
+  api: {
+    recapPipelineRunStream: streamMocks.runStream,
+    recapPipelineRerunStream: streamMocks.rerunStream,
+  },
+  friendlyStreamError: (s: string) => s,
+}))
+
+const sampleStageData: PipelineStageRuntime = {
+  status: 'done',
+  elapsed_ms: 1450,
+  data_slice: {
+    news_catalyst: null,
+    avg_consecutive_days: 3.2,
+    branches: [
+      { sector_id: 's1', name: '商业航天', mid_big_loss_rate: 0.62 },
+    ],
+  },
+  upstream_tags: [
+    { stage: 'index_style', verdict_tag: '护盘失真防御占优', summary_80c: '上证护盘但创业板连续走弱' },
+  ],
+  injected_memories_snapshot: [
+    {
+      id: 'M05',
+      stage: 'branch_verdict',
+      title: '中位股亏钱效应证伪主线',
+      condition: '热门分支中位股大面率显著扩散',
+      principle: '立即降级为轮动一波流做法，砍中后排只留最高地位核心',
+      enabled: true,
+      source_note: '内置初始记忆卡',
+      updated_at: '2026-01-01T00:00:00+08:00',
+    },
+  ],
+  output: {
+    stage: 'branch_verdict',
+    verdict_tag: '主线证伪降级轮动',
+    summary_80c: '商业航天中位股大面率超 50%，降级按轮动套利处理',
+    key_points: ['商业航天中位承接塌方', '只保留最高地位核心观察'],
+    cited_memory_ids: ['M05'],
+    branch_verdicts: [
+      { sector_id: 's1', sector_name: '商业航天', tag: '主线证伪降级轮动', reason: '中位大面率 62%' },
+    ],
+  },
+  stale_upstream: true,
+  error: null,
+  error_code: null,
+  hasFreshSlice: false,
+}
+
+beforeEach(() => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  vi.clearAllMocks()
+  resetRecapPipelineStore()
+})
+
+describe('PipelineStageCard', () => {
+  it('renders verdict tag, cited memory capsule, stale marker, and admin-only rerun button', async () => {
+    const onRerun = vi.fn()
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="branch_verdict"
+          data={sampleStageData}
+          isAdmin={true}
+          aiAvailable={true}
+          canRerun={true}
+          isRunningAny={false}
+          onRerun={onRerun}
+        />,
+      ))
+      expect(host.textContent).toContain('分支主线与轮动证伪')
+      expect(host.textContent).toContain('主线证伪降级轮动')
+      expect(host.textContent).toContain('命中 #M05')
+      expect(host.textContent).toContain('上游已更新')
+      expect(host.textContent).toContain('商业航天')
+
+      const rerunBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('仅重跑本步'))!
+      expect(rerunBtn).toBeTruthy()
+      expect(rerunBtn.disabled).toBe(false)
+      await act(async () => rerunBtn.click())
+      expect(onRerun).toHaveBeenCalledWith('branch_verdict')
+
+      // 切换为普通用户：隐藏仅重跑本步按钮
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="branch_verdict"
+          data={sampleStageData}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={true}
+          isRunningAny={false}
+          onRerun={onRerun}
+        />,
+      ))
+      expect([...host.querySelectorAll('button')].some(b => b.textContent?.includes('仅重跑本步'))).toBe(false)
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+
+  it('expands white-box audit evidence on click and supports controlled expansion', async () => {
+    const onChange = vi.fn()
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="branch_verdict"
+          data={sampleStageData}
+          isAdmin={true}
+          aiAvailable={false}
+          aiDisabledReason="未配置 AI Key"
+          canRerun={true}
+          isRunningAny={false}
+          onRerun={vi.fn()}
+        />,
+      ))
+      // 未配置 AI Key 时重跑按钮禁用
+      const rerunBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('仅重跑本步'))!
+      expect(rerunBtn.disabled).toBe(true)
+
+      // 初始折叠态不显示切片明细
+      expect(host.textContent).not.toContain('avg_consecutive_days')
+      const toggleBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('展开白盒证据与输入'))!
+      await act(async () => toggleBtn.click())
+
+      expect(host.textContent).toContain('avg_consecutive_days')
+      expect(host.textContent).toContain('护盘失真防御占优')
+      expect(host.textContent).toContain('中位股亏钱效应证伪主线')
+      expect(host.textContent).toContain('已命中')
+
+      // 受控模式：外部传入 auditExpanded=true 直接展开
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="branch_verdict"
+          data={sampleStageData}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={true}
+          isRunningAny={false}
+          auditExpanded={true}
+          onAuditExpandedChange={onChange}
+        />,
+      ))
+      const collapseBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('收起白盒证据与输入'))!
+      await act(async () => collapseBtn.click())
+      expect(onChange).toHaveBeenCalledWith(false)
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+})
+
+describe('recapPipelineStore', () => {
+  it('ignores ping heartbeat frames and isolates stream state by asOf', async () => {
+    async function* fakeStream(): AsyncGenerator<RecapPipelineStreamEvent> {
+      yield { type: 'ping' }
+      yield { type: 'stage_start', stage: 'index_style', index: 1 }
+      yield { type: 'ping' }
+      yield {
+        type: 'stage_slice',
+        stage: 'index_style',
+        data_slice: { index_distortion: true },
+        upstream_tags: [],
+        injected_memories_snapshot: [],
+      }
+      yield {
+        type: 'stage_done',
+        stage: 'index_style',
+        elapsed_ms: 820,
+        output: {
+          stage: 'index_style',
+          verdict_tag: '护盘失真',
+          summary_80c: '权重护盘而中小盘走弱',
+          key_points: ['控制进攻仓位'],
+          cited_memory_ids: [],
+        },
+      }
+      yield { type: 'done', as_of: '2026-10-09', status: 'completed' }
+    }
+    streamMocks.runStream.mockImplementation(() => fakeStream())
+    const onDone = vi.fn()
+
+    await startRecapPipelineRun('2026-10-09', '', onDone)
+
+    const state = getRecapPipelineState()
+    expect(state.runsByDate['2026-10-09']?.phase).toBe('done')
+    expect(state.runsByDate['2026-10-09']?.stages.index_style.output?.verdict_tag).toBe('护盘失真')
+    expect(state.runsByDate['2026-10-08']).toBeUndefined()
+    expect(onDone).toHaveBeenCalledWith('2026-10-09', 'completed')
+  })
+
+  it('clears only the target stage output on rerun start/slice/error while preserving other stages', async () => {
+    const m01 = {
+      id: 'M01',
+      stage: 'index_style' as const,
+      title: '护盘失真与止跌 K 次日确认',
+      condition: '上证护盘失真',
+      principle: '严控仓位',
+      enabled: true,
+      source_note: '内置初始记忆卡',
+      updated_at: '2026-01-01T00:00:00+08:00',
+    }
+    const m02 = {
+      id: 'M02',
+      stage: 'index_style' as const,
+      title: '红利平推的存量失血镜像',
+      condition: '缩量防御权重走强',
+      principle: '定性为存量避险',
+      enabled: true,
+      source_note: '新增规则',
+      updated_at: '2026-01-02T00:00:00+08:00',
+    }
+    const seedArchive: RecapPipelineArchive = {
+      as_of: '2026-10-08',
+      status: 'completed',
+      updated_at: '2026-10-08T16:30:00+08:00',
+      evening_report_available: true,
+      degraded_without_evening_report: false,
+      stages: {
+        index_style: {
+          status: 'done',
+          elapsed_ms: 700,
+          data_slice: { version: 'old' },
+          upstream_tags: [],
+          injected_memories_snapshot: [m01],
+          output: {
+            stage: 'index_style',
+            verdict_tag: '旧结论护盘失真',
+            summary_80c: '旧结论命中 M01',
+            key_points: ['旧要点'],
+            cited_memory_ids: ['M01'],
+          },
+          stale_upstream: false,
+          error: null,
+        },
+        abnormal_ecology: {
+          status: 'done',
+          elapsed_ms: 600,
+          data_slice: { regime: 'neutral' },
+          upstream_tags: [],
+          injected_memories_snapshot: [],
+          output: {
+            stage: 'abnormal_ecology',
+            verdict_tag: '异动生态保留',
+            summary_80c: '非目标环节保持完好',
+            key_points: ['保留要点'],
+            cited_memory_ids: [],
+          },
+          stale_upstream: false,
+          error: null,
+        },
+      },
+    }
+
+    let markSliceYielded!: () => void
+    const sliceYielded = new Promise<void>(resolve => { markSliceYielded = resolve })
+    let releaseAfterSlice!: () => void
+    const afterSliceGate = new Promise<void>(resolve => { releaseAfterSlice = resolve })
+    async function* fakeRerunStream(): AsyncGenerator<RecapPipelineStreamEvent> {
+      yield { type: 'stage_start', stage: 'index_style', index: 1 }
+      yield {
+        type: 'stage_slice',
+        stage: 'index_style',
+        data_slice: { version: 'new-slice' },
+        upstream_tags: [],
+        injected_memories_snapshot: [m02],
+      }
+      markSliceYielded()
+      await afterSliceGate
+      yield {
+        type: 'error',
+        stage: 'index_style',
+        code: 'STAGE_SCHEMA_INVALID',
+        message: '模型输出未通过 Schema 校验',
+      }
+      yield { type: 'done', as_of: '2026-10-08', status: 'partial' }
+    }
+    streamMocks.rerunStream.mockImplementation(() => fakeRerunStream())
+    const onDone = vi.fn()
+
+    const rerunPromise = startRecapPipelineRerun('2026-10-08', 'index_style', {
+      seedArchive,
+      onDone,
+    })
+
+    // 发起单步重跑并收到新切片后，目标环节旧 output 已清空，非目标环节完好保留
+    await sliceYielded
+    const midState = getRecapPipelineState().runsByDate['2026-10-08']!
+    expect(midState.stages.index_style.status).toBe('running')
+    expect(midState.stages.index_style.output).toBeNull()
+    expect(midState.stages.index_style.injected_memories_snapshot.map(c => c.id)).toEqual(['M02'])
+    expect(midState.stages.abnormal_ecology.status).toBe('done')
+    expect(midState.stages.abnormal_ecology.output?.verdict_tag).toBe('异动生态保留')
+
+    releaseAfterSlice()
+    await rerunPromise
+
+    const finalState = getRecapPipelineState().runsByDate['2026-10-08']!
+    expect(finalState.phase).toBe('error')
+    expect(finalState.finalStatus).toBe('partial')
+    expect(finalState.stages.index_style.status).toBe('error')
+    expect(finalState.stages.index_style.output).toBeNull()
+    expect(finalState.stages.index_style.injected_memories_snapshot.map(c => c.id)).toEqual(['M02'])
+    expect(finalState.stages.abnormal_ecology.status).toBe('done')
+    expect(finalState.stages.abnormal_ecology.output?.verdict_tag).toBe('异动生态保留')
+    expect(onDone).toHaveBeenCalledWith('2026-10-08', 'partial')
+
+    // 渲染卡片验证不会混显新快照 M02 与旧结论命中 M01
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="index_style"
+          data={finalState.stages.index_style}
+          isAdmin={true}
+          aiAvailable={true}
+          canRerun={true}
+          isRunningAny={false}
+          auditExpanded={true}
+        />,
+      ))
+      expect(host.textContent).toContain('红利平推的存量失血镜像')
+      expect(host.textContent).toContain('模型输出未通过 Schema 校验')
+      expect(host.textContent).not.toContain('命中 #M01')
+      expect(host.textContent).not.toContain('旧结论护盘失真')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+
+  it('passes undefined asOf when default date is unresolved and captures resolved as_of on done', async () => {
+    async function* fakeDefaultStream(): AsyncGenerator<RecapPipelineStreamEvent> {
+      yield { type: 'stage_start', stage: 'index_style', index: 1 }
+      yield { type: 'done', as_of: '2026-11-27', status: 'completed' }
+    }
+    streamMocks.runStream.mockImplementation(() => fakeDefaultStream())
+    const onDone = vi.fn()
+
+    await startRecapPipelineRun(undefined, '', onDone)
+
+    expect(streamMocks.runStream).toHaveBeenCalledWith(undefined, '', expect.any(AbortSignal))
+    expect(onDone).toHaveBeenCalledWith('2026-11-27', 'completed')
+  })
+
+  it('keeps finalStatus null and restores seed stage when rerun fails before stage_slice without persisted status', async () => {
+    const seedArchive: RecapPipelineArchive = {
+      as_of: '2026-10-08',
+      status: 'completed',
+      updated_at: '2026-10-08T16:30:00+08:00',
+      evening_report_available: true,
+      degraded_without_evening_report: false,
+      stages: {
+        index_style: {
+          status: 'done',
+          elapsed_ms: 700,
+          data_slice: { version: 'old' },
+          upstream_tags: [],
+          injected_memories_snapshot: [],
+          output: {
+            stage: 'index_style',
+            verdict_tag: '旧归档结论完好',
+            summary_80c: '旧归档结论应保持完整展示',
+            key_points: ['旧要点'],
+            cited_memory_ids: [],
+          },
+          stale_upstream: false,
+          error: null,
+        },
+      },
+    }
+    async function* fakeUnpersistedFailStream(): AsyncGenerator<RecapPipelineStreamEvent> {
+      yield { type: 'error', message: '服务内部错误，请稍后重试' }
+      yield { type: 'done' }
+    }
+    streamMocks.rerunStream.mockImplementation(() => fakeUnpersistedFailStream())
+    const onDone = vi.fn()
+
+    await startRecapPipelineRerun('2026-10-08', 'index_style', {
+      seedArchive,
+      onDone,
+    })
+
+    const finalState = getRecapPipelineState().runsByDate['2026-10-08']!
+    expect(finalState.phase).toBe('error')
+    expect(finalState.finalStatus).toBeNull()
+    expect(finalState.error).toBe('服务内部错误，请稍后重试')
+    expect(finalState.currentStage).toBeNull()
+    expect(finalState.baselineArchiveFingerprint).toBe(getArchiveFingerprint(seedArchive))
+    expect(finalState.stages.index_style.status).toBe('done')
+    expect(finalState.stages.index_style.hasFreshSlice).toBe(false)
+    expect(finalState.stages.index_style.output?.verdict_tag).toBe('旧归档结论完好')
+    expect(onDone).toHaveBeenCalledWith('2026-10-08', null)
+  })
+
+  it('marks running stage error with null output if unpersisted failure happens after a fresh stage_slice', async () => {
+    const seedArchive: RecapPipelineArchive = {
+      as_of: '2026-10-08',
+      status: 'completed',
+      updated_at: '2026-10-08T16:30:00+08:00',
+      evening_report_available: true,
+      degraded_without_evening_report: false,
+      stages: {
+        index_style: {
+          status: 'done',
+          elapsed_ms: 700,
+          data_slice: { version: 'old' },
+          upstream_tags: [],
+          injected_memories_snapshot: [],
+          output: {
+            stage: 'index_style',
+            verdict_tag: '旧结论不得混显',
+            summary_80c: '旧结论',
+            key_points: ['旧要点'],
+            cited_memory_ids: [],
+          },
+          stale_upstream: false,
+          error: null,
+        },
+      },
+    }
+    async function* fakeAfterSliceFailStream(): AsyncGenerator<RecapPipelineStreamEvent> {
+      yield { type: 'stage_start', stage: 'index_style', index: 1 }
+      yield {
+        type: 'stage_slice',
+        stage: 'index_style',
+        data_slice: { version: 'new-slice' },
+        upstream_tags: [],
+        injected_memories_snapshot: [],
+      }
+      yield { type: 'error', message: '服务内部错误，请稍后重试' }
+      yield { type: 'done' }
+    }
+    streamMocks.rerunStream.mockImplementation(() => fakeAfterSliceFailStream())
+    const onDone = vi.fn()
+
+    await startRecapPipelineRerun('2026-10-08', 'index_style', {
+      seedArchive,
+      onDone,
+    })
+
+    const finalState = getRecapPipelineState().runsByDate['2026-10-08']!
+    expect(finalState.phase).toBe('error')
+    expect(finalState.finalStatus).toBeNull()
+    expect(finalState.baselineArchiveFingerprint).toBe(getArchiveFingerprint(seedArchive))
+    expect(finalState.stages.index_style.status).toBe('error')
+    expect(finalState.stages.index_style.hasFreshSlice).toBe(true)
+    expect(finalState.stages.index_style.output).toBeNull()
+    expect(finalState.stages.index_style.data_slice).toEqual({ version: 'new-slice' })
+    expect(onDone).toHaveBeenCalledWith('2026-10-08', null)
+  })
+
+  it('records baselineArchiveFingerprint and hasFreshSlice=false when 409 conflict rejects before streaming', async () => {
+    const seedArchive: RecapPipelineArchive = {
+      as_of: '2026-10-08',
+      status: 'completed',
+      updated_at: '2026-10-08T16:30:00+08:00',
+      evening_report_available: true,
+      degraded_without_evening_report: false,
+      stages: {
+        index_style: {
+          status: 'done',
+          elapsed_ms: 700,
+          data_slice: { version: 'old' },
+          upstream_tags: [],
+          injected_memories_snapshot: [],
+          output: {
+            stage: 'index_style',
+            verdict_tag: '旧归档结论完好',
+            summary_80c: '旧结论',
+            key_points: ['旧要点'],
+            cited_memory_ids: [],
+          },
+          stale_upstream: false,
+          error: null,
+        },
+      },
+    }
+    streamMocks.rerunStream.mockImplementation(async function* () {
+      throw new Error('409: 该日期正在运行四步研判，请稍后重试')
+    })
+
+    await startRecapPipelineRerun('2026-10-08', 'index_style', { seedArchive })
+
+    const finalState = getRecapPipelineState().runsByDate['2026-10-08']!
+    expect(finalState.phase).toBe('error')
+    expect(finalState.finalStatus).toBeNull()
+    expect(finalState.error).toContain('409')
+    expect(finalState.baselineArchiveFingerprint).toBe(getArchiveFingerprint(seedArchive))
+    expect(finalState.baselineKnown).toBe(true)
+    expect(finalState.baselineStageFingerprints.index_style).toBe(getStageFingerprint(seedArchive.stages.index_style))
+    expect(finalState.stages.index_style.status).toBe('done')
+    expect(finalState.stages.index_style.hasFreshSlice).toBe(false)
+  })
+
+  it('distinguishes unknown baseline from confirmed not_run baseline and records per-stage fingerprints', async () => {
+    async function* fakeInterruptedStream(): AsyncGenerator<RecapPipelineStreamEvent> {
+      yield { type: 'stage_start', stage: 'index_style', index: 1 }
+      yield {
+        type: 'stage_slice',
+        stage: 'index_style',
+        data_slice: { fresh: true },
+        upstream_tags: [],
+        injected_memories_snapshot: [],
+      }
+    }
+    streamMocks.runStream.mockImplementation(() => fakeInterruptedStream())
+
+    // 未传入已确认基准 -> baselineKnown 为 false
+    await startRecapPipelineRun('2026-10-08', '')
+    const unknownState = getRecapPipelineState().runsByDate['2026-10-08']!
+    expect(unknownState.baselineKnown).toBe(false)
+    expect(unknownState.baselineArchiveFingerprint).toBeNull()
+    expect(unknownState.baselineStageFingerprints).toEqual({
+      index_style: null,
+      abnormal_ecology: null,
+      branch_verdict: null,
+      core_expectation: null,
+    })
+    expect(unknownState.stages.index_style.hasFreshSlice).toBe(true)
+    expect(unknownState.stages.index_style.output).toBeNull()
+
+    // 明确传入已确认的 not_run 基准 -> baselineKnown 为 true 并保留查询基准元数据
+    const notRunPayload = { status: 'not_run', date: '2026-10-09' }
+    await startRecapPipelineRun('2026-10-09', '', undefined, {
+      baselineKnown: true,
+      baselineArchive: null,
+      baselineArchiveData: notRunPayload,
+      baselineArchiveUpdatedAt: 123456,
+    })
+    const knownEmptyState = getRecapPipelineState().runsByDate['2026-10-09']!
+    expect(knownEmptyState.baselineKnown).toBe(true)
+    expect(knownEmptyState.baselineArchiveFingerprint).toBeNull()
+    expect(knownEmptyState.baselineArchiveData).toBe(notRunPayload)
+    expect(knownEmptyState.baselineArchiveUpdatedAt).toBe(123456)
+  })
+
+  it('ignores stale_upstream-only changes in getStageFingerprint while detecting real stage execution changes', () => {
+    const baseStage = {
+      status: 'done' as const,
+      elapsed_ms: 820,
+      data_slice: { regime: 'bypass_preferred' },
+      upstream_tags: [{ stage: 'index_style' as const, verdict_tag: '良性震荡轮动', summary_80c: '旧上游' }],
+      injected_memories_snapshot: [],
+      output: {
+        stage: 'abnormal_ecology' as const,
+        verdict_tag: '绕异动抱团占优',
+        summary_80c: '原结论',
+        key_points: ['原要点'],
+        cited_memory_ids: [],
+      },
+      stale_upstream: false,
+      error: null,
+    }
+    expect(getStageFingerprint({ ...baseStage, stale_upstream: true })).toBe(getStageFingerprint(baseStage))
+    expect(
+      getStageFingerprint({
+        ...baseStage,
+        output: { ...baseStage.output, verdict_tag: '新执行结论' },
+      }),
+    ).not.toBe(getStageFingerprint(baseStage))
+  })
+
+  it('keeps streamClosed=false between done event and stream EOF, then flips to true and records sync baseline', async () => {
+    let releaseEof!: () => void
+    const eofGate = new Promise<void>(resolve => { releaseEof = resolve })
+    async function* fakePendingEofStream(): AsyncGenerator<RecapPipelineStreamEvent> {
+      yield { type: 'stage_start', stage: 'index_style', index: 1 }
+      yield { type: 'error', stage: 'index_style', code: 'STAGE_SCHEMA_INVALID', message: '校验失败' }
+      yield { type: 'done', as_of: '2026-10-08', status: 'partial' }
+      await eofGate
+    }
+    streamMocks.runStream.mockImplementation(() => fakePendingEofStream())
+
+    const onDone = vi.fn(() => {
+      markRecapPipelineSyncBaseline('2026-10-08', 3)
+    })
+    const runPromise = startRecapPipelineRun('2026-10-08', '', onDone, { baselineKnown: true })
+    await new Promise(r => setTimeout(r, 0))
+
+    const midState = getRecapPipelineState().runsByDate['2026-10-08']!
+    expect(midState.phase).toBe('error')
+    expect(midState.finalStatus).toBe('partial')
+    expect(midState.streamClosed).toBe(false)
+    expect(midState.terminalArchiveUpdateCount).toBeNull()
+    expect(onDone).not.toHaveBeenCalled()
+
+    releaseEof()
+    await runPromise
+
+    const doneState = getRecapPipelineState().runsByDate['2026-10-08']!
+    expect(doneState.streamClosed).toBe(true)
+    expect(doneState.terminalArchiveUpdateCount).toBe(3)
+    expect(onDone).toHaveBeenCalledWith('2026-10-08', 'partial')
+  })
+})

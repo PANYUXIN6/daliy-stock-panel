@@ -143,3 +143,48 @@ def test_legacy_schema_migration_preserves_rows_without_claiming_reserved_cost(t
     assert usage["unreported_calls"] == usage["unpriced_calls"] == 1
     assert usage["estimated_cost_cny"] == "0.000000"
     assert CreditStore(tmp_path).usage_for_users(users, now=now)[user_id] == usage
+
+
+def test_begin_admin_background_task_creates_and_settles_without_session(ledger):
+    store, accounts, admin, guest, now = ledger
+    # 即使管理员当前无有效 HTTP 会话，后台任务仍可按 owner_id 创建并正常记账结算
+    accounts.revoke_session(admin.session_token)
+
+    req_id = "recap-auto-2026-10-31-a1b2c3d4"
+    task = store.begin_admin_background_task(admin.id, "market_recap", req_id, now=now)
+    call = task.reserve_call(1200, 600)
+    task.settle_call(call.id, 3600, prompt_tokens=1000, completion_tokens=200)
+    task.finish("success")
+
+    usage = store.usage_for_users([accounts.get_user(admin.id)], now=now)[admin.id]
+    assert usage["total_tokens"] == 1200
+    assert usage["total_calls"] == 1
+    assert usage["estimated_cost_cny"] == "0.003600"
+
+    # 幂等去重与参数校验
+    with pytest.raises(CreditError) as dup:
+        store.begin_admin_background_task(admin.id, "market_recap", req_id, now=now)
+    assert dup.value.code == "AI_REQUEST_ALREADY_USED"
+
+    with pytest.raises(CreditError) as bad_req:
+        store.begin_admin_background_task(admin.id, "market_recap", "short", now=now)
+    assert bad_req.value.code == "AI_REQUEST_INVALID"
+
+    with pytest.raises(CreditError) as bad_feat:
+        store.begin_admin_background_task(admin.id, "unknown_feature", "recap-auto-2026-10-31-11111111", now=now)
+    assert bad_feat.value.code == "AI_FEATURE_INVALID"
+
+    # 非管理员、不存在或已停用账号必须拒绝
+    for invalid_id in (guest.id, "nonexistent-user-id", ""):
+        with pytest.raises(auth.AuthError) as denied:
+            store.begin_admin_background_task(invalid_id, "market_recap", "recap-auto-2026-10-31-22222222", now=now)
+        assert denied.value.status == 403
+        assert denied.value.code == "ADMIN_REQUIRED"
+
+    # 停用管理员后也拒绝
+    with accounts._connection(True) as db:
+        db.execute("UPDATE users SET is_active=0 WHERE id=?", (admin.id,))
+    with pytest.raises(auth.AuthError) as inactive:
+        store.begin_admin_background_task(admin.id, "market_recap", "recap-auto-2026-10-31-33333333", now=now)
+    assert inactive.value.status == 403
+    assert inactive.value.code == "ADMIN_REQUIRED"

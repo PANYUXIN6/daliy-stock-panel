@@ -6,16 +6,22 @@
  *  - 摘要数据:GET /api/market-recap/publication
  *  - 报告流式:POST /api/market-recap/analyze
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
-  BookOpenCheck, RefreshCw, Sparkles, Trash2, History, ChevronRight, AlertTriangle,
-  Wand2, Copy, Download, Clock, X, Check, Trophy, ChevronDown, ChevronUp,
+  BookMarked, BookOpenCheck, Calendar, RefreshCw, Sparkles, Trash2, History, ChevronRight, AlertTriangle,
+  Wand2, Copy, Download, Clock, X, Check, Trophy, ChevronDown, ChevronUp, Play, Send, Layers,
 } from 'lucide-react'
 
-import { api, type OverviewMarket, type AiReviewReport, type DragonTigerStockItem } from '@/lib/api'
+import {
+  api,
+  type OverviewMarket,
+  type AiReviewReport,
+  type DragonTigerStockItem,
+  type StageId,
+} from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { cn } from '@/lib/cn'
 import { fmtPct, fmtVolume, priceColorClass } from '@/lib/format'
@@ -31,10 +37,75 @@ import { useAiFeature } from '@/lib/useAiCredits'
 import { AiCreditHint } from '@/components/AiCreditHint'
 import { useCurrentUser } from '@/lib/auth'
 import { ReviewPromptDialog } from '@/components/ReviewPromptDialog'
+import { PipelineStageCard } from '@/components/review/PipelineStageCard'
+import { MemoryPlaybookDrawer } from '@/components/review/MemoryPlaybookDrawer'
+import { DistillDraftModal } from '@/components/review/DistillDraftModal'
+import {
+  DEFAULT_PIPELINE_RUN_KEY,
+  STAGE_IDS,
+  cancelRecapPipelineRun,
+  clearRecapPipelineRun,
+  getStageFingerprint,
+  isStageId,
+  markRecapPipelineSyncBaseline,
+  stageResultToRuntime,
+  startRecapPipelineRerun,
+  startRecapPipelineRun,
+  type PipelineStageRuntime,
+} from '@/lib/recapPipelineStore'
+import { useRecapPipelineStore } from '@/lib/useRecapPipelineStore'
 import {
   startReviewGeneration, resetReview, isReviewGenerating, cancelReviewGeneration,
   type ReviewPhase,
 } from '@/lib/reviewStore'
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+type ReviewTab = 'pipeline' | 'free'
+
+const archiveQueryInstanceIds = new WeakMap<object, number>()
+let nextArchiveQueryInstanceId = 1
+
+function getArchiveQueryInstanceId(query: object | undefined): number | null {
+  if (!query) return null
+  let id = archiveQueryInstanceIds.get(query)
+  if (id == null) {
+    id = nextArchiveQueryInstanceId++
+    archiveQueryInstanceIds.set(query, id)
+  }
+  return id
+}
+
+interface ArchiveQueryLike {
+  state: {
+    status: string
+    fetchStatus: string
+    isInvalidated: boolean
+    error: unknown
+    dataUpdateCount: number
+  }
+}
+
+function hasPostTerminalArchiveRefresh(
+  targetQuery: ArchiveQueryLike | undefined,
+  terminalQueryId: number | null,
+  terminalUpdateCount: number | null,
+): boolean {
+  if (!targetQuery || terminalUpdateCount === null) return false
+  const state = targetQuery.state
+  if (
+    state.status !== 'success'
+    || state.fetchStatus !== 'idle'
+    || state.isInvalidated
+    || state.error != null
+  ) {
+    return false
+  }
+  const currentQueryId = getArchiveQueryInstanceId(targetQuery)
+  if (terminalQueryId === null || currentQueryId !== terminalQueryId) {
+    return state.dataUpdateCount > 0
+  }
+  return state.dataUpdateCount > terminalUpdateCount
+}
 
 // ================================================================
 // 涨跌幅格式化(注意单位差异)
@@ -73,7 +144,20 @@ export function Review() {
   const user = useCurrentUser()
   const isAdmin = user?.role === 'admin'
   const canEditPrompt = Boolean(user)
+  const [searchParams, setSearchParams] = useSearchParams()
+  const [activeTab, setActiveTab] = useState<ReviewTab>('pipeline')
   const [showPrompt, setShowPrompt] = useState(false)
+  const [showMemoryDrawer, setShowMemoryDrawer] = useState(false)
+  const [showDistillModal, setShowDistillModal] = useState(false)
+  const [pipelineFocus, setPipelineFocus] = useState('')
+  const [expandedAudits, setExpandedAudits] = useState<Partial<Record<StageId, boolean>>>(() => {
+    const stageParam = searchParams.get('stage')
+    return isStageId(stageParam) ? { [stageParam]: true } : {}
+  })
+  const [highlightedStage, setHighlightedStage] = useState<StageId | null>(() => {
+    const stageParam = searchParams.get('stage')
+    return isStageId(stageParam) ? stageParam : null
+  })
   const quota = useAiFeature('market_recap')
   const qc = useQueryClient()
   const [today, setToday] = useState(() => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date()))
@@ -84,6 +168,38 @@ export function Review() {
     }, Math.max(0, nextMidnight - Date.now()))
     return () => clearTimeout(timer)
   }, [today])
+
+  const [manualDate, setManualDate] = useState<string | null>(() => {
+    const param = searchParams.get('date')
+    return param && ISO_DATE_RE.test(param) ? param : null
+  })
+
+  const urlDateParam = searchParams.get('date')
+  const urlStageParam = searchParams.get('stage')
+
+  useEffect(() => {
+    if (urlDateParam && ISO_DATE_RE.test(urlDateParam)) {
+      setManualDate(urlDateParam)
+    }
+    if (isStageId(urlStageParam)) {
+      setActiveTab('pipeline')
+      setExpandedAudits(prev => (prev[urlStageParam] ? prev : { ...prev, [urlStageParam]: true }))
+      setHighlightedStage(urlStageParam)
+    }
+  }, [urlDateParam, urlStageParam])
+
+  const selectPipelineDate = useCallback((nextDate: string) => {
+    if (!ISO_DATE_RE.test(nextDate)) return
+    setManualDate(nextDate)
+    setHighlightedStage(null)
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev)
+      next.set('date', nextDate)
+      next.delete('stage')
+      return next
+    }, { replace: true })
+  }, [setSearchParams])
+
   const asOf = today
   const [focus, setFocus] = useState('')
   // 生成状态走全局 store:切走页面流不中断,回来可恢复
@@ -91,13 +207,198 @@ export function Review() {
   const [viewing, setViewing] = useState<AiReviewReport | null>(null)  // 查看历史报告
   const reportEndRef = useRef<HTMLDivElement>(null)
 
-  const publicationDate = viewing?.as_of ?? today
+  // 四步白盒复盘查询：严格区分「用户主动选择的日期 (manualDate)」与「后端确认的默认交易日 (confirmedDefaultDate)」
+  const [hasMounted, setHasMounted] = useState(false)
+  const pipelineDatesQuery = useQuery<{ dates: string[]; default_date?: string | null }>({
+    queryKey: QK.recapPipelineDates,
+    queryFn: () => api.recapPipelineDates(),
+    staleTime: 15_000,
+    refetchOnMount: true,
+  })
+  useEffect(() => {
+    setHasMounted(true)
+  }, [])
+  const defaultTradeDate = useMemo(() => {
+    const candidate = pipelineDatesQuery.data?.default_date
+    return candidate && ISO_DATE_RE.test(candidate) ? candidate : null
+  }, [pipelineDatesQuery.data])
+  const isConfirmingDefaultDate = !manualDate && (
+    pipelineDatesQuery.isPending
+    || pipelineDatesQuery.isFetching
+    || (!hasMounted && pipelineDatesQuery.isStale)
+  )
+  const isDefaultDateError = !manualDate
+    && !isConfirmingDefaultDate
+    && (pipelineDatesQuery.isError || !defaultTradeDate)
+  const confirmedDefaultDate = (!isConfirmingDefaultDate && !pipelineDatesQuery.isError)
+    ? defaultTradeDate
+    : null
+  const confirmedTargetDate = manualDate ?? confirmedDefaultDate
+  const pipelineStore = useRecapPipelineStore()
+  const viewDate = confirmedTargetDate
+    ?? (
+      !manualDate
+      && hasMounted
+      && defaultTradeDate
+      && Boolean(pipelineStore.runsByDate[defaultTradeDate])
+        ? defaultTradeDate
+        : null
+    )
+  const [archiveMountedDate, setArchiveMountedDate] = useState<string | null>(null)
+  const pipelineArchiveQuery = useQuery({
+    queryKey: QK.recapPipelineArchive(viewDate ?? undefined),
+    queryFn: () => api.recapPipelineArchive(viewDate!),
+    enabled: Boolean(viewDate),
+    staleTime: 10_000,
+    refetchOnMount: true,
+  })
+  useEffect(() => {
+    setArchiveMountedDate(viewDate)
+  }, [viewDate])
+  const pipelineRunKey = viewDate ?? DEFAULT_PIPELINE_RUN_KEY
+
+  const publicationDate = activeTab === 'pipeline' ? (viewDate ?? undefined) : (viewing?.as_of ?? today)
   // 市场摘要与所查看的报告日期一致，不借用其他日期的快照。
   const publication = useQuery({
     queryKey: QK.reviewPublication(publicationDate),
     queryFn: () => api.reviewPublication(publicationDate),
+    enabled: activeTab !== 'pipeline' || Boolean(viewDate),
     staleTime: 5_000,
   })
+
+  const directPipelineRun = pipelineStore.runsByDate[pipelineRunKey] ?? null
+  const defaultKeyRun = pipelineRunKey !== DEFAULT_PIPELINE_RUN_KEY
+    ? pipelineStore.runsByDate[DEFAULT_PIPELINE_RUN_KEY] ?? null
+    : null
+  const matchesDefaultKeyRun = Boolean(
+    !directPipelineRun
+    && defaultKeyRun
+    && (
+      defaultKeyRun.phase === 'running'
+        ? (!manualDate || defaultKeyRun.asOf === viewDate || (confirmedDefaultDate != null && manualDate === confirmedDefaultDate))
+        : (!manualDate && (defaultKeyRun.asOf === viewDate || defaultKeyRun.asOf === DEFAULT_PIPELINE_RUN_KEY))
+    ),
+  )
+  const activePipelineRunKey = matchesDefaultKeyRun ? DEFAULT_PIPELINE_RUN_KEY : pipelineRunKey
+  const livePipelineRun = directPipelineRun ?? (matchesDefaultKeyRun ? defaultKeyRun : null)
+  const runningOtherDates = useMemo(
+    () => Object.entries(pipelineStore.runsByDate)
+      .filter(([key, r]) => (
+        r.phase === 'running'
+        && key !== activePipelineRunKey
+        && key !== pipelineRunKey
+        && r.asOf !== viewDate
+      ))
+      .map(([, r]) => r.asOf),
+    [pipelineStore.runsByDate, activePipelineRunKey, pipelineRunKey, viewDate],
+  )
+  const pipelineArchive = viewDate && pipelineArchiveQuery.data?.status === 'ok'
+    ? pipelineArchiveQuery.data.archive
+    : null
+  const isPipelineRunning = livePipelineRun?.phase === 'running'
+  const archiveQuery = viewDate
+    ? qc.getQueryCache().find({ queryKey: QK.recapPipelineArchive(viewDate), exact: true })
+    : undefined
+  const archiveQueryState = archiveQuery?.state
+  const isArchiveConfirming = Boolean(confirmedTargetDate) && (
+    pipelineArchiveQuery.isPending
+    || pipelineArchiveQuery.isFetching
+    || (archiveMountedDate !== confirmedTargetDate && pipelineArchiveQuery.isStale)
+  )
+  const isArchiveBaselineError = Boolean(confirmedTargetDate)
+    && !isArchiveConfirming
+    && pipelineArchiveQuery.isError
+  const isArchiveBaselineReady = Boolean(confirmedTargetDate)
+    && !isArchiveConfirming
+    && pipelineArchiveQuery.isSuccess
+    && !pipelineArchiveQuery.isError
+    && !archiveQueryState?.isInvalidated
+    && pipelineArchiveQuery.data != null
+  const startBlockedReason = isConfirmingDefaultDate
+    ? '正在确认最新可用交易日…'
+    : isDefaultDateError
+      ? '解析最新可用交易日失败，请重试或手动选择日期'
+      : !confirmedTargetDate
+        ? '请先确认研判日期'
+        : isArchiveConfirming
+          ? '正在加载该日归档状态…'
+          : isArchiveBaselineError
+            ? '加载该日归档状态失败，请先刷新重试'
+            : !isArchiveBaselineReady
+              ? '正在确认该日归档状态…'
+              : null
+  const canStartNewPipelineTask = Boolean(confirmedTargetDate) && isArchiveBaselineReady
+
+  const archiveRefreshedAfterRun = Boolean(
+    pipelineArchive
+    && pipelineArchiveQuery.isSuccess
+    && !pipelineArchiveQuery.isError
+    && !pipelineArchiveQuery.isFetching
+    && livePipelineRun
+    && livePipelineRun.phase !== 'running'
+    && livePipelineRun.streamClosed
+    && livePipelineRun.finalStatus !== null
+    && hasPostTerminalArchiveRefresh(
+      archiveQuery,
+      livePipelineRun.terminalArchiveQueryId,
+      livePipelineRun.terminalArchiveUpdateCount,
+    ),
+  )
+
+  useEffect(() => {
+    if (archiveRefreshedAfterRun && livePipelineRun) {
+      clearRecapPipelineRun(activePipelineRunKey)
+      if (livePipelineRun.asOf && livePipelineRun.asOf !== activePipelineRunKey) {
+        clearRecapPipelineRun(livePipelineRun.asOf)
+      }
+    }
+  }, [archiveRefreshedAfterRun, livePipelineRun, activePipelineRunKey])
+
+  const canServerStageSupersedeFreshSlice = useCallback((stage: StageId): boolean => {
+    if (!pipelineArchive || !pipelineArchive.stages?.[stage]) return false
+    if (!livePipelineRun || !livePipelineRun.baselineKnown) return false
+    return getStageFingerprint(pipelineArchive.stages[stage]) !== livePipelineRun.baselineStageFingerprints[stage]
+  }, [pipelineArchive, livePipelineRun])
+
+  const displayedStages = useMemo<Record<StageId, PipelineStageRuntime>>(() => {
+    const out = {} as Record<StageId, PipelineStageRuntime>
+    for (const stage of STAGE_IDS) {
+      if (livePipelineRun?.phase === 'running') {
+        out[stage] = livePipelineRun.stages[stage]
+      } else if (livePipelineRun && !archiveRefreshedAfterRun) {
+        if (livePipelineRun.phase === 'error') {
+          if (livePipelineRun.finalStatus !== null) {
+            out[stage] = livePipelineRun.stages[stage].status !== 'idle'
+              ? livePipelineRun.stages[stage]
+              : stageResultToRuntime(pipelineArchive?.stages?.[stage])
+          } else if (livePipelineRun.stages[stage].hasFreshSlice && !canServerStageSupersedeFreshSlice(stage)) {
+            out[stage] = livePipelineRun.stages[stage]
+          } else if (pipelineArchive) {
+            out[stage] = stageResultToRuntime(pipelineArchive.stages?.[stage])
+          } else {
+            out[stage] = livePipelineRun.stages[stage]
+          }
+        } else if (livePipelineRun.phase === 'done') {
+          out[stage] = livePipelineRun.stages[stage].status !== 'idle'
+            ? livePipelineRun.stages[stage]
+            : stageResultToRuntime(pipelineArchive?.stages?.[stage])
+        } else {
+          out[stage] = stageResultToRuntime(pipelineArchive?.stages?.[stage])
+        }
+      } else {
+        out[stage] = stageResultToRuntime(pipelineArchive?.stages?.[stage])
+      }
+    }
+    return out
+  }, [livePipelineRun, pipelineArchive, archiveRefreshedAfterRun, canServerStageSupersedeFreshSlice])
+
+  // 命中 URL ?stage= 参数后，待卡片渲染完成自动滚动定位
+  useEffect(() => {
+    if (!highlightedStage || activeTab !== 'pipeline') return
+    if (!pipelineArchive && !livePipelineRun) return
+    const el = document.getElementById(`recap-stage-${highlightedStage}`)
+    el?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+  }, [highlightedStage, activeTab, pipelineArchive, livePipelineRun])
 
   // 历史报告
   const historyQuery = useQuery<{ reports: AiReviewReport[] }>({
@@ -173,6 +474,135 @@ export function Review() {
     onError: () => { /* request() 已 toast */ },
   })
 
+  // ===== 四步白盒复盘操作 =====
+  const recapAutoRunEnabled = Boolean(prefs.data?.recap_pipeline_auto_run?.enabled)
+  const autoRunMut = useMutation({
+    mutationFn: (enabled: boolean) => api.updateRecapPipelineAutoRun(enabled),
+    onSuccess: data => {
+      qc.invalidateQueries({ queryKey: QK.preferences })
+      toast(data.enabled ? '已开启盘后自动四步研判' : '已关闭盘后自动四步研判', 'success')
+    },
+    onError: () => { /* request() 已 toast */ },
+  })
+
+  const pushPipelineMut = useMutation({
+    mutationFn: (date: string) => api.recapPipelinePush(date),
+    onSuccess: res => {
+      if (res.pushed) {
+        const sentCount = res.channels.filter(c => c.status === 'sent').length
+        toast(`已推送复盘简报（${sentCount || res.channels.length} 个渠道）`, 'success')
+      } else if (res.channels.length === 0) {
+        toast('未配置复盘推送渠道，请先在设置中配置')
+      } else {
+        toast('复盘简报推送失败，请检查渠道配置', 'error')
+      }
+    },
+    onError: () => { /* request() 已 toast */ },
+  })
+
+  const syncPipelineQueries = useCallback(async (
+    runKey: string,
+    resolvedAsOf: string,
+    status: 'completed' | 'partial' | 'failed' | null,
+  ) => {
+    const targetDate = (resolvedAsOf && ISO_DATE_RE.test(resolvedAsOf))
+      ? resolvedAsOf
+      : (runKey && ISO_DATE_RE.test(runKey) ? runKey : null)
+    const targetArchiveKey = targetDate ? QK.recapPipelineArchive(targetDate) : null
+    const preRefreshQuery = targetArchiveKey
+      ? qc.getQueryCache().find({ queryKey: targetArchiveKey, exact: true })
+      : undefined
+    const preRefreshQueryId = getArchiveQueryInstanceId(preRefreshQuery)
+    const preRefreshUpdateCount = preRefreshQuery?.state.dataUpdateCount ?? 0
+    if (status === 'completed' || status === 'partial' || status === 'failed') {
+      markRecapPipelineSyncBaseline(runKey, preRefreshUpdateCount, preRefreshQueryId)
+      if (resolvedAsOf && resolvedAsOf !== runKey) {
+        markRecapPipelineSyncBaseline(resolvedAsOf, preRefreshUpdateCount, preRefreshQueryId)
+      }
+    }
+    const invalidations: Promise<unknown>[] = [
+      qc.invalidateQueries({ queryKey: QK.recapPipelineDates }),
+    ]
+    if (targetArchiveKey) {
+      invalidations.push(qc.invalidateQueries({ queryKey: targetArchiveKey }))
+    }
+    if (resolvedAsOf && ISO_DATE_RE.test(resolvedAsOf)) {
+      invalidations.push(qc.invalidateQueries({ queryKey: QK.recapPipelineSummary(resolvedAsOf) }))
+    }
+    if (runKey && ISO_DATE_RE.test(runKey) && runKey !== targetDate) {
+      invalidations.push(qc.invalidateQueries({ queryKey: QK.recapPipelineArchive(runKey) }))
+    }
+    await Promise.all(invalidations)
+    if (status === 'completed' || status === 'partial' || status === 'failed') {
+      const targetQueryAfter = targetArchiveKey
+        ? qc.getQueryCache().find({ queryKey: targetArchiveKey, exact: true })
+        : undefined
+      const archiveRefreshed = hasPostTerminalArchiveRefresh(
+        targetQueryAfter,
+        preRefreshQueryId,
+        preRefreshUpdateCount,
+      )
+      if (archiveRefreshed) {
+        clearRecapPipelineRun(runKey)
+        if (resolvedAsOf && resolvedAsOf !== runKey) {
+          clearRecapPipelineRun(resolvedAsOf)
+        }
+      }
+    }
+  }, [qc])
+
+  const handleRunPipeline = useCallback(() => {
+    if (!isAdmin || isPipelineRunning || !canStartNewPipelineTask || !confirmedTargetDate || !quota.available) return
+    const targetDate = confirmedTargetDate
+    const runKey = targetDate
+    const onDone = (resolvedAsOf: string, status: 'completed' | 'partial' | 'failed' | null) => {
+      syncPipelineQueries(runKey, resolvedAsOf, status).catch(() => { /* 静默 */ })
+    }
+    void startRecapPipelineRun(targetDate, pipelineFocus, onDone, {
+      baselineKnown: true,
+      baselineArchive: pipelineArchive,
+      baselineArchiveData: pipelineArchiveQuery.data,
+      baselineArchiveUpdatedAt: pipelineArchiveQuery.dataUpdatedAt,
+    })
+  }, [
+    isAdmin,
+    isPipelineRunning,
+    canStartNewPipelineTask,
+    confirmedTargetDate,
+    quota.available,
+    pipelineFocus,
+    pipelineArchive,
+    pipelineArchiveQuery.data,
+    pipelineArchiveQuery.dataUpdatedAt,
+    syncPipelineQueries,
+  ])
+
+  const handleRerunStage = useCallback((stage: StageId) => {
+    if (!isAdmin || isPipelineRunning || !canStartNewPipelineTask || !confirmedTargetDate || !quota.available) return
+    const targetDate = confirmedTargetDate
+    void startRecapPipelineRerun(targetDate, stage, {
+      focus: pipelineFocus,
+      seedArchive: pipelineArchive,
+      baselineKnown: true,
+      baselineArchiveData: pipelineArchiveQuery.data,
+      baselineArchiveUpdatedAt: pipelineArchiveQuery.dataUpdatedAt,
+      onDone: (resolvedAsOf, status) => {
+        syncPipelineQueries(targetDate, resolvedAsOf, status).catch(() => { /* 静默 */ })
+      },
+    })
+  }, [
+    isAdmin,
+    isPipelineRunning,
+    canStartNewPipelineTask,
+    confirmedTargetDate,
+    quota.available,
+    pipelineArchive,
+    pipelineArchiveQuery.data,
+    pipelineArchiveQuery.dataUpdatedAt,
+    pipelineFocus,
+    syncPipelineQueries,
+  ])
+
   // 自动滚动到报告底部(streaming 时)
   useEffect(() => {
     if (phase === 'streaming') {
@@ -237,11 +667,15 @@ export function Review() {
   }, [])
 
   const isGenerating = phase === 'loading' || phase === 'streaming'
-  const displayDate = publicationDate
+  const displayDate = activeTab === 'pipeline'
+    ? (viewDate ?? '最新交易日')
+    : (viewing?.as_of ?? today)
   // 龙虎榜跟随复盘目标日 (历史复盘联动当期榜单); 非 ISO 日期(如"最新")取最近一期
   const dtDate = /^\d{4}-\d{2}-\d{2}$/.test(displayDate ?? '') ? displayDate : undefined
   const [previewSymbol, setPreviewSymbol] = useState<string | null>(null)
-  const data = publication.data?.published ? publication.data.overview : null
+  const data = (activeTab !== 'pipeline' || Boolean(viewDate)) && publication.data?.published
+    ? publication.data.overview
+    : null
   // 主区域显示的内容:viewing(查看历史)优先于 store 的生成 content,
   // 这样点历史报告不会覆盖后台生成中的流。
   const displayContent = viewing?.content ?? content
@@ -250,52 +684,176 @@ export function Review() {
     <>
       <PageHeader
         title="AI 复盘"
-        titleExtra={<Sparkles className="h-4 w-4 text-accent" />}
+        titleExtra={
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-accent" />
+            <div
+              role="tablist"
+              aria-label="复盘模式切换"
+              className="inline-flex items-center gap-0.5 rounded-full border border-border/70 bg-base/80 p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'pipeline'}
+                onClick={() => setActiveTab('pipeline')}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] transition-all',
+                  activeTab === 'pipeline'
+                    ? 'bg-accent text-white font-medium shadow-sm'
+                    : 'text-secondary hover:text-foreground',
+                )}
+              >
+                <Layers className="h-3 w-3" />
+                四步白盒研判
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'free'}
+                onClick={() => setActiveTab('free')}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] transition-all',
+                  activeTab === 'free'
+                    ? 'bg-accent text-white font-medium shadow-sm'
+                    : 'text-secondary hover:text-foreground',
+                )}
+              >
+                <BookOpenCheck className="h-3 w-3" />
+                自由复盘报告
+              </button>
+            </div>
+          </div>
+        }
         subtitle={`${displayDate}${data?.emotion ? ` · 情绪 ${data.emotion.label}` : ''}`}
         right={
-          <div className="flex flex-wrap items-center justify-end gap-1">
-            {canEditPrompt && <button
-              onClick={() => setShowPrompt(true)}
-              className="inline-flex items-center gap-1 rounded-btn border border-border bg-elevated px-2 py-1 text-[11px] text-secondary hover:text-foreground"
-            ><Wand2 className="h-3 w-3" />提示词</button>}
-            <button
-              onClick={() => { publication.refetch() }}
-              disabled={publication.isFetching}
-              className="inline-flex items-center gap-1 rounded-btn border border-border bg-elevated px-2 py-1 text-[11px] text-secondary transition-colors hover:text-foreground disabled:opacity-50"
-              title="刷新市场数据"
-            >
-              <RefreshCw className={cn('h-3 w-3', publication.isFetching && 'animate-spin')} />刷新
-            </button>
-            {isAdmin && <button
-              onClick={openSchedule}
-              className={cn(
-                'inline-flex items-center gap-1 rounded-btn border px-2 py-1 text-[11px] transition-colors',
-                reviewSched.enabled
-                  ? 'border-accent/40 bg-accent/10 text-accent hover:bg-accent/20'
-                  : 'border-border bg-elevated text-secondary hover:text-foreground',
+          activeTab === 'pipeline' ? (
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => setShowMemoryDrawer(true)}
+                className="inline-flex items-center gap-1 rounded-btn border border-border bg-elevated px-2.5 py-1 text-[11px] text-secondary transition-colors hover:text-foreground"
+              >
+                <BookMarked className="h-3 w-3" />
+                长期记忆卡
+              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setShowDistillModal(true)}
+                  disabled={!quota.available}
+                  title={quota.reason || '从外部复盘文本提炼记忆卡草稿'}
+                  className="inline-flex items-center gap-1 rounded-btn border border-border bg-elevated px-2.5 py-1 text-[11px] text-secondary transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Wand2 className="h-3 w-3" />
+                  复盘蒸馏
+                </button>
               )}
-              title={reviewSched.enabled ? `定时复盘已开启 · 每日 ${String(reviewSched.hour).padStart(2,'0')}:${String(reviewSched.minute).padStart(2,'0')}` : '定时复盘'}
-            >
-              <Clock className="h-3 w-3" />定时
-            </button>}
-            <button
-              onClick={generate}
-              disabled={isGenerating || !quota.available}
-              title={quota.reason || undefined}
-              className={cn(
-                'inline-flex items-center gap-1.5 rounded-btn px-3.5 py-1.5 text-xs font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed',
-                isGenerating
-                  ? 'border border-accent/40 bg-accent/10 text-accent cursor-not-allowed'
-                  : 'bg-accent text-white shadow-sm shadow-accent/25 hover:bg-accent/90 hover:shadow hover:shadow-accent/30',
+              {isAdmin && (
+                <div className="inline-flex items-center gap-1.5 rounded-btn border border-border bg-elevated px-2 py-1 text-[11px] text-secondary">
+                  <span>盘后自动研判</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label="盘后自动研判开关"
+                    aria-checked={recapAutoRunEnabled}
+                    disabled={autoRunMut.isPending || (!recapAutoRunEnabled && !quota.available)}
+                    title={!recapAutoRunEnabled && !quota.available ? (quota.reason || '请先配置 AI API Key') : '晚报发布后自动执行四步白盒研判（仅落盘不推送）'}
+                    onClick={() => autoRunMut.mutate(!recapAutoRunEnabled)}
+                    className={cn(
+                      'relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-50',
+                      recapAutoRunEnabled ? 'bg-accent' : 'bg-border',
+                    )}
+                  >
+                    <span className={cn(
+                      'inline-block h-3 w-3 transform rounded-full bg-white transition-transform',
+                      recapAutoRunEnabled ? 'translate-x-3.5' : 'translate-x-0.5',
+                    )} />
+                  </button>
+                </div>
               )}
-            >
-              {isGenerating ? (
-                <><RefreshCw className="h-3.5 w-3.5 animate-spin" />生成中…</>
-              ) : (
-                <><Sparkles className="h-3.5 w-3.5" />生成复盘</>
+              <button
+                type="button"
+                onClick={() => {
+                  void pipelineDatesQuery.refetch()
+                  if (viewDate) {
+                    void publication.refetch()
+                    void pipelineArchiveQuery.refetch()
+                  }
+                }}
+                disabled={publication.isFetching || pipelineArchiveQuery.isFetching || pipelineDatesQuery.isFetching}
+                className="inline-flex items-center gap-1 rounded-btn border border-border bg-elevated px-2 py-1 text-[11px] text-secondary transition-colors hover:text-foreground disabled:opacity-50"
+                title="刷新市场与归档数据"
+              >
+                <RefreshCw className={cn('h-3 w-3', (publication.isFetching || pipelineArchiveQuery.isFetching || pipelineDatesQuery.isFetching) && 'animate-spin')} />
+                刷新
+              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={handleRunPipeline}
+                  disabled={isPipelineRunning || !canStartNewPipelineTask || !quota.available}
+                  title={startBlockedReason ?? (quota.reason || undefined)}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded-btn px-3.5 py-1.5 text-xs font-medium transition-all disabled:cursor-not-allowed disabled:opacity-50',
+                    isPipelineRunning
+                      ? 'border border-accent/40 bg-accent/10 text-accent'
+                      : 'bg-accent text-white shadow-sm shadow-accent/25 hover:bg-accent/90',
+                  )}
+                >
+                  {isPipelineRunning ? (
+                    <><RefreshCw className="h-3.5 w-3.5 animate-spin" />研判中…</>
+                  ) : (
+                    <><Play className="h-3.5 w-3.5" />运行四步研判</>
+                  )}
+                </button>
               )}
-            </button>
-          </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-end gap-1">
+              {canEditPrompt && <button
+                onClick={() => setShowPrompt(true)}
+                className="inline-flex items-center gap-1 rounded-btn border border-border bg-elevated px-2 py-1 text-[11px] text-secondary hover:text-foreground"
+              ><Wand2 className="h-3 w-3" />提示词</button>}
+              <button
+                onClick={() => { publication.refetch() }}
+                disabled={publication.isFetching}
+                className="inline-flex items-center gap-1 rounded-btn border border-border bg-elevated px-2 py-1 text-[11px] text-secondary transition-colors hover:text-foreground disabled:opacity-50"
+                title="刷新市场数据"
+              >
+                <RefreshCw className={cn('h-3 w-3', publication.isFetching && 'animate-spin')} />刷新
+              </button>
+              {isAdmin && <button
+                onClick={openSchedule}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-btn border px-2 py-1 text-[11px] transition-colors',
+                  reviewSched.enabled
+                    ? 'border-accent/40 bg-accent/10 text-accent hover:bg-accent/20'
+                    : 'border-border bg-elevated text-secondary hover:text-foreground',
+                )}
+                title={reviewSched.enabled ? `定时复盘已开启 · 每日 ${String(reviewSched.hour).padStart(2,'0')}:${String(reviewSched.minute).padStart(2,'0')}` : '定时复盘'}
+              >
+                <Clock className="h-3 w-3" />定时
+              </button>}
+              <button
+                onClick={generate}
+                disabled={isGenerating || !quota.available}
+                title={quota.reason || undefined}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-btn px-3.5 py-1.5 text-xs font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed',
+                  isGenerating
+                    ? 'border border-accent/40 bg-accent/10 text-accent cursor-not-allowed'
+                    : 'bg-accent text-white shadow-sm shadow-accent/25 hover:bg-accent/90 hover:shadow hover:shadow-accent/30',
+                )}
+              >
+                {isGenerating ? (
+                  <><RefreshCw className="h-3.5 w-3.5 animate-spin" />生成中…</>
+                ) : (
+                  <><Sparkles className="h-3.5 w-3.5" />生成复盘</>
+                )}
+              </button>
+            </div>
+          )
         }
       />
 
@@ -314,6 +872,255 @@ export function Review() {
           )}
           {(viewing || data) && <DragonTigerCard date={dtDate} onOpenStock={setPreviewSymbol} />}
 
+          {activeTab === 'pipeline' ? (
+            <div className="space-y-3">
+              {/* 日期选择与归档快捷切换栏 */}
+              <div className="flex flex-wrap items-center gap-2 rounded-card border border-border bg-surface/80 px-3.5 py-2.5">
+                <div className="inline-flex items-center gap-1.5 text-xs text-secondary">
+                  <Calendar className="h-3.5 w-3.5 text-accent" />
+                  <span>研判日期</span>
+                </div>
+                <input
+                  type="date"
+                  aria-label="选择研判日期"
+                  value={viewDate ?? ''}
+                  onChange={e => {
+                    if (e.target.value) selectPipelineDate(e.target.value)
+                  }}
+                  className="rounded-btn border border-border bg-base px-2.5 py-1 font-mono text-xs text-foreground focus:border-accent/50 focus:outline-none"
+                />
+                <select
+                  aria-label="已归档日期快捷选择"
+                  value={viewDate && (pipelineDatesQuery.data?.dates ?? []).includes(viewDate) ? viewDate : ''}
+                  onChange={e => {
+                    if (e.target.value) selectPipelineDate(e.target.value)
+                  }}
+                  className="rounded-btn border border-border bg-base px-2.5 py-1 text-xs text-foreground focus:border-accent/50 focus:outline-none"
+                >
+                  <option value="">
+                    {(pipelineDatesQuery.data?.dates?.length ?? 0) > 0
+                      ? `已归档日期 (${pipelineDatesQuery.data!.dates.length})`
+                      : '暂无历史归档（可直接选日运行）'}
+                  </option>
+                  {(pipelineDatesQuery.data?.dates ?? []).map(d => (
+                    <option key={d} value={d}>{d}</option>
+                  ))}
+                </select>
+                {pipelineArchive && (
+                  <span className="font-mono text-[10px] text-muted">
+                    更新于 {fmtArchivedAt(pipelineArchive.updated_at)}
+                  </span>
+                )}
+                {isPipelineRunning && isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      cancelRecapPipelineRun(activePipelineRunKey)
+                      if (viewDate) {
+                        void qc.invalidateQueries({ queryKey: QK.recapPipelineArchive(viewDate) })
+                      }
+                    }}
+                    className="ml-auto inline-flex items-center gap-1 rounded-btn border border-border bg-elevated px-2.5 py-1 text-[11px] text-secondary hover:text-foreground"
+                  >
+                    <X className="h-3 w-3" />
+                    取消本次运行
+                  </button>
+                )}
+              </div>
+
+              {/* 后台其他日期运行提示（按 asOf 隔离） */}
+              {runningOtherDates.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-btn border border-accent/30 bg-accent/10 px-3 py-2 text-xs text-accent">
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  <span>
+                    后台正在运行其他日期的四步研判：
+                    {runningOtherDates.map(d => (d === DEFAULT_PIPELINE_RUN_KEY ? '最新交易日' : d)).join('、')}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = runningOtherDates[0]
+                      if (ISO_DATE_RE.test(target)) {
+                        selectPipelineDate(target)
+                      } else {
+                        setManualDate(null)
+                        setHighlightedStage(null)
+                        setSearchParams(prev => {
+                          const next = new URLSearchParams(prev)
+                          next.delete('date')
+                          next.delete('stage')
+                          return next
+                        }, { replace: true })
+                      }
+                    }}
+                    className="ml-auto font-medium underline hover:opacity-80"
+                  >
+                    切换查看
+                  </button>
+                </div>
+              )}
+
+              {/* 管理员单次研判关注点 */}
+              {isAdmin && (
+                <div className="flex items-center gap-2 rounded-card border border-border bg-surface/80 px-3.5 py-2 transition-colors focus-within:border-accent/40">
+                  <Wand2 className="h-3.5 w-3.5 shrink-0 text-accent" />
+                  <input
+                    value={pipelineFocus}
+                    onChange={e => setPipelineFocus(e.target.value)}
+                    placeholder="可选：为本次四步研判或单步重跑补充关注点（如「重点核验连板高标分歧与中位承接」）"
+                    className="flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted/60"
+                  />
+                  {pipelineFocus && (
+                    <button
+                      type="button"
+                      onClick={() => setPipelineFocus('')}
+                      className="text-xs text-muted hover:text-foreground"
+                    >
+                      清除
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* 无 v4 晚报降级提示 */}
+              {pipelineArchive && (pipelineArchive.degraded_without_evening_report || !pipelineArchive.evening_report_available) && (
+                <div className="flex items-center gap-2 rounded-btn border border-warning/35 bg-warning/10 px-3 py-2 text-xs text-warning">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>目标日尚未发布 v4 晚报定稿，环节 3–4 已按盘眼与主线快照降级研判（缺少的个股预期差字段置空）。</span>
+                </div>
+              )}
+
+              {/* 全局流级错误提示 */}
+              {livePipelineRun?.phase === 'error' && !archiveRefreshedAfterRun && livePipelineRun.error && (
+                <div className="flex items-start gap-2 rounded-btn border border-danger/35 bg-danger/10 px-3 py-2.5 text-xs text-danger">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span className="flex-1 break-words">{livePipelineRun.error}</span>
+                </div>
+              )}
+
+              {/* 主内容区：确认默认日 / 默认日失败 / 加载归档 / 错误 / 空归档 / 四步卡片 */}
+              {!manualDate && isConfirmingDefaultDate && !livePipelineRun ? (
+                <div className="flex h-36 items-center justify-center gap-2 rounded-card border border-border bg-surface/80 text-xs text-muted">
+                  <RefreshCw className="h-4 w-4 animate-spin text-accent" />
+                  正在确认最新可用交易日…
+                </div>
+              ) : !manualDate && isDefaultDateError && !livePipelineRun ? (
+                <div className="rounded-card border border-danger/30 bg-surface/80 p-6 text-center text-xs text-danger">
+                  解析最新可用交易日失败，请重试或手动选择日期
+                  <button
+                    type="button"
+                    onClick={() => void pipelineDatesQuery.refetch()}
+                    className="ml-2 text-accent underline"
+                  >
+                    重试
+                  </button>
+                </div>
+              ) : pipelineArchiveQuery.isLoading && !livePipelineRun ? (
+                <div className="flex h-36 items-center justify-center gap-2 rounded-card border border-border bg-surface/80 text-xs text-muted">
+                  <RefreshCw className="h-4 w-4 animate-spin text-accent" />
+                  加载 {confirmedTargetDate ?? '最新交易日'} 四步白盒研判归档…
+                </div>
+              ) : pipelineArchiveQuery.isError && !livePipelineRun ? (
+                <div className="rounded-card border border-danger/30 bg-surface/80 p-6 text-center text-xs text-danger">
+                  加载四步白盒研判归档失败，请重试
+                  <button
+                    type="button"
+                    onClick={() => void pipelineArchiveQuery.refetch()}
+                    className="ml-2 text-accent underline"
+                  >
+                    重试
+                  </button>
+                </div>
+              ) : !pipelineArchive && !livePipelineRun ? (
+                <div className="flex flex-col items-center justify-center gap-3 rounded-card border border-border bg-surface/80 px-6 py-12 text-center">
+                  <div className="grid h-14 w-14 place-items-center rounded-2xl border border-accent/30 bg-accent/10">
+                    <Layers className="h-7 w-7 text-accent" />
+                  </div>
+                  <div className="text-sm font-semibold text-foreground">
+                    {confirmedTargetDate ?? '最新交易日'} 暂无四步白盒研判归档
+                  </div>
+                  <p className="max-w-md text-xs leading-relaxed text-secondary">
+                    四步白盒研判按「指数与风格真伪 → 投机异动生态 → 分支主线证伪 → 核心股预期差」四步独立上下文执行，每步可审计客观数据切片与冻结记忆卡快照。
+                  </p>
+                  {isAdmin ? (
+                    <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleRunPipeline}
+                        disabled={isPipelineRunning || !canStartNewPipelineTask || !quota.available}
+                        title={startBlockedReason ?? (quota.reason || undefined)}
+                        className="inline-flex items-center gap-1.5 rounded-btn bg-accent px-4 py-2 text-xs font-medium text-white hover:bg-accent/90 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        立即运行 {confirmedTargetDate ?? '最新交易日'} 四步研判
+                      </button>
+                      {!quota.available && (
+                        <Link to="/settings?tab=ai" className="text-xs text-accent underline">
+                          前往配置 AI Key
+                        </Link>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-muted">
+                      仅管理员可触发四步研判；你可以切换已归档日期查看历史结论，或打开「长期记忆卡」只读浏览规则库。
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="space-y-3">
+                    {STAGE_IDS.map((stage, idx) => {
+                      const upstreamDone = idx === 0 || STAGE_IDS.slice(0, idx).every(prev => displayedStages[prev].status === 'done')
+                      const canRerun = canStartNewPipelineTask && upstreamDone
+                      const rerunDisabledReason = startBlockedReason ?? (
+                        upstreamDone ? null : '上游环节尚未完成归档，暂不可单步重跑'
+                      )
+                      return (
+                        <PipelineStageCard
+                          key={stage}
+                          stage={stage}
+                          data={displayedStages[stage]}
+                          isAdmin={isAdmin}
+                          aiAvailable={quota.available}
+                          aiDisabledReason={quota.reason}
+                          canRerun={canRerun}
+                          rerunDisabledReason={rerunDisabledReason}
+                          isRunningAny={isPipelineRunning}
+                          auditExpanded={Boolean(expandedAudits[stage])}
+                          onAuditExpandedChange={next => setExpandedAudits(prev => ({ ...prev, [stage]: next }))}
+                          onRerun={handleRerunStage}
+                          onOpenStock={setPreviewSymbol}
+                          highlighted={highlightedStage === stage}
+                        />
+                      )
+                    })}
+                  </div>
+
+                  {/* 底部管理员推送简报栏 */}
+                  {isAdmin && pipelineArchive && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-border bg-surface/80 px-4 py-3">
+                      <div className="text-xs text-secondary">
+                        将 <span className="font-mono font-medium text-foreground">{viewDate ?? pipelineArchive.as_of}</span> 四步白盒研判简报推送至已配置的复盘通知渠道（飞书 / 企微 / 邮件 / Webhook）
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => pushPipelineMut.mutate(viewDate ?? pipelineArchive.as_of)}
+                        disabled={pushPipelineMut.isPending || isPipelineRunning}
+                        className="inline-flex items-center gap-1.5 rounded-btn border border-accent/40 bg-accent/10 px-3.5 py-1.5 text-xs font-medium text-accent transition-colors hover:bg-accent/20 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {pushPipelineMut.isPending ? (
+                          <><RefreshCw className="h-3.5 w-3.5 animate-spin" />推送中…</>
+                        ) : (
+                          <><Send className="h-3.5 w-3.5" />推送复盘简报</>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          ) : (
+            <>
               {/* ===== 关注点输入 ===== */}
               <div className="flex items-center gap-2 rounded-card border border-border bg-surface/80 px-3.5 py-2.5 transition-colors focus-within:border-accent/40">
                 <Wand2 className="h-3.5 w-3.5 shrink-0 text-accent" />
@@ -355,6 +1162,8 @@ export function Review() {
                   onDelete={(id) => deleteMut.mutate(id)}
                 />
               </div>
+            </>
+          )}
         </div>
       </div>
 
@@ -596,6 +1405,22 @@ export function Review() {
 
       {canEditPrompt && showPrompt && user && (
         <ReviewPromptDialog key={user.id} userId={user.id} onClose={() => setShowPrompt(false)} />
+      )}
+
+      <MemoryPlaybookDrawer
+        open={showMemoryDrawer}
+        isAdmin={isAdmin}
+        onClose={() => setShowMemoryDrawer(false)}
+      />
+
+      {isAdmin && (
+        <DistillDraftModal
+          open={showDistillModal}
+          isAdmin={isAdmin}
+          aiAvailable={quota.available}
+          aiDisabledReason={quota.reason}
+          onClose={() => setShowDistillModal(false)}
+        />
       )}
 
       {/* 个股日 K 详情 (龙虎榜单点击打开) */}

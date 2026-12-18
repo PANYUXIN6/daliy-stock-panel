@@ -10,11 +10,12 @@ import { EveningReportContent } from '@/components/evening-report/EveningReportC
 import { type EveningReport as Report, type EveningObservation, type EveningPerformance, type EveningPersonalRecord, type User } from '@/lib/api'
 import { AuthContext } from '@/lib/auth'
 import { QK } from '@/lib/queryKeys'
-const mocks = vi.hoisted(() => ({ get: vi.fn(), status: vi.fn(), add: vi.fn(), rebuild: vi.fn(), personal: vi.fn(), indexWaves: vi.fn(), watched: [] as {symbol: string}[] }))
+const mocks = vi.hoisted(() => ({ get: vi.fn(), status: vi.fn(), add: vi.fn(), rebuild: vi.fn(), personal: vi.fn(), indexWaves: vi.fn(), recapSummary: vi.fn(), watched: [] as {symbol: string}[] }))
 vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), api: {
   indexWaves: mocks.indexWaves,
   eveningReport: mocks.get,
   eveningReportStatus: mocks.status,
+  recapPipelineSummary: mocks.recapSummary,
   watchlistList: async () => ({ symbols: mocks.watched }),
   watchlistGroups: async () => ({ groups: [{ id: 'group-a', name: '观察组', color: 'blue' }] }),
   watchlistAdd: mocks.add, eveningReportRebuild: mocks.rebuild,
@@ -48,6 +49,9 @@ beforeEach(() => {
   mocks.status.mockReset().mockImplementation(async (date: string) => ({ date: date || '2026-11-02', status: 'waiting', reason: '等待本轮完整分类观察' }))
   mocks.add.mockReset(); mocks.rebuild.mockReset(); mocks.watched = []
   mocks.indexWaves.mockReset().mockResolvedValue({ '000001.SH': [{ date: '2026-11-02', causal: { regime: '上升', wave: '3' } }], '399006.SZ': [] })
+  mocks.recapSummary.mockReset().mockImplementation(async (date?: string) => ({
+    status: 'not_run', date: date || '2026-11-02', mindset_badge: null, branch_badges: {}, stock_badges: {},
+  }))
   mocks.personal.mockReset().mockImplementation(async (date: string, version: string) => {
     const report = await mocks.get(date, version)
     return { user_id: 'test', date, version, ready: true, records: (report.records ?? []).filter((row: Report['records'][number]) => report.selected.includes(row.symbol)).map((row: Report['records'][number]) => personalRecord(row, date, version, report.kind)) }
@@ -596,4 +600,95 @@ it('默认回退加载上一份晚报期间不闪现整块今日未发布状态�
   expect(host.textContent).toContain('当前展示上一份晚报（2026-11-02）')
   expect(host.textContent).toContain('上一份定稿股')
   expect(host.textContent).not.toContain('2026-11-03 · 等待数据')
+})
+
+it('挂载四步白盒只读影子裁决徽章并正确链接到对应复盘环节，未运行时静默不占位', async () => {
+  const report = newFixture(1)
+  report.regime_route = {
+    tier: 'active_rotation', reason: '活跃轮动阶段', no_open: false,
+    phase: 'rotation', state: 'normal', sentiment_state: 'warm',
+    pools: { A: ['dragon'], B: ['relay'], C: true }, a_min_grade: 'A2',
+  }
+  const branchId = report.branches![0].id
+  const symbol = report.records[0].symbol
+  mocks.get.mockResolvedValue(report)
+
+  // 未运行（status === 'not_run'）：静默不占位
+  await render()
+  expect(mocks.recapSummary).toHaveBeenCalledWith('2026-11-02')
+  expect(host.querySelectorAll('[data-shadow-badge]')).toHaveLength(0)
+
+  // 已运行（status === 'ok'）：在心法横幅、入围分支头与个股行挂载徽章及跳转链接
+  mocks.recapSummary.mockResolvedValue({
+    status: 'ok',
+    date: '2026-11-02',
+    mindset_badge: { tag: '护盘失真防御占优', reason: '上证护盘而创业板弱势', tone: 'warning', stage: 'index_style', stale_upstream: false },
+    branch_badges: {
+      [branchId]: { tag: '主线证伪降级轮动', reason: '中位股大面率超 50%', tone: 'danger', stage: 'branch_verdict', stale_upstream: true },
+    },
+    stock_badges: {
+      [symbol]: { tag: '绕异动次日滞涨', reason: '刚绕过异动但次日未能加速', tone: 'warning', stage: 'core_expectation', stale_upstream: false },
+    },
+  })
+  await act(async () => root.render(null))
+  client.clear()
+  await render()
+
+  const mindsetLink = host.querySelector<HTMLAnchorElement>('[data-shadow-badge="index_style"]')!
+  const branchLink = host.querySelector<HTMLAnchorElement>('[data-shadow-badge="branch_verdict"]')!
+  const stockLink = host.querySelector<HTMLAnchorElement>('[data-shadow-badge="core_expectation"]')!
+  expect(mindsetLink).toBeTruthy()
+  expect(branchLink).toBeTruthy()
+  expect(stockLink).toBeTruthy()
+  expect(mindsetLink.getAttribute('href')).toBe('/review?date=2026-11-02&stage=index_style')
+  expect(mindsetLink.textContent).toContain('AI 护盘失真防御占优')
+  expect(branchLink.getAttribute('href')).toBe('/review?date=2026-11-02&stage=branch_verdict')
+  expect(branchLink.textContent).toContain('AI 主线证伪降级轮动')
+  expect(branchLink.textContent).toContain('过期')
+  expect(stockLink.getAttribute('href')).toBe('/review?date=2026-11-02&stage=core_expectation')
+  expect(stockLink.textContent).toContain('AI 绕异动次日滞涨')
+})
+
+it('观察详情正确展示 v4 分钟均价站稳率与新增预期差变量（并兼容旧阳额占比）', async () => {
+  const report = newFixture(2)
+  report.records[0].observation.attack = {
+    grade: 'A1',
+    position: 'breakout',
+    checks: { amount_ratio: 'pass', residency: 'pass', minute: 'pass' },
+    minute_coverage: { bars: 240, coverage: 1, vwap_hold_ratio: 0.785, volume_ratio_5m: 2.65 },
+  }
+  report.records[0].observation.values = {
+    ...report.records[0].observation.values,
+    effective_identity_score: 76.5,
+    beta_pos: 0.42,
+    beta_neg: 1.38,
+    bypass_stalled: true,
+    asymmetric_weakness: false,
+  }
+  report.records[1].observation.attack = {
+    grade: 'A2',
+    position: 'breakout',
+    checks: { amount_ratio: 'pass', residency: 'edge', minute: 'pass' },
+    minute_coverage: { bars: 240, coverage: 1, positive_amount_ratio: 0.61 },
+  }
+  mocks.get.mockResolvedValue(report)
+  await render()
+
+  const detailButtons = [...host.querySelectorAll('button')].filter(b => b.textContent === '查看详情')
+  await act(async () => detailButtons[0].click()); await settle()
+  const dialogText = document.querySelector('[role="dialog"]')?.textContent ?? ''
+  expect(dialogText).toContain('均价站稳 78.5%')
+  expect(dialogText).toContain('5m量比 2.65倍')
+  expect(dialogText).toContain('广义辨识度')
+  expect(dialogText).toContain('76.5分')
+  expect(dialogText).toContain('顺风弹性(Beta+)')
+  expect(dialogText).toContain('0.42')
+  expect(dialogText).toContain('逆风弹性(Beta-)')
+  expect(dialogText).toContain('1.38')
+  expect(dialogText).toContain('绕异动次日滞涨')
+  expect(dialogText).toContain('只跟跌不跟涨')
+
+  await click('关闭详情')
+  await act(async () => detailButtons[1].click()); await settle()
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('阳额占比 61.0%')
 })

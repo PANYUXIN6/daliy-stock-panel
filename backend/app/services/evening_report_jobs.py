@@ -24,6 +24,53 @@ from app.services.evening_report_store import (
 
 logger = logging.getLogger(__name__)
 _ATTEMPT_LOCK = threading.RLock()
+_BACKGROUND_RECAP_TASKS: set[asyncio.Task] = set()
+
+
+def _maybe_schedule_recap_pipeline(data_dir: Path, trade_date: str) -> asyncio.Task | None:
+    """晚报定稿后按管理员偏好异步非阻塞触发四步白盒研判（只落盘不推送）。"""
+    from app import secrets_store
+    from app.services import preferences, recap_pipeline
+
+    cfg = preferences.get_recap_pipeline_auto_run()
+    if not cfg.get('enabled'):
+        return None
+    owner_id = cfg.get('owner_id')
+    if not owner_id:
+        logger.info('盘后四步复盘自动触发跳过(%s): 未配置管理员 owner_id', trade_date)
+        return None
+    if not secrets_store.get_ai_key():
+        logger.info('盘后四步复盘自动触发跳过(%s): 未配置 AI API Key', trade_date)
+        return None
+    if recap_pipeline.is_archive_complete(Path(data_dir), trade_date):
+        logger.info('盘后四步复盘自动触发跳过(%s): 当日已有完整 4 步归档', trade_date)
+        return None
+
+    async def _runner() -> None:
+        try:
+            await recap_pipeline.run_admin_background_pipeline(
+                Path(data_dir), trade_date, owner_id,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception('盘后四步白盒复盘后台任务异常(%s)', trade_date)
+
+    task = asyncio.create_task(_runner(), name=f'recap-pipeline-auto-{trade_date}')
+    _BACKGROUND_RECAP_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_RECAP_TASKS.discard)
+    return task
+
+
+async def shutdown_background_recap_tasks() -> None:
+    """应用关闭时取消并回收全部在途盘后四步复盘后台任务。"""
+    tasks = list(_BACKGROUND_RECAP_TASKS)
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _BACKGROUND_RECAP_TASKS.clear()
 
 
 def _attempt_path(data_dir: Path, day: str) -> Path:
@@ -346,6 +393,7 @@ async def after_job(repo, job: dict) -> None:
             # Derived history is independent from shared report publication.
             # It reads only accepted local inputs and is retried on later runs.
             await _queue_tracking(repo, day)
+            _maybe_schedule_recap_pipeline(data_dir, day)
     elif key.startswith('postmarket:'):
         day = key.split(':')[1]
         if job.get('outcome') == 'cancelled':

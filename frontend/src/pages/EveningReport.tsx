@@ -81,8 +81,9 @@ export function EveningReport() {
       refresh()
     },
   })
-  const canRegenerate = user?.role === 'admin' && Boolean(data) && !version && !fallbackPreviousDate && status.data?.can_regenerate === true
+  const canRegenerate = user?.role === 'admin' && (Boolean(data) || report.data?.status === 'missing') && !version && !fallbackPreviousDate && status.data?.can_regenerate === true
   const regenBusy = rebuild.isPending || job.running || status.data?.status === 'generating' || status.data?.regenerating === true
+  const needsForceOverwrite = status.data?.needs_force_overwrite === true
   function changeDate(value: string) {
     const next = new URLSearchParams(searchParams)
     next.delete('version')
@@ -96,7 +97,7 @@ export function EveningReport() {
 
   const loading = (!chosenDate && latest.isLoading) || (Boolean(reportDay) && report.isLoading)
   const showingPrevious = Boolean(fallbackPreviousDate && data && displayStatus && displayStatus.status !== 'published')
-  const showPublishedJobBanner = user?.role === 'admin' && Boolean(data) && !fallbackPreviousDate && (
+  const showPublishedJobBanner = user?.role === 'admin' && (Boolean(data) || report.data?.status === 'missing') && !fallbackPreviousDate && (
     rebuild.isError || job.running || status.data?.regenerating === true || job.isError || job.cancel.isError ||
     (submittedJob?.date === statusDay && Boolean(job.data) && job.data?.status !== 'succeeded')
   )
@@ -152,7 +153,7 @@ export function EveningReport() {
     )}
     {!showingPrevious && !(fallbackPreviousDate && report.isLoading) && displayStatus && (displayStatus.status !== 'published' || !data) && <section className={panel}><Status value={displayStatus} /></section>}
     {user?.role === 'admin' && (!data || Boolean(fallbackPreviousDate)) && status.data?.can_generate && <details className="rounded-lg border border-border px-4 py-3 text-xs"><summary className="cursor-pointer text-secondary">生成管理{job.running ? ' · 生成中' : ''}</summary>
-      <div className="mt-3 space-y-3"><div className="flex flex-wrap items-center gap-3"><button className={control} disabled={rebuild.isPending || job.running || status.data?.status === 'generating'} onClick={() => rebuild.mutate({ date: statusDay })}>{rebuild.isPending ? '提交中…' : '生成晚报'}</button><span className="text-muted">北京时间16:00后可准备正式数据并生成。发布后直接读取定稿。</span></div>
+      <div className="mt-3 space-y-3"><div className="flex flex-wrap items-center gap-3"><button className={control} disabled={rebuild.isPending || job.running || status.data?.status === 'generating'} onClick={() => rebuild.mutate({ date: statusDay, force: needsForceOverwrite })}>{rebuild.isPending ? '提交中…' : needsForceOverwrite ? '覆盖生成晚报' : '生成晚报'}</button><span className="text-muted">{needsForceOverwrite ? '当日已有旧口径或不可读归档，提交后将按现行规则覆盖发布（旧归档保留在磁盘）。' : '北京时间16:00后可准备正式数据并生成。发布后直接读取定稿。'}</span></div>
       {rebuild.isError && <p role="alert" className="text-danger">提交失败：{rebuild.error.message}</p>}
       {job.data && <div role="status">任务：{job.data.outcome === 'cancelled' ? '已取消' : job.data.status === 'succeeded' ? '已完成' : job.data.status === 'failed' ? '失败' : '生成中'} · {job.data.progress}% · {job.message}{job.data.error && <p className="text-danger">{job.data.error}</p>}{job.running && <button className={`${control} ml-3`} disabled={job.cancel.isPending} onClick={() => job.cancel.mutate()}>取消生成</button>}</div>}
       {(job.isError || job.cancel.isError) && <p role="alert" className="text-danger">任务操作失败：{job.error?.message ?? job.cancel.error?.message}</p>}

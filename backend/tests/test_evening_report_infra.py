@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
@@ -940,3 +941,44 @@ def test_admin_force_regenerate_only_allowed_same_day_after_1600(manual_runtime,
     assert store.get(date_key)['version'] == res['version']
     assert (store.root / 'archive' / f'{first["version"]}.json.gz').exists()
     assert (store.root / 'archive' / f'{res["version"]}.json.gz').exists()
+
+
+def test_legacy_policy_pointer_exposes_needs_force_overwrite_and_recovers_on_force(manual_runtime, monkeypatch):
+    state, _, _, _ = manual_runtime
+    store = EveningReportStore(state.root)
+    date_key = str(state.day)
+    legacy_version = 'a' * 32
+    legacy_pointer = store.root / 'reports' / f'{date_key}.json'
+    legacy_pointer.parent.mkdir(parents=True, exist_ok=True)
+    legacy_pointer.write_text(json.dumps({
+        'versions': [{
+            'version': legacy_version,
+            'kind': 'original',
+            'generated_at': state.now.isoformat(),
+            'selection_policy_version': 'mainline-track-v3',
+        }],
+    }), encoding='utf-8')
+
+    # 当日 16:00 后识别到旧口径指针文件，提示前端需要 force 覆盖
+    monkeypatch.setattr(jobs, 'cn_now', lambda: state.now.replace(hour=17, minute=30))
+    st = jobs.status(state.root, date_key)
+    assert st['can_generate'] is True
+    assert st['needs_force_overwrite'] is True
+
+    # 当日 16:00 前不允许覆盖
+    monkeypatch.setattr(jobs, 'cn_now', lambda: state.now.replace(hour=15, minute=59))
+    st_before = jobs.status(state.root, date_key)
+    assert st_before['can_generate'] is False
+    assert st_before.get('needs_force_overwrite') is not True
+
+    # force=False 仍拒绝覆盖原件
+    monkeypatch.setattr(jobs, 'cn_now', lambda: state.now.replace(hour=17, minute=30))
+    with pytest.raises(ValueError, match='保留原件'):
+        jobs.generate(state.repo, state.day, progress=lambda *a, **k: None, force=False)
+
+    # force=True 成功发布现行口径定稿并保留旧口径版本记录
+    res = jobs.generate(state.repo, state.day, progress=lambda *a, **k: None, force=True)
+    assert res['status'] == 'published' and res['reused'] is False
+    assert store.get(date_key)['version'] == res['version']
+    saved_pointer = json.loads(legacy_pointer.read_text(encoding='utf-8'))
+    assert [v['version'] for v in saved_pointer['versions']] == [res['version'], legacy_version]

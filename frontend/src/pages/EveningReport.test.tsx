@@ -692,3 +692,33 @@ it('观察详情正确展示 v4 分钟均价站稳率与新增预期差变量（
   await act(async () => detailButtons[1].click()); await settle()
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('阳额占比 61.0%')
 })
+
+it('当日存在旧口径或不可读归档时允许管理员触发 force=true 覆盖生成', async () => {
+  mocks.status.mockResolvedValue({
+    date: '2026-11-03',
+    status: 'failed',
+    reason: '该日已发布，定稿口径不符或归档无法读取，保留原件',
+    can_generate: true,
+    needs_force_overwrite: true,
+    latest_published_date: '2026-11-02',
+  })
+  mocks.get.mockResolvedValue({ ...fixture('v1'), date: '2026-11-02', trade_date: '2026-11-02' })
+  mocks.rebuild.mockResolvedValue({ job_id: 'overwrite-job-1', status: 'generating' })
+
+  await render('admin')
+  expect(host.textContent).toContain('覆盖生成晚报')
+  await click('覆盖生成晚报')
+  expect(mocks.rebuild).toHaveBeenCalledWith('2026-11-03', true)
+
+  // 现行口径归档损坏（status=missing）且处于当日可重生成窗口时，右上角允许重新生成
+  mocks.rebuild.mockClear()
+  mocks.status.mockResolvedValue({ date: '2026-11-03', status: 'published', can_regenerate: true })
+  mocks.get.mockResolvedValue({ date: '2026-11-03', status: 'missing', reason: '该日晚报已定稿，归档文件暂不可读' })
+  await act(async () => root.render(null))
+  client.clear()
+  await render('admin')
+  expect(host.textContent).toContain('重新生成')
+  await click('重新生成')
+  await click('确认')
+  expect(mocks.rebuild).toHaveBeenCalledWith('2026-11-03', true)
+})

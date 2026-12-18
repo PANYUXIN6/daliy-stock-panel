@@ -159,7 +159,9 @@ def status(data_dir: Path, day: str | None = None) -> dict:
     now = cn_now()
     blocker = _generation_blocker(date.fromisoformat(day), now, data_dir)
     can_generate = blocker is None
-    attempt = {**_read_attempt(data_dir, day), 'can_generate': can_generate}
+    needs_force_overwrite = can_generate and store.has_existing_pointer(day)
+    overwrite_flag = {'needs_force_overwrite': True} if needs_force_overwrite else {}
+    attempt = {**_read_attempt(data_dir, day), 'can_generate': can_generate, **overwrite_flag}
     job = job_store.get(attempt['job_id']) if attempt.get('job_id') else None
     if job and job['status'] in ('pending', 'running'):
         message = next((entry['msg'] for entry in reversed(job.get('log', [])) if not entry.get('task_id')), None)
@@ -181,7 +183,7 @@ def status(data_dir: Path, day: str | None = None) -> dict:
     ready = store.readiness(day)
     complete = bool(ready and ready.get('complete'))
     return _with_fallback({
-        'date': day, 'can_generate': can_generate, 'status': 'ready' if complete else 'waiting',
+        'date': day, 'can_generate': can_generate, **overwrite_flag, 'status': 'ready' if complete else 'waiting',
         'reason': blocker or ('输入已验收，等待执行槽' if complete else
                               (ready or {}).get('reason', '等待正式行情、分类与市场环境完成本轮验收')),
     })

@@ -357,12 +357,6 @@ def test_check_data_coverage_symbol_lagging(tmp_path: Path) -> None:
     assert any("600519.SH 本地日线缺失" in issue for issue in result["issues"])
 
 
-class _StubFinScheduler:
-    def __init__(self) -> None:
-        self.is_syncing = True
-        self.last_sync = {"metrics": "2026-09-26T10:00:00"}
-
-
 async def test_assistant_cannot_start_collection(monkeypatch, tmp_path):
     """旧会话或模型发来的采集调用也只能得到未知工具错误。"""
     from app.api import kline, pipeline
@@ -397,10 +391,10 @@ async def test_assistant_cannot_start_collection(monkeypatch, tmp_path):
 
 
 def test_sync_status_and_summaries(tmp_path: Path) -> None:
-    ctx = assistant_tools.ToolContext.build(data_dir=tmp_path, financial_scheduler=_StubFinScheduler())
+    ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
     status = workspace_data._get_sync_status({}, ctx)
-    assert status["financial_syncing"] is True
     assert isinstance(status["recent_jobs"], list)
+    assert "financial_syncing" not in status
 
     assert "数据缺口" in assistant_tools.summarize_tool_result(
         "check_data_coverage", {"ok": True, "result": {"issues": ["x"]}})

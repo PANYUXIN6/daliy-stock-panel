@@ -1543,6 +1543,113 @@ async def _stream_review_with_retry(repo, quote_service, depth_service) -> tuple
     raise RuntimeError("复盘生成未正常完成，重试次数已耗尽")
 
 
+def push_review_channels(
+    content: str,
+    meta: dict | None = None,
+    *,
+    title: str = "每日复盘",
+    event_type: str = "market_review",
+) -> dict:
+    """按 review_push_channels 选定的外部渠道推送复盘内容，返回 {pushed, channels}。
+
+    无配置渠道或当前请求身份非有效管理员时返回 {"pushed": False, "channels": []}。
+    单渠道推送失败静默降级为 status="failed"，不中断其余渠道。
+    """
+    from app.services.auth import get_store
+    from app.services.user_context import current_user
+
+    context = current_user(required=False)
+    if context is not None:
+        store = get_store(context.data_dir)
+        owner = store.get_user(context.id)
+        if not owner or not owner["is_active"] or owner["role"] != "admin":
+            return {"pushed": False, "channels": []}
+        if context.session_token and not store.session(context.session_token):
+            return {"pushed": False, "channels": []}
+
+    from app import secrets_store
+    from app.services import email_adapter, preferences, webhook_adapter
+
+    channels = preferences.get_review_push_channels()
+    if not channels:
+        return {"pushed": False, "channels": []}
+
+    meta = dict(meta or {})
+    emotion = f"{meta.get('emotion_label') or ''}".strip()
+    as_of = meta.get("as_of") or ""
+    subtitle = meta.get("subtitle") or (as_of + (f" · 情绪 {emotion}" if emotion else ""))
+
+    results: list[dict[str, str]] = []
+    for ch in channels:
+        try:
+            if ch == "feishu":
+                url = preferences.get_feishu_webhook_url()
+                if not url:
+                    logger.info("review push(feishu) skipped: webhook not configured")
+                    results.append({"channel": ch, "status": "skipped"})
+                    continue
+                secret = preferences.get_feishu_webhook_secret()
+                ok = webhook_adapter.send_feishu_card(
+                    url, title, subtitle, content, secret
+                )
+                status = "sent" if ok else "failed"
+                logger.info("review push(feishu) %s", status)
+                results.append({"channel": ch, "status": status})
+            elif ch == "wecom":
+                url = preferences.get_wecom_webhook_url()
+                if not url:
+                    logger.info("review push(wecom) skipped: webhook not configured")
+                    results.append({"channel": ch, "status": "skipped"})
+                    continue
+                # 企业微信 markdown 标题已含一级标题, subtitle 拼到正文首行
+                full_body = f"**{subtitle}**\n\n{content}" if subtitle else content
+                ok = webhook_adapter.send_wecom_markdown(url, title, full_body)
+                status = "sent" if ok else "failed"
+                logger.info("review push(wecom) %s", status)
+                results.append({"channel": ch, "status": status})
+            elif ch == "custom":
+                url = preferences.get_custom_webhook_url()
+                if not url:
+                    logger.info("review push(custom) skipped: webhook not configured")
+                    results.append({"channel": ch, "status": "skipped"})
+                    continue
+                ok = webhook_adapter.send_custom(
+                    url,
+                    title,
+                    content,
+                    event_type,
+                    meta,
+                    secrets_store.get_custom_webhook_secret(),
+                )
+                status = "sent" if ok else "failed"
+                logger.info("review push(custom) %s", status)
+                results.append({"channel": ch, "status": status})
+            elif ch == "email":
+                config = preferences.get_email_smtp_config()
+                if not email_adapter.is_configured(config):
+                    logger.info("review push(email) skipped: SMTP not configured")
+                    results.append({"channel": ch, "status": "skipped"})
+                    continue
+                email_body = f"{subtitle}\n\n{content}" if subtitle else content
+                ok = email_adapter.send_email(
+                    config,
+                    secrets_store.get_email_smtp_password(),
+                    title,
+                    email_body,
+                )
+                status = "sent" if ok else "failed"
+                logger.info("review push(email) %s", status)
+                results.append({"channel": ch, "status": status})
+        except Exception as e:  # noqa: BLE001
+            logger.warning("review push(%s) error: %s", ch, e)
+            results.append({"channel": ch, "status": "failed"})
+
+    return {
+        "pushed": any(item["status"] == "sent" for item in results),
+        "channels": results,
+    }
+
+
 def _maybe_push_review(content: str, meta: dict) -> None:
     """复盘报告归档后, 按 review_push_channels 选定的外部工具逐个推送完整报告。
 
@@ -1550,79 +1657,12 @@ def _maybe_push_review(content: str, meta: dict) -> None:
     channels 为空则不推送; 复用监控中心的全局外部渠道配置。
     推送失败静默降级 (Webhook 是辅助通道), 不影响已归档的报告。
     """
-    from app.services.auth import get_store
     from app.services.user_context import current_user
-    context = current_user(required=False)
-    if context is None:
-        return
-    store = get_store(context.data_dir)
-    owner = store.get_user(context.id)
-    if not owner or not owner["is_active"] or owner["role"] != "admin":
-        return
-    if context.session_token and not store.session(context.session_token):
+
+    if current_user(required=False) is None:
         return
     try:
-        from app import secrets_store
-        from app.services import email_adapter, preferences, webhook_adapter
-
-        channels = preferences.get_review_push_channels()
-        if not channels:
-            return
-
-        emotion = f"{meta.get('emotion_label') or ''}".strip()
-        as_of = meta.get("as_of") or ""
-        subtitle = as_of + (f" · 情绪 {emotion}" if emotion else "")
-
-        for ch in channels:
-            if ch == "feishu":
-                url = preferences.get_feishu_webhook_url()
-                if not url:
-                    logger.info("review push(feishu) skipped: webhook not configured")
-                    continue
-                secret = preferences.get_feishu_webhook_secret()
-                ok = webhook_adapter.send_feishu_card(
-                    url, "每日复盘", subtitle, content, secret
-                )
-                logger.info("review push(feishu) %s", "sent" if ok else "failed")
-            elif ch == "wecom":
-                url = preferences.get_wecom_webhook_url()
-                if not url:
-                    logger.info("review push(wecom) skipped: webhook not configured")
-                    continue
-                # 企业微信 markdown 标题已含一级标题, subtitle 拼到正文首行
-                full_body = (f"**{subtitle}**\n\n{content}" if subtitle else content)
-                ok = webhook_adapter.send_wecom_markdown(
-                    url, "每日复盘", full_body
-                )
-                logger.info("review push(wecom) %s", "sent" if ok else "failed")
-            elif ch == "custom":
-                url = preferences.get_custom_webhook_url()
-                if not url:
-                    logger.info("review push(custom) skipped: webhook not configured")
-                    continue
-                ok = webhook_adapter.send_custom(
-                    url,
-                    "每日复盘",
-                    content,
-                    "market_review",
-                    meta,
-                    secrets_store.get_custom_webhook_secret(),
-                )
-                logger.info("review push(custom) %s", "sent" if ok else "failed")
-            elif ch == "email":
-                config = preferences.get_email_smtp_config()
-                if not email_adapter.is_configured(config):
-                    logger.info("review push(email) skipped: SMTP not configured")
-                    continue
-                email_body = (f"{subtitle}\n\n{content}" if subtitle else content)
-                ok = email_adapter.send_email(
-                    config,
-                    secrets_store.get_email_smtp_password(),
-                    "每日复盘",
-                    email_body,
-                )
-                logger.info("review push(email) %s", "sent" if ok else "failed")
-            # 未来更多渠道在此追加分支
+        push_review_channels(content, meta)
     except Exception as e:  # noqa: BLE001
         logger.warning("review push error: %s", e)
 

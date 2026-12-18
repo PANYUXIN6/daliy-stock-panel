@@ -50,7 +50,6 @@ def test_proxy_routes_keep_batch_queries_local_and_forward_owner_state():
     assert collector_owns('GET', '/api/screener/tasks')
     assert collector_owns('POST', '/api/screener/tasks/composite')
     assert not collector_owns('GET', '/api/financials/status')
-    assert collector_owns('GET', '/api/financials/execution-status')
     assert collector_owns('POST', '/api/custom/assistant/chat')
 
 
@@ -121,7 +120,6 @@ def test_collector_initial_snapshot_includes_etf_and_index_without_stocks(tmp_pa
         'app.services.wecom_bot_service.WecomBotService.boot_check',
         'app.services.ext_pull.pull_scheduler.start',
         'app.services.ext_pull.pull_scheduler.refresh',
-        'app.services.financial_sync.financial_scheduler.start',
     ]:
         monkeypatch.setattr(target, lambda *args: None)
     monkeypatch.setattr('app.services.ext_presets.ensure_builtin_presets', AsyncMock())

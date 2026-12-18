@@ -129,8 +129,7 @@ def test_each_generation_entry_uses_personal_key_without_point_limit(credit_clie
     status = client.get("/api/ai/credits").json()
     assert status["unlimited"] is True
     assert status["using_personal_key"] is True
-    assert status["used_points"] == 0
-    assert status["reserved_points"] == 0
+    assert status["key_configured"] is True
     expected_feature = {
         "/api/custom/assistant/chat": "assistant", "/api/stock-analysis/analyze": "stock_analysis",
         "/api/financials/analyze": "financial_analysis", "/api/market-recap/analyze": "market_recap",
@@ -146,8 +145,7 @@ def test_error_followed_by_done_settles_failed_without_leaking_reservation(credi
     response = client.post(path, json=payload)
     assert any(json.loads(line)["type"] == "error" for line in response.text.splitlines())
     status = client.get("/api/ai/credits").json()
-    assert status["used_points"] == 0
-    assert status["reserved_points"] == 0
+    assert status["unlimited"] is True
     model["failure"] = None
     assert client.post(path, json=payload).status_code == 200
 
@@ -189,28 +187,6 @@ def test_admin_is_unlimited_and_anonymous_is_rejected(credit_client):
     for _ in range(21):
         assert client.post(path, json=payload).status_code == 200
     assert balance(client)["unlimited"]
-    assert balance(client)["used_points"] == 0
-
-
-def test_admin_can_raise_guest_monthly_allowance_up_to_one_million(credit_client):
-    client, _model, admin_token = credit_client
-    client.cookies.set("tf_session", admin_token)
-    current = client.get("/api/ai/credits/policy").json()
-    current["policy"]["monthly_points"]["guest"] = 1_000_000
-    saved = client.put(
-        "/api/ai/credits/policy",
-        json={"policy_version": current["policy_version"], "policy": current["policy"]},
-    )
-    assert saved.status_code == 200
-    assert saved.json()["policy"]["monthly_points"]["guest"] == 1_000_000
-
-
-def test_invalid_policy_version_is_rejected_before_model_call(credit_client):
-    client, model, _admin_token = credit_client
-    path, payload, _price = ROUTES[0]
-    response = client.post(path, json=payload, headers={"X-AI-Policy-Version": "invalid"})
-    assert response.status_code == 400
-    assert model["calls"] == 0
 
 
 def test_missing_configuration_is_unavailable_in_both_status_and_generation(credit_client, monkeypatch):
@@ -239,8 +215,6 @@ def test_unpriced_model_does_not_disable_generation(credit_client, monkeypatch):
     monkeypatch.setattr(ai_provider, "current_ai_model", lambda: "unpriced-model")
     status = client.get("/api/ai/credits").json()
     assert status["features"]["assistant"]["available"]
-    assert status["cost_limits_enabled"] is False
-    assert status["cost_limit_cny"] is None
     path, payload, _price = ROUTES[0]
     assert client.post(path, json=payload).status_code == 200
     assert model["calls"] == 1
@@ -251,58 +225,28 @@ def test_connection_test_requires_key_and_does_not_debit_points(credit_client):
     response = client.post("/api/strategies/ai/test")
     assert response.status_code == 200
     assert response.json()["ok"]
-    assert client.get("/api/ai/credits").json()["used_points"] == 0
     assert model["calls"] == 1
 
 
-def test_credit_api_is_private_and_policy_updates_are_persistent_and_versioned(credit_client):
-    from app.services.ai_credits import CreditStore
-
-    client, model, admin_token = credit_client
+def test_credit_api_is_private_and_policy_routes_are_removed(credit_client):
+    client, _model, admin_token = credit_client
     guest_token = client.cookies.get("tf_session")
     path, payload, _price = ROUTES[0]
     assert client.post(path, json=payload).status_code == 200
     guest_status = client.get("/api/ai/credits").json()
-    assert guest_status["used_points"] == 0
     assert guest_status["unlimited"] is True
     assert guest_status["using_personal_key"] is True
-    assert client.get("/api/ai/credits/policy").status_code == 403
+    assert client.get("/api/ai/credits/policy").status_code == 404
 
     client.cookies.set("tf_session", admin_token)
-    policy = client.get("/api/ai/credits/policy").json()
-    assert client.get("/api/ai/credits").json()["used_points"] == 0
+    assert client.get("/api/ai/credits/policy").status_code == 404
+    assert client.put("/api/ai/credits/policy", json={}).status_code == 404
+
     client.cookies.set("tf_session", guest_token)
-    assert client.put("/api/ai/credits/policy", json=policy).status_code == 403
-
-    client.cookies.set("tf_session", admin_token)
-    old_version = policy["policy_version"]
-    policy["policy"]["monthly_points"]["guest"] = 80
-    policy["policy"]["feature_points"]["assistant"] = 4
-    changed = client.put("/api/ai/credits/policy", json=policy)
-    assert changed.status_code == 200
-    assert changed.json()["policy_version"] == old_version + 1
     store = client.app.state.auth_store
-    assert CreditStore(store.data_dir).get_policy() == changed.json()
-
-    client.cookies.set("tf_session", guest_token)
     fresh = client.get("/api/ai/credits", params={"user_id": store.session(admin_token)["user"]["id"]}).json()
-    assert fresh["policy_version"] == old_version + 1
     assert fresh["using_personal_key"] is True
-    calls_before = model["calls"]
-    stale = client.post(path, json=payload, headers={"X-AI-Policy-Version": str(old_version)})
-    assert stale.status_code == 409
-    assert stale.json()["code"] == "AI_POLICY_CHANGED"
-    assert model["calls"] == calls_before
-    assert client.post(path, json=payload, headers={"X-AI-Policy-Version": str(old_version + 1)}).status_code == 200
-    assert client.get("/api/ai/credits").json()["used_points"] == 0
-
-    store.create_user("another-guest", "temporary-secret")
-    token, _ = store.login("another-guest", "temporary-secret", "test", "")
-    token, _ = store.change_password(token, "temporary-secret", "changed-secret")
-    client.cookies.set("tf_session", token)
-    other = client.get("/api/ai/credits").json()
-    assert other["used_points"] == 0
-    assert other["using_personal_key"] is True
+    assert fresh["role"] == "guest"
 
 
 def test_web_proxy_bills_only_collector_and_preserves_admin_restrictions(credit_client):
@@ -342,14 +286,12 @@ def test_web_proxy_bills_only_collector_and_preserves_admin_restrictions(credit_
         assert client.post(path, json=payload, headers=request_headers).status_code == 200
         status = client.get("/api/ai/credits")
         assert status.status_code == 200
-        assert status.json()["used_points"] == 0
-        assert status.json()["reserved_points"] == 0
-        assert status.json()["cost_used_cny"] == "0.002800"
+        assert status.json()["unlimited"] is True
+        assert status.json()["key_configured"] is True
         assert status.json() == collector.get("/api/ai/credits").json()
         assert forwarded == [("POST", path), ("GET", "/api/ai/credits")]
         assert model["calls"] == 1
         assert collector.post(path, json=payload, headers=request_headers).status_code == 409
-        assert collector.get("/api/ai/credits").json()["used_points"] == 0
         assert model["calls"] == 1
         assert client.post("/api/pipeline/run", json={}).status_code == 403
         assert forwarded == [("POST", path), ("GET", "/api/ai/credits")]
@@ -417,3 +359,96 @@ async def test_response_cancelled_before_first_iteration_releases_reservation(tm
     with store._connection() as db:
         state = db.execute("SELECT state FROM credit_tasks WHERE id=?", (task.id,)).fetchone()["state"]
     assert state == "failed"
+
+
+async def test_charged_stream_counts_stage_done_as_valid_result(tmp_path, monkeypatch):
+    from app.services import ai_credit_stream
+    from app.services.ai_credits import CreditStore
+
+    owner = _real_guest_owner(tmp_path)
+    store = CreditStore(tmp_path)
+    monkeypatch.setattr(ai_credit_stream, "credit_task_scope", lambda _task: nullcontext())
+
+    ok_task = store.begin_task(owner, "market_recap", request_id="req-stage-done-ok")
+
+    async def stage_events():
+        yield json.dumps({"type": "stage_start", "stage": "index_style", "index": 1})
+        yield json.dumps({"type": "stage_done", "stage": "index_style", "output": {"verdict_tag": "偏弱"}, "elapsed_ms": 12})
+        yield json.dumps({"type": "done", "as_of": "2026-10-20", "status": "completed"})
+
+    lines = [json.loads(line) async for line in ai_credit_stream.charged_stream(ok_task, stage_events())]
+    assert not any(ev["type"] == "error" for ev in lines)
+    assert lines[-1]["type"] == "done"
+    with store._connection() as db:
+        state = db.execute("SELECT state FROM credit_tasks WHERE id=?", (ok_task.id,)).fetchone()["state"]
+    assert state == "success"
+
+    empty_task = store.begin_task(owner, "market_recap", request_id="req-stage-done-empty")
+
+    async def empty_events():
+        yield json.dumps({"type": "stage_start", "stage": "index_style", "index": 1})
+        yield json.dumps({"type": "done", "as_of": "2026-10-20", "status": "failed"})
+
+    empty_lines = [json.loads(line) async for line in ai_credit_stream.charged_stream(empty_task, empty_events())]
+    assert any(ev["type"] == "error" and ev["code"] == "AI_EMPTY_RESULT" for ev in empty_lines)
+    with store._connection() as db:
+        empty_state = db.execute("SELECT state FROM credit_tasks WHERE id=?", (empty_task.id,)).fetchone()["state"]
+    assert empty_state == "failed"
+
+
+def test_recap_pipeline_auto_run_route_admin_gate_and_ai_key_check(tmp_path, monkeypatch):
+    from app import secrets_store
+    from app.api import settings as settings_api
+    from app.config import settings
+    from app.services import preferences
+    from app.services.auth import AuthStore
+    from app.services.auth_access import install_auth_middleware
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    preferences._invalidate_cache()
+    ai_key = {"value": ""}
+    monkeypatch.setattr(secrets_store, "get_ai_key", lambda: ai_key["value"])
+    monkeypatch.setattr(settings_api, "_realtime_allowed", lambda: False)
+    monkeypatch.setattr(settings_api, "_minute_history_days", lambda: None)
+
+    store = AuthStore(tmp_path)
+    admin = store.bootstrap("admin", "initial-secret")
+    admin_token, _ = store.login("admin", "initial-secret", "test", "")
+    store.create_user("guest", "temporary-secret")
+    token, _ = store.login("guest", "temporary-secret", "test", "")
+    guest_token, _ = store.change_password(token, "temporary-secret", "changed-secret")
+
+    app = FastAPI()
+    app.state.auth_store = store
+    app.include_router(settings_api.router)
+    install_auth_middleware(app)
+
+    with TestClient(app) as client:
+        # 非管理员：PUT 返 403，GET /preferences 不透出管理员块
+        client.cookies.set("tf_session", guest_token)
+        denied = client.put("/api/settings/preferences/recap-pipeline-auto-run", json={"enabled": True})
+        assert denied.status_code == 403
+        guest_prefs = client.get("/api/settings/preferences")
+        assert guest_prefs.status_code == 200
+        assert "recap_pipeline_auto_run" not in guest_prefs.json()
+
+        # 管理员：缺 AI Key 开启返 400
+        client.cookies.set("tf_session", admin_token)
+        missing_key = client.put("/api/settings/preferences/recap-pipeline-auto-run", json={"enabled": True})
+        assert missing_key.status_code == 400
+
+        # 配置 AI Key 后开启成功并记录 owner_id，且 GET /preferences 管理员块透出
+        ai_key["value"] = "sk-test-key"
+        enabled = client.put("/api/settings/preferences/recap-pipeline-auto-run", json={"enabled": True})
+        assert enabled.status_code == 200
+        assert enabled.json() == {"enabled": True, "owner_id": admin["id"]}
+
+        admin_prefs = client.get("/api/settings/preferences")
+        assert admin_prefs.status_code == 200
+        assert admin_prefs.json()["recap_pipeline_auto_run"] == {"enabled": True, "owner_id": admin["id"]}
+
+        # 即使 AI Key 清空也允许关闭开关
+        ai_key["value"] = ""
+        disabled = client.put("/api/settings/preferences/recap-pipeline-auto-run", json={"enabled": False})
+        assert disabled.status_code == 200
+        assert disabled.json() == {"enabled": False, "owner_id": admin["id"]}

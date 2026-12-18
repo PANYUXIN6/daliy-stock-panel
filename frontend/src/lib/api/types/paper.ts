@@ -11,16 +11,6 @@ export interface PaperAccount {
   created_at: string
 }
 
-export interface PaperAccountSummary {
-  id: string
-  name: string
-  status: 'active' | 'frozen'
-  initial_cash?: number
-  cash?: number
-  latest_nav?: number | null
-  created_at?: string
-}
-
 /** 多账户横向对比行 (GET /api/paper/compare): 概览 + 回合统计 + 定版净值
  *  holdings_count 起的对比字段为后端加法扩展, 旧响应可能缺失 → 可选 */
 export interface PaperCompareRow {

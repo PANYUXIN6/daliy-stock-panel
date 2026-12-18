@@ -130,45 +130,6 @@ def test_weekend_compares_last_real_session_and_bigger_range_is_new(local, monke
     assert not check_collection_sync(CollectionSyncRequest(kind="index_daily", days=400), local, job_store=store)["requires_confirmation"]
 
 
-def test_financial_positive_result_and_selected_tables_are_required(local):
-    scope = CollectionSyncRequest(kind="financial", table="income")
-    write_rows(local, "financials/income/part.parquet")
-    result = check_collection_sync(scope, local, job_store=completed(local, scope, {"income": 1}))
-    assert result["requires_confirmation"]
-    assert "已完成过同源同步任务，本地已有结果" in result["message"]
-    assert not check_collection_sync(scope, local, job_store=completed(local, scope, {"income": 0}))["requires_confirmation"]
-    all_scope = CollectionSyncRequest(kind="financial", table="all")
-    assert check_collection_sync(all_scope, local, job_store=completed(local, all_scope, {"income": 1}))["requires_confirmation"]
-
-
-@pytest.mark.parametrize("retired", ["metrics", "balance_sheet", "cash_flow", "shares"])
-def test_disabled_financial_scopes_are_rejected(retired):
-    with pytest.raises(ValueError, match="仅支持利润表"):
-        CollectionSyncRequest(kind="financial", table=retired)
-
-
-def test_financial_all_complete_results_keep_existing_message(local):
-    scope = CollectionSyncRequest(kind="financial", table="all")
-    result = dict.fromkeys(collection_status.FINANCIAL_SYNC_TABLES, 1)
-    for table in collection_status.FINANCIAL_SYNC_TABLES:
-        write_rows(local, f"financials/{table}/part.parquet")
-    response = check_collection_sync(scope, local, job_store=completed(local, scope, result))
-    assert response["requires_confirmation"]
-    assert response["message"] == "所选财务表今天已完成过同源同步任务，本地已有结果。财务公告仍可能新增或修订，是否重新拉取？"
-
-
-@pytest.mark.parametrize("evidence", ["zero_results", "missing_files", "incomplete_record"])
-def test_financial_all_needs_complete_record_and_some_available_result(local, evidence):
-    scope = CollectionSyncRequest(kind="financial", table="all")
-    result = dict.fromkeys(collection_status.FINANCIAL_SYNC_TABLES, 0 if evidence == "zero_results" else 1)
-    if evidence == "incomplete_record":
-        result.pop("income")
-    if evidence != "missing_files":
-        for table in collection_status.FINANCIAL_SYNC_TABLES:
-            write_rows(local, f"financials/{table}/part.parquet")
-    assert not check_collection_sync(scope, local, job_store=completed(local, scope, result))["requires_confirmation"]
-
-
 def test_minute_other_symbol_does_not_count_as_requested_coverage(local):
     scope = CollectionSyncRequest(kind="minute", symbol="600519.SH", days=5)
     store = completed(local, scope, {"rows": 10})
@@ -323,10 +284,9 @@ def test_actual_completed_task_records_scope_only_when_stable(local, monkeypatch
         assert check_collection_sync(scope, local, job_store=restored)["requires_confirmation"]
 
 
-@pytest.mark.parametrize("kind", ["financial", "minute_batch"])
 @pytest.mark.parametrize("legacy", [False, True], ids=["new_records", "legacy_records"])
 @pytest.mark.parametrize("retry_succeeded", [True, False], ids=["failed_then_succeeded", "succeeded_then_failed"])
-def test_same_second_retry_uses_latest_task_for_confirmation(local, monkeypatch, kind, legacy, retry_succeeded):
+def test_same_second_retry_uses_latest_task_for_confirmation(local, monkeypatch, legacy, retry_succeeded):
     from pathlib import Path
 
     from app.services import pipeline_jobs
@@ -343,13 +303,9 @@ def test_same_second_retry_uses_latest_task_for_confirmation(local, monkeypatch,
     identifiers = iter(["0000000001", "0000000002"])
     monkeypatch.setattr(pipeline_jobs.uuid, "uuid4", lambda: SimpleNamespace(hex=next(identifiers)))
     directory = local.store.data_dir / "jobs"
-    scope = CollectionSyncRequest(kind=kind, **({"table": "income"} if kind == "financial" else {"days": 5}))
-    if kind == "financial":
-        path = write_rows(local, "financials/income/part.parquet")
-        result = {"income": 1}
-    else:
-        path = write_rows(local, "kline_minute/date=2026-10-09/part.parquet")
-        result = {"minute_rows": 1}
+    scope = CollectionSyncRequest(kind="minute_batch", days=5)
+    path = write_rows(local, "kline_minute/date=2026-10-09/part.parquet")
+    result = {"minute_rows": 1}
     result["collection_context"] = collection_context(scope.request_key(), local)
     store = JobStore(store_dir=directory)
     ids = []

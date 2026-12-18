@@ -7,7 +7,7 @@ from pathlib import Path
 import polars as pl
 
 from app.services.evening_report_classification import exclusion
-from app.services.evening_report_rules import ensure_str_date, minutes_since_open
+from app.services.evening_report_rules import compare, ensure_str_date, finite, minutes_since_open
 from app.services.evening_report_values import values_frame
 
 WEIGHTS = {"W": .30, "H": .25, "P6": .25, "V": .20}
@@ -93,6 +93,11 @@ def member_facts(history, members, metadata, days):
     capacity = pl.when(pl.col("board") == "main").then(1e9).when(pl.col("board") == "chinext").then(1.5e9)
     cap_hit = (change > 0) & (pl.col("amount") >= capacity)
     top_returns = pl.col("return_10d").drop_nulls().sort(descending=True)
+    branch_return_20d = (
+        pl.col("return_20d").cast(pl.Float64).mean().alias("branch_return_20d")
+        if "return_20d" in history.columns
+        else pl.lit(None, dtype=pl.Float64).alias("branch_return_20d")
+    )
     aggregate = grid.group_by("sector_id", "date").agg(
         pl.first("sector_name").alias("name"), pl.len().alias("member_count"),
         (~known & ~pl.col("halted").fill_null(False)).sum().alias("missing_count"),
@@ -104,6 +109,7 @@ def member_facts(history, members, metadata, days):
         pl.when(pl.col("amount").count() > 0).then(pl.col("amount").sum()).alias("amount"),
         pl.when(cap_hit.count() > 0).then(cap_hit.sum()).alias("n_cap"),
         change.mean().alias("branch_change"), pl.col("return_10d").mean().alias("branch_return_10d"),
+        branch_return_20d,
     )
     return aggregate.sort("sector_id", "date").with_columns(
         pl.when(pl.col("valid") > 0).then(pl.col("U") + .5 * pl.col("S")).alias("W"),
@@ -290,6 +296,106 @@ def _branch_micro_rhythm(members: pl.DataFrame, facts: pl.DataFrame, prices: pl.
             "broken_rate": round(broken_rate, 6) if broken_rate is not None else None,
             "intraday_climax_divergence": climax_div,
             "micro_status": micro_status,
+        }
+    return out
+
+
+def compute_branch_mid_health(
+    history: pl.DataFrame,
+    members: pl.DataFrame,
+    sector_ids: list[str],
+    prev_dragon_by_sector: dict[str, set[str]],
+    day: str,
+    prev_day: str,
+) -> dict[str, dict]:
+    """计算目标分支中位组（D-1 连板 2..4 或成交额前 5 且非总龙）在 D 日的大面率与均收益。"""
+    empty = {
+        "mid_sample_count": 0,
+        "mid_big_loss_rate": None,
+        "mid_avg_change": None,
+        "rotation_degraded": False,
+    }
+    if not sector_ids:
+        return {}
+    out = {sec: dict(empty) for sec in sector_ids}
+    if history is None or history.is_empty() or not day or not prev_day:
+        return out
+
+    df = ensure_str_date(history)
+    has_halted = "halted" in df.columns
+    prev_cols = [c for c in ("symbol", "amount", "consecutive_limit_ups", "halted") if c in df.columns]
+    today_cols = [c for c in ("symbol", "change_pct", "close", "high", "halted") if c in df.columns]
+
+    prev_rows: dict[str, dict] = {}
+    if "symbol" in prev_cols:
+        for r in df.filter(pl.col("date") == prev_day).select(prev_cols).to_dicts():
+            if has_halted and r.get("halted") is True:
+                continue
+            prev_rows[r["symbol"]] = r
+
+    today_rows: dict[str, dict] = {}
+    if "symbol" in today_cols and "change_pct" in today_cols:
+        for r in df.filter(pl.col("date") == day).select(today_cols).to_dicts():
+            if has_halted and r.get("halted") is True:
+                continue
+            if finite(r.get("change_pct")):
+                today_rows[r["symbol"]] = r
+
+    sector_members: dict[str, list[str]] = {}
+    if members is not None and not members.is_empty():
+        scoped = members.filter(pl.col("sector_id").is_in(sector_ids)).select("sector_id", "symbol").unique()
+        for sec, sym in scoped.iter_rows():
+            sector_members.setdefault(sec, []).append(sym)
+
+    for sec in sector_ids:
+        syms = sector_members.get(sec, [])
+        if not syms:
+            continue
+        dragons = set(prev_dragon_by_sector.get(sec) or ())
+        boards_2_4 = {
+            s for s in syms
+            if (r := prev_rows.get(s)) is not None
+            and finite(r.get("consecutive_limit_ups"))
+            and 2 <= r["consecutive_limit_ups"] <= 4
+        }
+        amt_ranked = sorted(
+            (
+                (float(r["amount"]), s)
+                for s in syms
+                if (r := prev_rows.get(s)) is not None and finite(r.get("amount"), positive=True)
+            ),
+            key=lambda item: (-item[0], item[1]),
+        )
+        top5_amt = {s for _, s in amt_ranked[:5]}
+        mid_candidates = (boards_2_4 | top5_amt) - dragons
+        valid = [today_rows[s] for s in sorted(mid_candidates) if s in today_rows]
+        count = len(valid)
+        if count == 0:
+            continue
+        big_losses = 0
+        total_change = 0.0
+        for r in valid:
+            chg = float(r["change_pct"])
+            total_change += chg
+            close, high = r.get("close"), r.get("high")
+            drawdown = (
+                1.0 - float(close) / float(high)
+                if finite(close, positive=True) and finite(high, positive=True)
+                else None
+            )
+            if compare(chg, -0.07, "le") is True or (drawdown is not None and compare(drawdown, 0.12, "ge") is True):
+                big_losses += 1
+        big_loss_rate = big_losses / count
+        avg_change = total_change / count
+        degraded = count >= 2 and (
+            compare(big_loss_rate, 0.50, "ge") is True
+            or compare(avg_change, -0.04, "le") is True
+        )
+        out[sec] = {
+            "mid_sample_count": count,
+            "mid_big_loss_rate": big_loss_rate,
+            "mid_avg_change": avg_change,
+            "rotation_degraded": degraded,
         }
     return out
 

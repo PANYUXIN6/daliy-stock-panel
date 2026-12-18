@@ -17,6 +17,7 @@ import logging
 import math
 from datetime import date
 from pathlib import Path
+from statistics import median
 
 import polars as pl
 
@@ -651,6 +652,40 @@ def regime_path(data_dir: Path) -> Path:
 _REGIME_HISTORY_SNAPSHOT: tuple[tuple[str, int, int, int], pl.DataFrame] | None = None
 
 
+def compute_limit_up_median_20d(df: pl.DataFrame) -> pl.DataFrame:
+    """基于完整历史有效日（is_complete_day 且同 method_version）按 D-20..D-1（至少 10 有效日）滚动计算 limit_up_median_20d。"""
+    if df.is_empty():
+        return df
+    if not {"date", "limit_up", "is_complete_day", "method_version"}.issubset(df.columns):
+        return df.with_columns(pl.lit(None, dtype=pl.Float64).alias("limit_up_median_20d"))
+    has_exclude_st = "exclude_st" in df.columns
+    cols = ["date", "limit_up", "is_complete_day", "method_version", *(["exclude_st"] if has_exclude_st else [])]
+    ordered = df.select(cols).sort("date").unique(subset=["date"], keep="last").to_dicts()
+    medians_by_date: dict = {}
+    for i, row in enumerate(ordered):
+        cur_mv = row.get("method_version")
+        cur_st = row.get("exclude_st") if has_exclude_st else None
+        if cur_mv is None:
+            medians_by_date[row["date"]] = None
+            continue
+        valid_vals: list[float] = []
+        for prev in ordered[max(0, i - 20):i]:
+            if prev.get("is_complete_day") is not True or prev.get("method_version") != cur_mv:
+                continue
+            if has_exclude_st and prev.get("exclude_st") != cur_st:
+                continue
+            lu = prev.get("limit_up")
+            if isinstance(lu, (int, float)) and not isinstance(lu, bool) and math.isfinite(lu):
+                valid_vals.append(float(lu))
+        medians_by_date[row["date"]] = float(median(valid_vals)) if len(valid_vals) >= 10 else None
+    series = pl.Series(
+        "limit_up_median_20d",
+        [medians_by_date.get(d) for d in df["date"].to_list()],
+        dtype=pl.Float64,
+    )
+    return df.with_columns(series)
+
+
 def load_regime_history(data_dir: Path) -> pl.DataFrame:
     """读取全部 regime 时序; 不存在返回空 DataFrame (带 mtime 签名缓存)。"""
     global _REGIME_HISTORY_SNAPSHOT
@@ -665,6 +700,8 @@ def load_regime_history(data_dir: Path) -> pl.DataFrame:
         return snapshot[1]
     try:
         df = pl.read_parquet(p)
+        if not df.is_empty() and "limit_up_median_20d" not in df.columns:
+            df = compute_limit_up_median_20d(df)
         _REGIME_HISTORY_SNAPSHOT = (sig, df)
         return df
     except Exception as e:  # noqa: BLE001
@@ -694,6 +731,7 @@ def refresh_phase_labels(data_dir: Path, *, start: date | None = None) -> int:
         return 0
     if start is not None:
         labeled = pl.concat([df.filter(pl.col("date") < start), labeled.filter(pl.col("date") >= start)], how="diagonal_relaxed").sort("date")
+    labeled = compute_limit_up_median_20d(labeled)
     atomic_write_parquet(labeled, regime_path(data_dir))
     return labeled.height
 
@@ -762,7 +800,14 @@ def detect_stale_dates(data_dir: Path, repo) -> list[date]:
     existing_dates = set(existing["date"].to_list())
     if not {"method_version", "exclude_st", "is_complete_day"}.issubset(existing.columns):
         return sorted(existing_dates)
-    tail_cols = {"prev_lu_red_rate", "prev_lu_big_loss_rate", "nuclear_button_count"}
+    tail_cols = {
+        "prev_lu_red_rate",
+        "prev_lu_big_loss_rate",
+        "nuclear_button_count",
+        "nuclear_ge3_ratio",
+        "low_board_seal_rate",
+        "low_board_touched_count",
+    }
     has_sentiment_schema = bool(
         ({"sentiment_inputs_version", "previous_limit_up_valid"} | tail_cols) & set(existing.columns)
     )
@@ -779,7 +824,11 @@ def detect_stale_dates(data_dir: Path, repo) -> list[date]:
         complete_mask = pl.col("is_complete_day").fill_null(False)
         if "previous_trade_date" in existing.columns:
             complete_mask = complete_mask & pl.col("previous_trade_date").is_not_null()
-        tail_missing = complete_mask & pl.col("nuclear_button_count").is_null()
+        tail_missing = complete_mask & (
+            pl.col("nuclear_button_count").is_null()
+            | pl.col("low_board_touched_count").is_null()
+            | ((pl.col("nuclear_button_count").fill_null(0) > 0) & pl.col("nuclear_ge3_ratio").is_null())
+        )
         if "previous_limit_up_valid" in existing.columns:
             has_prev_lu = complete_mask & (pl.col("previous_limit_up_valid").fill_null(0) > 0)
             tail_missing = tail_missing | (

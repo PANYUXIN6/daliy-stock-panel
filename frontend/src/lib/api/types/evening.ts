@@ -1,4 +1,33 @@
 import type { AbnormalMoveSummary } from './strategy'
+export type { RecapPipelineBadge, RecapPipelineBadgeTone, RecapPipelineSummary } from './review'
+
+export type AbnormalEcologyRegime = 'strict' | 'multi_wave_tolerant' | 'bypass_preferred' | 'neutral'
+
+export interface AbnormalEcology {
+  regime: AbnormalEcologyRegime
+  stance_10d: 'tight' | 'neutral' | 'loose' | string
+  severe_sample_count: number
+  severe_5d_limit_down_rate: number | null
+  severe_5d_new_high_rate: number | null
+  severe_3d_avg_premium: number | null
+  dodge_sample_count: number
+  dodge_3d_avg_premium: number | null
+}
+
+export interface EveningBranchMidHealth {
+  mid_sample_count: number
+  mid_big_loss_rate: number | null
+  mid_avg_change: number | null
+  rotation_degraded: boolean
+}
+
+export interface EveningObservationV4Values {
+  effective_identity_score?: number | null
+  beta_pos?: number | null
+  beta_neg?: number | null
+  bypass_stalled?: boolean | null
+  asymmetric_weakness?: boolean | null
+}
 
 export interface EveningRecord {
   symbol: string
@@ -34,6 +63,8 @@ export interface EveningVariable {
 }
 export interface EveningBranch {
   id: string; name: string; rank: number; score: number; is_persistent: boolean
+  mid_health?: EveningBranchMidHealth | null
+  rotation_degraded?: boolean
 }
 export interface RankedEveningBranch extends EveningBranch {
   selected_count: number; member_count: number; missing_count: number
@@ -57,6 +88,11 @@ export interface MindsetDecision {
   open_tracks?: { mainline_A: string[]; mainline_B: string[]; gem_washout: boolean; slow_climb: string[] }
   pools: { A: string[]; B: string[]; C: boolean }
   a_min_grade: 'A1' | 'A2'
+  rebound_status?: 'rebound_pending' | 'confirmed' | 'falsified' | null
+  flags?: {
+    index_distortion: boolean | null
+    high_low_switch_tolerate: boolean
+  }
 }
 export interface EveningObservation {
   track?: TrackId
@@ -66,14 +102,25 @@ export interface EveningObservation {
   niche?: { id: string; label: string; rank: number; evidence: { divergence?: number | null; first?: string | null; excess?: number | null } }
   quota?: { decision: string; slot_limit: number; branch_limit: number }
   pool?: { id: PoolId; reason: string; reason_code: string }
-  attack?: { grade: 'A1' | 'A2' | null; position: string; checks: Record<string, string>; minute_coverage: { bars: number; coverage: number } }
+  attack?: {
+    grade: 'A1' | 'A2' | null
+    position: string
+    checks: Record<string, string>
+    minute_coverage: {
+      bars: number
+      coverage: number
+      positive_amount_ratio?: number | null
+      vwap_hold_ratio?: number | null
+      volume_ratio_5m?: number | null
+    }
+  }
   gem_washout?: { rule_version?: string; purity_score: number; vol_ratio_d1: number; dist_ma5: number; micro_available?: boolean }
   slow_climb?: { rule_version?: string; grade: 'T0' | 'T1' | 'T2'; slope: number; r2: number; max_drawdown_20d: number; contrarian_bonus?: number | null; rank_score?: number }
   next_day_plan?: { reference_prices: { reference: number | null; close: number }; support_price: number | null; stop_price: number; stop_basis: string; trigger: string }
   dragon_watch?: { tag: string; ma5: number; low_ref?: number | null; headroom_pct?: number | null } | null
 
   board: string | null
-  values: Record<string, number | boolean | string | null>
+  values: Record<string, number | boolean | string | null> & EveningObservationV4Values
   variables?: Record<string, EveningVariable>
   data_completeness?: { status: 'complete' | 'partial' | 'unknown'; missing_fields: string[] }
   eligibility?: { value: boolean | null; inputs: Record<string, boolean | null> }
@@ -157,6 +204,7 @@ export interface EveningPersonalHistory {
 export interface EveningReport {
   regime_route?: MindsetDecision
   mindset_decision?: MindsetDecision
+  abnormal_ecology?: AbnormalEcology | null
   market_eye_ref?: { slot: string; trade_date: string; version: string } | null
   branches?: RankedEveningBranch[]
   attack_rule_version?: string
@@ -208,16 +256,6 @@ export interface EveningReportStatus {
   job_id?: string | null
   last_attempt_at?: string | null
   missing_dependencies?: string[]
-}
-export type EveningIntradaySlotName = '0925' | '1430'
-export interface EveningIntradaySlot {
-  date: string
-  slot: EveningIntradaySlotName
-  status: 'ready' | 'waiting'
-  generated_at?: string | null
-  market_eye: Record<string, unknown> | null
-  decision: Record<string, unknown> | null
-  payload: Record<string, unknown> | null
 }
 export type WaveMode = 'causal' | 'retrospective'
 export type IndexCode = '000001.SH' | '399006.SZ'

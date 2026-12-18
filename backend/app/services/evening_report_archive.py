@@ -15,7 +15,7 @@ _REPORT_FIELDS = (
     'scope_version', 'selection_policy_version', 'storage_version', 'disclaimer', 'summary', 'market',
     'selected', 'limitations', 'late_generation', 'recovery_note',
     'wave_rule', 'dip_rule_version', 'wave_starts', 'regime_route', 'mindset_decision', 'market_eye_ref',
-    'branches', 'attack_rule_version', 'variable_definitions', 'industry_status',
+    'abnormal_ecology', 'branches', 'attack_rule_version', 'variable_definitions', 'industry_status',
 )
 _RECORD_FIELDS = ('symbol', 'name', 'purpose', 'regime', 'risk', 'position', 'qualification',
                   'limitations', 'selected', 'wait_conditions', 'observation')

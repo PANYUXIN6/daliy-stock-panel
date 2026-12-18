@@ -17,7 +17,6 @@ from app.api import (
     analysis,
     data,
     etf_flow,
-    events,
     ext_data,
     financials,
     indices,
@@ -209,11 +208,6 @@ async def _application_lifespan(app: FastAPI):
     pull_scheduler.refresh(store.data_dir)
     app.state.pull_scheduler = pull_scheduler
 
-    # 保留旧同步状态供本地画像展示，采集统一由按需服务执行。
-    from app.services.financial_sync import financial_scheduler
-    financial_scheduler.start(store.data_dir, capset)
-    app.state.financial_scheduler = financial_scheduler
-
     from app.services import financial_demand
     financial_demand.register(repo, capset)
 
@@ -288,9 +282,6 @@ async def _application_lifespan(app: FastAPI):
         ps = getattr(app.state, "pull_scheduler", None)
         if ps:
             ps.stop()
-        fsc = getattr(app.state, "financial_scheduler", None)
-        if fsc:
-            fsc.stop()
         financial_demand.unregister(store.data_dir)
         qs = getattr(app.state, "quote_service", None)
         if qs:
@@ -459,7 +450,6 @@ def create_app(role: str | None = None) -> FastAPI:
     app.include_router(monitor_rules.router)
     app.include_router(lots.router)
     app.include_router(alerts.router)
-    app.include_router(events.router)
     app.include_router(rps.router)
     app.include_router(sector_rotation.router)
     app.include_router(sector_review.router)

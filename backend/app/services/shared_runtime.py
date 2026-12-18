@@ -20,7 +20,7 @@ import polars as pl
 from fastapi import APIRouter, HTTPException, Request
 from sse_starlette.sse import EventSourceResponse
 
-from app.services.events import EventBus, bus
+from app.services.events import EventBus
 from app.services.fs_utils import atomic_write_text
 from app.services.quote_service import QuoteSubscriber
 from app.tickflow.capabilities import Cap, CapabilityLimits, CapabilitySet
@@ -211,8 +211,8 @@ class QuoteMirror:
 
 def refresh_web_data(state, datasets: list[str]) -> None:
     """刷新文件视图和相关缓存；行情热路径只安装已经计算好的最新日快照。"""
-    if datasets and set(datasets) <= {"evening_report", "evening_report_tracking", "config"}:
-        # 晚报直读原子归档；config/个人写操作不改变行情 parquet 与 DuckDB 视图。
+    if datasets and set(datasets) <= {"evening_report", "evening_report_tracking", "config", "review"}:
+        # 晚报与复盘/记忆卡直读原子归档；config/个人写操作不改变行情 parquet 与 DuckDB 视图。
         return
     from app.api.data import invalidate_data_cache
     from app.api.ext_data import invalidate_dimension_intraday_cache
@@ -287,8 +287,6 @@ async def bridge_events(app, collector_url: str) -> None:
                                     forget_user_caches, state.repo.store.data_dir, payload['user_id'],
                                     state.user_runtimes,
                                 )
-                            elif event == 'public_event':
-                                bus.publish(payload['type'], payload['data'], payload['scope'])
                             else:
                                 if event == 'depth_updated':
                                     await asyncio.to_thread(state.quote_service.load_snapshot, state)
@@ -314,7 +312,6 @@ async def internal_events(request: Request):
     qs = request.app.state.quote_service
     subscriber = qs.subscribe()
     updates = runtime_bus.subscribe()
-    public_events = bus.subscribe()
 
     async def stream():
         try:
@@ -343,9 +340,6 @@ async def internal_events(request: Request):
                     with contextlib.suppress(queue.Empty):
                         update = updates.get_nowait()
                         events.append((update['type'], update['data']))
-                while not public_events.empty():
-                    with contextlib.suppress(queue.Empty):
-                        events.append(('public_event', public_events.get_nowait()))
                 if snapshot['depth_updated']:
                     await asyncio.to_thread(publish_quotes, qs)
                 for event, payload in events:
@@ -354,5 +348,4 @@ async def internal_events(request: Request):
         finally:
             qs.unsubscribe(subscriber)
             runtime_bus.unsubscribe(updates)
-            bus.unsubscribe(public_events)
     return EventSourceResponse(stream())

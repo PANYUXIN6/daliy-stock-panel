@@ -1,7 +1,6 @@
-"""模型用量观测；默认只限制业务点数，不干预模型生成参数。"""
+"""模型用量观测与费用估算，不干预模型生成参数。"""
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -9,7 +8,12 @@ from urllib.parse import urlsplit
 
 import anyio
 
-from app.services.ai_credit_policy import FLASH_MODELS
+from app.services.ai_credit_policy import (
+    CACHED_INPUT_MICROS_PER_MILLION,
+    FLASH_MODELS,
+    INPUT_MICROS_PER_MILLION,
+    OUTPUT_MICROS_PER_MILLION,
+)
 from app.services.ai_credits import CreditError, current_credit_task
 from app.services.user_context import current_user
 
@@ -52,17 +56,17 @@ async def retry_metered_request(exc: Exception, attempt: int) -> bool:
     return True
 
 
-def _validate_destination(model: str, base_url: str) -> None:
+def _is_priced_destination(model: str, base_url: str) -> bool:
     parsed = urlsplit(base_url.strip())
-    if (
-        parsed.scheme != "https" or parsed.hostname != "api.deepseek.com"
-        or parsed.netloc.lower() not in {"api.deepseek.com", "api.deepseek.com:443"}
-        or parsed.path.rstrip("/") not in {"", "/v1"}
-        or parsed.query or parsed.fragment
-    ):
-        raise CreditError("试运营点数仅支持 DeepSeek 官方接口，请联系管理员检查 AI 配置。")
-    if model.strip().lower() not in FLASH_MODELS:
-        raise CreditError("当前模型尚未配置点数成本规则，请联系管理员切换已支持的 Flash 模型。")
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname == "api.deepseek.com"
+        and parsed.netloc.lower() in {"api.deepseek.com", "api.deepseek.com:443"}
+        and parsed.path.rstrip("/") in {"", "/v1"}
+        and not parsed.query
+        and not parsed.fragment
+        and model.strip().lower() in FLASH_MODELS
+    )
 
 
 def credit_configuration_reason() -> str | None:
@@ -95,34 +99,6 @@ def _token_count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
-def text_input_tokens_upper(
-    messages: Sequence[dict[str, Any]], tools: Sequence[dict[str, Any]] | None,
-) -> int:
-    """Flash 文本字节上界，另预留角色/工具模板开销，不使用平均字/token 比。
-
-    字节级 BPE 的普通文本 token 不会多于 UTF-8 字节数。序列化整个消息和
-    schema，覆盖历史、工具参数、工具结果与字段；另预留模板控制符和工具
-    定义包装。图片等输入的计量规则不同，必须在请求发出前拒绝。
-    """
-    for message in messages:
-        content = message.get("content")
-        if content is not None and not isinstance(content, str):
-            raise CreditError("试运营 AI 点数暂只支持纯文本，请移除图片或其他附件。")
-        if set(message) - {"role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content"}:
-            raise CreditError("AI 消息含有未配置成本规则的字段，请使用纯文本提问。")
-    if any(tool.get("type") != "function" for tool in tools or ()):
-        raise CreditError("该 AI 工具尚未配置成本规则，请联系管理员。")
-    try:
-        payload = json.dumps(
-            {"messages": list(messages), "tools": list(tools or ())},
-            ensure_ascii=False, separators=(",", ":"), allow_nan=False,
-        )
-        size = len(payload.encode("utf-8"))
-    except (TypeError, ValueError, UnicodeError) as exc:
-        raise CreditError("AI 请求包含无法计量的内容，请缩短问题后重试。") from exc
-    return size + 1024 + len(messages) * 64 + len(tools or ()) * 256
-
-
 @dataclass
 class MeteredCall:
     task: CreditTask
@@ -135,18 +111,11 @@ class MeteredCall:
     _usage_reported: bool = field(default=False, init=False)
 
     @property
-    def strict(self) -> bool:
-        return getattr(self.task.policy, "enforce_cost_limits", False)
-
-    @property
     def max_tokens(self) -> int | None:
         return self.reservation.max_tokens
 
     def request_kwargs(self, kwargs: dict[str, Any], *, stream: bool, include_usage: bool = True) -> dict[str, Any]:
         result = dict(kwargs)
-        if self.strict:
-            result["max_tokens"] = self.max_tokens
-            result["extra_body"] = {"thinking": {"type": "disabled"}}
         if stream and include_usage:
             result["stream_options"] = {**result.get("stream_options", {}), "include_usage": True}
         return result
@@ -185,11 +154,10 @@ class MeteredCall:
             miss = prompt - hit if miss_raw is None else _token_count(miss_raw)
             if miss is None or hit + miss != prompt:
                 return
-        policy = self.task.policy
         numerator = (
-            miss * policy.input_micros_per_million
-            + hit * policy.cached_input_micros_per_million
-            + completion * policy.output_micros_per_million
+            miss * INPUT_MICROS_PER_MILLION
+            + hit * CACHED_INPUT_MICROS_PER_MILLION
+            + completion * OUTPUT_MICROS_PER_MILLION
         )
         # completion_tokens 已含 reasoning_tokens，不能重复收费。
         self._actual_micros = (numerator + 999_999) // 1_000_000
@@ -217,16 +185,8 @@ def prepare_metered_call(
     if task is None:
         user = current_user(required=False)
         if user is not None and user.role != "admin":
-            raise CreditError("AI 请求未绑定点数任务，请从 AI 助手或分析入口重新发起。")
+            raise CreditError("AI 请求未绑定用量任务，请从 AI 助手或分析入口重新发起。")
         return None
-    priced = True
-    try:
-        _validate_destination(model, base_url)
-        upper = text_input_tokens_upper(messages, tools)
-    except (CreditError, ValueError):
-        if getattr(task.policy, "enforce_cost_limits", False):
-            raise
-        # 其他模型、代理与多模态仍记录供应商 token；未配置价格不估金额。
-        priced, upper = False, None
-    reservation = task.reserve_call(upper, max_tokens)
+    priced = _is_priced_destination(model, base_url)
+    reservation = task.reserve_call(None, max_tokens)
     return MeteredCall(task, reservation, priced=priced)

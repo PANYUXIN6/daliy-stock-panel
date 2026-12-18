@@ -654,3 +654,121 @@ def test_core_index_window_only_tracks_formal_core_closes(tmp_path):
     assert daily_pipeline._index_window_start(tmp_path, DAY, None, None) == DAY
     prices.with_columns(pl.when(pl.col("symbol") == CORE_INDEX_SYMBOLS[0]).then(pl.lit(123, dtype=pl.Int64)).alias("quote_ts")).write_parquet(path)
     assert daily_pipeline._index_window_start(tmp_path, DAY, None, None) == old
+
+
+async def test_evening_after_job_triggers_admin_recap_pipeline_idempotently(tmp_path, monkeypatch):
+    import json
+
+    from app import secrets_store
+    from app.services import (
+        auth,
+        evening_report_jobs,
+        recap_memories,
+        recap_pipeline,
+        recap_slices,
+    )
+    from app.services.ai_credits import CreditStore, current_credit_task
+    from app.services.recap_memories import STAGE_IDS
+
+    accounts = auth.AuthStore(tmp_path)
+    admin = accounts.bootstrap("admin", "initial-password")
+    credit_store = CreditStore(tmp_path)
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+
+    monkeypatch.setattr(evening_report_jobs, "_queue_tracking", AsyncMock(return_value=None))
+    monkeypatch.setattr(recap_memories, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(recap_pipeline, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        recap_slices,
+        "check_slice_availability",
+        lambda _dir, _day: {"evening_report_available": True, "degraded_without_evening_report": False},
+    )
+    monkeypatch.setattr(
+        recap_slices,
+        "build_stage_slice",
+        lambda _dir, day, stage: (
+            {"as_of": day, "stage": stage},
+            {"evening_report_available": True, "degraded_without_evening_report": False},
+        ),
+    )
+
+    pushed: list = []
+    monkeypatch.setattr(daily_pipeline, "push_review_channels", lambda *a, **kw: pushed.append(a))
+
+    llm_calls = {"n": 0}
+
+    async def metered_stage(_msgs, **_kw):
+        task = current_credit_task()
+        assert task is not None
+        call = task.reserve_call(600, 300)
+        task.settle_call(call.id, 1500, prompt_tokens=400, completion_tokens=100)
+        stage = STAGE_IDS[llm_calls["n"]]
+        llm_calls["n"] += 1
+        payload = {
+            "stage": stage,
+            "verdict_tag": f"{stage[:4]}结论",
+            "summary_80c": f"{stage} 摘要",
+            "key_points": ["要点"],
+            "cited_memory_ids": [],
+        }
+        if stage == "branch_verdict":
+            payload["branch_verdicts"] = []
+        elif stage == "core_expectation":
+            payload["stock_warnings"] = []
+        return json.dumps(payload, ensure_ascii=False)
+
+    monkeypatch.setattr(recap_pipeline.ai_provider, "generate_ai_text", metered_stage)
+
+    job = {
+        "id": "job-evening-1",
+        "request_key": f"evening_report:{DAY.isoformat()}:live",
+        "status": "succeeded",
+        "finished_at": "2026-10-16T16:05:00+08:00",
+    }
+
+    # 1. 开关关闭 / 缺 owner_id / 缺 AI Key 均跳过
+    monkeypatch.setattr(preferences, "get_recap_pipeline_auto_run", lambda: {"enabled": False, "owner_id": admin["id"]})
+    monkeypatch.setattr(secrets_store, "get_ai_key", lambda: "sk-admin-key")
+    await evening_report_jobs.after_job(repo, job)
+    assert not evening_report_jobs._BACKGROUND_RECAP_TASKS
+
+    monkeypatch.setattr(preferences, "get_recap_pipeline_auto_run", lambda: {"enabled": True, "owner_id": None})
+    await evening_report_jobs.after_job(repo, job)
+    assert not evening_report_jobs._BACKGROUND_RECAP_TASKS
+
+    monkeypatch.setattr(preferences, "get_recap_pipeline_auto_run", lambda: {"enabled": True, "owner_id": admin["id"]})
+    monkeypatch.setattr(secrets_store, "get_ai_key", lambda: "")
+    await evening_report_jobs.after_job(repo, job)
+    assert not evening_report_jobs._BACKGROUND_RECAP_TASKS
+
+    # 2. 开关开启 + owner_id + AI Key -> 异步派生后台任务，落盘记账且不外发推送
+    monkeypatch.setattr(secrets_store, "get_ai_key", lambda: "sk-admin-key")
+    await evening_report_jobs.after_job(repo, job)
+    pending = list(evening_report_jobs._BACKGROUND_RECAP_TASKS)
+    assert len(pending) == 1
+    await asyncio.gather(*pending)
+    assert not evening_report_jobs._BACKGROUND_RECAP_TASKS
+    assert llm_calls["n"] == 4
+    assert pushed == []
+    assert recap_pipeline.is_archive_complete(tmp_path, DAY.isoformat()) is True
+
+    usage = credit_store.usage_for_users([accounts.get_user(admin["id"])])[admin["id"]]
+    assert usage["total_calls"] == 4
+    assert usage["total_tokens"] == 2000
+
+    # 3. 同日再次触发 after_job（如 force=True 重建晚报）幂等跳过，不再消耗 Token
+    await evening_report_jobs.after_job(repo, job)
+    assert not evening_report_jobs._BACKGROUND_RECAP_TASKS
+    assert llm_calls["n"] == 4
+
+    # 4. shutdown 清理接口可取消在途任务
+    blocker = asyncio.Event()
+
+    async def slow_task():
+        await blocker.wait()
+
+    t = asyncio.create_task(slow_task())
+    evening_report_jobs._BACKGROUND_RECAP_TASKS.add(t)
+    await evening_report_jobs.shutdown_background_recap_tasks()
+    assert t.cancelled()
+    assert not evening_report_jobs._BACKGROUND_RECAP_TASKS

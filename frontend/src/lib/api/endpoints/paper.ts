@@ -1,7 +1,6 @@
 import { request } from '../client'
 import type {
   PaperAccount,
-  PaperAccountSummary,
   PaperArenaSource,
   PaperAutoRule,
   PaperCompareRow,
@@ -19,9 +18,6 @@ function accUrl(base: string, account?: string): string {
 
 export const paperEndpoints = {
   // ===== Paper (虚拟账户/模拟盘: 虚拟资金 + 真实行情价格模拟撮合, 多账户) =====
-  paperAccounts: () =>
-    request<{ accounts: PaperAccountSummary[] }>('/api/paper/accounts'),
-
   paperOverview: (account?: string) =>
     request<PaperOverview>(accUrl('/api/paper/overview', account)),
 

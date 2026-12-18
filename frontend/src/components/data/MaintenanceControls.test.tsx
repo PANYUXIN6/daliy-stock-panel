@@ -27,7 +27,6 @@ const mocks = vi.hoisted(() => ({
   dataStatus: vi.fn(), pipelineRun: vi.fn(), completeDataHistory: vi.fn(), updateInstrumentsSchedule: vi.fn(),
   updateDepthPollingInterval: vi.fn(),
   runLimitLadderFix: vi.fn(), capabilityMatrix: vi.fn(),
-  updatePipelineRegimeEnabled: vi.fn(),
   collectionSyncCheck: vi.fn(), pipelineAdjFactorRun: vi.fn(), intradayRefresh: vi.fn(),
   updateOrdinaryMinute: vi.fn(), syncMinute: vi.fn(), extDataPresetsSync: vi.fn(), dataClear: vi.fn(),
   pipelineJobs: vi.fn(), regimeCoverage: vi.fn(),
@@ -88,7 +87,6 @@ beforeEach(() => {
   mocks.updateDepthPollingInterval.mockResolvedValue({ depth_polling_interval: 30 })
   mocks.runLimitLadderFix.mockResolvedValue({ ok: true, count: 10, msg: '已更新 10 只标的的盘口' })
   mocks.capabilityMatrix.mockResolvedValue({ capabilities: [{ id: 'daily', usable: true }, { id: 'adj_factor', usable: true }, { id: 'realtime', usable: true }] })
-  mocks.updatePipelineRegimeEnabled.mockResolvedValue({ pipeline_regime_enabled: true })
   qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
   host = document.createElement('div')
   document.body.append(host)
@@ -755,7 +753,7 @@ it('环境计算随日常更新和历史补齐自动执行，并保留单项维�
 it('盘口配置保留盘中轮询间隔，说明盘后自动更新与手动补采', async () => {
   mocks.capabilityMatrix.mockResolvedValue({ capabilities: [{ id: 'depth5', usable: true, effective: 'tickflow' }] })
   mocks.capabilities.mockResolvedValue({ capabilities: { 'depth5.batch': true } })
-  mocks.preferences.mockResolvedValue({ depth_polling_interval: 10, depth_finalize_time: { hour: 15, minute: 2 } })
+  mocks.preferences.mockResolvedValue({ depth_polling_interval: 10 })
   await render(<DepthConfigContent />)
   expect(host.textContent).toContain('盘后自动更新')
   expect(host.textContent).toContain('点击“更新五档盘口”手动补采')

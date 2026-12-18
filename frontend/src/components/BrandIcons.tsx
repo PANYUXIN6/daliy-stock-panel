@@ -55,27 +55,6 @@ export const IconStrategy = make(
   <path d="M4 5H20L14 12.2V19.2L10 17.2V12.2Z" />,
 )
 
-/** 因子 — 散点 + 上升趋势线 */
-export const IconFactors = make(
-  <>
-    <path d="M4.5 18.5L19.5 8" strokeWidth="1.75" strokeOpacity="0.5" />
-    <rect x="5" y="14.6" width="2.4" height="2.4" fill="currentColor" stroke="none" />
-    <rect x="9.3" y="12.2" width="2.4" height="2.4" fill="currentColor" stroke="none" />
-    <rect x="13.2" y="13" width="2.4" height="2.4" fill="currentColor" stroke="none" />
-    <rect x="16.6" y="7.6" width="2.4" height="2.4" fill="currentColor" stroke="none" />
-  </>,
-)
-
-/** 回测 — K 线立柱 + 倒放双三角 (把行情倒回去重放) */
-export const IconBacktest = make(
-  <>
-    <line x1="5.5" y1="5" x2="5.5" y2="19" strokeWidth="1.75" strokeOpacity="0.7" />
-    <rect x="4" y="10" width="3" height="6.5" fill="currentColor" stroke="none" />
-    <path d="M13.5 8L9 12L13.5 16Z" fill="currentColor" stroke="none" />
-    <path d="M19.5 8L15 12L19.5 16Z" fill="currentColor" stroke="none" />
-  </>,
-)
-
 /** 个股分析 — 取景角锁定单根 K 线 */
 export const IconStockFocus = make(
   <>

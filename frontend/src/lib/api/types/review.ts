@@ -139,3 +139,150 @@ export interface AuctionBenchmarkPayload {
   message?: string
   items?: AuctionBenchmarkItem[]
 }
+
+// ===== 四步白盒复盘与长期记忆库 =====
+export type StageId =
+  | 'index_style'
+  | 'abnormal_ecology'
+  | 'branch_verdict'
+  | 'core_expectation'
+
+export interface MemoryDraftCard {
+  stage: StageId
+  title: string
+  condition: string
+  principle: string
+  source_note: string
+}
+
+export interface MemoryCardCreate {
+  stage: StageId
+  title: string
+  condition: string
+  principle: string
+  enabled?: boolean
+  source_note?: string
+}
+
+export interface MemoryCardUpdate {
+  stage?: StageId
+  title?: string
+  condition?: string
+  principle?: string
+  enabled?: boolean
+  source_note?: string
+}
+
+export interface MemoryCard {
+  id: string
+  stage: StageId
+  title: string
+  condition: string
+  principle: string
+  enabled: boolean
+  source_note: string
+  updated_at: string
+}
+
+export interface MemoryListResponse {
+  seeded: boolean
+  cards: MemoryCard[]
+}
+
+export interface UpstreamTag {
+  stage: StageId
+  verdict_tag: string
+  summary_80c: string
+}
+
+export type BranchVerdictTag = '真主线扩张' | '主线证伪降级轮动' | '一波流套利'
+
+export interface BranchVerdict {
+  sector_id: string
+  sector_name: string
+  tag: BranchVerdictTag | string
+  reason: string
+}
+
+export interface StockWarning {
+  symbol: string
+  name: string
+  tag: string
+  reason: string
+}
+
+export interface StageOutputBase {
+  stage: StageId
+  verdict_tag: string
+  summary_80c: string
+  key_points: string[]
+  cited_memory_ids: string[]
+  branch_verdicts?: BranchVerdict[]
+  stock_warnings?: StockWarning[]
+}
+
+export interface RecapStageResult {
+  status: 'done' | 'error'
+  elapsed_ms: number
+  data_slice: Record<string, unknown>
+  upstream_tags: UpstreamTag[]
+  injected_memories_snapshot: MemoryCard[]
+  output: StageOutputBase | null
+  stale_upstream: boolean
+  error: string | null
+}
+
+export interface RecapPipelineArchive {
+  as_of: string
+  status: 'completed' | 'partial' | 'failed'
+  updated_at: string
+  evening_report_available: boolean
+  degraded_without_evening_report: boolean
+  stages: Partial<Record<StageId, RecapStageResult>>
+}
+
+export type RecapPipelineArchiveResponse =
+  | { status: 'ok'; archive: RecapPipelineArchive }
+  | { status: 'not_run'; date: string }
+
+export type RecapPipelineBadgeTone = 'positive' | 'warning' | 'danger' | 'neutral'
+
+export interface RecapPipelineBadge {
+  tag: string
+  reason: string
+  tone: RecapPipelineBadgeTone
+  stage: StageId
+  stale_upstream: boolean
+}
+
+export interface RecapPipelineSummary {
+  status: 'ok' | 'not_run'
+  date: string
+  mindset_badge: RecapPipelineBadge | null
+  branch_badges: Record<string, RecapPipelineBadge>
+  stock_badges: Record<string, RecapPipelineBadge>
+}
+
+export interface RecapPushChannelResult {
+  channel: string
+  status: 'sent' | 'failed' | 'skipped' | string
+}
+
+export interface RecapPushResult {
+  pushed: boolean
+  channels: RecapPushChannelResult[]
+}
+
+export type RecapPipelineStreamEvent =
+  | { type: 'ping' }
+  | { type: 'stage_start'; stage: StageId; index: number }
+  | {
+      type: 'stage_slice'
+      stage: StageId
+      data_slice: Record<string, unknown>
+      upstream_tags: UpstreamTag[]
+      injected_memories_snapshot: MemoryCard[]
+    }
+  | { type: 'stage_done'; stage: StageId; output: StageOutputBase; elapsed_ms: number }
+  | { type: 'error'; stage?: StageId; code?: string; message: string }
+  | { type: 'done'; as_of?: string; status?: 'completed' | 'partial' | 'failed' }

@@ -14,7 +14,6 @@ class ToolContext:
     engine: Any = None
     data_dir: Path | None = None
     capabilities: Any = None
-    financial_scheduler: Any = None
     report_date: str | None = None
 
     @classmethod
@@ -28,7 +27,6 @@ class ToolContext:
         engine: Any = None,
         data_dir: str | Path | None = None,
         capabilities: Any = None,
-        financial_scheduler: Any = None,
     ) -> ToolContext:
         return cls(
             report_date=report_date,
@@ -38,7 +36,6 @@ class ToolContext:
             engine=engine,
             data_dir=Path(data_dir) if data_dir else None,
             capabilities=capabilities,
-            financial_scheduler=financial_scheduler,
         )
 
 

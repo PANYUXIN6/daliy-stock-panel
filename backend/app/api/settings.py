@@ -28,20 +28,6 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
-def _sync_financial_scheduler_caps(app_state, capset) -> None:
-    """把重新探测出的能力同步给财务调度器。
-
-    app.state.capabilities 在此已更新, 但 FinancialScheduler 在启动时捕获的是旧引用,
-    需显式刷新, 否则用户升级到 Expert 后点「全部同步」仍会因调度器读旧 capset 而被拒。
-    """
-    fs = getattr(app_state, "financial_scheduler", None)
-    if fs is None:
-        return
-    try:
-        fs.update_capabilities(capset)
-    except Exception as e:  # noqa: BLE001
-        logging.getLogger(__name__).warning("update financial_scheduler capabilities failed: %s", e)
-
 
 def _refresh_data_source_runtime(request: Request) -> None:
     """数据源变更在 collector 同步生效，包括启动时尚不可用的日历。"""
@@ -50,7 +36,6 @@ def _refresh_data_source_runtime(request: Request) -> None:
     state = request.app.state
     capset = detect_capabilities()
     state.capabilities = capset
-    _sync_financial_scheduler_caps(state, capset)
     try:
         result = trading_day.sync_calendar(state.datastore.data_dir)
         if not result.get("updated"):
@@ -515,7 +500,6 @@ def get_preferences() -> dict:
             "sse_refresh_pages": preferences.get_sse_refresh_pages(),
             "strategy_monitor_enabled": preferences.get_strategy_monitor_enabled(),
             "strategy_monitor_ids": preferences.get_strategy_monitor_ids(),
-            "webhook_enabled_default": preferences.get_webhook_enabled_default(),
             "webhook_default_channels": preferences.get_webhook_default_channels(),
             "monitor_ext_fields": preferences.get_monitor_ext_fields(),
             "nav_order": preferences.get_nav_order(),
@@ -545,7 +529,6 @@ def get_preferences() -> dict:
             "pipeline_regime_enabled": preferences.get_pipeline_regime_enabled(),
             "regime_batch_days": preferences.get_regime_batch_days(),
             "regime_warmup_days": preferences.get_regime_warmup_days(),
-            "pipeline_index_symbols": preferences.get_pipeline_index_symbols(),
             "pipeline_schedule": preferences.get_pipeline_schedule(),
             "instruments_schedule": preferences.get_instruments_schedule(),
             "enriched_batch_size": preferences.get_enriched_batch_size(),
@@ -566,10 +549,10 @@ def get_preferences() -> dict:
             "minute_intraday_refresh_interval": preferences.get_minute_intraday_refresh_interval(),
             "limit_ladder_monitor_enabled": preferences.get_limit_ladder_monitor_enabled(),
             "depth_polling_interval": preferences.get_depth_polling_interval(),
-            "depth_finalize_time": preferences.get_depth_finalize_time(),
             "review_schedule": preferences.get_review_schedule(),
             "review_push_channels": preferences.get_review_push_channels(),
             "review_push_mode": preferences.get_review_push_mode(),
+            "recap_pipeline_auto_run": preferences.get_recap_pipeline_auto_run(),
         })
         return result
 
@@ -1204,11 +1187,6 @@ def update_regime_batch_params(req: RegimeBatchParamsIn) -> dict:
     }
 
 
-class PipelineIndexSymbolsIn(BaseModel):
-    """指数自定义拉取代码(逗号/换行/空格分隔,空串表示全量)。"""
-    symbols: str = ""
-
-
 class MainlineFilterIn(BaseModel):
     """市场主线过滤配置(宽基/风格标签按成员数过滤 + 名称黑名单 + ST 剔除开关)。"""
 
@@ -1228,14 +1206,6 @@ def update_mainline_filter(req: MainlineFilterIn) -> dict:
 
     payload = req.model_dump()
     return preferences.set_mainline_filter_config(payload)
-
-
-@router.put("/preferences/pipeline-index-symbols")
-def update_pipeline_index_symbols(req: PipelineIndexSymbolsIn) -> dict:
-    """保存指数自定义拉取代码。"""
-    from app.services import preferences
-    symbols = preferences.set_pipeline_index_symbols(req.symbols)
-    return {"pipeline_index_symbols": symbols}
 
 
 class QuoteIntervalIn(BaseModel):
@@ -1515,23 +1485,6 @@ def toggle_wecom_bot(req: WecomBotToggleIn, request: Request) -> dict:
         bot_svc.apply_credential_change()
         status = bot_svc.status()
     return {"wecom_bot_enabled": enabled, "wecom_bot_status": status}
-
-
-class WebhookEnabledDefaultIn(BaseModel):
-    enabled: bool
-
-
-@router.put("/preferences/webhook-enabled-default")
-def update_webhook_enabled_default(req: WebhookEnabledDefaultIn) -> dict:
-    """新建监控规则时是否默认勾选推送 (老布尔接口, 兼容旧前端)。
-
-    新数据模型为渠道数组 (webhook_default_channels); 此处转译为
-    True→['feishu','wecom'], False→[]。新前端请改用 webhook-default-channels 接口。
-    """
-    from app.services import preferences
-
-    saved = preferences.set_webhook_enabled_default(req.enabled)
-    return {"webhook_enabled_default": saved}
 
 
 class WebhookDefaultChannelsIn(BaseModel):
@@ -1895,21 +1848,6 @@ def update_depth_polling_interval(req: DepthPollingIntervalIn, request: Request)
     return {"depth_polling_interval": interval}
 
 
-class DepthFinalizeTimeIn(BaseModel):
-    hour: int
-    minute: int
-
-
-@router.put("/preferences/depth-finalize-time")
-def update_depth_finalize_time(req: DepthFinalizeTimeIn, request: Request) -> dict:
-    """保留盘口时间偏好接口; 盘后定版改为手动更新。需 Pro+。"""
-    from app.tickflow.capabilities import Cap
-    request.app.state.capabilities.require(Cap.DEPTH5_BATCH)
-
-    from app.services import preferences
-    return preferences.set_depth_finalize_time(req.hour, req.minute)
-
-
 class ReviewScheduleIn(BaseModel):
     enabled: bool
     hour: int
@@ -1975,3 +1913,26 @@ def update_review_push(req: ReviewPushIn) -> dict:
     if req.mode is not None:
         mode = preferences.set_review_push_mode(req.mode)
     return {"review_push_channels": saved, "review_push_mode": mode}
+
+
+class RecapPipelineAutoRunIn(BaseModel):
+    enabled: bool
+
+
+@router.put("/preferences/recap-pipeline-auto-run")
+def update_recap_pipeline_auto_run(req: RecapPipelineAutoRunIn) -> dict:
+    """保存晚报发布后自动执行四步白盒复盘的全局开关（仅管理员）。"""
+    from app.services import preferences
+    from app.services.user_context import current_user
+
+    user = current_user(required=False)
+    if user is not None and user.role != "admin":
+        raise HTTPException(status_code=403, detail="此操作仅限管理员")
+
+    if req.enabled and not secrets_store.get_ai_key():
+        raise HTTPException(
+            status_code=400,
+            detail="四步白盒复盘依赖 AI，请先在后端配置 AI API Key 后再开启盘后自动研判",
+        )
+
+    return preferences.set_recap_pipeline_auto_run(req.enabled)

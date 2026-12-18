@@ -89,7 +89,6 @@ const TOOL_LABELS: Record<string, string> = {
   list_factors: '检索因子目录',
   list_strategies: '检索策略目录',
   list_data_capabilities: '检索数据源能力',
-  run_backtest: '运行策略回测',
   get_stock_quote: '查询个股实时行情',
   get_stock_daily: '查询个股日线',
   get_stock_analysis: '个股关键价位分析',

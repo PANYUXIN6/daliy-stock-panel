@@ -44,6 +44,7 @@
 | 13 | 复盘快照、共享更新发布 | 前序必需步骤成功后发布当日市场复盘快照；环境计算前的验收刷新和任务退出边界的最终刷新保留，自动成功路径不在发布前重复全量加载股票指标。最终发布共享快照和 `data_updated`，使 web 与前端查询失效。部分写入失败时也刷新已保存的数据，但任务必须保持失败状态。 |
 | 14 | 独立每日晚报 | 步骤 8 写入当日就绪记录、主管道退出并释放写入槽和容量后，collector 派生独立任务。槽内先查 D 是否已定稿，再核对就绪标记和股票指标代次，读取正式日线与指标，计算名单、波次与低吸并原子发布。成功后通知 `evening_report`。后续可选采集失败不撤销就绪；主管道手动取消不派生。 |
 | 15 | 晚报观察历史与到期回看 | 定稿后派生独立 `evening_tracking` 任务，登记当日推荐。从评估时的本地正式日线、因子、标准日历计算到期的 D+1／3／5 表现。缺数时照常登记推荐并标出未完成的窗口，普通失败可重试，手动取消后当日不自动重试。成功通知 `evening_report_tracking`，只刷新相应记录查询。 |
+| 16 | 可选管理员四步白盒复盘（非阻塞） | 挂载在 `evening_report_jobs.py::after_job()`，晚报 `job["status"] == "succeeded"` 且已释放写入槽与容量后，按全局偏好 `recap_pipeline_auto_run` 派生异步 `asyncio.Task` 后台执行，不占用主管道写入槽、不阻塞晚报与观察历史。只原子落盘 `data/recap_pipeline/{YYYY-MM-DD}.json`，不自动推送；缺 `owner_id`、缺 AI Key 或当日已有完整 4 步归档时按 `trade_date` 幂等跳过。 |
 
 上述“当日数据齐全”专指支撑环境分析的正式股票行情、核心指数和股票指标。不能用一个当日分区、全局最大日期、实时快照或固定覆盖百分比替代验收。
 
@@ -101,6 +102,7 @@
 4. **派生与发布。** 主管道释放写入槽与容量后，晚报任务重新取得这些资源，检查 D 是否已有定稿及 D 的就绪标记与指标代次。后续分钟、盘口或榜单失败不影响已就绪晚报。手动取消停止自动派生，普通失败可在当天重试，管理员可明确恢复。定稿前遵循已有任务取消检查。写临时文件后用 `os.replace` 发布，无需用全局取消锁包裹文件替换。当天已提交且数据齐全的任务即使排队或运行跨过 00:00，也按原 D 自然完成，不复核管理员会话，不采入下一交易日数据。
 5. **读定稿和回看。** 普通登录用户可以读共享定稿，生成及取消限管理员。D 只发布一次，重复请求返回同一归档标识，修订请求拒绝。通知失败可复用原件补发。D 日没有提交任务，或直到跨日仍缺少必需输入的，保留缺报。下一交易日用截至当日的日线计算当前状态。GET 只读指定定稿，详情所需的市场、题材和个股证据均取自本期。已发布归档文件缺失或损坏时记录告警并返回 `missing`。已经发布的旧晚报始终只读。
 6. **独立派生。** 回看和 T5 均从已发布报告取样本、从评估时的本地仓取正式日 K、因子与日历。个人记录由账号隔离，回看失败不撤回定稿。定稿成功后为管理员刷新 D+1 托管盘中信号与监控规则（[D+1 托管监控](evening-report.md#d1-托管监控默认开启)），启用的监控标的按现有规则进入普通分钟采集池；刷新失败只记日志，不影响定稿与通知，已发布定稿的重复请求会再次尝试刷新。保留期维护继续使用独立 `evening_retention` 任务及原有启动和凌晨检查窗口，清理范围见[存储约定](evening-report.md#定稿读取与存储)。
+7. **可选四步白盒复盘后置触发（非阻塞）。** 挂载在 [evening_report_jobs.py](../backend/app/services/evening_report_jobs.py) 的 `after_job()`，仅在晚报任务 `job["status"] == "succeeded"` 且全局偏好 `recap_pipeline_auto_run`（`PUT /api/settings/preferences/recap-pipeline-auto-run`，仅管理员可写，默认关闭）为开启状态时生效。系统派生异步非阻塞 `asyncio.Task` 执行 [recap_pipeline.py](../backend/app/services/recap_pipeline.py) 的 `run_admin_background_pipeline()`，任务引用存入模块级强引用集合 `_BACKGROUND_RECAP_TASKS` 防 GC，关闭时经 `shutdown_background_recap_tasks()` 取消清理。该步骤与 `review_push_mode` 及自由复盘定时任务完全独立：**只原子落盘至 `data/recap_pipeline/{YYYY-MM-DD}.json` 并发布 `["review"]` 轻量更新事件（不触发全站 DuckDB 视图重建与 `quotes.zip` 重载），不自动外发外部推送渠道**。当 `owner_id is None` 或未配置后端 AI Key 时记录日志跳过；若 `data/recap_pipeline/{trade_date}.json` 已有完整 4 步归档则按 `trade_date` 幂等跳过（管理员 `force=True` 重建当日晚报时不重复消耗 Token 与费用，需要更新时在 `/review` 手动重跑）；同日若已有在途流水线（`_running_dates` 互斥），后台任务静默跳过。AI 用量经 [ai_credits.py](../backend/app/services/ai_credits.py) 的 `CreditStore.begin_admin_background_task(owner_id, "market_recap", f"recap-auto-{trade_date}-{uuid4().hex[:8]}")` 校验 `owner_id` 满足 `is_active and role == "admin"`（不依赖 HTTP `session_token`），在 `user_scope` + `credit_task_scope` 内执行并于 `finally` 结算，记入对应管理员的月度 AI 台账。
 
 ## 代码与验证入口
 
@@ -109,6 +111,7 @@
 - 历史自检与修补：`services/data_integrity.py`、`daily_health.py`、`integrity_check.py`、`repair_daily.py`；`test_data_integrity_api.py`、`test_precise_daily_repair.py`、`test_daily_repair_history_discovery.py`。
 - 有界预取：`backend/app/services/pipeline_prefetch.py`；纯取数与顺序提交分别由 `index_sync.py`、`ext_presets.py`、`auction_benchmark.py`、`dragon_tiger.py` 提供。
 - 晚报生成与存储见 [jobs](../backend/app/services/evening_report_jobs.py)、[inputs](../backend/app/services/evening_report_inputs.py) 和 [store](../backend/app/services/evening_report_store.py)。名单、波次、个人回看与验收边界统一见[每日晚报规格](evening-report.md)（审查边界见[验收与审查边界](evening-report.md#验收与审查边界)）。
+- 晚报后可选四步白盒复盘与后台记账见 [recap_pipeline.py](../backend/app/services/recap_pipeline.py)、[recap_slices.py](../backend/app/services/recap_slices.py)、[recap_memories.py](../backend/app/services/recap_memories.py) 与 [ai_credits.py](../backend/app/services/ai_credits.py)；回归见 `test_postmarket_pipeline.py`、`test_recap_pipeline.py`、`test_recap_slices.py`、`test_recap_memories.py`、`test_market_recap_pipeline_api.py`。
 - 共享任务边界：`backend/app/api/pipeline.py::trigger_pipeline_job`、`pipeline_jobs.py`。
 - 回归：`test_postmarket_pipeline.py`、`test_postmarket_universe.py`、`test_postmarket_trading_status.py`、`test_trading_status_provider.py`、`test_daily_sync_coverage.py`、`test_manual_collection_schedule.py`、`test_pipeline_capacity.py`、`test_fuyao_provider.py`、`test_fuyao_classifications.py`、`test_evening_report_infra.py`。
 

@@ -1,14 +1,12 @@
 """扶摇并行采集的发包限速、数据一致性和取消边界。"""
 from __future__ import annotations
 
-import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from itertools import pairwise
 from threading import Event, Lock, get_ident
 
 import httpx
-import polars as pl
 import pytest
 
 from app.data_providers import base
@@ -55,90 +53,6 @@ def _install_financial_provider(monkeypatch, provider):
     monkeypatch.setattr(financial_sync, "_financial_is_custom", lambda: True)
     monkeypatch.setattr(preferences, "get_financial_provider", lambda: "fuyao")
     monkeypatch.setattr(custom, "get_provider", lambda name: provider)
-
-
-def _old_table(tmp_path, table):
-    path = tmp_path / "financials" / table / "part.parquet"
-    path.parent.mkdir(parents=True)
-    pl.DataFrame({
-        "symbol": _SYMBOLS, "period_end": ["2025-12-31"] * len(_SYMBOLS),
-        "announce_date": ["2026-03-20"] * len(_SYMBOLS),
-        "net_income": [100.] * len(_SYMBOLS),
-    }).write_parquet(path)
-    return path, path.read_bytes()
-
-
-@pytest.mark.parametrize("missing_attempts", [1, 2])
-def test_confirmed_missing_metrics_are_recorded_and_other_batches_continue(monkeypatch, tmp_path, missing_attempts):
-    monkeypatch.setattr(fc, "_REQUEST_INTERVAL_S", 0)
-    symbols = ["600817.SH", "600000.SH", "600001.SH"]
-    requests = []
-
-    def respond(request):
-        symbol = request.url.params.get("thscode")
-        if request.url.path.endswith("income-statements"):
-            return httpx.Response(200, json={"code": 0, "data": {"item": [dict(_INCOME)]}})
-        if request.url.path.endswith("indicators"):
-            requests.append(symbol)
-            if symbol == symbols[0] and requests.count(symbol) <= missing_attempts:
-                return httpx.Response(200, json={"code": 5003, "message": "Data source unavailable"})
-            return httpx.Response(200, json={"code": 0, "data": {"abilities": [
-                {"indicators": [{"index_id": "index_weighted_avg_roe", "value": "12.5"}]},
-            ]}})
-        return httpx.Response(200, json={"code": 0, "data": {"list": []}})
-
-    client = _http_client(respond)
-    provider = _provider(monkeypatch, client)
-    provider.financial_sync_batch_size = 2
-    _install_financial_provider(monkeypatch, provider)
-    try:
-        financial_sync._sync_history_table_for_symbols("metrics", symbols, tmp_path, CapabilitySet())
-    finally:
-        client.close()
-    state = json.loads((tmp_path / "financials/sync_progress/metrics.json").read_text())
-    saved = pl.read_parquet(tmp_path / "financials/versions/metrics/part.parquet")
-    assert state["status"] == "completed"
-    assert requests.count(symbols[0]) == 2
-    assert saved["source"].unique().to_list() == ["fuyao"]
-    assert saved["roe"].to_list() == [12.5] * saved.height
-    if missing_attempts == 2:
-        assert set(saved["symbol"]) == set(symbols[1:])
-        assert set(state["completed_symbols"]) == set(symbols[1:])
-        assert list(state["skipped_symbols"]) == [symbols[0]]
-        assert "5003" in state["skipped_symbols"][symbols[0]]
-    else:
-        assert set(saved["symbol"]) == set(symbols)
-        assert not state["skipped_symbols"]
-
-
-@pytest.mark.parametrize("status,code,message", [
-    (502, 0, "Bad gateway"),
-    (200, 5003, "Unexpected internal error"),
-    (200, 4001, "rate limited"),
-])
-def test_other_metric_errors_do_not_become_missing_data_skips(monkeypatch, tmp_path, status, code, message):
-    monkeypatch.setattr(fc, "_REQUEST_INTERVAL_S", 0)
-
-    def respond(request):
-        if request.url.path.endswith("income-statements"):
-            return httpx.Response(200, json={"code": 0, "data": {"item": [dict(_INCOME)]}})
-        if request.url.path.endswith("indicators"):
-            return httpx.Response(status, json={"code": code, "message": message})
-        return httpx.Response(200, json={"code": 0, "data": {"list": []}})
-
-    client = _http_client(respond)
-    _install_financial_provider(monkeypatch, _provider(monkeypatch, client))
-    try:
-        with pytest.raises(fc.FuyaoError):
-            financial_sync._sync_history_table_for_symbols(
-                "metrics", ["600817.SH"], tmp_path, CapabilitySet(),
-            )
-    finally:
-        client.close()
-    state = json.loads((tmp_path / "financials/sync_progress/metrics.json").read_text())
-    assert not state.get("skipped_symbols")
-    assert not state["completed_symbols"]
-    assert not (tmp_path / "financials/versions/metrics/part.parquet").exists()
 
 
 def test_request_spacing_is_shared_across_concurrent_clients(monkeypatch):
@@ -274,7 +188,6 @@ def test_cancel_stops_pending_symbols_and_preserves_previous_table(monkeypatch, 
 
     provider = _provider(monkeypatch, Client())
     _install_financial_provider(monkeypatch, provider)
-    path, old_bytes = _old_table(tmp_path, "income")
 
     def progress(done, total):
         if done == 1:
@@ -283,18 +196,17 @@ def test_cancel_stops_pending_symbols_and_preserves_previous_table(monkeypatch, 
 
     try:
         with pytest.raises(JobCancelledError):
-            financial_sync._sync_history_table_for_symbols(
-                "income", _SYMBOLS, tmp_path, CapabilitySet(), on_progress=progress,
+            financial_sync._fetch_table(
+                "income", _SYMBOLS, CapabilitySet(), latest_only=False, on_progress=progress,
             )
     finally:
         release.set()
 
     assert set(calls) == set(_SYMBOLS[:2])
     assert set(finished) == set(calls)
-    assert path.read_bytes() == old_bytes
 
 
-def test_worker_rate_limit_preserves_history_and_stops_following_tables(monkeypatch, tmp_path):
+def test_worker_rate_limit_stops_pending_symbols(monkeypatch):
     monkeypatch.setattr(fc, "_REQUEST_INTERVAL_S", .002, raising=False)
     limited = Event()
     calls = []
@@ -314,11 +226,9 @@ def test_worker_rate_limit_preserves_history_and_stops_following_tables(monkeypa
     client = _http_client(respond)
     provider = _provider(monkeypatch, client)
     _install_financial_provider(monkeypatch, provider)
-    monkeypatch.setattr(financial_sync, "_get_symbols", lambda data_dir: _SYMBOLS)
-    path, old_bytes = _old_table(tmp_path, "metrics")
     try:
         with pytest.raises(fc.FuyaoError) as caught:
-            financial_sync.sync_income(tmp_path, CapabilitySet())
+            financial_sync._fetch_table("income", _SYMBOLS, CapabilitySet(), latest_only=False)
     finally:
         client.close()
 
@@ -326,14 +236,10 @@ def test_worker_rate_limit_preserves_history_and_stops_following_tables(monkeypa
     assert len(calls) == 2
     assert {symbol for _, symbol in calls} == set(_SYMBOLS[:2])
     assert all(path.endswith("income-statements") for path, _ in calls)
-    assert path.read_bytes() == old_bytes
-    assert not (tmp_path / "financials" / "income" / "part.parquet").exists()
 
 
 @pytest.mark.parametrize("stop", ["cancel", "rate_limit"])
-def test_stop_during_request_gate_prevents_new_http_and_keeps_old_table(
-    monkeypatch, tmp_path, stop,
-):
+def test_stop_during_request_gate_prevents_new_http(monkeypatch, stop):
     waiting = Event()
     stopped = Event()
     lock = Lock()
@@ -367,12 +273,11 @@ def test_stop_during_request_gate_prevents_new_http_and_keeps_old_table(
     monkeypatch.setattr(fc, "_wait_request_slot", wait_slot)
     client = _http_client(respond)
     _install_financial_provider(monkeypatch, _provider(monkeypatch, client))
-    path, old_bytes = _old_table(tmp_path, "income")
     expected_error = JobCancelledError if stop == "cancel" else fc.FuyaoRateLimitError
     try:
         with pytest.raises(expected_error):
-            financial_sync._sync_history_table_for_symbols(
-                "income", _SYMBOLS, tmp_path, CapabilitySet(), on_progress=progress,
+            financial_sync._fetch_table(
+                "income", _SYMBOLS, CapabilitySet(), latest_only=False, on_progress=progress,
             )
     finally:
         client.close()
@@ -380,7 +285,6 @@ def test_stop_during_request_gate_prevents_new_http_and_keeps_old_table(
     assert waiting.is_set() and stopped.is_set()
     assert len(wire) == 1
     assert wire[0][0] in _SYMBOLS and wire[0][1] is False
-    assert path.read_bytes() == old_bytes
 
 
 def test_slow_requests_release_still_enforces_spacing_without_burst(monkeypatch):

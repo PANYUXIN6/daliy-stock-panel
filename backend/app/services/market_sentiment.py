@@ -120,6 +120,18 @@ def classify_sentiment(row: dict, prior_rows: list[dict]) -> dict:
     red_rate = _number(row.get("prev_lu_red_rate")) if complete and premium["usable"] else None
     big_loss = _number(row.get("prev_lu_big_loss_rate")) if complete and premium["usable"] else None
     nuclear = _number(row.get("nuclear_button_count")) if complete else None
+    nuclear_ge3_ratio = (
+        _number(row.get("nuclear_ge3_ratio"))
+        if complete and nuclear is not None and nuclear > 0
+        else None
+    )
+    low_board_touched = _number(row.get("low_board_touched_count")) if complete else None
+    low_board_seal = (
+        _number(row.get("low_board_seal_rate"))
+        if complete and (low_board_touched is None or low_board_touched > 0)
+        else None
+    )
+    limit_up_median_20d = _number(row.get("limit_up_median_20d"))
     loss_votes = []
     for key, val, thresh in (
         ("limit_down", _number(row.get("limit_down")) if complete else None, 3.0),
@@ -176,6 +188,10 @@ def classify_sentiment(row: dict, prior_rows: list[dict]) -> dict:
             "prev_lu_red_rate": red_rate,
             "prev_lu_big_loss_rate": big_loss,
             "nuclear_button_count": int(nuclear) if nuclear is not None else None,
+            "nuclear_ge3_ratio": nuclear_ge3_ratio,
+            "low_board_seal_rate": low_board_seal,
+            "low_board_touched_count": int(low_board_touched) if low_board_touched is not None else None,
+            "limit_up_median_20d": limit_up_median_20d,
             "loss_effect_trend": loss_effect_trend,
         },
         "unknown_reasons": (["收盘口径尚未确认"] if not complete else [])
@@ -202,6 +218,9 @@ def cohort_performance(frame: pl.DataFrame, calendar: list[date]) -> pl.DataFram
         "prev_lu_red_rate": pl.Float64,
         "prev_lu_big_loss_rate": pl.Float64,
         "nuclear_button_count": pl.Int64,
+        "nuclear_ge3_ratio": pl.Float64,
+        "low_board_seal_rate": pl.Float64,
+        "low_board_touched_count": pl.Int64,
     }
     for prefix, (_, value_key) in COHORTS.items():
         columns[value_key] = pl.Float64
@@ -311,18 +330,55 @@ def cohort_performance(frame: pl.DataFrame, calendar: list[date]) -> pl.DataFram
     limit_down_today = df.filter(
         pl.col("signal_limit_down").eq(True) & pl.col("_formal") & ~pl.col("_suspended")
     ).select("symbol", "date")
+    prev_consec = (
+        df.select(
+            "symbol",
+            pl.col("date").alias("previous_trade_date"),
+            pl.col("consecutive_limit_ups").cast(pl.Int64).alias("_prev_consec"),
+        )
+        .join(pairs, on="previous_trade_date", how="inner")
+        .select("symbol", "date", "_prev_consec")
+    )
     nuclear = (
         watch_set.join(limit_down_today, on=["symbol", "date"], how="inner")
+        .join(prev_consec, on=["symbol", "date"], how="left")
         .group_by("date")
-        .agg(pl.len().cast(pl.Int64).alias("nuclear_button_count"))
+        .agg(
+            pl.len().cast(pl.Int64).alias("nuclear_button_count"),
+            pl.col("_prev_consec").ge(3).fill_null(False).sum().cast(pl.Int64).alias("_nuclear_ge3_count"),
+        )
     )
     lb_status = df.group_by("date").agg(
         ((pl.col("consecutive_limit_ups").is_not_null() | pl.col("_suspended")) & pl.col("_formal"))
         .all().alias("_lb_ok")
     )
+    prev_lb_status = lb_status.rename({"date": "previous_trade_date", "_lb_ok": "_prev_lb_ok"})
     today_ld_status = df.group_by("date").agg(
         (pl.col("_formal").all() & (pl.col("signal_limit_down").is_not_null().any() | pl.col("_suspended").all()))
         .alias("_today_ld_ok")
+    )
+    today_touch_status = df.group_by("date").agg(
+        (
+            (
+                (pl.col("signal_limit_up").is_not_null() & pl.col("signal_broken_limit_up").is_not_null())
+                | pl.col("_suspended")
+            )
+            & pl.col("_formal")
+        ).all().alias("_today_touch_ok")
+    )
+    low_board = (
+        df.filter(~pl.col("_suspended") & pl.col("_formal"))
+        .select("symbol", "date", "signal_limit_up", "signal_broken_limit_up")
+        .join(prev_consec, on=["symbol", "date"], how="inner")
+        .filter(
+            pl.col("_prev_consec").is_in([0, 1])
+            & (pl.col("signal_limit_up").eq(True) | pl.col("signal_broken_limit_up").eq(True))
+        )
+        .group_by("date")
+        .agg(
+            pl.len().cast(pl.Int64).alias("low_board_touched_count"),
+            pl.col("signal_limit_up").eq(True).sum().cast(pl.Int64).alias("_low_board_sealed_count"),
+        )
     )
     req_ge2_rows = [
         (days[i], days[i - k]) for i in range(len(days)) for k in (2, 3) if i - k >= 0
@@ -337,15 +393,36 @@ def cohort_performance(frame: pl.DataFrame, calendar: list[date]) -> pl.DataFram
         result = result.join(req_agg, on="date", how="left")
     else:
         result = result.with_columns(pl.lit(True).alias("_nuclear_lookback_ok"))
-    result = result.join(today_ld_status, on="date", how="left").join(nuclear, on="date", how="left").with_columns(
-        pl.when(
-            pl.col("previous_limit_up_source_complete").eq(True)
-            & pl.col("_nuclear_lookback_ok").fill_null(True)
-            & pl.col("_today_ld_ok").fill_null(False)
+    nuclear_ok = (
+        pl.col("previous_limit_up_source_complete").eq(True)
+        & pl.col("_nuclear_lookback_ok").fill_null(True)
+        & pl.col("_today_ld_ok").fill_null(False)
+    )
+    low_board_ok = pl.col("_prev_lb_ok").eq(True) & pl.col("_today_touch_ok").eq(True)
+    result = (
+        result.join(prev_lb_status, on="previous_trade_date", how="left")
+        .join(today_ld_status, on="date", how="left")
+        .join(today_touch_status, on="date", how="left")
+        .join(nuclear, on="date", how="left")
+        .join(low_board, on="date", how="left")
+        .with_columns(
+            pl.when(nuclear_ok)
+            .then(pl.col("nuclear_button_count").fill_null(0))
+            .otherwise(None)
+            .alias("nuclear_button_count"),
+            pl.when(nuclear_ok & pl.col("_prev_lb_ok").eq(True) & (pl.col("nuclear_button_count").fill_null(0) > 0))
+            .then(pl.col("_nuclear_ge3_count").fill_null(0).cast(pl.Float64) / pl.col("nuclear_button_count").cast(pl.Float64))
+            .otherwise(None)
+            .alias("nuclear_ge3_ratio"),
+            pl.when(low_board_ok)
+            .then(pl.col("low_board_touched_count").fill_null(0))
+            .otherwise(None)
+            .alias("low_board_touched_count"),
+            pl.when(low_board_ok & (pl.col("low_board_touched_count").fill_null(0) > 0))
+            .then(pl.col("_low_board_sealed_count").fill_null(0).cast(pl.Float64) / pl.col("low_board_touched_count").cast(pl.Float64))
+            .otherwise(None)
+            .alias("low_board_seal_rate"),
         )
-        .then(pl.col("nuclear_button_count").fill_null(0))
-        .otherwise(None)
-        .alias("nuclear_button_count")
     )
     return result.with_columns(
         pl.col("previous_trade_date").cast(pl.String),

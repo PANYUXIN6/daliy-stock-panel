@@ -430,7 +430,7 @@ def test_atomic_write_policy_secrets_preferences_and_trading_day(tmp_path: Path,
     (tmp_path / policy._CAPSET_CACHE_FILE).write_text("{corrupt", encoding="utf-8")
     assert policy.tier_label() == "Unknown"
 
-    # secrets_store & set_financial_sync_time 并发写入不丢键
+    # secrets_store & preferences.save 并发写入不丢键
     with ThreadPoolExecutor(max_workers=4) as pool:
         futs = [pool.submit(secrets_store.save, {f"k{i}": f"v{i}"}) for i in range(8)]
         for f in futs:
@@ -439,11 +439,11 @@ def test_atomic_write_policy_secrets_preferences_and_trading_day(tmp_path: Path,
     assert all(loaded.get(f"k{i}") == f"v{i}" for i in range(8))
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = [pool.submit(preferences.set_financial_sync_time, f"t{i}", f"2026-08-14T10:00:0{i}") for i in range(6)]
+        futs = [pool.submit(preferences.save, {f"p{i}": i}) for i in range(6)]
         for f in futs:
             f.result()
-    times = preferences.get_financial_sync_times()
-    assert len(times) == 6
+    prefs = preferences.load()
+    assert all(prefs.get(f"p{i}") == i for i in range(6))
 
     # trading_day.is_trading_day 命中 (path, mtime_ns, size) 缓存不重复读盘
     cal_path = tmp_path / "calendar" / "trading_days.json"

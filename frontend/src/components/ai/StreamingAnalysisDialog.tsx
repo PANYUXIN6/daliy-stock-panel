@@ -177,7 +177,7 @@ function DialogFooter({
   onFocusChange: (value: string) => void
   doneFocusPlaceholder: string
   activeDisclaimer: string
-  quota: { available: boolean; reason?: string | null; priceLabel: string }
+  quota: { available: boolean; reason?: string | null }
   onStartNew: () => void
   onNavigateConfig?: () => void
 }) {
@@ -208,7 +208,7 @@ function DialogFooter({
             className={cn('inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-gradient-to-r border text-xs font-medium transition-all shrink-0 disabled:opacity-40 disabled:cursor-not-allowed', themeTokens.submitBtn)}
             title={quota.reason || '以此关注点重新生成新报告'}
           >
-            <RefreshCw className="h-3.5 w-3.5" />重新生成{quota.priceLabel ? ` · ${quota.priceLabel}` : ''}
+            <RefreshCw className="h-3.5 w-3.5" />重新生成
           </button>
         ) : (
           <button
@@ -218,7 +218,7 @@ function DialogFooter({
             title={quota.reason || (focus.trim() ? '按关注重点重新分析' : '重新分析')}
           >
             {isWorking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : phase === 'done' ? <RefreshCw className="h-3.5 w-3.5" /> : <Send className="h-3.5 w-3.5" />}
-            {phase === 'done' ? '重新分析' : '分析'}{quota.priceLabel ? ` · ${quota.priceLabel}` : ''}
+            {phase === 'done' ? '重新分析' : '分析'}
           </button>
         )}
       </div>

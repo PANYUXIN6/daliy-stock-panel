@@ -1,28 +1,16 @@
-"""已确认财务验收缺陷：稀疏 schema、当次失败证据和 BPS 等待取消。"""
+"""已确认财务验收缺陷：稀疏 schema、部分失败和 BPS 等待取消。"""
 from __future__ import annotations
 
 import asyncio
 from threading import Event
-from types import SimpleNamespace
 
 import httpx
 import polars as pl
 import pytest
 
-from app.api import pipeline
-from app.data_providers import custom
 from app.plugins.fuyao import client as fc
 from app.plugins.fuyao import provider as fp
 from app.plugins.fuyao.provider import FuyaoProvider
-from app.services import (
-    collection_status,
-    financial_sync,
-    pipeline_jobs,
-    preferences,
-    shared_runtime,
-)
-from app.services.collection_status import CollectionSyncRequest
-from app.tickflow.capabilities import CapabilitySet
 
 _INCOME = {"period_end_ms": 1782748800000, "report_date_ms": 1786723200000,
            "fiscal_year": 2026, "fiscal_period": "Q2", "basic_eps": 2.5}
@@ -59,115 +47,9 @@ def test_metrics_preserves_value_first_present_after_100_rows(field):
     assert result.filter(pl.col("symbol") == _SYMBOLS[-1])[field].item() == (12.5 if field == "roe" else 5.)
 
 
-@pytest.fixture
-def local(tmp_path, monkeypatch):
-    monkeypatch.setattr(financial_sync, "_financial_is_custom", lambda: True)
-    monkeypatch.setattr(preferences, "get_financial_provider", lambda: "fuyao")
-    monkeypatch.setattr(preferences, "set_financial_sync_time", lambda *args: None)
-    monkeypatch.setattr(shared_runtime, "publish_data_update", lambda *args: None)
-    monkeypatch.setattr(pipeline_jobs, "_CANCEL_FLAGS", {})
-    monkeypatch.setattr(pipeline_jobs, "_run_slot_owner", None)
-    store = pipeline_jobs.JobStore(store_dir=tmp_path / "jobs")
-    monkeypatch.setattr(pipeline_jobs, "job_store", store)
-    monkeypatch.setattr(pipeline, "job_store", store)
-    instruments = tmp_path / "instruments" / "instruments.parquet"
-    instruments.parent.mkdir()
-    pl.DataFrame({"symbol": ["600519.SH"]}).write_parquet(instruments)
-    # 本组验证报表失败与取消；供应商股票范围固定为该用例的本地样本。
-    monkeypatch.setattr(FuyaoProvider, "get_financial_universe",
-                        lambda self: pl.read_parquet(instruments)["symbol"].to_list())
-    scheduler = financial_sync.FinancialScheduler()
-    scheduler._data_dir = tmp_path
-    scheduler._capset = CapabilitySet()
-    scheduler._last_sync = dict.fromkeys(financial_sync.FINANCIAL_TABLES, "2026-01-01T00:00:00+00:00")
-    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), refresh_cache=lambda: None)
-    return tmp_path, store, scheduler, repo
-
-
-def _old_tables(data_dir):
-    original = {}
-    for table in financial_sync.FINANCIAL_TABLES:
-        path = data_dir / "financials" / table / "part.parquet"
-        path.parent.mkdir(parents=True)
-        pl.DataFrame({"symbol": ["600519.SH"], "period_end": ["2026-03-31"], "value": [12.5]}).write_parquet(path)
-        original[table] = path.read_bytes()
-    return original
-
-
-def _install(monkeypatch, client):
-    provider = FuyaoProvider()
-    provider._client = client
-    monkeypatch.setattr(custom, "get_provider", lambda name: provider)
-    return provider
-
-
-@pytest.mark.parametrize("outcome", ["error", "empty"])
-def test_old_financial_history_does_not_turn_empty_or_failed_round_into_success(local, monkeypatch, outcome):
-    data_dir, jobs, scheduler, repo = local
-    originals = _old_tables(data_dir)
-
-    class Client:
-        def financial_statements(self, *args, **kwargs):
-            if outcome == "error":
-                raise fc.FuyaoError("网络请求失败: isolated test")
-            return []
-
-    _install(monkeypatch, Client())
-    if outcome == "error":
-        with pytest.raises(fc.FuyaoError, match="网络请求失败"):
-            scheduler.run_now()
-    else:
-        assert scheduler.run_now() == {"income": 0}
-
-    assert scheduler.last_sync == dict.fromkeys(financial_sync.FINANCIAL_TABLES, "2026-01-01T00:00:00+00:00")
-    assert all((data_dir / "financials" / table / "part.parquet").read_bytes() == old
-               for table, old in originals.items())
-    assert not collection_status.check_collection_sync(
-        CollectionSyncRequest(kind="financial", table="all"), repo, job_store=jobs,
-    )["requires_confirmation"]
-
-
-def test_all_syncs_only_income_and_preserves_other_historical_tables(local, monkeypatch):
-    data_dir, _jobs, scheduler, _repo = local
-    originals = _old_tables(data_dir)
-
-    class Client:
-        def financial_statements(self, table, *args, **kwargs):
-            assert table == "income"
-            return [dict(_INCOME)]
-
-    _install(monkeypatch, Client())
-    result = scheduler.run_now()
-
-    assert result == {"income": 2}
-    assert scheduler.last_sync["income"] != "2026-01-01T00:00:00+00:00"
-    for table in ("balance_sheet", "cash_flow", "metrics", "shares"):
-        assert scheduler.last_sync[table] == "2026-01-01T00:00:00+00:00"
-        assert (data_dir / "financials" / table / "part.parquet").read_bytes() == originals[table]
-
-
-@pytest.mark.parametrize("table", ["metrics", "balance_sheet", "cash_flow", "shares"])
-def test_non_income_sync_is_rejected_without_changing_history_or_timestamps(local, monkeypatch, table):
-    data_dir, jobs, scheduler, _repo = local
-    originals = _old_tables(data_dir)
-
-    _install(monkeypatch, SimpleNamespace())
-    with pytest.raises(ValueError, match="仅支持利润表"):
-        scheduler.run_now(table)
-
-    assert jobs.active_id() is None
-    assert not scheduler.is_syncing
-    assert scheduler.last_sync == dict.fromkeys(financial_sync.FINANCIAL_TABLES, "2026-01-01T00:00:00+00:00")
-    assert all((data_dir / "financials" / name / "part.parquet").read_bytes() == old
-               for name, old in originals.items())
-
-
-def test_provider_worker_error_does_not_forge_job_cancellation(local, monkeypatch):
-    data_dir, _jobs, scheduler, _repo = local
+def test_provider_worker_error_does_not_forge_job_cancellation():
     second_started = Event()
     cancel_event = Event()
-    instruments = data_dir / "instruments" / "instruments.parquet"
-    pl.DataFrame({"symbol": ["600000.SH", "600001.SH"]}).write_parquet(instruments)
 
     class Client:
         def financial_statements(self, table, symbol, *, cancel_event=None, **kwargs):
@@ -178,9 +60,10 @@ def test_provider_worker_error_does_not_forge_job_cancellation(local, monkeypatc
             assert cancel_event.wait(2)
             return []
 
-    _install(monkeypatch, Client())
+    provider = FuyaoProvider()
+    provider._client = Client()
     with pytest.raises(RuntimeError, match="报表解析失败"):
-        scheduler.run_now("income", cancel_event=cancel_event)
+        provider.get_financials("income", ["600000.SH", "600001.SH"], cancel_event=cancel_event)
 
     assert not cancel_event.is_set()
 
@@ -288,40 +171,3 @@ def test_partial_financial_network_failure_does_not_return_complete_table(monkey
         assert "1/2 只取数失败" in str(caught.value)
     assert (stage, _PARTIAL_SYMBOLS[0]) in client.calls
     assert (stage, _PARTIAL_SYMBOLS[1]) in client.calls
-
-
-@pytest.mark.parametrize("table,stage", [("income", "statement")])
-def test_partial_financial_failure_keeps_history_time_and_repeat_evidence(
-    local, monkeypatch, table, stage,
-):
-    data_dir, jobs, scheduler, repo = local
-    monkeypatch.setattr(fp, "_VALUATION_BATCH", 1)
-    pl.DataFrame({"symbol": _PARTIAL_SYMBOLS}).write_parquet(
-        data_dir / "instruments" / "instruments.parquet",
-    )
-    path = data_dir / "financials" / table / "part.parquet"
-    path.parent.mkdir(parents=True)
-    pl.DataFrame({"symbol": _PARTIAL_SYMBOLS, "period_end": ["2026-03-31"] * 2,
-                  "value": [12.5, 15.]}).write_parquet(path)
-    original = path.read_bytes()
-    recorded = []
-    published = []
-    monkeypatch.setattr(preferences, "set_financial_sync_time", lambda *args: recorded.append(args))
-    monkeypatch.setattr(shared_runtime, "publish_data_update", lambda *args: published.append(args))
-    client = _PartialFailureClient(stage)
-    _install(monkeypatch, client)
-
-    with pytest.raises(fc.FuyaoError, match="网络请求失败") as caught:
-        scheduler.run_now(table)
-
-    assert _PARTIAL_SYMBOLS[1] in str(caught.value)
-    if stage in {"statement", "indicator"}:
-        assert "1/2 只取数失败" in str(caught.value)
-    assert scheduler.last_sync[table] == "2026-01-01T00:00:00+00:00"
-    assert not scheduler.is_syncing
-    assert not recorded
-    assert not published
-    assert path.read_bytes() == original
-    assert not collection_status.check_collection_sync(
-        CollectionSyncRequest(kind="financial", table=table), repo, job_store=jobs,
-    )["requires_confirmation"]

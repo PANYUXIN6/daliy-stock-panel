@@ -19,7 +19,7 @@ from app.services.evening_report_rules import (
     judgement,
 )
 from app.services.evening_report_slow_climb import select_slow_climb
-from app.services.evening_report_tracks import assign_pools
+from app.services.evening_report_tracks import assign_pools, headroom_tight
 from app.services.evening_report_values import stock_values
 from app.services.evening_report_wave import VERSION as WAVE_VERSION
 from app.services.evening_report_wave import compute_wave
@@ -31,10 +31,67 @@ WAVE_VALUE_FIELDS = {
 }
 
 
+def compute_bypass_stalled(
+    prev_dodged: bool | None,
+    prev_headroom_tight: bool | None,
+    curr_headroom_tight: bool | None,
+    change_pct: float | None,
+    close_position: float | None,
+) -> bool | None:
+    """((D-1 命中 dodge_* 或 D-1 headroom_tight == True) and (D headroom_tight == False)) and (D change_pct < 0.02) and (D close_position < 0.50)."""
+    if curr_headroom_tight is None or not finite(change_pct) or not finite(close_position):
+        return None
+    if prev_dodged is True or prev_headroom_tight is True:
+        prev_pressure = True
+    elif prev_dodged is False and prev_headroom_tight is False:
+        prev_pressure = False
+    else:
+        return None
+    return bool(
+        (prev_pressure and (curr_headroom_tight is False))
+        and (float(change_pct) < 0.02 - 1e-12)
+        and (float(close_position) < 0.50 - 1e-12)
+    )
+
+
+def compute_asymmetric_beta(
+    stock_changes: dict[str, float | None],
+    branch_changes: dict[str, float | None],
+    window_days: list[str],
+) -> tuple[float | None, float | None, bool | None]:
+    """近 10 交易日相对主分支日收益计算 beta_pos / beta_neg / asymmetric_weakness。"""
+    pos_pairs: list[tuple[float, float]] = []
+    neg_pairs: list[tuple[float, float]] = []
+    for d in window_days:
+        ri, rb = stock_changes.get(d), branch_changes.get(d)
+        if not (finite(ri) and finite(rb)):
+            continue
+        ri_f, rb_f = float(ri), float(rb)
+        if rb_f > 0:
+            pos_pairs.append((ri_f, rb_f))
+        elif rb_f < 0:
+            neg_pairs.append((ri_f, rb_f))
+    if len(pos_pairs) < 3 or len(neg_pairs) < 3:
+        return None, None, None
+    mean_rb_pos = sum(rb for _, rb in pos_pairs) / len(pos_pairs)
+    mean_rb_neg = sum(rb for _, rb in neg_pairs) / len(neg_pairs)
+    if mean_rb_pos < 0.005 - 1e-12 or abs(mean_rb_neg) < 0.005 - 1e-12:
+        return None, None, None
+    beta_pos = (sum(ri for ri, _ in pos_pairs) / len(pos_pairs)) / mean_rb_pos
+    beta_neg = (sum(ri for ri, _ in neg_pairs) / len(neg_pairs)) / mean_rb_neg
+    weak = bool(beta_neg >= 1.2 - 1e-12 and beta_pos <= 0.5 + 1e-12)
+    return beta_pos, beta_neg, weak
+
+
 def variable_definitions(keys, inputs) -> dict:
     formulas = {
         "change_pct": "当日收盘 / 上一实际交易日收盘 − 1（仅跨已确认停牌日）",
         "identity_score": "min(100, 20日涨停次数×18 + 当前连板数×14)",
+        "effective_identity_score": "min(100, (20日涨停次数 + 0.5×20日未涨停分支前3大阳次数)×18 + 当前连板数×14)",
+        "bypass_stalled": "((D-1命中dodge_*或D-1异动空间受限)且D无空间受限)且D涨幅<2%且收盘位置<0.50",
+        "beta_pos": "近10交易日主分支上涨日(>=3日且均值>=0.5%)个股均涨幅 / 分支均涨幅",
+        "beta_neg": "近10交易日主分支下跌日(>=3日且绝对均值>=0.5%)个股均跌幅 / 分支均跌幅",
+        "asymmetric_weakness": "beta_neg >= 1.2 且 beta_pos <= 0.5",
         "space_score": "min(100, 20日涨幅 / 0.8 × 100)",
         "high_proximity": "收盘 / 最近60个市场交易日最高价",
         "acceleration_5_20": "5日涨幅 / 20日涨幅（分母>0）",
@@ -63,7 +120,11 @@ def variable_definitions(keys, inputs) -> dict:
     result = {}
     prices = {"high_10d", "low_5d", "raw_open", "raw_close", "ma5", "ma10", "ma20", "bull_bear_line", "raw_low", "raw_high", "close", "low", "previous_high", "prior_highest_close", "limit_up_price"}
     counts = {"limit_up_count_20d", "limit_up_count_5d", "consecutive_limit_ups", "current_wave_index", "completed_wave_count"}
-    flags = {"rising_lows_3d", "first_pullback_active", "touched_limit_up", "one_word_limit_up", "prev_one_word_limit_up", "breakout_20d_close", "signal_limit_up"}
+    flags = {
+        "rising_lows_3d", "first_pullback_active", "touched_limit_up", "one_word_limit_up",
+        "prev_one_word_limit_up", "breakout_20d_close", "signal_limit_up",
+        "bypass_stalled", "asymmetric_weakness",
+    }
     for key in sorted(set(keys) - {"price_gaps", "abnormal_move"}):
         unit = ("倍" if key in {"amount_ratio_20d", "amount_ratio_fallback_5d", "volume_ratio_5d"} else "元" if key.startswith("amount") or key in prices else "分" if key.endswith("score")
                 else "次" if key in counts else "布尔" if key in flags
@@ -94,7 +155,13 @@ def apply_observation(inputs, calendar, cancel):
     for item in norm_inputs.provenance.get("suspensions", []):
         if item.get("confirmed") is True:
             halts[item["symbol"]].add(str(item["date"]))
-    regime = route(norm_inputs.market, index_waves=getattr(norm_inputs, "index_waves", None))
+    regime = route(
+        norm_inputs.market,
+        index_waves=getattr(norm_inputs, "index_waves", None),
+        style_spread=getattr(norm_inputs, "style_spread", None),
+        index_context=getattr(norm_inputs, "index_context", None),
+        limit_up_median_20d=getattr(norm_inputs, "limit_up_median_20d", None),
+    )
     cancel()
     branches = rank_branches(norm_inputs, calendar, halts)
     branch_ids = [b["id"] for b in branches["top"]]
@@ -139,15 +206,49 @@ def apply_observation(inputs, calendar, cancel):
                            "selected": False, "observation": obs}
     cancel()
     selected = allocate(records, branches, calendar, regime)
+    beta_window = calendar[-10:]
+    branch_changes_map: dict[str, dict[str, float | None]] = defaultdict(dict)
+    for r in branches["facts"].filter(pl.col("date").is_in(beta_window)).select("sector_id", "date", "branch_change").to_dicts():
+        branch_changes_map[r["sector_id"]][str(r["date"])] = r["branch_change"]
+    stock_changes_map: dict[str, dict[str, float | None]] = defaultdict(dict)
+    for r in branches["history"].filter(pl.col("date").is_in(beta_window)).select("symbol", "date", "change_pct").to_dicts():
+        stock_changes_map[r["symbol"]][str(r["date"])] = r["change_pct"]
+    for sym, row in records.items():
+        obs = row["observation"]
+        pb = obs.get("primary_branch")
+        if pb:
+            b_pos, b_neg, asym = compute_asymmetric_beta(
+                stock_changes_map.get(sym, {}),
+                branch_changes_map.get(pb["id"], {}),
+                beta_window,
+            )
+            obs["values"].update(
+                beta_pos=b_pos,
+                beta_neg=b_neg,
+                asymmetric_weakness=asym,
+                bypass_stalled=None,
+            )
     chosen = [records[s] for s in selected]
     cancel()
     indices, listings = _position_details(norm_inputs, chosen, calendar, groups=groups)
+    for sym, row in records.items():
+        obs = row["observation"]
+        if not row["selected"] and obs.get("niche"):
+            move = _compute_symbol_abnormal(
+                sym, row["name"], listings.get(sym), groups.get((sym,)), calendar,
+                indices, halts[sym], inputs.next_trade_date, obs["values"], board=obs.get("board"),
+            )
+            if move is not None:
+                obs["abnormal_move"] = move
     for row in chosen:
         obs = row["observation"]
         if obs["niche"]["id"] in regime["pools"]["B"]:
             obs["dip"] = dip_labels(obs["wave"], obs["values"], day=day, cutoff=inputs.cutoff)
     cancel()
-    assign_pools(chosen, regime, inputs.minute_loader, day)
+    assign_pools(
+        chosen, regime, inputs.minute_loader, day,
+        abnormal_ecology=getattr(norm_inputs, "abnormal_ecology", None),
+    )
 
     def _values_for_extra(rows_dict, cal, halted_set, meta_row):
         listing_d = parse_listing_date(meta_row.get("listing_date"))
@@ -192,26 +293,91 @@ def apply_observation(inputs, calendar, cancel):
             "scope_count": scope_count, "eligible_count": eligible_count, "wave_starts": starts}
 
 
-def _compute_symbol_abnormal(symbol, name, listing, bars, calendar, indices, halted_days, next_trade_date, values):
+def _compute_symbol_abnormal(
+    symbol, name, listing, bars, calendar, indices, halted_days, next_trade_date, values, *, board=None,
+):
     from app.indicators.abnormal_rules import (
         BENCHMARKS,
         benchmark_key,
+        classify_abnormal_badges,
+        project_headroom,
         project_next_day_headroom,
-        replay,
+        replay_recent,
     )
 
     key = benchmark_key(symbol, name)
     if not key:
         return None
-    stock = (
-        {r["date"]: (r["close"], r.get("turnover_rate")) for r in bars.iter_rows(named=True) if r.get("formal") is True}
+    formal_rows = (
+        {str(r["date"]): r for r in bars.iter_rows(named=True) if r.get("formal") is True}
         if bars is not None
         else {}
     )
-    state, move = replay(symbol, calendar, stock, indices.get(BENCHMARKS[key], {}), halted_days, listing)
-    if move is not None:
-        move["next_day_headroom"] = project_next_day_headroom(
-            state, next_trade_date, values.get("close"), values.get("raw_close"), symbol=symbol
+    stock = {d: (r["close"], r.get("turnover_rate")) for d, r in formal_rows.items()}
+    idx_closes = indices.get(BENCHMARKS[key], {})
+    state, move, traces = replay_recent(
+        symbol, calendar, stock, idx_closes, halted_days, listing, trace_days=2
+    )
+    if move is None:
+        return None
+    resolved_board = board or ("chinext" if symbol.startswith(("300", "301", "302")) else "main")
+    next_hd = project_next_day_headroom(
+        state, next_trade_date, values.get("close"), values.get("raw_close"), symbol=symbol
+    )
+    move["next_day_headroom"] = next_hd
+    trace_by_day = {t_day: (prev_st, post_st, t_res) for t_day, prev_st, post_st, t_res in traces}
+
+    def _day_badges_and_today_hd(t_day: str, prev_day_key: str | None, next_day_hd: dict | None):
+        entry = trace_by_day.get(t_day)
+        if not entry:
+            return [], None
+        prev_st, _post_st, t_res = entry
+        row_t = formal_rows.get(t_day) or {}
+        row_p = formal_rows.get(prev_day_key) if prev_day_key else None
+        qfq_p = row_p.get("close") if row_p else prev_st.prev_stock
+        raw_p = (row_p.get("raw_close") or qfq_p) if row_p else qfq_p
+        cur_qfq = row_t.get("close")
+        today_hd = project_headroom(
+            prev_st, t_day, qfq_p, raw_p, symbol=symbol,
+            est_index=idx_closes.get(t_day), current_qfq=cur_qfq, mode="today",
+        )
+        close_pct = (cur_qfq / qfq_p - 1.0) if finite(cur_qfq, positive=True) and finite(qfq_p, positive=True) else None
+        high_t = row_t.get("high")
+        high_pct = (high_t / qfq_p - 1.0) if finite(high_t, positive=True) and finite(qfq_p, positive=True) else None
+        badges = classify_abnormal_badges(
+            t_res, today_headroom=today_hd, next_day_headroom=next_day_hd,
+            is_limit_up=bool(row_t.get("signal_limit_up")),
+            close_pct=close_pct, high_pct=high_pct,
+        )
+        return badges, today_hd
+
+    today = calendar[-1] if calendar else None
+    prev_day = calendar[-2] if len(calendar) >= 2 else None
+    prev2_day = calendar[-3] if len(calendar) >= 3 else None
+
+    d_badges, _ = _day_badges_and_today_hd(today, prev_day, next_hd) if today else ([], None)
+    move["badges"] = d_badges
+
+    prev_badges: list[dict] = []
+    prev_dodged: bool | None = None
+    prev_tight: bool | None = None
+    if prev_day and prev_day in trace_by_day:
+        _p_prev_st, p_post_st, _p_res = trace_by_day[prev_day]
+        p_row = formal_rows.get(prev_day) or {}
+        d1_next_hd = project_next_day_headroom(
+            p_post_st, today, p_row.get("close"), p_row.get("raw_close") or p_row.get("close"), symbol=symbol
+        )
+        if d1_next_hd.get("status") == "known":
+            prev_tight = headroom_tight({"next_day_headroom": d1_next_hd}, resolved_board)
+        prev_badges, d1_today_hd = _day_badges_and_today_hd(prev_day, prev2_day, d1_next_hd)
+        if d1_today_hd and d1_today_hd.get("status") == "known":
+            prev_dodged = any(str(b.get("code", "")).startswith("dodge_") for b in prev_badges)
+    move["prev_day_badges"] = prev_badges
+
+    curr_tight = headroom_tight({"next_day_headroom": next_hd}, resolved_board) if next_hd.get("status") == "known" else None
+    if isinstance(values, dict):
+        values["bypass_stalled"] = compute_bypass_stalled(
+            prev_dodged, prev_tight, curr_tight, values.get("change_pct"), values.get("close_position"),
         )
     return move
 
@@ -266,7 +432,7 @@ def _position_details(inputs, records, calendar, *, groups=None):
             obs["price_gaps"] = {"status": "unknown", "as_of": inputs.trade_date, "intervals": [], "reason": "正式高低价序列或交易日窗口不完整"}
         move = _compute_symbol_abnormal(
             symbol, record["name"], listings.get(symbol), bars, calendar,
-            indices, halted[symbol], inputs.next_trade_date, values,
+            indices, halted[symbol], inputs.next_trade_date, values, board=obs.get("board"),
         )
         if move is not None:
             obs["abnormal_move"] = move

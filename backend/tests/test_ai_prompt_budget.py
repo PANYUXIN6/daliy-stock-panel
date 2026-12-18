@@ -16,9 +16,8 @@ from tickflow.generated_model import (
 )
 
 from app.services import financial_analyzer, stock_analyzer
-from app.services.ai_credit_policy import CreditPolicy, token_cost
+from app.services.ai_credit_policy import INPUT_MICROS_PER_MILLION, OUTPUT_MICROS_PER_MILLION
 from app.services.ai_credits import CreditStore
-from app.services.ai_metering import text_input_tokens_upper
 from app.services.ai_prompt_data import tabular_records
 from app.services.auth import AuthStore
 from app.services.user_context import UserContext
@@ -94,18 +93,18 @@ def json_blocks(prompt):
 
 
 def assert_prompt_cost_sample(ledger, feature, system_prompt, user_prompt):
-    policy = CreditPolicy()
-    upper = text_input_tokens_upper([
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
-    ], None)
-    cost = token_cost(upper, policy.input_micros_per_million) + token_cost(2048, policy.output_micros_per_million)
+    payload = json.dumps(
+        [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+        ensure_ascii=False, separators=(",", ":"),
+    )
+    upper = len(payload.encode("utf-8")) + 1024 + 2 * 64
+    cost = (upper * INPUT_MICROS_PER_MILLION + 999_999) // 1_000_000 + (2048 * OUTPUT_MICROS_PER_MILLION + 999_999) // 1_000_000
     assert cost <= 100_000, f"{feature}: 输入上界 {upper} tokens，含 2048 输出 tokens 共 {cost} 微元"
     store, owner = ledger
     task = store.begin_task(owner, feature)
     call = task.reserve_call(upper, 2048)
     assert call.max_tokens == 2048
-    assert call.reserved_micros == 0  # 默认仅记录用量，不再预留或限制金额。
+    assert call.reserved_micros == 0
     task.settle_call(call.id, 0)
     task.finish("failed")
 

@@ -40,7 +40,7 @@ export function StrategyBundleDialog({ strategies, onClose, onImported }: {
     setBusy(true); setError('')
     try {
       const result = await api.strategyApplyBundle(file)
-      const prefixes = new Set<string>([QK.screenerStrategies()[0], QK.strategyDetail('')[0], QK.screenerCachedResult('')[0],
+      const prefixes = new Set<string>([QK.screenerStrategies()[0], QK.strategyDetail('')[0], QK.screenerCachedRoot[0],
         QK.factorColumns[0], QK.customSignals[0], QK.customSignalsOptions[0], QK.strategyLinkOptions()[0]])
       await qc.invalidateQueries({ predicate: query => prefixes.has(String(query.queryKey[0])) })
       onImported(result.strategy_id); onClose()

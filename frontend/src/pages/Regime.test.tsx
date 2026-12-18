@@ -78,7 +78,6 @@ function showGeneratedHistory() {
 it('空态由管理员显式分析，分析中防重复提交，成功后展示结果并失效其他环境缓存', async () => {
   let finish!: (value: { ok: boolean; computed: number }) => void
   mocks.regimeRecompute.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-  qc.setQueryData(QK.regimeLatest, { row: null })
   const industryKey = QK.regimeMainline('industry')
   qc.setQueryData(industryKey, { rows: [], leaders: [] })
   await render()
@@ -95,7 +94,6 @@ it('空态由管理员显式分析，分析中防重复提交，成功后展示�
   expect(host.textContent).toContain('最新状态 · 2026-10-16')
   expect(host.textContent).not.toContain('后台尚未生成该范围的市场环境数据')
   expect(findButton('环境分析')).toBeUndefined()
-  expect(qc.getQueryState(QK.regimeLatest)?.isInvalidated).toBe(true)
   expect(qc.getQueryState(industryKey)?.isInvalidated).toBe(true)
   expect(mocks.regimePhases.mock.calls.length).toBeGreaterThan(1)
   expect(mocks.regimeMainline.mock.calls.length).toBeGreaterThan(1)

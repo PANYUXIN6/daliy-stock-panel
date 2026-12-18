@@ -296,8 +296,6 @@ def test_ai_settings_keep_provider_models_separate(monkeypatch):
     monkeypatch.setattr(settings, "ai_provider", "openai_compat")
     monkeypatch.setattr(settings, "ai_base_url", "")
     monkeypatch.setattr(settings, "ai_model", "")
-    monkeypatch.setattr(settings, "ai_codex_command", "codex")
-    monkeypatch.setattr(settings, "ai_codex_reasoning_effort", "")
     monkeypatch.setattr(settings, "ai_user_agent", "")
 
     from fastapi import HTTPException

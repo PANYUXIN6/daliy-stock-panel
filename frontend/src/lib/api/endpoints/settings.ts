@@ -13,6 +13,7 @@ import type {
   PluginKeyResult,
   Preferences,
   ProviderField,
+  RecapPipelineAutoRunConfig,
   SettingsState,
   UserRole,
   WecomBotStatus,
@@ -176,11 +177,6 @@ export const settingsEndpoints = {
       method: 'PUT',
       body: JSON.stringify(cfg),
     }),
-  updatePipelineRegimeEnabled: (enabled: boolean) =>
-    request<{ pipeline_regime_enabled: boolean }>('/api/settings/preferences/pipeline-regime-enabled', {
-      method: 'PUT',
-      body: JSON.stringify({ pipeline_regime_enabled: enabled }),
-    }),
   updateRegimeBatchParams: (params: { batch_days?: number; warmup_days?: number }) =>
     request<{ regime_batch_days: number; regime_warmup_days: number }>('/api/settings/preferences/regime-batch-params', {
       method: 'PUT',
@@ -305,6 +301,11 @@ export const settingsEndpoints = {
     request<{ review_push_channels: string[]; review_push_mode: 'auto' | 'manual' }>('/api/settings/preferences/review-push', {
       method: 'PUT',
       body: JSON.stringify({ channels, mode: mode ?? null }),
+    }),
+  updateRecapPipelineAutoRun: (enabled: boolean) =>
+    request<RecapPipelineAutoRunConfig>('/api/settings/preferences/recap-pipeline-auto-run', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
     }),
   updateDepthPollingInterval: (interval: number) =>
     request<{ depth_polling_interval: number }>('/api/settings/preferences/depth-polling-interval', {

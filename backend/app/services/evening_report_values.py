@@ -157,7 +157,7 @@ def values_frame(prices, calendar, days, halts):
                 bound -= 1
             start = max(0, bound)
     sessions = calendar[start:calendar.index(max(requested)) + 1]
-    columns = ["symbol", "date", "formal", "close", "high", "amount", "signal_limit_up", "consecutive_limit_ups"]
+    columns = ["symbol", "date", "formal", "open", "close", "high", "amount", "signal_limit_up", "consecutive_limit_ups"]
     frame = ensure_str_date(prices.select(columns)).filter(pl.col("date").is_in(sessions))
     universe = prices.select("symbol").unique()
     dates = pl.DataFrame({"date": sessions}).with_row_index("session")
@@ -170,7 +170,7 @@ def values_frame(prices, calendar, days, halts):
     valid = pl.col("formal").fill_null(False) & ~pl.col("halted").fill_null(False)
     grid = grid.with_columns(
         pl.when(valid & pl.col(c).is_finite() & (pl.col(c) > 0)).then(c).alias(c)
-        for c in ("close", "high", "amount")
+        for c in ("open", "close", "high", "amount")
     ).with_columns(
         pl.when(pl.col("halted")).then(False).when(valid).then("signal_limit_up").alias("signal_limit_up"),
         pl.when(valid).then("consecutive_limit_ups").alias("consecutive_limit_ups"),
@@ -195,6 +195,7 @@ def values_frame(prices, calendar, days, halts):
         pl.when(pl.col("gaps20") == 0).then(pl.col("close") > pl.col("prior_ceiling")).alias("breakout_20d_close"),
     )
     return grid.filter(pl.col("date").is_in(requested)).select(
-        "symbol", "date", "halted", "amount", "signal_limit_up", "consecutive_limit_ups", "change_pct",
+        "symbol", "date", "halted", "open", "close", "high", "amount", "signal_limit_up",
+        "consecutive_limit_ups", "seals", "change_pct",
         "return_10d", "return_20d", "identity_score", "high_proximity", "breakout_20d_close",
     )

@@ -1,11 +1,14 @@
 """与正式归档物理隔离的晚报历史回放。"""
 
 from datetime import date
+from statistics import median
 
 import polars as pl
 
 from app.market_time import cn_today
-from app.price_limits import parse_listing_date
+from app.parquet import scan_enriched_parquet
+from app.polars_guard import guarded_collect
+from app.price_limits import is_risk_warning_name, parse_listing_date
 from app.services import regime_builder
 from app.services.daily_coverage import DailyCoverage, DailyCoverageError
 from app.services.evening_report_backtest import compact_sample
@@ -15,16 +18,37 @@ from app.services.evening_report_replay_coverage import (
     history_price_gaps,
     valid_prices,
 )
-from app.services.evening_report_rules import SELECTION_POLICY_VERSION
+from app.services.evening_report_rules import SELECTION_POLICY_VERSION, finite
 from app.services.evening_report_store import EveningReportStore, atomic_json, read_json
 from app.services.evening_report_wave import WINDOW
 from app.services.ext_presets import get_preset
+from app.services.limit_up_micro import attach_limit_up_signals
+from app.services.market_sentiment import cohort_performance
 from app.services.postmarket import read_suspensions
 from app.services.sentiment_observations import load_observation
 from app.services.trading_day import calendar_status
 from app.tickflow.sector_review_reader import SectorReviewReader
 
 NOTICE = "采用当前概念快照回看，历史证券资格缺失时沿用当前维表。"
+_HIGH_LOW_SWITCH_FIELDS = (
+    "nuclear_ge3_ratio",
+    "low_board_seal_rate",
+    "low_board_touched_count",
+)
+_HIGH_LOW_DAILY_COLS = (
+    "symbol",
+    "date",
+    "high",
+    "close",
+    "volume",
+    "amount",
+    "raw_close",
+    "raw_high",
+    "raw_low",
+    "consecutive_limit_ups",
+    "consecutive_limit_downs",
+    "quote_ts",
+)
 
 
 def sandbox_path(root, day):
@@ -98,6 +122,337 @@ def _day_coverage(root, reader, target, metadata, original):
     )
 
 
+def _causal_limit_up_median_20d(
+    root,
+    days: list[str],
+    pos: int,
+    markets: dict[str, dict],
+    daily_lu_cache: dict[str, float | None],
+    non_st_symbols: set[str],
+) -> float | None:
+    """按 D-20..D-1 严格因果计算近 20 日涨停中位数；旧 regime_history 缺列时由日线 parquet 补算。"""
+    day = days[pos]
+    existing = (markets.get(day) or {}).get("limit_up_median_20d")
+    if finite(existing):
+        return float(existing)
+    prior_days = days[max(0, pos - 20) : pos]
+    if len(prior_days) < 10:
+        return None
+    counts: list[float] = []
+    for d in prior_days:
+        row = markets.get(d) or {}
+        if row.get("is_complete_day") is True and finite(row.get("limit_up")):
+            counts.append(float(row["limit_up"]))
+            continue
+        if d not in daily_lu_cache:
+            part_dir = root / "kline_daily_enriched" / f"date={d}"
+            paths = sorted(part_dir.glob("*.parquet")) if part_dir.is_dir() else []
+            if not paths:
+                daily_lu_cache[d] = None
+            else:
+                lf = scan_enriched_parquet(paths, hive_partitioning=True).filter(
+                    pl.col("quote_ts").is_null() & (pl.col("consecutive_limit_ups") > 0)
+                )
+                if non_st_symbols:
+                    lf = lf.filter(pl.col("symbol").is_in(sorted(non_st_symbols)))
+                cnt = guarded_collect(lf.select("symbol").unique()).height
+                daily_lu_cache[d] = float(cnt)
+        val = daily_lu_cache[d]
+        if val is not None:
+            counts.append(val)
+    return float(median(counts)) if len(counts) >= 10 else None
+
+
+def _sentiment_evidence(market: dict) -> dict | None:
+    sentiment = market.get("sentiment")
+    if isinstance(sentiment, dict):
+        classification = sentiment.get("classification")
+        if isinstance(classification, dict) and isinstance(classification.get("evidence"), dict):
+            return classification["evidence"]
+    classification = market.get("classification")
+    if isinstance(classification, dict) and isinstance(classification.get("evidence"), dict):
+        return classification["evidence"]
+    return None
+
+
+def _lookup_market_field(mapping: dict, key: str, evidence: dict | None = None) -> tuple[bool, object]:
+    if isinstance(evidence, dict) and key in evidence:
+        return True, evidence[key]
+    if key in mapping:
+        return True, mapping[key]
+    return False, None
+
+
+def _extract_valid_high_low_fields(
+    mapping: dict,
+    evidence: dict | None = None,
+) -> dict[str, int | float | None]:
+    """提取合法的高低切三字段；区分键缺失与零分母合法 None。"""
+    valid: dict[str, int | float | None] = {}
+    _, nb_raw = _lookup_market_field(mapping, "nuclear_button_count", evidence)
+    nb = float(nb_raw) if finite(nb_raw) else None
+
+    lbt_has, lbt_raw = _lookup_market_field(mapping, "low_board_touched_count", evidence)
+    lbt = float(lbt_raw) if finite(lbt_raw) and float(lbt_raw) >= 0 else None
+    if lbt_has and lbt is not None:
+        valid["low_board_touched_count"] = int(lbt)
+
+    lbs_has, lbs_raw = _lookup_market_field(mapping, "low_board_seal_rate", evidence)
+    if lbs_has:
+        if finite(lbs_raw):
+            valid["low_board_seal_rate"] = float(lbs_raw)
+        elif lbs_raw is None and lbt == 0.0:
+            valid["low_board_seal_rate"] = None
+
+    ngr_has, ngr_raw = _lookup_market_field(mapping, "nuclear_ge3_ratio", evidence)
+    if ngr_has:
+        if finite(ngr_raw):
+            valid["nuclear_ge3_ratio"] = float(ngr_raw)
+        elif ngr_raw is None and nb == 0.0:
+            valid["nuclear_ge3_ratio"] = None
+
+    return valid
+
+
+def _market_universe_meta(market: dict) -> tuple[str | None, bool | None]:
+    mv = market.get("method_version")
+    ex_st = market.get("exclude_st")
+    sent = market.get("sentiment") if isinstance(market.get("sentiment"), dict) else {}
+    cls = (sent.get("classification") if isinstance(sent.get("classification"), dict) else None) or (
+        market.get("classification") if isinstance(market.get("classification"), dict) else {}
+    )
+    cls_u = cls.get("universe") if isinstance(cls.get("universe"), dict) else {}
+    sent_u = sent.get("universe") if isinstance(sent.get("universe"), dict) else {}
+    if mv is None:
+        mv = cls_u.get("method_version")
+    if ex_st is None:
+        ex_st = sent_u.get("exclude_st") if sent_u.get("exclude_st") is not None else cls_u.get("exclude_st")
+    return mv, ex_st
+
+
+def _same_methodology_regime_row(reg_row: dict | None, market: dict) -> bool:
+    if not isinstance(reg_row, dict) or reg_row.get("is_complete_day") is not True:
+        return False
+    reg_mv = reg_row.get("method_version")
+    if not reg_mv:
+        return False
+    market_mv, market_st = _market_universe_meta(market)
+    expected_mv = market_mv if market_mv is not None else regime_builder.VERSION
+    if reg_mv != expected_mv:
+        return False
+    reg_st = reg_row.get("exclude_st")
+    return not (market_st is not None and reg_st is not None and reg_st != market_st)
+
+
+def _resolve_exclude_st(market: dict) -> bool:
+    _, market_st = _market_universe_meta(market)
+    if market_st is not None:
+        return bool(market_st)
+    try:
+        from app.services import preferences
+
+        return bool(preferences.get_sentiment_exclude_st())
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _extract_frozen_nuclear_count(
+    market: dict,
+    evidence: dict | None = None,
+) -> int | None:
+    """提取旧版 market/evidence 中已冻结同口径的核按钮总数（仅接受非负整数）。"""
+    market_mv, _ = _market_universe_meta(market)
+    if market_mv is not None and market_mv != regime_builder.VERSION:
+        return None
+    has_nb, nb_raw = _lookup_market_field(market, "nuclear_button_count", evidence)
+    if not has_nb or isinstance(nb_raw, bool) or not finite(nb_raw):
+        return None
+    nb_val = float(nb_raw)
+    if nb_val < 0 or nb_val != int(nb_val):
+        return None
+    return int(nb_val)
+
+
+def _compute_nuclear_ge3_count_from_d1_d(
+    frame: pl.DataFrame,
+    d_prev: date,
+    d_curr: date,
+) -> int | None:
+    """在 D-3..D-2 缺失时，仅凭完整的 D-1/D 正式行情计算三板以上核按钮分子家数。"""
+    suspended = (pl.col("volume").eq(0) & pl.col("change_pct").eq(0)).fill_null(False)
+    formal = pl.col("quote_ts").is_null()
+    df = frame.with_columns(suspended.alias("_suspended"), formal.alias("_formal"))
+    prev_df = df.filter(pl.col("date") == d_prev)
+    curr_df = df.filter(pl.col("date") == d_curr)
+    if prev_df.is_empty() or curr_df.is_empty():
+        return None
+    prev_ok = prev_df.select(
+        ((pl.col("consecutive_limit_ups").is_not_null() | pl.col("_suspended")) & pl.col("_formal")).all()
+    ).item()
+    today_ld_ok = curr_df.select(
+        pl.col("_formal").all()
+        & (pl.col("signal_limit_down").is_not_null().any() | pl.col("_suspended").all())
+    ).item()
+    if not prev_ok or not today_ld_ok:
+        return None
+    ge3_prev = prev_df.filter(
+        ~pl.col("_suspended") & pl.col("consecutive_limit_ups").ge(3).fill_null(False)
+    ).select("symbol").unique()
+    ld_today = curr_df.filter(
+        pl.col("signal_limit_down").eq(True) & pl.col("_formal") & ~pl.col("_suspended")
+    ).select("symbol").unique()
+    return ge3_prev.join(ld_today, on="symbol", how="inner").height
+
+
+def _compute_high_low_fields_from_daily(
+    root,
+    days: list[str],
+    pos: int,
+    members: list[dict],
+    *,
+    exclude_st: bool,
+    frozen_nuclear_count: int | None = None,
+) -> dict[str, int | float | None]:
+    """有界读取 D-3..D 正式行情，复用 cohort_performance 计算高低切三字段。"""
+    if pos < 1 or pos >= len(days):
+        return {}
+    win_days = days[max(0, pos - 3) : pos + 1]
+    win_dates = [date.fromisoformat(d) for d in win_days]
+    prev_day, cur_day = days[pos - 1], days[pos]
+    d_prev, d_curr = date.fromisoformat(prev_day), date.fromisoformat(cur_day)
+    day_paths: dict[str, list] = {}
+    for d_str in win_days:
+        part_dir = root / "kline_daily_enriched" / f"date={d_str}"
+        day_paths[d_str] = sorted(part_dir.glob("*.parquet")) if part_dir.is_dir() else []
+    if not day_paths[prev_day] or not day_paths[cur_day]:
+        return {}
+    all_paths = [p for d_str in win_days for p in day_paths[d_str]]
+    frame = guarded_collect(
+        scan_enriched_parquet(all_paths, hive_partitioning=True)
+        .filter(pl.col("quote_ts").is_null() & pl.col("date").is_in(win_dates))
+        .select(_HIGH_LOW_DAILY_COLS)
+    )
+    if frame.is_empty():
+        return {}
+    frame = frame.unique(subset=["symbol", "date"], keep="last", maintain_order=True)
+    if exclude_st:
+        if members:
+            st_syms = {
+                m["symbol"].upper()
+                for m in members
+                if isinstance(m.get("symbol"), str)
+                and (m.get("is_st") is True or is_risk_warning_name(m.get("name")))
+            }
+        else:
+            from app.services.market_mainline import load_risk_warning_symbols
+
+            st_syms = set(load_risk_warning_symbols(root))
+        if st_syms:
+            frame = frame.filter(~pl.col("symbol").str.to_uppercase().is_in(sorted(st_syms)))
+    prior_frame = frame.filter(pl.col("date") < d_curr)
+    prev_frame = prior_frame.filter(pl.col("date") == d_prev)
+    curr_frame = frame.filter(pl.col("date") == d_curr)
+    if prev_frame.is_empty() or curr_frame.is_empty():
+        return {}
+    # 保留 D-3..D-1 任一日有记录的标的：避免丢弃 D-3/D-2 曾二板但 D-1 缺行或停牌的核按钮股，
+    # 同时排除窗口内无前置收盘价的长期停牌复牌股/首日新股拖垮当日炸板完整性标记。
+    prior_syms = prior_frame["symbol"].unique().to_list()
+    curr_frame = curr_frame.filter(pl.col("symbol").is_in(prior_syms))
+    if curr_frame.is_empty():
+        return {}
+    frame = pl.concat([prior_frame, curr_frame]).sort(["symbol", "date"])
+    raw_halt = ((pl.col("volume") == 0) & (pl.col("amount") == 0)).fill_null(False)
+    frame = frame.with_columns(
+        pl.when(raw_halt)
+        .then(0.0)
+        .otherwise(pl.col("close") / pl.col("close").shift(1).over("symbol") - 1.0)
+        .alias("change_pct"),
+        (pl.col("consecutive_limit_ups") > 0).alias("signal_limit_up"),
+        (pl.col("consecutive_limit_downs") > 0).alias("signal_limit_down"),
+    )
+    inst_df = pl.DataFrame(members, infer_schema_length=None) if members else None
+    frame = attach_limit_up_signals(frame, instruments=inst_df, calendar=days[: pos + 1])
+    cohorts = cohort_performance(frame, win_dates)
+    hit = cohorts.filter(pl.col("date") == d_curr)
+    if hit.is_empty():
+        return {}
+    result = _extract_valid_high_low_fields(hit.to_dicts()[0])
+    if (
+        "nuclear_ge3_ratio" not in result
+        and frozen_nuclear_count is not None
+        and frozen_nuclear_count > 0
+    ):
+        ge3_count = _compute_nuclear_ge3_count_from_d1_d(frame, d_prev, d_curr)
+        if ge3_count is not None and frozen_nuclear_count >= ge3_count:
+            result["nuclear_ge3_ratio"] = float(ge3_count) / float(frozen_nuclear_count)
+    return result
+
+
+def _apply_market_updates(market: dict, updates: dict[str, int | float | None]) -> dict:
+    if not updates:
+        return market
+    merged = {**market, **updates}
+    sent = merged.get("sentiment")
+    if isinstance(sent, dict):
+        cls = sent.get("classification")
+        if isinstance(cls, dict) and isinstance(cls.get("evidence"), dict):
+            merged["sentiment"] = {
+                **sent,
+                "classification": {**cls, "evidence": {**cls["evidence"], **updates}},
+            }
+    cls = merged.get("classification")
+    if isinstance(cls, dict) and isinstance(cls.get("evidence"), dict):
+        merged["classification"] = {**cls, "evidence": {**cls["evidence"], **updates}}
+    return merged
+
+
+def _backfill_high_low_switch_fields(
+    root,
+    days: list[str],
+    pos: int,
+    market: dict,
+    markets: dict[str, dict],
+    members: list[dict],
+) -> dict:
+    """补齐旧版 readiness.market 缺失的高低切三字段：优先同日同口径 regime_history，否则 D-3..D 正式行情回算。"""
+    evidence = _sentiment_evidence(market)
+    existing_valid = _extract_valid_high_low_fields(market, evidence)
+    missing = [k for k in _HIGH_LOW_SWITCH_FIELDS if k not in existing_valid]
+    if not missing:
+        return market
+
+    updates: dict[str, int | float | None] = {}
+    day = days[pos]
+    reg_row = markets.get(day)
+    if _same_methodology_regime_row(reg_row, market):
+        reg_valid = _extract_valid_high_low_fields(reg_row)
+        for k in missing:
+            if k in reg_valid:
+                updates[k] = reg_valid[k]
+
+    frozen_nb: int | None = None
+    if "nuclear_ge3_ratio" in missing and "nuclear_ge3_ratio" not in updates:
+        frozen_nb = _extract_frozen_nuclear_count(market, evidence)
+        if frozen_nb == 0:
+            updates["nuclear_ge3_ratio"] = None
+
+    still_missing = [k for k in missing if k not in updates]
+    if still_missing:
+        computed = _compute_high_low_fields_from_daily(
+            root,
+            days,
+            pos,
+            members,
+            exclude_st=_resolve_exclude_st(market),
+            frozen_nuclear_count=frozen_nb if "nuclear_ge3_ratio" in still_missing else None,
+        )
+        for k in still_missing:
+            if k in computed:
+                updates[k] = computed[k]
+
+    return _apply_market_updates(market, updates)
+
+
 def replay(repo, start: date, end: date, progress):
     root = repo.store.data_dir
     reader = SectorReviewReader(root)
@@ -110,6 +465,14 @@ def replay(repo, start: date, end: date, progress):
     instruments = root / "instruments" / "instruments.parquet"
     metadata = pl.read_parquet(instruments).to_dicts() if instruments.is_file() else []
     markets = {str(r["date"]): r for r in regime_builder.load_regime_history(root).to_dicts()}
+    non_st_symbols = {
+        m["symbol"]
+        for m in metadata
+        if isinstance(m.get("symbol"), str)
+        and m.get("is_st") is not True
+        and not is_risk_warning_name(m.get("name"))
+    }
+    daily_lu_cache: dict[str, float | None] = {}
     store = EveningReportStore(root)
     first = days.index(selected[0])
     issues = {}
@@ -143,18 +506,25 @@ def replay(repo, start: date, end: date, progress):
             original = store.readiness(day) or {}
             members = original.get("metadata") or metadata
             active, halted, coverage, proofs = _day_coverage(root, reader, target, members, original)
+            lu_median_20d = _causal_limit_up_median_20d(
+                root, days, pos, markets, daily_lu_cache, non_st_symbols
+            )
             market = original.get("market") or {
                 **markets.get(day, {}),
                 "sentiment": load_observation(root, day),
             }
+            if lu_median_20d is not None and not finite(market.get("limit_up_median_20d")):
+                market = {**market, "limit_up_median_20d": lu_median_20d}
+            market = _backfill_high_low_switch_fields(root, days, pos, market, markets, members)
             evidence = {
-                **original,
+                **{k: v for k, v in original.items() if k not in ("style_spread", "index_context", "abnormal_ecology")},
                 "date": day,
                 "calendar": calendar,
                 "cutoff": day + "T16:00:00+08:00",
                 "classifications": classifications,
                 "classification_comparisons": [],
                 "market": market,
+                "limit_up_median_20d": lu_median_20d,
                 "industry_status": "available" if len(classifications) == 2 else "missing",
                 "metadata": members,
                 "stock_generation": original.get("stock_generation"),
@@ -189,6 +559,7 @@ def replay(repo, start: date, end: date, progress):
                 market={"phase": market.get("phase"), "state": market.get("state")},
                 selection_policy_version=SELECTION_POLICY_VERSION,
                 regime_route=report["regime_route"],
+                abnormal_ecology=report.get("abnormal_ecology"),
                 statistics=report["statistics"],
                 capacity_exclusions=[
                     {"symbol": row["symbol"], "branch": row["observation"]["primary_branch"]["id"],

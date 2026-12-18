@@ -73,7 +73,6 @@ export function ExtConfigImportDialog({ onClose }: { onClose: () => void }) {
       void Promise.all([
         client.invalidateQueries({ queryKey: QK.extData }),
         client.invalidateQueries({ queryKey: QK.extDataSchemaAll }),
-        client.invalidateQueries({ queryKey: QK.extSchemaAll }),
         client.invalidateQueries({ queryKey: QK.dataStatus }),
       ])
       setDone(true)

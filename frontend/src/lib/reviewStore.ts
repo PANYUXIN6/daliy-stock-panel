@@ -57,11 +57,6 @@ export function subscribeReview(listener: Listener): () => void {
   return () => { listeners.delete(listener) }
 }
 
-// 暴露给组件直接读取最新 meta(用于自动归档,避免闭包取旧值)
-export function getReviewMeta(): ReviewMeta | null {
-  return state.meta
-}
-
 /** 是否正在生成(loading 或 streaming) */
 export function isReviewGenerating(): boolean {
   return state.phase === 'loading' || state.phase === 'streaming'
@@ -134,11 +129,6 @@ export async function startReviewGeneration(
       generatingSource = null
     }
   }
-}
-
-/** 中断当前生成(供"查看历史"等场景主动中断流)。 */
-export function abortReviewGeneration(): void {
-  abortCtrl?.abort()
 }
 
 /** 取消当前生成并回到 idle (取消按钮): 中止流 + 清空面板, 半途内容不归档。 */

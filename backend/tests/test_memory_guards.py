@@ -1,7 +1,6 @@
-"""#516 内存保护 — /health 可观测性、重任务内存准入、worker RSS 上限配置。"""
+"""#516 内存保护 — /health 可观测性、重任务内存准入。"""
 from __future__ import annotations
 
-import json
 import threading
 
 import psutil
@@ -67,41 +66,3 @@ def test_memory_gate_keeps_cancel_semantics(monkeypatch):
     t.start()
     assert limiter.acquire("normal", timeout=5.0, cancel_event=cancel) is False
     t.join()
-
-
-# ── 回测 worker RSS 上限偏好兼容 ────────────────────────────────────
-
-
-@pytest.fixture()
-def _isolated_prefs(tmp_path, monkeypatch):
-    """preferences.json 指向临时文件, 避免读写真实 data 目录。"""
-    from app.services import preferences
-
-    path = tmp_path / "preferences.json"
-    monkeypatch.setattr(preferences, "_path", lambda: path)
-    preferences._invalidate_cache()
-    yield path
-    preferences._invalidate_cache()
-
-
-def test_backtest_rss_limit_pref_roundtrip_and_clamp(_isolated_prefs):
-    from app.services import preferences
-
-    assert preferences.get_backtest_worker_rss_limit_gib() == 6  # 缺省默认
-
-    assert preferences.set_backtest_worker_rss_limit_gib(8) == 8
-    assert preferences.get_backtest_worker_rss_limit_gib() == 8
-    assert json.loads(_isolated_prefs.read_text(encoding="utf-8"))[
-        "backtest_worker_rss_limit_gib"
-    ] == 8
-
-    # 越界钳制: 0 是合法值 (不限制), 负数按 0、超上限按 64 收口
-    assert preferences.set_backtest_worker_rss_limit_gib(-3) == 0
-    assert preferences.set_backtest_worker_rss_limit_gib(999) == 64
-
-    # 手改 JSON 出现非法值时自愈回默认
-    _isolated_prefs.write_text(
-        json.dumps({"backtest_worker_rss_limit_gib": "abc"}), encoding="utf-8"
-    )
-    preferences._invalidate_cache()
-    assert preferences.get_backtest_worker_rss_limit_gib() == 6

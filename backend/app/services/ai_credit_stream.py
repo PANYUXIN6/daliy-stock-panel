@@ -25,31 +25,19 @@ from app.services.user_context import current_user
 
 
 async def prepare_credit_task(request: Request, feature: str) -> CreditTask | None:
-    """在响应开始前预留；身份始终来自服务端会话，而非客户端计费参数。"""
+    """在响应开始前创建用量任务；身份始终来自服务端会话，非管理员须先自配密钥。"""
     actor = await run_in_threadpool(require_current_session)
-    is_personal = actor["role"] != "admin"
-    if is_personal:
+    if actor["role"] != "admin":
         reason = await run_in_threadpool(credit_configuration_reason)
         if reason:
             raise CreditError(reason, 400, "AI_KEY_REQUIRED")
     owner = current_user()
-    version_header = request.headers.get("x-ai-policy-version")
-    version = None
-    if version_header is not None:
-        try:
-            version = int(version_header)
-            if version < 1:
-                raise ValueError
-        except ValueError:
-            raise CreditError("AI 点数规则版本无效，请刷新页面后重试", 400, "AI_POLICY_INVALID") from None
     store = await run_in_threadpool(get_credit_store, owner.data_dir)
     return await run_in_threadpool(
         store.begin_task,
         owner,
         feature,
         request_id=request.headers.get("x-ai-request-id"),
-        expected_policy_version=version,
-        personal_key=is_personal,
     )
 
 
@@ -99,7 +87,8 @@ async def charged_stream(task: CreditTask | None, events: AsyncIterator[str]) ->
                 if kind == "error":
                     failed = True
                 elif ((kind == "delta" and event.get("content", "").strip())
-                      or (kind == "tool_result" and event.get("ok"))):
+                      or (kind == "tool_result" and event.get("ok"))
+                      or kind == "stage_done"):
                     result_seen = True
                 elif kind == "done":
                     if not failed and not result_seen:

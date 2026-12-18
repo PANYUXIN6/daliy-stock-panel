@@ -23,10 +23,31 @@ import type {
   AuctionOverview,
   AuctionStatus,
   DragonTigerPayload,
+  MemoryCard,
+  MemoryCardCreate,
+  MemoryCardUpdate,
+  MemoryDraftCard,
+  MemoryListResponse,
+  RecapPipelineArchiveResponse,
+  RecapPipelineStreamEvent,
+  RecapPipelineSummary,
+  RecapPushResult,
   ReviewPromptConfig,
   ReviewPromptSnapshot,
   ReviewPublication,
+  StageId,
 } from '../types/review'
+
+function createAiRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = [...bytes].map(b => b.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
 
 export const aiEndpoints = {
   aiCredits: fetchAiCredits,
@@ -71,14 +92,6 @@ export const aiEndpoints = {
   /** AI 分析报告 CRUD */
   financialReportsList: () =>
     request<{ reports: AiFinancialReport[] }>('/api/financials/reports'),
-
-  financialReportSave: (r: {
-    symbol: string; name?: string; focus?: string; content: string
-    periods?: number; summary?: string
-  }) =>
-    request<{ ok: boolean; report: AiFinancialReport }>('/api/financials/reports', {
-      method: 'POST', body: JSON.stringify(r),
-    }),
 
   financialReportDelete: (reportId: string) =>
     request<{ ok: boolean }>(`/api/financials/reports/${encodeURIComponent(reportId)}`, { method: 'DELETE' }),
@@ -125,15 +138,6 @@ export const aiEndpoints = {
 
   stockAnalysisReportsList: () =>
     request<{ reports: AiStockReport[] }>('/api/stock-analysis/reports'),
-
-  stockAnalysisReportSave: (r: {
-    symbol: string; name?: string; focus?: string; content: string
-    summary?: string; close?: number | null
-    levels?: Record<LevelType, PriceLevel[]>
-  }) =>
-    request<{ ok: boolean; report: AiStockReport }>('/api/stock-analysis/reports', {
-      method: 'POST', body: JSON.stringify(r),
-    }),
 
   stockAnalysisReportDelete: (reportId: string) =>
     request<{ ok: boolean }>(`/api/stock-analysis/reports/${encodeURIComponent(reportId)}`, { method: 'DELETE' }),
@@ -191,15 +195,6 @@ export const aiEndpoints = {
       `/api/market-recap/auction-benchmark${date ? `?date=${encodeURIComponent(date)}` : ''}`,
     ),
 
-  reviewReportSave: (r: {
-    as_of: string; focus?: string; content: string
-    summary?: string; emotion_score?: number | null; emotion_label?: string
-    push?: boolean
-  }) =>
-    request<{ ok: boolean; report: AiReviewReport }>('/api/market-recap/reports', {
-      method: 'POST', body: JSON.stringify(r),
-    }),
-
   reviewReportDelete: (reportId: string) =>
     request<{ ok: boolean }>(`/api/market-recap/reports/${encodeURIComponent(reportId)}`, { method: 'DELETE' }),
 
@@ -225,6 +220,102 @@ export const aiEndpoints = {
       signal,
     )
   },
+
+  // ===== 四步白盒复盘与长期记忆库 =====
+  async *recapPipelineRunStream(
+    asOf?: string,
+    focus?: string,
+    signal?: AbortSignal,
+  ): AsyncGenerator<RecapPipelineStreamEvent> {
+    yield* runAiGeneration(
+      'market_recap',
+      creditHeaders => streamNdjson<RecapPipelineStreamEvent>(
+        '/api/market-recap/pipeline/run',
+        { as_of: asOf ?? null, focus: focus ?? '' },
+        { headers: creditHeaders, signal },
+      ),
+      signal,
+    )
+  },
+
+  async *recapPipelineRerunStream(
+    params: { as_of: string; stage: StageId; focus?: string; reuse_slice?: boolean },
+    signal?: AbortSignal,
+  ): AsyncGenerator<RecapPipelineStreamEvent> {
+    yield* runAiGeneration(
+      'market_recap',
+      creditHeaders => streamNdjson<RecapPipelineStreamEvent>(
+        '/api/market-recap/pipeline/rerun',
+        {
+          as_of: params.as_of,
+          stage: params.stage,
+          focus: params.focus ?? '',
+          reuse_slice: params.reuse_slice ?? false,
+        },
+        { headers: creditHeaders, signal },
+      ),
+      signal,
+    )
+  },
+
+  recapPipelineArchive: (date?: string) =>
+    request<RecapPipelineArchiveResponse>(
+      `/api/market-recap/pipeline/archive${date ? `?date=${encodeURIComponent(date)}` : ''}`,
+    ),
+
+  recapPipelineDates: () =>
+    request<{ dates: string[]; default_date?: string | null }>('/api/market-recap/pipeline/dates'),
+
+  recapPipelineSummary: (date?: string) =>
+    request<RecapPipelineSummary>(
+      `/api/market-recap/pipeline/summary${date ? `?date=${encodeURIComponent(date)}` : ''}`,
+    ),
+
+  recapPipelinePush: (date: string) =>
+    request<RecapPushResult>('/api/market-recap/pipeline/push', {
+      method: 'POST',
+      body: JSON.stringify({ date }),
+    }),
+
+  recapMemoriesList: (stage?: StageId) =>
+    request<MemoryListResponse>(
+      `/api/market-recap/memories${stage ? `?stage=${encodeURIComponent(stage)}` : ''}`,
+    ),
+
+  recapMemoryCreate: (card: MemoryCardCreate) =>
+    request<MemoryCard>('/api/market-recap/memories', {
+      method: 'POST',
+      body: JSON.stringify(card),
+    }),
+
+  recapMemoryUpdate: (cardId: string, patch: MemoryCardUpdate) =>
+    request<MemoryCard>(`/api/market-recap/memories/${encodeURIComponent(cardId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+
+  recapMemoryDelete: (cardId: string) =>
+    request<{ deleted: string }>(`/api/market-recap/memories/${encodeURIComponent(cardId)}`, {
+      method: 'DELETE',
+    }),
+
+  recapMemoriesBatchCreate: (cards: MemoryCardCreate[]) =>
+    request<{ cards: MemoryCard[] }>('/api/market-recap/memories/batch', {
+      method: 'POST',
+      body: JSON.stringify({ cards }),
+    }),
+
+  recapMemoriesDistill: (sourceText: string, sourceNote?: string, signal?: AbortSignal) =>
+    request<{ drafts: MemoryDraftCard[] }>('/api/market-recap/memories/distill', {
+      method: 'POST',
+      body: JSON.stringify({
+        source_text: sourceText,
+        ...(sourceNote ? { source_note: sourceNote } : {}),
+      }),
+      headers: { 'X-AI-Request-ID': createAiRequestId() },
+      timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS,
+      signal,
+    }),
 
   /** AI 概念轮动分析 — 流式 NDJSON。 */
   async *rotationAnalyzeStream(days: number, focus?: string, kind?: 'concept' | 'industry', level?: number, signal?: AbortSignal): AsyncGenerator<{

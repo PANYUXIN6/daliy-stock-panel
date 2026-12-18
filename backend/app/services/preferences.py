@@ -142,33 +142,6 @@ def _scrub_legacy_shared_key(key: str) -> None:
         _cache.pop(str(target), None)
 
 
-# ===== 回测/优化 worker RSS 上限 (GiB) =====
-# 环境变量 TICK_WORKER_RSS_LIMIT_BYTES 仍是更高优先级的部署级覆盖 (见
-# app/backtest/worker.py 的解析顺序); 这里只承接设置页的界面化配置。
-_BACKTEST_RSS_LIMIT_GIB_DEFAULT = 6
-_BACKTEST_RSS_LIMIT_GIB_MAX = 64
-
-
-def get_backtest_worker_rss_limit_gib() -> int:
-    """回测/优化独立 worker 的 RSS 上限 (GiB)。默认 6, 范围 [0, 64], 0 = 不限制。
-
-    单位是 GiB 而非字节: 界面与报错文案均以 GiB 呈现, 换算只发生在
-    worker.py 的字节级解析处, 避免两套单位并存。
-    """
-    raw = load().get("backtest_worker_rss_limit_gib", _BACKTEST_RSS_LIMIT_GIB_DEFAULT)
-    try:
-        gib = int(raw)
-    except (TypeError, ValueError):
-        gib = _BACKTEST_RSS_LIMIT_GIB_DEFAULT
-    return max(0, min(_BACKTEST_RSS_LIMIT_GIB_MAX, gib))
-
-
-def set_backtest_worker_rss_limit_gib(gib: int) -> int:
-    gib = max(0, min(_BACKTEST_RSS_LIMIT_GIB_MAX, int(gib)))
-    save({"backtest_worker_rss_limit_gib": gib})
-    return gib
-
-
 def get_realtime_quotes_enabled() -> bool:
     return load().get("realtime_quotes_enabled", False)
 
@@ -528,11 +501,6 @@ def get_sentiment_exclude_st() -> bool:
     return bool(load().get("sentiment_exclude_st", True))
 
 
-def set_sentiment_exclude_st(v: bool) -> bool:
-    save({"sentiment_exclude_st": bool(v)})
-    return get_sentiment_exclude_st()
-
-
 def get_mainline_filter_config() -> dict:
     """主线过滤配置汇总(供 API 返回与计算读取)。"""
     return {
@@ -582,17 +550,6 @@ def set_pipeline_pull_types(cfg: dict) -> dict:
     }
     save(updates)
     return get_pipeline_pull_types()
-
-
-def get_pipeline_index_symbols() -> str:
-    """指数自定义拉取代码(逗号/换行/空格分隔)。空串表示全量。"""
-    return str(load().get("pipeline_index_symbols", "") or "").strip()
-
-
-def set_pipeline_index_symbols(symbols: str) -> str:
-    """保存指数自定义代码,返回规范化后的字符串。"""
-    save({"pipeline_index_symbols": symbols})
-    return get_pipeline_index_symbols()
 
 
 def get_pipeline_schedule() -> dict:
@@ -670,25 +627,6 @@ def set_depth_polling_interval(interval: float) -> float:
     interval = max(1.0, min(600.0, float(interval)))
     save({"depth_polling_interval": interval})
     return interval
-
-
-def get_depth_finalize_time() -> dict:
-    """盘后 sealed 定版时间 {"hour": 15, "minute": 2}。范围 15:01~18:00。"""
-    d = load().get("depth_finalize_time", {"hour": 15, "minute": 2})
-    return {"hour": d.get("hour", 15), "minute": d.get("minute", 2)}
-
-
-def set_depth_finalize_time(hour: int, minute: int) -> dict:
-    """保存盘后 sealed 定版时间,强制范围 15:01~18:00。"""
-    h = max(0, min(23, hour))
-    m = max(0, min(59, minute))
-    # 下限 15:01, 上限 18:00
-    if h * 60 + m < 15 * 60 + 1:
-        h, m = 15, 1
-    if h * 60 + m > 18 * 60:
-        h, m = 18, 0
-    save({"depth_finalize_time": {"hour": h, "minute": m}})
-    return {"hour": h, "minute": m}
 
 
 # 监控与复盘共用的外部推送渠道白名单。
@@ -785,6 +723,34 @@ def set_review_push_mode(mode: str) -> str:
     return mode
 
 
+def get_recap_pipeline_auto_run() -> dict:
+    """晚报发布后自动执行四步白盒复盘的全局开关 {"enabled": False, "owner_id": None}。"""
+    raw = load().get("recap_pipeline_auto_run")
+    if not isinstance(raw, dict):
+        return {"enabled": False, "owner_id": None}
+    owner = raw.get("owner_id")
+    owner_id = owner.strip() if isinstance(owner, str) and owner.strip() else None
+    return {"enabled": bool(raw.get("enabled", False)), "owner_id": owner_id}
+
+
+def set_recap_pipeline_auto_run(enabled: bool, *, owner_id: str | None = None) -> dict:
+    """保存晚报发布后自动执行四步白盒复盘开关（全局偏好，仅管理员可写）。"""
+    from app.services.user_context import current_user
+
+    if owner_id is not None:
+        resolved_owner = owner_id.strip() or None
+    else:
+        actor = current_user(required=False)
+        resolved_owner = (
+            actor.id
+            if actor is not None
+            else get_recap_pipeline_auto_run().get("owner_id")
+        )
+    cfg = {"enabled": bool(enabled), "owner_id": resolved_owner}
+    save({"recap_pipeline_auto_run": cfg})
+    return cfg
+
+
 
 # ===== 实时监控 =====
 
@@ -833,12 +799,6 @@ def get_sse_refresh_pages() -> dict[str, bool]:
     result = dict(SSE_REFRESH_PAGES_DEFAULT)
     result.update(stored)
     return result
-
-
-def set_sse_refresh_pages(pages: dict[str, bool]) -> dict[str, bool]:
-    """保存页面 SSE 刷新配置。"""
-    save({"sse_refresh_pages": pages})
-    return get_sse_refresh_pages()
 
 
 def get_strategy_monitor_enabled() -> bool:
@@ -1000,24 +960,6 @@ def set_wecom_bot_enabled(enabled: bool) -> bool:
     return get_wecom_bot_enabled()
 
 
-
-def get_webhook_enabled_default() -> bool:
-    """新建监控规则时是否默认勾选推送 (老布尔, 已由 webhook_default_channels 取代)。
-
-    保留向后兼容: 读取 webhook_default_channels 非空时返回 True。
-    """
-    return bool(get_webhook_default_channels())
-
-
-def set_webhook_enabled_default(enabled: bool) -> bool:
-    """保存推送默认勾选态 (老布尔兼容入口)。
-
-    新数据模型为渠道数组; 此处把老布尔转译: True→['feishu','wecom'], False→[]。
-    """
-    set_webhook_default_channels(["feishu", "wecom"] if enabled else [])
-    return get_webhook_enabled_default()
-
-
 def get_webhook_default_channels() -> list[str]:
     """新建监控规则时默认勾选的推送渠道 (多选)。
 
@@ -1152,22 +1094,6 @@ def set_screener_result_columns(columns: list[dict]) -> list[dict]:
     """保存策略结果列表列配置。"""
     save({"screener_result_columns": columns})
     return columns
-
-
-# ===== 财务数据同步时间(持久化,重启不丢失) =====
-# 结构: { "metrics": "2026-06-25T10:00:00+08:00", "income": ..., ... }
-
-def get_financial_sync_times() -> dict[str, str]:
-    """返回各财务表的最后同步时间(ISO 字符串)。未同步过的表不在返回值中。"""
-    return load().get("financial_sync_times", {}) or {}
-
-
-def set_financial_sync_time(table: str, iso_ts: str) -> None:
-    """更新单张财务表的最后同步时间(加锁读-改-写, 防止并发丢更新)。"""
-    with _SAVE_LOCK:
-        times = dict(get_financial_sync_times())
-        times[table] = iso_ts
-        save({"financial_sync_times": times})
 
 
 # ---------------------------------------------------------------- 看板自定义布局

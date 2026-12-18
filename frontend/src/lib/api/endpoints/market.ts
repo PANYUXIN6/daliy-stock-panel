@@ -1,4 +1,4 @@
-import { COMPUTE_REQUEST_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS, request, requestKlineBatch } from '../client'
+import { DEFAULT_REQUEST_TIMEOUT_MS, request, requestKlineBatch } from '../client'
 import type { PipelineJob } from '../types/data'
 import type {
   BoxOscillationResponse,
@@ -23,14 +23,10 @@ import type {
   PriceLimitInfo,
   RegimeCoverage,
   RegimeHistory,
-  RegimeRow,
   RegimeStates,
   RegulatoryStanceResult,
   RpsRotationData,
   ScreenerCachedResult,
-  ScreenerCachedSummary,
-  ScreenerResult,
-  ScreenerRunAllSummary,
   ScreenerRunStatus,
   ScreenerTaskStatus,
   ScreenerTasksSummary,
@@ -288,25 +284,11 @@ export const marketEndpoints = {
     )
     return { presets: data.strategies, load_errors: data.load_errors }
   },
-  screenerRunPreset: (strategy_id: string, pool?: string[], asOf?: string, extColumns?: string, assetType: 'stock' | 'etf' = 'stock', timeframe: '1d' | '1m' = '1d') =>
-    request<ScreenerResult>('/api/screener/run_preset', {
-      method: 'POST',
-      timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS,
-      body: JSON.stringify({ strategy_id, pool, as_of: asOf ?? null, ext_columns: extColumns || null, asset_type: assetType, timeframe }),
-    }),
   screenerVerifyEarningsGap: (asOf?: string, pool?: string[]) =>
     request<{ job_id: string; reused: boolean }>('/api/screener/earnings-gap/verify', {
       method: 'POST',
       body: JSON.stringify({ as_of: asOf ?? null, ...(pool ? { pool } : {}) }),
     }),
-  screenerRunAll: (asOf?: string, strategyIds?: string[], assetType: 'stock' | 'etf' = 'stock', timeframe: '1d' | '1m' = '1d') =>
-    request<ScreenerRunAllSummary>(
-      '/api/screener/run_all', {
-        method: 'POST',
-        timeoutMs: timeframe === '1d' ? DEFAULT_REQUEST_TIMEOUT_MS : COMPUTE_REQUEST_TIMEOUT_MS,
-        body: JSON.stringify({ as_of: asOf ?? null, strategy_ids: strategyIds ?? null, asset_type: assetType, timeframe, summary_only: true, background: timeframe === '1d' }),
-      },
-    ),
   screenerTasks: (assetType: 'stock' | 'etf', asOf?: string) =>
     request<ScreenerTasksSummary>(`/api/screener/tasks?asset_type=${assetType}${asOf ? `&as_of=${asOf}` : ''}`, { quiet: true }),
   screenerSubmitTask: (strategyId: string, assetType: 'stock' | 'etf', asOf?: string) =>
@@ -317,24 +299,8 @@ export const marketEndpoints = {
     request<ScreenerCachedResult>(`/api/screener/cached-result/${encodeURIComponent(strategyId)}?${new URLSearchParams({ manual: 'true', asset_type: assetType, ...(asOf ? { as_of: asOf } : {}), ...(extColumns ? { ext_columns: extColumns } : {}) })}`),
   screenerSnapshots: (assetType: 'stock' | 'etf', asOf?: string, extColumns?: string) =>
     request<{ as_of: string | null; results: Record<string, { total: number; as_of: string; rows: any[] }>; today_ever_rows?: Record<string, Record<string, any>> }>(`/api/screener/cached?${new URLSearchParams({ manual: 'true', asset_type: assetType, ...(asOf ? { as_of: asOf } : {}), ...(extColumns ? { ext_columns: extColumns } : {}) })}`),
-  screenerCachedSummary: () =>
-    request<ScreenerCachedSummary>('/api/screener/cached-summary'),
-  screenerRunStatus: (runId: string) =>
-    request<ScreenerRunStatus>(`/api/screener/run-status/${encodeURIComponent(runId)}`, { quiet: true }),
   screenerCancelRun: (runId: string) =>
     request<ScreenerRunStatus>(`/api/screener/run-status/${encodeURIComponent(runId)}`, { method: 'DELETE' }),
-  screenerCachedResult: (strategyId: string, extColumns?: string) =>
-    request<ScreenerCachedResult>(
-      extColumns
-        ? `/api/screener/cached-result/${encodeURIComponent(strategyId)}?ext_columns=${encodeURIComponent(extColumns)}`
-        : `/api/screener/cached-result/${encodeURIComponent(strategyId)}`,
-    ),
-  screenerCached: (extColumns?: string) =>
-    request<{ as_of: string | null; results: Record<string, { total: number; as_of: string; rows: any[] }>; today_ever_matched: Record<string, string[]> | null; today_ever_rows: Record<string, Record<string, any>> | null; updated_at: number | null }>(
-      extColumns
-        ? `/api/screener/cached?ext_columns=${encodeURIComponent(extColumns)}`
-        : '/api/screener/cached',
-    ),
   marketSnapshot: () =>
     request<{ as_of: string | null; rows: MarketSnapshotRow[] }>('/api/screener/market-snapshot'),
   etfReference: (asOf?: string) => request<EtfReference>(`/api/index/etf-reference${asOf ? `?as_of=${encodeURIComponent(asOf)}` : ''}`),
@@ -357,7 +323,6 @@ export const marketEndpoints = {
     return request<RegimeHistory>(`/api/regime/history${qs ? `?${qs}` : ''}`)
   },
   regimeObservations: (date: string) => request<{ sentiment: SentimentObservations | null }>(`/api/regime/observations?date=${encodeURIComponent(date)}`),
-  regimeLatest: () => request<{ row: RegimeRow | null }>('/api/regime/latest'),
   regimeStates: (days = 60) => request<RegimeStates>(`/api/regime/states?days=${days}`),
   regimeCoverage: () => request<RegimeCoverage>('/api/regime/coverage'),
   regimeRecompute: (start?: string, end?: string) => {

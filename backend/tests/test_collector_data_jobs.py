@@ -122,20 +122,6 @@ async def test_minute_batch_keeps_submitted_days_and_records_stable_source(tmp_p
         writer.db.close()
 
 
-@pytest.mark.asyncio
-async def test_scheduler_only_restores_income_and_rejects_legacy_table_entry(tmp_path, monkeypatch):
-    from app.services import preferences
-
-    monkeypatch.setattr(preferences, 'get_financial_sync_times', lambda: {
-        'income': '2026-10-16T04:00:00Z', 'metrics': '2026-10-16T05:00:00Z',
-    })
-    scheduler = financial_sync.FinancialScheduler()
-    scheduler.start(tmp_path, CapabilitySet({Cap.FINANCIAL: CapabilityLimits()}))
-    assert scheduler.last_sync == {'income': '2026-10-16T04:00:00Z'}
-    with pytest.raises(ValueError, match='仅支持利润表'):
-        scheduler._run_body('metrics')
-
-
 def test_partial_financial_write_reaches_two_readers(tmp_path, monkeypatch):
     from app.services.events import EventBus
 

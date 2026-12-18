@@ -11,11 +11,10 @@ from pydantic import BaseModel, Field, model_validator
 
 from app.market_time import CN_TZ, cn_now
 from app.services import preferences, trading_day
-from app.services.financial_sync import FINANCIAL_SYNC_TABLES
 
 
 class CollectionSyncRequest(BaseModel):
-    kind: Literal["pipeline", "adj_factor", "financial", "index_daily", "minute", "minute_batch", "classifications", "ext", "depth", "quotes"]
+    kind: Literal["pipeline", "adj_factor", "index_daily", "minute", "minute_batch", "classifications", "ext", "depth", "quotes"]
     table: str | None = None
     symbol: str | None = None
     days: int | None = Field(default=None, ge=1, le=5000)
@@ -23,8 +22,6 @@ class CollectionSyncRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_scope(self):
-        if self.kind == "financial" and self.table not in (*FINANCIAL_SYNC_TABLES, "all", "unfinished"):
-            raise ValueError("当前财务采集仅支持利润表")
         if self.kind == "index_daily" and (self.days is None or self.days < 30):
             raise ValueError("指数天数必须在 30 到 5000 之间")
         if self.kind == "minute" and (not self.symbol or not self.symbol.strip() or self.days is None or self.days > 30):
@@ -36,8 +33,6 @@ class CollectionSyncRequest(BaseModel):
         return self
 
     def request_key(self) -> str:
-        if self.kind == "financial":
-            return f"financial:{self.table}"
         if self.kind == "index_daily":
             return f"index_daily:{self.days}"
         if self.kind == "minute":
@@ -70,10 +65,10 @@ def collection_context(request_key: str | None, repo) -> dict | None:
     if kind == "adj_factor":
         earliest = repo.earliest_daily_date()
         return {"provider": preferences.get_adj_factor_provider(), "start_date": str(earliest) if earliest else None}
-    if kind == "financial":
-        return {"provider": preferences.get_financial_provider(), "tables": list(FINANCIAL_SYNC_TABLES)}
     if kind == "index_daily":
-        return {"provider": "tickflow", "symbols": preferences.get_pipeline_index_symbols()}
+        from app.services.index_const import PIPELINE_INDEX_SYMBOLS
+
+        return {"provider": "tickflow", "symbols": list(PIPELINE_INDEX_SYMBOLS)}
     if kind == "minute":
         return {"provider": preferences.get_minute_data_provider(), "asset_type": repo.resolve_asset_type(request_key.split(":")[1])}
     if kind == "minute_batch":
@@ -180,29 +175,13 @@ def check_collection_sync(request: CollectionSyncRequest, repo, *, quote_service
         return _response()
     started_at = datetime.fromisoformat(latest["started_at"]).astimezone(CN_TZ)
     finished_at = latest["finished_at"]
-    if request.kind in {"financial", "adj_factor"}:
+    if request.kind == "adj_factor":
         if started_at.date() != now.date():
             return _response()
     elif started_at < datetime.combine(session, time(15), tzinfo=CN_TZ):
         return _response()
 
-    if request.kind == "financial":
-        tables = FINANCIAL_SYNC_TABLES if request.table == "all" else (request.table,)
-        if request.table == "all" and not all(table in result for table in tables):
-            return _response()
-        available = [table for table in tables
-                     if result.get(table, 0) > 0 and _has_rows(data_dir / "financials" / table / "part.parquet")]
-        if not available:
-            return _response()
-        message = "所选财务表今天已完成过同源同步任务，本地已有结果。财务公告仍可能新增或修订，是否重新拉取？"
-        if len(available) != len(tables):
-            labels = {"metrics": "核心指标", "income": "利润表", "balance_sheet": "资产负债表",
-                      "cash_flow": "现金流量表", "shares": "历史股本"}
-            available_names = "、".join(labels[table] for table in labels if table in available)
-            unavailable_names = "、".join(labels[table] for table in labels if table in tables and table not in available)
-            message = (f"所选五张财务表今天已执行过同源同步任务。当前有本地可用结果：{available_names}；"
-                       f"本次任务未确认有可用结果：{unavailable_names}。财务公告仍可能新增或修订，是否重新拉取？")
-    elif request.kind == "adj_factor":
+    if request.kind == "adj_factor":
         if not result.get("adj_written") or not any(_has_rows(path) for path in (data_dir / "adj_factor").glob("**/*.parquet")):
             return _response()
         message = "当前数据源与历史窗口的除权因子今天已成功同步，是否重新拉取？"

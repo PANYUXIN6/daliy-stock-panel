@@ -8,16 +8,20 @@ export const guestUser: User = {
 
 export function creditsFixture(overrides: Partial<AiCredits> = {}): AiCredits {
   return {
-    policy_version: 7, period: '2026-10', resets_at: '2026-11-01T00:00:00+08:00',
-    role: 'guest', unlimited: false, monthly_points: 60, used_points: 0,
-    reserved_points: 0, remaining_points: 60, cost_limit_cny: null, cost_limits_enabled: false, cost_used_cny: '0',
+    period: '2026-10',
+    role: 'guest',
+    unlimited: true,
+    using_personal_key: true,
+    requires_personal_key: true,
+    key_configured: true,
     features: {
-      assistant: { points: 3, available: true, reason: null },
-      stock_analysis: { points: 5, available: true, reason: null },
-      financial_analysis: { points: 5, available: true, reason: null },
-      market_recap: { points: 5, available: true, reason: null },
-      concept_rotation: { points: 5, available: true, reason: null },
-      industry_rotation: { points: 5, available: true, reason: null },
-    }, ...overrides,
+      assistant: { available: true, reason: null },
+      stock_analysis: { available: true, reason: null },
+      financial_analysis: { available: true, reason: null },
+      market_recap: { available: true, reason: null },
+      concept_rotation: { available: true, reason: null },
+      industry_rotation: { available: true, reason: null },
+    },
+    ...overrides,
   }
 }

@@ -315,6 +315,7 @@ def test_previous_dragon_is_unique_per_branch_on_the_historical_day(inputs):
     past = pl.col("date") == days[-5]
     b["history"] = b["history"].with_columns(
         pl.when(past & pl.col("symbol").is_in(syms)).then(3).otherwise(0).alias("consecutive_limit_ups"),
+        pl.when(past & (pl.col("symbol") == syms[1])).then(3).otherwise(0).alias("seals"),
         pl.when(past & (pl.col("symbol") == syms[1])).then(90).otherwise(0).alias("identity_score"),
         pl.lit(False).alias("signal_limit_up"), pl.lit(False).alias("breakout_20d_close"),
         pl.lit(0.).alias("change_pct"))
@@ -723,3 +724,385 @@ def test_rank_branches_lhb_strictly_causal_ignores_future_day_file(tmp_path):
         r["is_persistent"] == (r["c_top10"] >= 2 or r["id"] in res_before["previous_top_ids"])
         for r in res_after["top"]
     )
+
+
+def test_v4_version_constants_values_frame_and_member_facts_compat(inputs):
+    from app.services.evening_report_branch import member_facts
+    from app.services.evening_report_rules import RULE_VERSION, SELECTION_POLICY_VERSION
+    from app.services.evening_report_tracks import VERSION as TRACK_VERSION
+
+    assert RULE_VERSION == "evening-v4"
+    assert SELECTION_POLICY_VERSION == "mainline-track-v4"
+    assert TRACK_VERSION == "attack-rule-v4"
+
+    cal = inputs.calendar
+    sym = inputs.metadata["symbol"][0]
+    p = inputs.prices.filter(pl.col("symbol") == sym).with_columns(
+        pl.when(pl.col("date") == cal[-2]).then(0.0).otherwise(pl.col("open")).alias("open")
+    )
+    vf = values_frame(p, cal, cal[-3:], {})
+    assert {"open", "close", "high", "seals"} <= set(vf.columns)
+    rows = {r["date"]: r for r in vf.to_dicts()}
+    assert rows[cal[-2]]["open"] is None
+    assert rows[cal[-1]]["open"] > 0 and rows[cal[-1]]["close"] > 0 and rows[cal[-1]]["high"] > 0
+    assert rows[cal[-1]]["seals"] == 0
+
+    # member_facts 缺 return_20d 列时（兼容 market_eye.py）不抛异常且置 branch_return_20d=None
+    members = inputs.memberships.filter(pl.col("sector_id") == "A").select("sector_id", "sector_name", "symbol")
+    hist_full = values_frame(inputs.prices, cal, cal[-3:], {})
+    facts_with = member_facts(hist_full, members, inputs.metadata, cal[-3:])
+    facts_without = member_facts(hist_full.drop("return_20d"), members, inputs.metadata, cal[-3:])
+    assert facts_with.filter(pl.col("date") == cal[-1])["branch_return_20d"][0] is not None
+    assert facts_without.filter(pl.col("date") == cal[-1])["branch_return_20d"][0] is None
+
+
+def test_branch_mid_health_and_rotation_degraded_hard_drop():
+    from app.services.evening_report_branch import compute_branch_mid_health
+    from app.services.evening_report_tracks import REASONS
+
+    day, prev_day = "2026-06-10", "2026-06-09"
+    members = pl.DataFrame(
+        [
+            # S1: 中位样本仅 1 只（剔除 prev_dragon 600001 后只剩 600002），即使大面 -10% 也不降级
+            ("S1", "600001.SH"), ("S1", "600002.SH"),
+            # S2: 中位样本 2 只（600003 跌 -8% 触发大面、600004 冲高回落 14% 触发大面）-> 降级
+            ("S2", "600001.SH"), ("S2", "600003.SH"), ("S2", "600004.SH"),
+            # S3: 中位样本 2 只，大面率 0% 但均收益 -0.045 <= -0.04 -> 降级
+            ("S3", "600005.SH"), ("S3", "600006.SH"),
+            # S4: 中位样本 2 只健康 -> 不降级
+            ("S4", "600007.SH"), ("S4", "600008.SH"),
+        ],
+        schema=["sector_id", "symbol"], orient="row",
+    )
+    hist = pl.DataFrame([
+        # prev_day
+        {"symbol": "600001.SH", "date": prev_day, "halted": False, "amount": 9e8, "consecutive_limit_ups": 4, "change_pct": 0.10, "close": 10.0, "high": 10.0},
+        {"symbol": "600002.SH", "date": prev_day, "halted": False, "amount": 5e8, "consecutive_limit_ups": 2, "change_pct": 0.10, "close": 10.0, "high": 10.0},
+        {"symbol": "600003.SH", "date": prev_day, "halted": False, "amount": 6e8, "consecutive_limit_ups": 3, "change_pct": 0.10, "close": 10.0, "high": 10.0},
+        {"symbol": "600004.SH", "date": prev_day, "halted": False, "amount": 5e8, "consecutive_limit_ups": 0, "change_pct": 0.05, "close": 10.0, "high": 10.0},
+        {"symbol": "600005.SH", "date": prev_day, "halted": False, "amount": 5e8, "consecutive_limit_ups": 2, "change_pct": 0.10, "close": 10.0, "high": 10.0},
+        {"symbol": "600006.SH", "date": prev_day, "halted": False, "amount": 4e8, "consecutive_limit_ups": 0, "change_pct": 0.03, "close": 10.0, "high": 10.0},
+        {"symbol": "600007.SH", "date": prev_day, "halted": False, "amount": 5e8, "consecutive_limit_ups": 2, "change_pct": 0.10, "close": 10.0, "high": 10.0},
+        {"symbol": "600008.SH", "date": prev_day, "halted": False, "amount": 4e8, "consecutive_limit_ups": 0, "change_pct": 0.04, "close": 10.0, "high": 10.0},
+        # day
+        {"symbol": "600001.SH", "date": day, "halted": False, "amount": 8e8, "consecutive_limit_ups": 0, "change_pct": -0.09, "close": 9.1, "high": 10.0},
+        {"symbol": "600002.SH", "date": day, "halted": False, "amount": 4e8, "consecutive_limit_ups": 0, "change_pct": -0.10, "close": 9.0, "high": 10.0},
+        {"symbol": "600003.SH", "date": day, "halted": False, "amount": 5e8, "consecutive_limit_ups": 0, "change_pct": -0.08, "close": 9.2, "high": 9.8},
+        {"symbol": "600004.SH", "date": day, "halted": False, "amount": 4e8, "consecutive_limit_ups": 0, "change_pct": -0.02, "close": 9.8, "high": 11.4},
+        {"symbol": "600005.SH", "date": day, "halted": False, "amount": 4e8, "consecutive_limit_ups": 0, "change_pct": -0.05, "close": 9.5, "high": 10.0},
+        {"symbol": "600006.SH", "date": day, "halted": False, "amount": 3e8, "consecutive_limit_ups": 0, "change_pct": -0.04, "close": 9.6, "high": 10.0},
+        {"symbol": "600007.SH", "date": day, "halted": False, "amount": 4e8, "consecutive_limit_ups": 0, "change_pct": 0.03, "close": 10.3, "high": 10.5},
+        {"symbol": "600008.SH", "date": day, "halted": False, "amount": 3e8, "consecutive_limit_ups": 0, "change_pct": 0.01, "close": 10.1, "high": 10.2},
+    ])
+    health = compute_branch_mid_health(
+        hist, members, ["S1", "S2", "S3", "S4"],
+        {"S1": {"600001.SH"}, "S2": {"600001.SH"}, "S3": set(), "S4": set()},
+        day, prev_day,
+    )
+    assert health["S1"]["mid_sample_count"] == 1 and health["S1"]["rotation_degraded"] is False
+    assert health["S2"]["mid_sample_count"] == 2 and health["S2"]["mid_big_loss_rate"] == 1.0 and health["S2"]["rotation_degraded"] is True
+    assert health["S3"]["mid_sample_count"] == 2 and health["S3"]["mid_big_loss_rate"] == 0.0 and health["S3"]["rotation_degraded"] is True
+    assert health["S4"]["mid_sample_count"] == 2 and health["S4"]["rotation_degraded"] is False
+
+    # assign_pools: rotation_degraded 对 relay/catch_up 硬降 C 池留痕（跳过 B 回退），不伤 dragon/core_cap；one_word/headroom_tight 优先
+    assert "branch_mid_collapse" in REASONS
+    base_v = dict(
+        close=10.0, raw_close=10.0, raw_high=10.1, raw_low=9.0, low=9.0, low_5d=9.5, ma10=10.0,
+        signal_limit_up=False, breakout_20d_close=True, prior_highest_close=9.8,
+        amount_ratio_20d=2.0, close_position=0.9, upper_shadow=0.01, bull_bear_line=8.5, previous_high=9.5,
+    )
+    degraded_ref = {"id": "S2", "rotation_degraded": True, "is_persistent": True}
+    rows = [
+        {"symbol": "600010.SH", "observation": {"board": "main", "niche": {"id": "relay"}, "values": dict(base_v), "primary_branch": degraded_ref, "dip": {"status": "full"}}},
+        {"symbol": "600011.SH", "observation": {"board": "main", "niche": {"id": "catch_up"}, "values": dict(base_v), "primary_branch": degraded_ref, "dip": {"status": "full"}}},
+        {"symbol": "600012.SH", "observation": {"board": "main", "niche": {"id": "dragon"}, "values": dict(base_v), "primary_branch": degraded_ref}},
+        {"symbol": "600013.SH", "observation": {"board": "main", "niche": {"id": "relay"}, "values": dict(base_v, one_word_limit_up=True), "primary_branch": degraded_ref}},
+        {"symbol": "600014.SH", "observation": {"board": "main", "niche": {"id": "relay"}, "values": dict(base_v), "primary_branch": degraded_ref, "dip": {"status": "full"},
+         "abnormal_move": {"next_day_headroom": {"status": "known", "d1_limit_triggers_severe": True}}}},
+    ]
+    assign_pools(rows, route({"phase": "rally"}), None, day)
+    by_sym = {r["symbol"]: r["observation"]["pool"] for r in rows}
+    assert by_sym["600010.SH"]["id"] == "C" and by_sym["600010.SH"]["reason_code"] == "branch_mid_collapse"
+    assert by_sym["600011.SH"]["id"] == "C" and by_sym["600011.SH"]["reason_code"] == "branch_mid_collapse"
+    assert by_sym["600012.SH"]["id"] == "A"
+    assert by_sym["600013.SH"]["id"] == "C" and by_sym["600013.SH"]["reason_code"] == "one_word_no_turnover"
+    assert by_sym["600014.SH"]["id"] == "C" and by_sym["600014.SH"]["reason_code"] == "abnormal_headroom_tight"
+
+
+def test_effective_identity_score_big_yang_top3_and_dragon_trend_relativization():
+    from app.services.evening_report_niche import SORT, competition_facts, sort_keys
+
+    assert "effective_identity_score" in SORT["dragon"]
+    assert "effective_identity_score" in SORT["chinext_elastic"]
+    # sort_keys 缺 effective_identity_score 时回退 identity_score
+    k_fallback = sort_keys("chinext_elastic", {"symbol": "300001.SZ", "observation": {"values": {"identity_score": 36}}}, {})
+    assert k_fallback[1] == (False, -36)
+
+    cal = [(date(2025, 1, 1) + timedelta(days=i)).isoformat() for i in range(80)]
+    # 0: 流动性不达标高涨幅(1e8, +80%), 1: 合法流动性领涨(+38%, 2涨停+1大阳前3 -> eff=45), 2: 合法次高(+32%),
+    # 3..7: 低涨幅成员压低 branch_return_20d（同时在 D 日有涨停使分支入围）
+    symbols = [f"60000{i}.SH" for i in range(8)]
+    bars = []
+    for i, day in enumerate(cal):
+        for j, sym in enumerate(symbols):
+            base = 10.0
+            if j == 0:
+                close = base * (1.45 if i >= 78 else 1.0)
+                open_p, amt, lu, h = close * 0.99, 1e8, False, 0
+            elif j == 1:
+                if i == 70:
+                    close, open_p, lu, h = 11.0, 10.2, True, 1
+                elif i == 72:
+                    close, open_p, lu, h = 12.1, 11.1, True, 1
+                elif i == 75:
+                    # 未涨停大阳(+8%)且成交额分支前3 -> big_yang_top3 +1 -> (2+0.5)*18 = 45
+                    close, open_p, lu, h = 13.068, 12.1, False, 0
+                elif i == 76:
+                    close, open_p, lu, h = 13.65, 13.3, False, 0
+                elif i >= 77:
+                    close, open_p, lu, h = 14.2, 13.9, False, 0
+                else:
+                    close, open_p, lu, h = (12.1 if i > 72 else 11.0 if i > 70 else 10.0), 10.0, False, 0
+                amt = 6e8
+            elif j == 2:
+                close = 13.2 if i >= 78 else 10.0
+                open_p, amt, lu, h = close * 0.99, 5e8, False, 0
+            else:
+                close = 10.0 + (0.01 if i == 79 and j == 3 else 0.0)
+                lu = i == 79 and j in (3, 4)
+                h = 1 if lu else 0
+                open_p, amt = close * 0.99, 4e8 if j == 3 else 2e8
+            bars.append(dict(
+                symbol=sym, date=day, close=close, open=open_p, high=close, low=min(open_p, close) - 0.1,
+                raw_close=close, raw_open=open_p, raw_high=close, raw_low=min(open_p, close) - 0.1,
+                formal=True, ma5=close, ma10=close, ma20=close - 0.05, bull_bear_line=close - 0.1,
+                volume=1e6, amount=amt, signal_limit_up=lu, consecutive_limit_ups=h,
+            ))
+    meta = pl.DataFrame({
+        "symbol": symbols, "board": ["main"] * 8, "name": symbols,
+        "in_scope": [True] * 8, "trading_normal": [True] * 8,
+        "qualification_pause": [False] * 8, "regime": ["10%"] * 8,
+    })
+    members = pl.DataFrame(
+        [(s, "A", "概念A", "concept") for s in symbols],
+        schema=["symbol", "sector_id", "sector_name", "source"], orient="row",
+    )
+    inp = EveningInputs(cal[-1], cal, pl.DataFrame(bars), meta, members)
+    b = rank_branches(inp, cal, {})
+    facts, prev_dragons = competition_facts(b, cal, return_prev_dragons=True)
+    # 600001.SH：2次涨停 + 1次未涨停大阳前3（涨停日与大阳互斥不重复计）=> eff = 45.0；
+    # 600000.SH 流动性 1亿不阻挡 600001.SH 成为超额居首；D-1 同步走 trend 口径当选唯一总龙
+    assert facts["A", "600001.SH"]["effective_identity_score"] == pytest.approx(45.0)
+    assert facts["A", "600001.SH"]["is_top_excess_20d"] is True
+    assert facts["A", "600002.SH"]["is_top_excess_20d"] is False
+    assert facts["A", "600000.SH"]["is_top_excess_20d"] is False
+    assert prev_dragons["A"] == {"600001.SH"}
+    assert facts["A", "600001.SH"]["previous_dragon"] is True
+
+    records = {}
+    for (s,), frame in inp.prices.partition_by("symbol", as_dict=True).items():
+        vals = stock_values({r["date"]: r for r in frame.to_dicts()}, cal, set(), regime="10%")
+        records[s] = {"symbol": s, "selected": False, "observation": {
+            "values": vals, "board": "main", "eligibility": {"value": s != "600007.SH"},
+        }}
+    orig_persistent = b["top"][0]["is_persistent"]
+    selected = allocate(records, b, cal, route({"phase": "rally"}))
+    assert b["top"][0]["is_persistent"] is orig_persistent
+    assert "mid_health" in b["top"][0] and "rotation_degraded" in b["top"][0]
+    # Top 5 分支全部成员（含不具备资格的 600007.SH）均回填 effective_identity_score
+    assert records["600001.SH"]["observation"]["values"]["effective_identity_score"] == pytest.approx(45.0)
+    assert "effective_identity_score" in records["600007.SH"]["observation"]["values"]
+    assert "600001.SH" in selected
+    assert records["600001.SH"]["observation"]["niche"]["id"] == "dragon"
+    assert records["600001.SH"]["observation"]["niche"]["evidence"]["dragon"]["trend"] is True
+    assert records["600001.SH"]["observation"]["primary_branch"]["rotation_degraded"] is False
+
+
+def test_attack_v4_amount_residency_linkage_and_atr_adaptive_shadow():
+    # 1) 量比上限与收盘驻留联动：pass_max < r <= edge_max 且 close_position >= 0.75 升级 pass
+    main_up = attack_grade(dict(amount_ratio_20d=4.5, close_position=0.75, upper_shadow=0.02, signal_limit_up=False), {"status": "pass"}, "main")
+    assert main_up["checks"]["amount_ratio"] == "pass" and main_up["grade"] == "A1"
+    main_edge = attack_grade(dict(amount_ratio_20d=4.5, close_position=0.74, upper_shadow=0.02, signal_limit_up=False), {"status": "pass"}, "main")
+    assert main_edge["checks"]["amount_ratio"] == "edge" and main_edge["grade"] == "A2"
+    main_fail = attack_grade(dict(amount_ratio_20d=5.01, close_position=0.99, upper_shadow=0.0, signal_limit_up=False), {"status": "pass"}, "main")
+    assert main_fail["checks"]["amount_ratio"] == "fail" and main_fail["grade"] is None
+    gem_up = attack_grade(dict(amount_ratio_20d=7.5, close_position=0.80, upper_shadow=0.03, signal_limit_up=False), {"status": "pass"}, "chinext")
+    assert gem_up["checks"]["amount_ratio"] == "pass" and gem_up["grade"] == "A1"
+
+    # 2) 上影容忍度自适应 atr14_pct（None 回退固定下限）
+    main_atr = attack_grade(dict(amount_ratio_20d=2.0, close_position=0.72, upper_shadow=0.038, atr14_pct=0.08, signal_limit_up=False), {"status": "pass"}, "main")
+    assert main_atr["checks"]["residency"] == "pass" and main_atr["grade"] == "A1"
+    main_no_atr = attack_grade(dict(amount_ratio_20d=2.0, close_position=0.72, upper_shadow=0.038, atr14_pct=None, signal_limit_up=False), {"status": "pass"}, "main")
+    assert main_no_atr["checks"]["residency"] == "edge" and main_no_atr["grade"] == "A2"
+    gem_atr = attack_grade(dict(amount_ratio_20d=2.0, close_position=0.72, upper_shadow=0.058, atr14_pct=0.12, signal_limit_up=False), {"status": "pass"}, "chinext")
+    assert gem_atr["checks"]["residency"] == "pass" and gem_atr["grade"] == "A1"
+
+
+def test_minute_checks_vwap_qfq_ex_rights_zero_vol_and_short_tail():
+    from app.services.evening_report_tracks import minute_checks
+
+    day = "2026-11-03"
+    times = [datetime.fromisoformat(f"{day}T{hour}") + timedelta(minutes=i)
+             for hour in ("09:31", "13:01") for i in range(120)]
+
+    # 1) 含除权因子（QFQ close~5.x, 原始 amount 为 2x 价格口径）+ 前 3 分钟零成交量（除零保护且不入分母）
+    # 故意使 close < open（阳线成交占比 positive_amount_ratio < 0.55），但全程站上 vwap_qfq 且 5m 放量 >= 2.0 -> pass
+    rows = []
+    for i, t in enumerate(times):
+        if i < 3:
+            rows.append({"datetime": t, "open": 5.0, "close": 5.0, "high": 5.0, "volume": 0.0, "amount": 0.0})
+        elif i < 50:
+            rows.append({"datetime": t, "open": 5.05, "close": 5.00, "high": 5.06, "volume": 50.0, "amount": 50.0 * 100 * 10.0})
+        else:
+            vol = 500.0 if 48 <= i <= 52 else 50.0
+            rows.append({"datetime": t, "open": 5.25, "close": 5.20, "high": 5.26, "volume": vol, "amount": vol * 100 * 10.4})
+    res = minute_checks(pl.DataFrame(rows), day, "breakout", 5.10)
+    assert res["status"] == "pass"
+    assert res["positive_amount_ratio"] < 0.55
+    assert res["vwap_hold_ratio"] == pytest.approx(1.0)
+    assert res["volume_ratio_5m"] >= 2.0
+
+    # 2) 尾盘最后 4 根才突破（len(frame[idx0:]) == 4 < 5）-> unavailable 且保留审计值
+    late_rows = [
+        {"datetime": t, "open": 10.0, "close": 10.3 if i >= 236 else 10.0, "high": 10.3 if i >= 236 else 10.05,
+         "volume": 500.0 if i >= 234 else 50.0, "amount": 5000.0}
+        for i, t in enumerate(times)
+    ]
+    late = minute_checks(pl.DataFrame(late_rows), day, "breakout", 10.1)
+    assert late["status"] == "unavailable"
+    assert late["vwap_hold_ratio"] == pytest.approx(1.0)
+    assert late["volume_ratio_5m"] >= 2.0
+
+    # 3) 跌破分时均价（vwap_hold_ratio < 0.60）即使 positive_amount_ratio >= 0.55 也判 fail
+    weak_rows = [
+        {"datetime": t, "open": 10.0, "close": 10.5 if i == 50 else (9.5 if i > 50 else 10.05), "high": 10.6,
+         "volume": 500.0 if 48 <= i <= 52 else 50.0, "amount": 1000.0 if i <= 50 else 10.0}
+        for i, t in enumerate(times)
+    ]
+    weak = minute_checks(pl.DataFrame(weak_rows), day, "breakout", 10.1)
+    assert weak["status"] == "fail" and weak["vwap_hold_ratio"] < 0.60
+
+    # 4) 无突破 -> fail 且 vwap_hold_ratio=None
+    no_hit = minute_checks(pl.DataFrame(rows), day, "breakout", 99.0)
+    assert no_hit["status"] == "fail" and no_hit["vwap_hold_ratio"] is None and no_hit["volume_ratio_5m"] == 0.0
+
+
+def test_assign_pools_multi_wave_tolerant_dragon_headroom_exemption():
+    day = "2026-11-03"
+    times = [datetime.fromisoformat(f"{day}T{hour}") + timedelta(minutes=i)
+             for hour in ("09:31", "13:01") for i in range(120)]
+    min_df = pl.DataFrame([
+        {"symbol": "600001.SH", "datetime": t, "open": 10.0, "close": 10.2 if i >= 50 else 10.0, "high": 10.3,
+         "volume": 500.0 if 48 <= i <= 52 else 50.0, "amount": 500.0}
+        for i, t in enumerate(times)
+    ])
+    v_a1 = dict(
+        close=10.2, raw_close=10.2, raw_open=9.9, raw_high=10.25, raw_low=9.8, low=9.8, low_5d=9.7, ma10=10.0,
+        signal_limit_up=False, breakout_20d_close=True, prior_highest_close=10.1,
+        amount_ratio_20d=2.0, close_position=0.9, upper_shadow=0.005, bull_bear_line=9.0, previous_high=9.9,
+    )
+    tight_abn = {"status": "none", "next_day_headroom": {"status": "known", "d1_limit_triggers_severe": True}}
+
+    def make_row(niche="dragon", v=None, abn=None, dip=None):
+        return {"symbol": "600001.SH", "observation": {
+            "board": "main", "niche": {"id": niche}, "values": dict(v or v_a1),
+            "abnormal_move": abn if abn is not None else tight_abn, **({"dip": dip} if dip else {}),
+        }}
+
+    # 1) multi_wave_tolerant + 总龙 + headroom_tight：active_rotation 放行 A 池但原始 A1 封顶 A2
+    rec = make_row()
+    assign_pools([rec], route({"phase": "rally"}), lambda *_: min_df, day, abnormal_ecology={"regime": "multi_wave_tolerant"})
+    assert rec["observation"]["pool"]["id"] == "A"
+    assert rec["observation"]["attack"]["grade"] == "A2"
+
+    # 2) conservative (a_min_grade == A1)：因封顶 A2 被拒走 fallback，reason_code 记 abnormal_headroom_tight
+    rec_cons = make_row()
+    assign_pools([rec_cons], route({"phase": "unknown", "state": "strong"}), lambda *_: min_df, day, abnormal_ecology={"regime": "multi_wave_tolerant"})
+    assert rec_cons["observation"]["pool"]["id"] == "C"
+    assert rec_cons["observation"]["pool"]["reason_code"] == "abnormal_headroom_tight"
+
+    # 3) 攻击本身未达标（grade is None）走 fallback 也记 abnormal_headroom_tight
+    rec_fail = make_row(v={**v_a1, "amount_ratio_20d": 0.5})
+    assign_pools([rec_fail], route({"phase": "rally"}), lambda *_: min_df, day, abnormal_ecology={"regime": "multi_wave_tolerant"})
+    assert rec_fail["observation"]["pool"]["id"] == "C"
+    assert rec_fail["observation"]["pool"]["reason_code"] == "abnormal_headroom_tight"
+
+    # 4) severe_triggered / key_monitoring 仍硬拦截 abnormal_restricted
+    rec_res = make_row(abn={"status": "severe_triggered", "next_day_headroom": {"status": "known", "d1_limit_triggers_severe": True}})
+    assign_pools([rec_res], route({"phase": "rally"}), lambda *_: min_df, day, abnormal_ecology={"regime": "multi_wave_tolerant"})
+    assert rec_res["observation"]["pool"]["id"] == "C" and rec_res["observation"]["pool"]["reason_code"] == "abnormal_restricted"
+
+    # 5) 非总龙（relay）或非 multi_wave_tolerant 体制（strict / None）均不豁免
+    rec_relay = make_row(niche="relay")
+    assign_pools([rec_relay], route({"phase": "rally"}), lambda *_: min_df, day, abnormal_ecology={"regime": "multi_wave_tolerant"})
+    assert rec_relay["observation"]["pool"]["id"] == "C" and rec_relay["observation"]["pool"]["reason_code"] == "abnormal_headroom_tight"
+
+    rec_strict = make_row()
+    assign_pools([rec_strict], route({"phase": "rally"}), lambda *_: min_df, day, abnormal_ecology={"regime": "strict"})
+    assert rec_strict["observation"]["pool"]["id"] == "C" and rec_strict["observation"]["pool"]["reason_code"] == "abnormal_headroom_tight"
+
+
+def test_chinext_big_yang_threshold_and_excess_20d_tie_break():
+    from app.services.evening_report_niche import competition_facts
+
+    cal = [(date(2025, 1, 1) + timedelta(days=i)).isoformat() for i in range(80)]
+    # 300001 与 300002 在 D 日完全相同的 return_20d (+40%) 且均满足创业板流动性 (>=4.5亿)，
+    # 但 300002 在 D-5 有一根 +11.5% 未涨停大阳(>=11%) 计入 big_yang_top3 (+9分)，
+    # 300001 在 D-5 仅 +10.5% (<11%) 不计入 -> 并列 excess_20d 由 SORT["dragon"] 决出 300002 唯一胜出。
+    symbols = [f"30000{i}.SZ" for i in range(6)]
+    bars = []
+    for i, day in enumerate(cal):
+        for j, sym in enumerate(symbols):
+            lu, h = False, 0
+            if j in (1, 2):
+                if i == 70:
+                    close, open_p, lu, h = 12.0, 10.5, True, 1
+                elif i == 72:
+                    close, open_p, lu, h = 14.4, 12.2, True, 1
+                elif i == 74:
+                    close = 14.4 * (1.105 if j == 1 else 1.115)
+                    open_p = 14.5
+                elif i >= 75:
+                    close, open_p = 14.0, 13.8
+                else:
+                    close = 14.4 if i > 72 else (12.0 if i > 70 else 10.0)
+                    open_p = close * 0.99
+                amt = 6e8
+            else:
+                close = 10.0
+                lu = i == 79 and j in (3, 4)
+                h = 1 if lu else 0
+                open_p, amt = 9.9, 5e8 if j == 3 else 2e8
+            bars.append(dict(
+                symbol=sym, date=day, close=close, open=open_p, high=max(close, open_p), low=min(close, open_p) - 0.1,
+                raw_close=close, raw_open=open_p, raw_high=max(close, open_p), raw_low=min(close, open_p) - 0.1,
+                formal=True, ma5=close, ma10=close, ma20=close - 0.05, bull_bear_line=close - 0.1,
+                volume=1e6, amount=amt, signal_limit_up=lu, consecutive_limit_ups=h,
+            ))
+    meta = pl.DataFrame({
+        "symbol": symbols, "board": ["chinext"] * 6, "name": symbols,
+        "in_scope": [True] * 6, "trading_normal": [True] * 6,
+        "qualification_pause": [False] * 6, "regime": ["20%"] * 6,
+    })
+    members = pl.DataFrame(
+        [(s, "G", "创业板概念", "concept") for s in symbols],
+        schema=["symbol", "sector_id", "sector_name", "source"], orient="row",
+    )
+    b = rank_branches(EveningInputs(cal[-1], cal, pl.DataFrame(bars), meta, members), cal, {})
+    facts = competition_facts(b, cal)
+    assert facts["G", "300001.SZ"]["effective_identity_score"] == pytest.approx(36.0)
+    assert facts["G", "300002.SZ"]["effective_identity_score"] == pytest.approx(45.0)
+    assert facts["G", "300002.SZ"]["is_top_excess_20d"] is True
+    assert facts["G", "300001.SZ"]["is_top_excess_20d"] is False
+
+    # 绝对涨幅 50% 但分支涨幅 30%（超额 20% < 25%）不通过 trend
+    obs = {"board": "main", "values": {
+        "consecutive_limit_ups": 0, "return_20d": 0.50, "effective_identity_score": 60.0,
+        "high_proximity": 0.95, "distance_bull_bear": 0.05, "signal_limit_up": False,
+        "touched_limit_up": False, "breakout_20d_close": False,
+    }}
+    crit, _ = criteria_for(obs, {"is_persistent": True}, {
+        "branch_height": 3, "branch_return_20d": 0.30, "excess_20d": 0.20,
+        "is_top_excess_20d": True, "previous_dragon": False,
+    }, "active_rotation")
+    assert crit["dragon"] is False

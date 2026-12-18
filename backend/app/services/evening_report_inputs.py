@@ -80,6 +80,10 @@ def save_ready(data_dir: Path, day: date, coverage, observations: list[dict], ma
         save_snapshot(data_dir, snapshot, before_commit=before_commit)
         evidence['market_eye_ref'] = {'slot': 'close', 'trade_date': day.isoformat(), 'version': snapshot['version']}
         evidence['index_waves'] = index_waves
+        evidence['style_spread'] = snapshot.get('style_spread')
+        evidence['index_context'] = snapshot.get('index_context')
+        evidence['abnormal_ecology'] = snapshot.get('abnormal_ecology')
+        evidence['limit_up_median_20d'] = (snapshot.get('sentiment') or {}).get('limit_up_median_20d')
     except Exception as exc:  # noqa: BLE001 - 盘眼快照失败不阻断晚报就绪验收
         import logging
         logging.getLogger(__name__).warning('盘眼收盘快照构建跳过(%s): %s', day, exc, exc_info=True)
@@ -286,11 +290,18 @@ def load_inputs(repo, day: date, evidence: dict, cancel_check=None, *, replay=Fa
                           & pl.col('quote_ts').is_null())
                   .select('symbol', 'date', 'close', (pl.col('close').is_finite() & (pl.col('close') > 0)).alias('formal'))))
                   if paths else pl.DataFrame())
+    from app.services import regime_builder, regulatory_stance
     from app.services.dragon_tiger_seats import high_dump_symbols_for_days
     from app.services.evening_report_branch import load_dragon_tiger_net_buys
     from app.services.evening_report_risk_screen import screen_financial_risks
+    from app.services.evening_report_rules import finite
     from app.services.limit_up_micro import load_limit_up_micro
-    from app.services.market_eye import extract_index_waves_for_day
+    from app.services.market_eye import (
+        compute_index_context,
+        extract_index_waves_for_day,
+        load_total_amounts_for_days,
+    )
+    from app.services.market_sentiment import compute_style_spread
 
     check()
     index_waves = evidence.get('index_waves') or extract_index_waves_for_day(data_dir, today)
@@ -307,6 +318,69 @@ def load_inputs(repo, day: date, evidence: dict, cancel_check=None, *, replay=Fa
         for r in metadata.filter(pl.col('in_scope').eq(True)).iter_rows(named=True)
     ]
     financial_risks = screen_financial_risks(data_dir, today, scoped_secs)
+
+    # 装载 v4 心法与异动生态输入：replay=True 严格因果现算且严禁混入实时快照
+    market_dict = evidence.get('market') or {}
+    sentiment_ev = ((market_dict.get('sentiment') or {}).get('classification') or {}).get('evidence') or {}
+    limit_up_median_20d = evidence.get('limit_up_median_20d')
+    if not finite(limit_up_median_20d):
+        limit_up_median_20d = sentiment_ev.get('limit_up_median_20d', market_dict.get('limit_up_median_20d'))
+    if not finite(limit_up_median_20d):
+        try:
+            reg_hist = regime_builder.load_regime_history(data_dir)
+            if not reg_hist.is_empty() and 'limit_up_median_20d' in reg_hist.columns:
+                hit = reg_hist.with_columns(pl.col('date').cast(pl.String).alias('_d')).filter(pl.col('_d') == today)
+                if not hit.is_empty() and finite(hit['limit_up_median_20d'][0]):
+                    limit_up_median_20d = float(hit['limit_up_median_20d'][0])
+        except Exception:  # noqa: BLE001
+            limit_up_median_20d = None
+    limit_up_median_20d = float(limit_up_median_20d) if finite(limit_up_median_20d) else None
+
+    style_spread = None if replay else evidence.get('style_spread')
+    if not (isinstance(style_spread, dict) and style_spread.get('pools')):
+        non_st_syms = sorted(
+            r['symbol']
+            for r in metadata.filter(pl.col('in_scope').eq(True)).select('symbol').iter_rows(named=True)
+        )
+        style_days = calendar[-6:]
+        if non_st_syms and len(style_days) >= 6 and not prices.is_empty():
+            style_src = (
+                prices.filter(
+                    pl.col('formal').eq(True)
+                    & pl.col('symbol').is_in(non_st_syms)
+                    & pl.col('date').cast(pl.String).is_in(calendar[-7:])
+                )
+                .sort(['symbol', 'date'])
+                .with_columns(
+                    pl.coalesce(
+                        pl.col('change_pct').cast(pl.Float64),
+                        (pl.col('close') / pl.col('close').shift(1).over('symbol')) - 1.0,
+                    ).alias('change_pct')
+                )
+            )
+            style_spread = compute_style_spread(
+                style_src, [date.fromisoformat(d) for d in style_days], target_day=day
+            )
+        else:
+            style_spread = None
+
+    index_context = None if replay else evidence.get('index_context')
+    if not isinstance(index_context, dict):
+        amt_days = [prev_day, today] if prev_day else [today]
+        total_amounts = load_total_amounts_for_days(data_dir, amt_days, market=market_dict, day=today)
+        index_context = compute_index_context(data_dir, calendar, today, total_amounts)
+
+    abnormal_ecology = None if replay else evidence.get('abnormal_ecology')
+    if not isinstance(abnormal_ecology, dict):
+        try:
+            stance = regulatory_stance.get_regulatory_stance_for_dir(
+                data_dir, day, window=25, live_as_of_frame=None
+            )
+            if isinstance(stance, dict):
+                abnormal_ecology = stance.get('abnormal_ecology')
+        except Exception:  # noqa: BLE001
+            abnormal_ecology = None
+
     return EveningInputs(
         trade_date=today, next_trade_date=next((d for d in sessions if d > today), None), cutoff=evidence['cutoff'],
         calendar=calendar, prices=prices, memberships=memberships, metadata=metadata, market=evidence['market'],
@@ -314,6 +388,8 @@ def load_inputs(repo, day: date, evidence: dict, cancel_check=None, *, replay=Fa
         market_eye_ref=evidence.get('market_eye_ref'), limit_up_micro=limit_up_micro,
         high_dump_symbols_d1=high_dump_d1, high_dump_seats_today=high_dump_today,
         financial_risks=financial_risks,
+        style_spread=style_spread, index_context=index_context,
+        limit_up_median_20d=limit_up_median_20d, abnormal_ecology=abnormal_ecology,
         minute_loader=lambda symbols, d: repo.get_minute_by_dates(symbols, [date.fromisoformat(d)]),
         provenance={'industry_status': evidence['industry_status'], 'suspensions': list(suspensions.values()),
                     'classifications': observations, 'membership_changes': evidence['classification_comparisons'],

@@ -73,12 +73,3 @@ class TaskScheduler:
                 with self._condition:
                     self._release(owner)
                 future.set_result(result)
-
-
-RESEARCH_TASKS = TaskScheduler()
-
-
-def submit_research(work):
-    from app.services.user_context import current_user
-    owner = current_user()
-    return RESEARCH_TASKS.submit((str(owner.data_dir.resolve()), owner.id), work)

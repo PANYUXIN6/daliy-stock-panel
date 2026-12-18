@@ -137,7 +137,7 @@ def test_invalid_report_period_cannot_publish_partial_versions(tmp_path):
 
 
 def test_sync_rechecks_old_periods_preserves_versions_and_publishes(tmp_path, monkeypatch):
-    from app.services import financial_sync, preferences, shared_runtime
+    from app.services import financial_demand, financial_sync, preferences, shared_runtime
     from app.tickflow.capabilities import CapabilitySet
 
     baseline = pl.concat([
@@ -148,7 +148,7 @@ def test_sync_rechecks_old_periods_preserves_versions_and_publishes(tmp_path, mo
     today = [date(2025, 9, 1)]
     frames, calls, published = [baseline], [], []
     monkeypatch.setattr(preferences, "get_financial_provider", lambda: "fuyao")
-    monkeypatch.setattr(financial_sync, "_financial_is_custom", lambda: True)
+    monkeypatch.setattr(financial_demand, "supported_tables", lambda caps: ["metrics"])
     def fetch(table, symbols, capset, latest_only, **kwargs):
         calls.append(latest_only)
         return frames[0].with_columns(pl.lit("fuyao").alias("source"))
@@ -157,7 +157,6 @@ def test_sync_rechecks_old_periods_preserves_versions_and_publishes(tmp_path, mo
     monkeypatch.setattr(financial_sync, "_fetch_table", fetch)
     monkeypatch.setattr(financial_sync, "_record_table", capture)
     monkeypatch.setattr(shared_runtime, "publish_data_update", lambda root, datasets: published.append(datasets))
-    from app.services import financial_demand
 
     monkeypatch.setattr(financial_demand, "cn_today", lambda: today[0])
     financial_demand.fetch_stock(tmp_path, CapabilitySet(), "600519.SH", "metrics")

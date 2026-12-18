@@ -251,6 +251,7 @@ export interface EveningReportStatus {
   latest_published_date?: string | null
   can_generate?: boolean
   can_regenerate?: boolean
+  needs_force_overwrite?: boolean
   regenerating?: boolean
   reason?: string | null
   job_id?: string | null

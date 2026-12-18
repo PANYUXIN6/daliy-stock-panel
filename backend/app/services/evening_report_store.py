@@ -166,6 +166,9 @@ class EveningReportStore:
     def has_original(self, day: str) -> bool:
         return self.original_metadata(day) is not None
 
+    def has_existing_pointer(self, day: str) -> bool:
+        return self._path(day).exists()
+
     def dates(self) -> list[dict]:
         result = []
         for path in sorted((self.root / 'reports').glob('*.json'), reverse=True):

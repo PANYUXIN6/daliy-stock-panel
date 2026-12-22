@@ -6,14 +6,13 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { RecapPipelineArchive, RecapPipelineStreamEvent } from '@/lib/api'
 import { Review } from './Review'
-import { resetReview, setViewingReport } from '@/lib/reviewStore'
 import { getRecapPipelineState, resetRecapPipelineStore } from '@/lib/recapPipelineStore'
 import { AuthContext } from '@/lib/auth'
 import { creditsFixture, guestUser } from '@/test/aiCredits'
 
 const mocks = vi.hoisted(() => ({
   publication: vi.fn(),
-  generate: vi.fn(),
+  updatePush: vi.fn(),
   credits: vi.fn(),
   pipelineArchive: vi.fn(),
   pipelineDates: vi.fn(),
@@ -33,8 +32,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/lib/api', () => ({
   api: {
     reviewPublication: mocks.publication,
+    updateReviewPush: mocks.updatePush,
     dragonTiger: async () => ({ state: 'no_data', stocks: [] }),
-    reviewReportsList: async () => ({ reports: [{ id: 'old', as_of: '2026-10-08', content: '历史报告', created_at: '2026-10-08T16:00:00' }] }),
     aiCredits: mocks.credits,
     recapPipelineArchive: mocks.pipelineArchive,
     recapPipelineDates: mocks.pipelineDates,
@@ -50,7 +49,6 @@ vi.mock('@/lib/api', () => ({
 }))
 vi.mock('@/lib/useSharedQueries', () => ({ usePreferences: () => ({ data: { recap_pipeline_auto_run: { enabled: false, owner_id: null } } }) }))
 vi.mock('@/components/StockPreviewDialog', () => ({ StockPreviewDialog: () => null }))
-vi.mock('@/lib/reviewStore', async importOriginal => ({ ...(await importOriginal<object>()), startReviewGeneration: mocks.generate }))
 vi.mock('@/lib/recapPipelineStore', async importOriginal => {
   const actual = await importOriginal<typeof import('@/lib/recapPipelineStore')>()
   mocks.realRunPipeline = actual.startRecapPipelineRun
@@ -154,7 +152,6 @@ function sampleArchive(asOf = '2026-10-08'): RecapPipelineArchive {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  resetReview()
   resetRecapPipelineStore()
   mocks.credits.mockResolvedValue(creditsFixture())
   mocks.pipelineDates.mockResolvedValue({ dates: ['2026-10-08'], default_date: '2026-10-09' })
@@ -175,82 +172,7 @@ async function settle() {
   })
 }
 
-async function switchToFreeTab(host: HTMLElement) {
-  const freeTab = [...host.querySelectorAll<HTMLButtonElement>('button[role="tab"]')].find(b => b.textContent?.includes('自由复盘报告'))!
-  expect(freeTab).toBeTruthy()
-  await act(async () => freeTab.click())
-  await settle()
-}
-
-it('shows unpublished status while keeping history and manual AI generation available without duplicate archival', async () => {
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-  mocks.publication.mockResolvedValue({ as_of: '2026-10-09', published: false, published_at: null, overview: null })
-  mocks.generate.mockImplementation((_asOf, _focus, done) => done('新报告', { as_of: '2026-10-09', archived: true }))
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const host = document.createElement('div'); const root = createRoot(host)
-  try {
-    await act(async () => root.render(<AuthContext.Provider value={guestUser}><MemoryRouter><QueryClientProvider client={qc}><Review /></QueryClientProvider></MemoryRouter></AuthContext.Provider>))
-    await settle()
-    await switchToFreeTab(host)
-    expect(host.textContent).toContain('当日复盘尚未更新')
-    expect(host.textContent).toContain('2026-10-08')
-    expect(mocks.generate).not.toHaveBeenCalled()
-    const button = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('生成复盘'))!
-    expect(button.disabled).toBe(false)
-    await act(async () => button.click()); await settle()
-    expect(mocks.generate).toHaveBeenCalledTimes(1)
-  } finally { await act(async () => root.unmount()); qc.clear() }
-})
-
-it('changes the publication date at Beijing midnight and uses the selected historical report date', async () => {
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-  vi.useFakeTimers()
-  vi.setSystemTime(new Date('2026-10-09T23:59:59+08:00'))
-  setViewingReport({ as_of: '2026-10-09', content: '昨日 AI 报告正文' })
-  mocks.publication.mockImplementation(async (day: string) => ({
-    as_of: day, published: day !== '2026-10-10', published_at: null,
-    overview: day === '2026-10-10' ? null : { as_of: day, emotion: { score: 50, label: day === '2026-10-08' ? '历史情绪' : '昨日情绪' } },
-  }))
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const host = document.createElement('div'); const root = createRoot(host)
-  try {
-    await act(async () => root.render(<AuthContext.Provider value={guestUser}><MemoryRouter><QueryClientProvider client={qc}><Review /></QueryClientProvider></MemoryRouter></AuthContext.Provider>))
-    await settle()
-    await switchToFreeTab(host)
-    expect(host.textContent).toContain('昨日情绪')
-    await act(async () => { await vi.advanceTimersByTimeAsync(1_000) }); await settle()
-    expect(mocks.publication).toHaveBeenCalledWith('2026-10-10')
-    expect(host.textContent).toContain('当日复盘尚未更新')
-    expect(host.textContent).not.toContain('昨日情绪')
-    expect(host.textContent).toContain('复盘报告 · 2026-10-09')
-    expect(host.textContent).toContain('昨日 AI 报告正文')
-    expect(mocks.generate).not.toHaveBeenCalled()
-    const historyDate = [...host.querySelectorAll('span')].find(n => n.textContent === '2026-10-08')!
-    await act(async () => historyDate.click()); await settle()
-    expect(mocks.publication).toHaveBeenCalledWith('2026-10-08')
-    expect(host.textContent).toContain('历史情绪')
-    expect(host.textContent).toContain('历史复盘 · 2026-10-08')
-    expect(host.textContent).not.toContain('当日复盘尚未更新')
-  } finally { await act(async () => root.unmount()); qc.clear() }
-})
-
-it.each(['guest', 'admin'] as const)('shows prompt customization for %s without granting scheduling to guest', async role => {
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-  mocks.publication.mockResolvedValue({ as_of: '2026-10-22', published: false, overview: null })
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const host = document.createElement('div'); const root = createRoot(host)
-  const user = { ...guestUser, id: `${role}-test`, role }
-  try {
-    await act(async () => root.render(<AuthContext.Provider value={user}><MemoryRouter><QueryClientProvider client={qc}><Review /></QueryClientProvider></MemoryRouter></AuthContext.Provider>))
-    await settle()
-    await switchToFreeTab(host)
-    const buttons = [...host.querySelectorAll('button')].map(button => button.textContent)
-    expect(buttons.includes('提示词')).toBe(true)
-    expect(buttons.includes('定时')).toBe(role === 'admin')
-  } finally { await act(async () => root.unmount()); qc.clear() }
-})
-
-it('defaults to the four-stage white-box pipeline tab and auto-expands the stage from ?date=&stage=', async () => {
+it('opens the four-stage pipeline and auto-expands the stage from ?date=&stage=', async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   mocks.publication.mockResolvedValue({ as_of: '2026-10-08', published: false, overview: null })
   mocks.pipelineArchive.mockImplementation(async (date?: string) => (
@@ -269,8 +191,9 @@ it('defaults to the four-stage white-box pipeline tab and auto-expands the stage
       </AuthContext.Provider>,
     ))
     await settle()
-    const pipelineTab = [...host.querySelectorAll('button[role="tab"]')].find(b => b.textContent?.includes('四步白盒研判'))!
-    expect(pipelineTab.getAttribute('aria-selected')).toBe('true')
+    expect(host.textContent).toContain('四步白盒研判')
+    expect(host.textContent).toContain('该日市场摘要尚未发布')
+    expect(mocks.publication).toHaveBeenCalledWith('2026-10-08')
     expect(mocks.pipelineArchive).toHaveBeenCalledWith('2026-10-08')
     expect(host.textContent).toContain('主线证伪降级轮动')
     expect(host.textContent).toContain('命中 #M05')
@@ -357,6 +280,15 @@ it.each(['guest', 'admin'] as const)('gates pipeline write controls by role (%s)
     expect(hasText('运行四步研判')).toBe(role === 'admin')
     expect(hasText('复盘蒸馏')).toBe(role === 'admin')
     expect(hasText('推送复盘简报')).toBe(role === 'admin')
+    const channels = host.querySelectorAll<HTMLInputElement>('details input[type="checkbox"]')
+    expect(channels).toHaveLength(role === 'admin' ? 4 : 0)
+    if (role === 'admin') {
+      await act(async () => channels[0].click())
+      expect(mocks.updatePush.mock.calls[0][0]).toEqual(['feishu'])
+      expect(mocks.pipelinePush).not.toHaveBeenCalled()
+    } else {
+      expect(mocks.credits).not.toHaveBeenCalled()
+    }
     expect(hasText('仅重跑本步')).toBe(role === 'admin')
     expect(Boolean(host.querySelector('button[aria-label="盘后自动研判开关"]'))).toBe(role === 'admin')
     if (role === 'admin') {

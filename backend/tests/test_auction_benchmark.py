@@ -1,7 +1,7 @@
 """盘前风向标服务测试 (不依赖真实网络)。
 
 覆盖: 历史日 JSON 缓存命中与落盘、收益 enrich 数学 (当日oc/全天/次日)、
-fuyao 未配置降级、目标日失败不回退前日、彻底失败 no_data、AI 复盘摘要段。
+fuyao 未配置降级、目标日失败不回退前日、彻底失败 no_data。
 日期用 2026-08-26/27/28 (写作时为过去交易日), 与仓库既有绝对日期测试风格一致。
 """
 
@@ -156,22 +156,6 @@ def test_enrich_missing_kline_gives_none(data_dir, monkeypatch):
     for i in out["items"]:
         assert i["d1_pct"] is None
         assert i["day0_oc"] is not None
-
-
-# ---- AI 复盘摘要 ----
-
-def test_build_recap_context_contains_summary(data_dir, monkeypatch):
-    _use_provider(monkeypatch, _FakeProvider())
-    ab.sync_auction_benchmark(data_dir)
-    ctx = ab.build_recap_context(data_dir)
-    assert "盘前风向标名单" in ctx and "贵州茅台" in ctx
-    assert "白酒" in ctx  # 概念标签
-    assert "当日" in ctx  # 收益对照
-
-
-def test_build_recap_context_empty_without_source(data_dir, monkeypatch):
-    monkeypatch.setattr(ab, "_provider", lambda: None)
-    assert ab.build_recap_context(data_dir) == ""
 
 
 def test_enrich_falls_back_to_kline_daily_when_only_prev_has_enriched(tmp_path):

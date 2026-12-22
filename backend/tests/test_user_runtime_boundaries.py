@@ -409,19 +409,16 @@ def test_queue_same_job_key_different_owners_never_piggybacks(tmp_path):
     assert b.snapshot()['results']['s']['owner'] == UID_B
 
 
-def test_sse_mirror_filters_private_alerts_and_reports(tmp_path):
+def test_sse_mirror_filters_private_alerts(tmp_path):
     mirror = QuoteMirror(SimpleNamespace())
     with user_scope(UserContext(UID_A, 'admin', tmp_path)):
         a = mirror.subscribe()
     with user_scope(UserContext(UID_B, 'guest', tmp_path)):
         b = mirror.subscribe()
     mirror.dispatch('strategy_alert', {'owner_id': UID_A, 'alerts': [{'message': 'a'}]})
-    mirror.dispatch('review_progress', {'owner_id': UID_B, 'text': 'b'})
     mirror.dispatch('strategy_alert', {'alerts': [{'message': 'unowned'}]})
     assert a.pop()['alerts'] == [{'message': 'a'}]
-    snapshot = b.pop()
-    assert snapshot['alerts'] == []
-    assert json.loads(snapshot['reviews'][0])['text'] == 'b'
+    assert b.pop()['alerts'] == []
 
 
 def test_personal_signals_do_not_modify_shared_frame_or_other_user(tmp_path):

@@ -154,7 +154,7 @@ export function PersonalDeepSeekPanel() {
             <div className="text-xs text-muted mt-0.5 truncate">
               {configured
                 ? `${s?.ai_model || model} · 已配置个人 API Key`
-                : '配置你的 DeepSeek API Key 后即可使用 AI 助手、复盘与个股/财务/轮动分析。'}
+                : '配置你的 DeepSeek API Key 后即可使用 AI 助手、个股分析、财务分析和轮动分析。'}
             </div>
           </div>
         </div>

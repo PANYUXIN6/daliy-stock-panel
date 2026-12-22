@@ -224,7 +224,7 @@ def send_feishu_card(webhook_url: str, title: str, subtitle: str, body_md: str, 
     """推送一条 interactive 卡片消息到飞书群推送 Webhook —— 用 lark_md 渲染完整 markdown 报告。
 
     飞书「自定义机器人」webhook 不支持文件附件, 但 interactive 卡片的 lark_md 元素
-    可渲染 markdown, 能承载完整复盘报告(通常 2-5KB, 远小于卡片 30KB 上限)。
+    支持 Markdown 格式的复盘简报。
 
     Args:
         webhook_url: 飞书自定义机器人 Webhook 地址
@@ -391,7 +391,7 @@ def send_wecom_markdown(
     body_md: str,
     max_attempts: int = _WECOM_MAX_ATTEMPTS,
 ) -> bool:
-    """推送一条 Markdown 消息到企业微信群推送 Webhook —— 承载完整复盘报告。"""
+    """推送一条 Markdown 消息到企业微信群推送 Webhook。"""
     webhook_url = normalize_wecom_url(webhook_url)
     if not is_valid_wecom_url(webhook_url):
         return False

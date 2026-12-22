@@ -247,9 +247,7 @@ export interface Preferences {
   index_daily_batch_size: number
   limit_ladder_monitor_enabled: boolean
   depth_polling_interval: number
-  review_schedule: { enabled: boolean; hour: number; minute: number }
   review_push_channels: string[]
-  review_push_mode?: 'auto' | 'manual'
   recap_pipeline_auto_run?: RecapPipelineAutoRunConfig
   sse_refresh_pages: Record<string, boolean>
   strategy_monitor_enabled: boolean

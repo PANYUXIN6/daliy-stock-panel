@@ -22,11 +22,11 @@ from app.services.ai_credits import CreditError
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    from app.api import ai_credits, financials, market_recap, rps, stock_analysis, strategy
+    from app.api import ai_credits, financials, rps, stock_analysis, strategy
     from app.api import settings as settings_api
     from app.config import settings
     from app.custom.assistant import routes as assistant_routes
-    from app.services import ai_provider, preferences, shared_runtime, user_runtime
+    from app.services import ai_provider, shared_runtime, user_runtime
     from app.services.auth import AuthStore
     from app.services.auth_access import install_auth_middleware
 
@@ -42,7 +42,6 @@ def env(tmp_path, monkeypatch):
         monkeypatch.setattr(settings_api, name, lambda: [])
     monkeypatch.setattr(user_runtime, "runtime_for", lambda _request: SimpleNamespace(strategy_engine=None))
     monkeypatch.setattr(shared_runtime, "publish_data_update", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(preferences, "get_review_push_mode", lambda: "manual")
 
     store = AuthStore(tmp_path)
     admin = store.bootstrap("admin", "admin-password-123")
@@ -63,7 +62,7 @@ def env(tmp_path, monkeypatch):
     app.state.service_role = "collector"
     for router in (
         settings_api.router, ai_credits.router, strategy.router,
-        stock_analysis.router, financials.router, market_recap.router, rps.router,
+        stock_analysis.router, financials.router, rps.router,
     ):
         app.include_router(router)
     app.include_router(assistant_routes.build_router())
@@ -122,9 +121,28 @@ def test_admin_uses_builtin_and_guest_does_not_fallback(env):
     assert credits["requires_personal_key"] is True
     assert credits["key_configured"] is False
     assert credits["unlimited"] is True
-    for access in credits["features"].values():
+    for feature, access in credits["features"].items():
         assert access["available"] is False
-        assert "DeepSeek API Key" in access["reason"]
+        if feature == "market_recap":
+            assert "管理员" in access["reason"]
+        else:
+            assert "DeepSeek API Key" in access["reason"]
+
+
+def test_market_recap_requires_admin_even_with_personal_key(env):
+    client = env["client"]
+    client.cookies.set("tf_session", env["alice"][1])
+    assert client.put("/api/settings/personal-ai", json={"api_key": "sk-test-personal"}).status_code == 200
+    guest = client.get("/api/ai/credits").json()
+    assert guest["key_configured"] is True
+    assert guest["features"]["assistant"]["available"] is True
+    recap = guest["features"]["market_recap"]
+    assert recap["available"] is False
+    assert "管理员" in recap["reason"]
+
+    client.cookies.set("tf_session", env["admin"][1])
+    admin = client.get("/api/ai/credits").json()
+    assert admin["features"]["market_recap"] == {"available": True, "reason": None}
 
 
 @pytest.mark.parametrize(
@@ -133,7 +151,6 @@ def test_admin_uses_builtin_and_guest_does_not_fallback(env):
         ("/api/custom/assistant/chat", {"messages": [{"role": "user", "content": "你好"}]}),
         ("/api/stock-analysis/analyze", {"symbol": "000001.SZ"}),
         ("/api/financials/analyze", {"symbol": "000001.SZ"}),
-        ("/api/market-recap/analyze", {}),
         ("/api/rps/rotation-analyze", {"kind": "concept"}),
         ("/api/rps/rotation-analyze", {"kind": "industry"}),
         ("/api/strategies/ai/test", {}),

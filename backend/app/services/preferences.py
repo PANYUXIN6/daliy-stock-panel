@@ -634,44 +634,9 @@ def set_depth_polling_interval(interval: float) -> float:
 PUSH_CHANNELS = {"feishu", "wecom", "custom", "email"}
 
 
-def get_review_schedule() -> dict:
-    """定时复盘调度 {"enabled": False, "hour": 15, "minute": 40}。默认关闭。
-
-    默认 15:40: 盘后管道默认 15:35 启动, 留 5 分钟缓冲, 复盘使用管道
-    产出的最终口径数据 (含盘后量校正的日K/enriched)。强制下限 15:00 —
-    偏好收盘后即时复盘 (走实时快照缓存, 不等管道) 的用户可自行调早。
-    """
-    d = load().get("review_schedule", {"enabled": False, "hour": 15, "minute": 40})
-    return {
-        "enabled": bool(d.get("enabled", False)),
-        "hour": d.get("hour", 15),
-        "minute": d.get("minute", 40),
-        "owner_id": d.get("owner_id"),
-    }
-
-
-def set_review_schedule(enabled: bool, hour: int, minute: int) -> dict:
-    """保存定时复盘调度。强制时间下限 15:00(A股收盘)。
-
-    enabled=False 时时间仍保存(下次开启可沿用), 但调度器不会注册 job。
-    """
-    h = max(0, min(23, hour))
-    m = max(0, min(59, minute))
-    # 下限 15:00: A股 15:00 收盘, 收盘后才有当日完整数据复盘
-    if h * 60 + m < 15 * 60:
-        h, m = 15, 0
-    from app.services.user_context import current_user
-    actor = current_user(required=False)
-    owner_id = actor.id if actor is not None else get_review_schedule().get("owner_id")
-    schedule = {"enabled": bool(enabled), "hour": h, "minute": m, "owner_id": owner_id}
-    save({"review_schedule": schedule})
-    return schedule
-
-
 def get_review_push_channels() -> list[str]:
-    """复盘推送渠道(多选) — 选定的外部工具列表, 复盘归档后逐个推送。
+    """四步复盘简报与晚报盘中简报共用的通知渠道。
 
-    与 review_schedule / 实时行情完全独立, 常驻可单独设置。
     空列表 = 不推送; ['feishu'] = 推送到飞书(复用监控中心全局 feishu_webhook_url/secret)。
 
     向后兼容:
@@ -701,26 +666,6 @@ def set_review_push_channels(channels: list[str]) -> list[str]:
             cleaned.append(c)
     save({"review_push_channels": cleaned})
     return cleaned
-
-
-REVIEW_PUSH_MODES = frozenset({"auto", "manual"})
-
-
-def get_review_push_mode() -> str:
-    """复盘推送触发方式: auto=归档后自动推; manual=仅显式 push。默认 manual。
-
-    定时复盘与手动保存复盘共用此开关。manual 时定时路径只归档不推送,
-    手动路径需 save_report 显式传 push=True 才推。
-    """
-    mode = load().get("review_push_mode", "manual")
-    return mode if mode in REVIEW_PUSH_MODES else "manual"
-
-
-def set_review_push_mode(mode: str) -> str:
-    """保存复盘推送触发方式, 白名单外的值回退 manual。"""
-    mode = mode if mode in REVIEW_PUSH_MODES else "manual"
-    save({"review_push_mode": mode})
-    return mode
 
 
 def get_recap_pipeline_auto_run() -> dict:

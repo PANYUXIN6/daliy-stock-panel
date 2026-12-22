@@ -6,10 +6,8 @@ from __future__ import annotations
 
 import logging
 import time
-from contextlib import suppress
 from typing import Literal
 
-from apscheduler.jobstores.base import JobLookupError
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
@@ -549,9 +547,7 @@ def get_preferences() -> dict:
             "minute_intraday_refresh_interval": preferences.get_minute_intraday_refresh_interval(),
             "limit_ladder_monitor_enabled": preferences.get_limit_ladder_monitor_enabled(),
             "depth_polling_interval": preferences.get_depth_polling_interval(),
-            "review_schedule": preferences.get_review_schedule(),
             "review_push_channels": preferences.get_review_push_channels(),
-            "review_push_mode": preferences.get_review_push_mode(),
             "recap_pipeline_auto_run": preferences.get_recap_pipeline_auto_run(),
         })
         return result
@@ -1848,71 +1844,16 @@ def update_depth_polling_interval(req: DepthPollingIntervalIn, request: Request)
     return {"depth_polling_interval": interval}
 
 
-class ReviewScheduleIn(BaseModel):
-    enabled: bool
-    hour: int
-    minute: int
-
-
-@router.put("/preferences/review-schedule")
-def update_review_schedule(req: ReviewScheduleIn, request: Request) -> dict:
-    """保存定时复盘调度并立即更新 APScheduler job。
-
-    - enabled=True: 注册/更新 job(工作日定时生成复盘报告)
-    - enabled=False: 移除 job(停止定时复盘)
-    - 校验: 开启时若 AI Key 未配置则拒绝(复盘依赖 AI), 提示用户先配置。
-    - 时间下限 15:00(A股收盘), 由 preferences 层强制。
-    """
-    from app.services import preferences
-
-    if req.enabled:
-        # 复盘必须有 AI Key, 否则每日报错刷日志
-        from app import secrets_store
-        if not secrets_store.get_ai_key():
-            raise HTTPException(
-                status_code=400,
-                detail="复盘依赖 AI,请先在「设置 → AI」配置 API Key 后再开启定时复盘",
-            )
-
-    sched = preferences.set_review_schedule(req.enabled, req.hour, req.minute)
-
-    # 动态操作 APScheduler job
-    from app.jobs.daily_pipeline import REVIEW_JOB_ID, _register_review_job
-    scheduler = getattr(request.app.state, "scheduler", None)
-    if scheduler:
-        if sched["enabled"]:
-            _register_review_job(scheduler, request.app.state.repo, sched["hour"], sched["minute"])
-            logger.info("scheduled_review enabled @%02d:%02d mon-fri", sched["hour"], sched["minute"])
-        else:
-            with suppress(JobLookupError):
-                scheduler.remove_job(REVIEW_JOB_ID)
-                logger.info("scheduled_review disabled (job removed)")
-
-    return sched
-
-
 class ReviewPushIn(BaseModel):
     channels: list[str]  # 多选: feishu / wecom / custom / email; 空数组=不推送
-    mode: str | None = None  # 可选: auto=归档即推 / manual=仅显式 push; 不传则不变
 
 
 @router.put("/preferences/review-push")
 def update_review_push(req: ReviewPushIn) -> dict:
-    """复盘推送设置(渠道多选 + 触发方式)。
-
-    纯偏好, 与定时复盘 / 实时行情完全独立, 常驻可单独设置。空数组=不推送。
-    实际推送由归档端点(POST /api/market-recap/reports)与定时任务(_run_scheduled_review)
-    在归档后读取渠道列表, 并按 review_push_mode 决定是否外发:
-      - manual: 定时复盘只归档不推送, 手动保存需显式 push=true
-      - auto: 归档即推(行为与旧逻辑一致)
-    白名单外的渠道会被过滤掉, 白名单外的 mode 值回退 manual。
-    """
+    """设置四步复盘简报与晚报盘中简报共用的通知渠道。"""
     from app.services import preferences
     saved = preferences.set_review_push_channels(req.channels)
-    mode = preferences.get_review_push_mode()
-    if req.mode is not None:
-        mode = preferences.set_review_push_mode(req.mode)
-    return {"review_push_channels": saved, "review_push_mode": mode}
+    return {"review_push_channels": saved}
 
 
 class RecapPipelineAutoRunIn(BaseModel):

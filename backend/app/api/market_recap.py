@@ -1,15 +1,4 @@
-"""AI 大盘复盘 API — 流式复盘 + 报告持久化 + 龙虎榜 + 盘前风向标。
-
-路由前缀: /api/market-recap
-
-端点:
-  POST /analyze                AI 流式大盘复盘(NDJSON)
-  GET  /reports                历史复盘列表
-  POST /reports                保存一条复盘报告
-  DELETE /reports/{report_id}  删除一条复盘报告
-  GET  /dragon-tiger           龙虎榜三榜 (fuyao 专有, 历史按日缓存)
-  GET  /auction-benchmark      盘前风向标 (fuyao 专有, 含当日/次日真实收益)
-"""
+"""四步白盒复盘、长期记忆库、市场快照与榜单 API。"""
 from __future__ import annotations
 
 import asyncio
@@ -23,11 +12,8 @@ from pydantic import BaseModel, Field
 from app.services import (
     auction_benchmark,
     dragon_tiger,
-    market_recap_reports,
-    preferences,
     recap_memories,
     recap_pipeline,
-    recap_prompt,
     recap_slices,
 )
 from app.services.ai_credit_stream import (
@@ -37,7 +23,6 @@ from app.services.ai_credit_stream import (
 )
 from app.services.ai_credits import CreditError, credit_task_scope
 from app.services.auth import AuthError, get_store, require_current_session
-from app.services.market_recap import recap_market_stream
 from app.services.recap_memories import (
     MAX_SOURCE_TEXT_LENGTH,
     MemoryCardCreate,
@@ -51,32 +36,6 @@ from app.services.user_context import current_user
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/market-recap", tags=["market-recap"])
-
-
-class AnalyzeRequest(BaseModel):
-    """AI 大盘复盘请求。"""
-    as_of: str | None = None  # 可选:复盘日期(YYYY-MM-DD),缺省取最新有数据日
-    focus: str = ""           # 可选:用户追加的复盘关注点
-
-
-class RecapPromptRequest(BaseModel):
-    prompt: str
-
-
-@router.get("/prompt")
-def get_recap_prompt():
-    recap_prompt.require_access()
-    return recap_prompt.configuration()
-
-
-@router.put("/prompt")
-def update_recap_prompt(req: RecapPromptRequest):
-    recap_prompt.require_access()
-    try:
-        recap_prompt.save(req.prompt)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    return recap_prompt.configuration()
 
 
 @router.get("/publication")
@@ -123,103 +82,6 @@ def get_auction_benchmark(
     return auction_benchmark.get_auction_benchmark(
         request.app.state.repo.store.data_dir, target
     )
-
-
-@router.post("/analyze")
-async def analyze_market(request: Request, req: AnalyzeRequest):
-    """AI 大盘复盘 — NDJSON 流式返回。
-
-    装配市场总览(指数/涨跌/连板/封板/板块/情绪雷达)→ 复盘提示词 →
-    流式调用 LLM → 逐 chunk 以 NDJSON 推给前端(每行一个 JSON)。
-
-    协议:
-      {"type":"meta","as_of","emotion_score","emotion_label","summary"}
-      {"type":"delta","content":"..."}
-      {"type":"error","message":"..."}
-      {"type":"done"}
-    """
-    from datetime import date as date_cls
-
-    repo = request.app.state.repo
-    quote_service = getattr(request.app.state, "quote_service", None)
-    depth_service = getattr(request.app.state, "depth_service", None)
-
-    as_of = None
-    if req.as_of:
-        try:
-            as_of = date_cls.fromisoformat(req.as_of)
-        except ValueError as exc:
-            raise HTTPException(400, f"as_of 格式应为 YYYY-MM-DD,收到: {req.as_of}") from exc
-
-    from app.services.ai_credit_stream import CreditStreamingResponse, prepare_credit_task
-    from app.services.analysis_archive import archive_analysis
-
-    credit_task = await prepare_credit_task(request, "market_recap")
-
-    def archive(report):
-        saved = market_recap_reports.save_report(report)
-        if preferences.get_review_push_mode() == "auto":
-            from app.jobs.daily_pipeline import _maybe_push_review
-            _maybe_push_review(report["content"], report)
-        return saved
-
-    return CreditStreamingResponse(
-        archive_analysis(
-            recap_market_stream(repo, quote_service, depth_service, as_of, req.focus),
-            archive, repo.store.data_dir, "review", {"focus": req.focus},
-        ),
-        credit_task=credit_task,
-    )
-
-
-# ================================================================
-# 报告 CRUD(历史复盘持久化)
-# ================================================================
-
-class SaveReportRequest(BaseModel):
-    """保存一条 AI 大盘复盘报告。"""
-    as_of: str
-    focus: str = ""
-    content: str
-    summary: str = ""
-    emotion_score: int | None = None
-    emotion_label: str = ""
-    push: bool = False  # 是否显式外发推送(manual 模式下需显式传 true)
-
-
-@router.get("/reports")
-def list_reports(request: Request):
-    """获取全部历史复盘(按时间降序,后端已裁剪到上限)。"""
-    return {"reports": market_recap_reports.list_reports()}
-
-
-@router.post("/reports")
-def save_report(request: Request, req: SaveReportRequest):
-    """保存一条复盘报告。req.push=True 或 review_push_mode=auto 时才推送到外部渠道。"""
-    report = market_recap_reports.save_report({
-        "as_of": req.as_of,
-        "focus": req.focus,
-        "content": req.content,
-        "summary": req.summary,
-        "emotion_score": req.emotion_score,
-        "emotion_label": req.emotion_label,
-    })
-    # 推送门控: manual 模式需显式 push=True; auto 模式保持归档即推。
-    # 内部 try/except 静默降级, 不影响归档返回值。
-    if req.push or preferences.get_review_push_mode() == "auto":
-        from app.jobs.daily_pipeline import _maybe_push_review
-        _maybe_push_review(req.content, {
-            "as_of": req.as_of,
-            "emotion_label": req.emotion_label,
-        })
-    return {"ok": True, "report": report}
-
-
-@router.delete("/reports/{report_id}")
-def delete_report(request: Request, report_id: str):
-    """删除一条复盘报告。"""
-    ok = market_recap_reports.delete_report(report_id)
-    return {"ok": ok}
 
 
 # ================================================================

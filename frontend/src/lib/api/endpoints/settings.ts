@@ -292,15 +292,10 @@ export const settingsEndpoints = {
       method: 'PUT',
       body: JSON.stringify({ channels }),
     }),
-  updateReviewSchedule: (enabled: boolean, hour: number, minute: number) =>
-    request<{ enabled: boolean; hour: number; minute: number }>('/api/settings/preferences/review-schedule', {
+  updateReviewPush: (channels: string[]) =>
+    request<{ review_push_channels: string[] }>('/api/settings/preferences/review-push', {
       method: 'PUT',
-      body: JSON.stringify({ enabled, hour, minute }),
-    }),
-  updateReviewPush: (channels: string[], mode?: 'auto' | 'manual') =>
-    request<{ review_push_channels: string[]; review_push_mode: 'auto' | 'manual' }>('/api/settings/preferences/review-push', {
-      method: 'PUT',
-      body: JSON.stringify({ channels, mode: mode ?? null }),
+      body: JSON.stringify({ channels }),
     }),
   updateRecapPipelineAutoRun: (enabled: boolean) =>
     request<RecapPipelineAutoRunConfig>('/api/settings/preferences/recap-pipeline-auto-run', {

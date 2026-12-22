@@ -199,7 +199,7 @@ def test_review_webhooks_use_title_without_brand(monkeypatch, authenticated_acto
         lambda *args: calls.append(("wecom", args)) or True,
     )
 
-    daily_pipeline._maybe_push_review("复盘正文", {"as_of": "2026-07-18"})
+    daily_pipeline.push_review_channels("复盘正文", {"as_of": "2026-07-18"})
 
     assert [args[1] for _, args in calls] == ["每日复盘", "每日复盘"]
     assert all("TickFlow" not in args[1] for _, args in calls)
@@ -227,7 +227,7 @@ def test_review_pushes_custom_webhook_and_email(monkeypatch, authenticated_actor
         lambda *args: calls.append(("email", args)) or True,
     )
 
-    daily_pipeline._maybe_push_review("复盘正文", {"as_of": "2026-07-18"})
+    daily_pipeline.push_review_channels("复盘正文", {"as_of": "2026-07-18"})
 
     assert [channel for channel, _ in calls] == ["custom", "email"]
     assert calls[0][1][3] == "market_review"

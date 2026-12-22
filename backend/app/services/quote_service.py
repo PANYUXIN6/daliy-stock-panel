@@ -25,7 +25,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import threading
 import time
@@ -100,16 +99,14 @@ class QuoteSubscriber:
     改为每连接独立订阅者后, 事件对所有客户端广播。
     """
 
-    def __init__(self, max_alerts: int = 1000, max_reviews: int = 200) -> None:
+    def __init__(self, max_alerts: int = 1000) -> None:
         self._event = threading.Event()
         self._lock = threading.Lock()
         self._max_alerts = max_alerts
-        self._max_reviews = max_reviews
         self._quote_updated = False
         self._strategy_results_updated = False
         self._depth_updated = False
         self._alerts: list[dict] = []
-        self._reviews: list[str] = []
         self._on_notify: Callable[[], None] | None = None
 
     def set_wakeup(self, cb: Callable[[], None] | None) -> None:
@@ -144,30 +141,20 @@ class QuoteSubscriber:
                 "strategy_results_updated": self._strategy_results_updated,
                 "depth_updated": self._depth_updated,
                 "alerts": self._alerts,
-                "reviews": self._reviews,
             }
             self._quote_updated = False
             self._strategy_results_updated = False
             self._depth_updated = False
             self._alerts = []
-            self._reviews = []
             self._event.clear()
             return out
 
-    # ── 生产侧 (行情轮询 / depth / 复盘线程) ─────────────
+    # ── 生产侧 (行情轮询 / depth) ─────────────
     def push_alerts(self, alerts: list[dict]) -> None:
         with self._lock:
             self._alerts.extend(alerts)
             if len(self._alerts) > self._max_alerts:  # 背压: 丢弃最旧
                 self._alerts = self._alerts[-self._max_alerts:]
-            cb = self._signal_locked()
-        self._invoke_wakeup(cb)
-
-    def push_review(self, event_json: str) -> None:
-        with self._lock:
-            self._reviews.append(event_json)
-            if len(self._reviews) > self._max_reviews:
-                self._reviews = self._reviews[-self._max_reviews:]
             cb = self._signal_locked()
         self._invoke_wakeup(cb)
 
@@ -178,7 +165,6 @@ class QuoteSubscriber:
                 not self._quote_updated
                 and not self._strategy_results_updated
                 and not self._depth_updated
-                and not self._reviews
             ):
                 self._event.clear()
 
@@ -546,22 +532,6 @@ class QuoteService:
         for sub in self._snapshot_subscribers():
             if getattr(sub, 'owner_id', None) == owner.id:
                 sub.clear_alerts()
-
-    def push_review_event(self, event_json: str) -> None:
-        """广播一条复盘进度事件(JSON 字符串), 唤醒所有 SSE generator。
-
-        事件格式与 recap_market_stream 的产出一致(meta/delta/error/done),
-        前端 reviewStore 直接消费。背压在订阅者队列内做 (丢弃最旧)。
-        """
-        from app.services.shared_runtime import runtime_bus
-        from app.services.user_context import current_user
-        owner = current_user()
-        payload = json.loads(event_json)
-        payload['owner_id'] = owner.id
-        runtime_bus.publish('review_progress', payload, '*')
-        for sub in self._snapshot_subscribers():
-            if getattr(sub, 'owner_id', None) == owner.id:
-                sub.push_review(event_json)
 
     # ================================================================
     # 档位感知间隔限制

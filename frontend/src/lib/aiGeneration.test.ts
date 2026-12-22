@@ -22,12 +22,12 @@ it('六个生成入口都先检查可用性并携带独立任务标识', async (
   await consume(assistantChatStream({ messages: [{ role: 'user', content: '市场如何' }] }))
   await consume(api.stockAnalyzeStream('600000.SH'))
   await consume(api.financialAnalyzeStream('600000.SH'))
-  await consume(api.reviewStream('2026-10-20'))
+  await consume(api.recapPipelineRunStream('2026-10-20'))
   await consume(api.rotationAnalyzeStream(12, '', 'concept'))
   await consume(api.rotationAnalyzeStream(12, '', 'industry', 2))
   expect(requests.map(request => request.url)).toEqual([
     '/api/custom/assistant/chat', '/api/stock-analysis/analyze', '/api/financials/analyze',
-    '/api/market-recap/analyze', '/api/rps/rotation-analyze', '/api/rps/rotation-analyze',
+    '/api/market-recap/pipeline/run', '/api/rps/rotation-analyze', '/api/rps/rotation-analyze',
   ])
   const ids = requests.map(request => request.headers.get('X-AI-Request-ID'))
   expect(new Set(ids).size).toBe(6)

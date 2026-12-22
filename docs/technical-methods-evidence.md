@@ -198,7 +198,7 @@ Chen 等（2022）的 [DDPG based on multi-scale strokes for financial time seri
 | [新低反转](../backend/app/strategy/builtin/n_day_low_reversal.py) | 默认 `close≤low_60d`、收阳、量比≥1.5 | 与参考“回撤>15%后3倍量”不同；先核对实际事件语义，再决定是否新增低位量价事件 |
 | [市场阶段](../backend/app/services/market_phase.py) | 根据高度、宽度、晋级率和封板率等产生六阶段序列 | 可接入复盘解释，保留原始驱动和规则性质，不另复制个股换手情绪模型 |
 | [市场主线](../backend/app/services/market_mainline.py) | 主线、连板与成交额等维度的领涨角色 | 先把板块历史与相对强度证据用于复盘；不把“龙头”标签当收益承诺 |
-| [大盘复盘](../backend/app/services/market_recap.py) | 当前指数、盘面、情绪分、板块排行及可选龙虎榜、竞价背景 | 当前提示组装未直接纳入阶段和主线的历史序列；这是比增加理论名称更明确的补强点 |
+| [四步白盒复盘](../backend/app/services/recap_slices.py) | 按交易日组织指数风格、异动生态、分支与核心股证据 | 区分晚报定稿与缺报时采用的盘眼快照、主线历史 |
 | [业绩断层跳空](../backend/app/strategy/builtin/earnings_breakout_gap.py) | 当时可用正式利润表为正且同比增长，首次可用日后首个交易日形成完整向上缺口 | 保留现有事件定义；预期差研究需要新增可证明的预期基线，不能只改标签 |
 
 上述为后续实施建议，本次没有改动这些文件。

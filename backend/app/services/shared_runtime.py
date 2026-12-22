@@ -155,7 +155,7 @@ class QuoteMirror:
         with self._lock:
             subscribers = tuple(self._subscribers)
         for subscriber in subscribers:
-            if (event in {'strategy_alert', 'review_progress', 'strategy_results_updated'}
+            if (event in {'strategy_alert', 'strategy_results_updated'}
                     and payload.get('owner_id') != getattr(subscriber, 'owner_id', None)):
                 continue
             if event == 'quotes_updated':
@@ -166,8 +166,6 @@ class QuoteMirror:
                 subscriber.notify_depth()
             elif event == 'strategy_alert':
                 subscriber.push_alerts(payload.get('alerts', []))
-            elif event == 'review_progress':
-                subscriber.push_review(json.dumps(payload, ensure_ascii=False))
         if event == 'data_updated':
             runtime_bus.publish(event, payload, '*')
 
@@ -334,8 +332,6 @@ async def internal_events(request: Request):
                         events.append((event, {}))
                 if snapshot['alerts']:
                     events.append(('strategy_alert', {'alerts': snapshot['alerts']}))
-                for review in snapshot['reviews']:
-                    events.append(('review_progress', json.loads(review)))
                 while not updates.empty():
                     with contextlib.suppress(queue.Empty):
                         update = updates.get_nowait()

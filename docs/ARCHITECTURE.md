@@ -132,7 +132,7 @@ collector 的 [QuoteService](../backend/app/services/quote_service.py) 默认每
 
 缓存重建和扩展数据维护先刷新 collector 仓库，再发布共享结果；仓库的生命周期回调在发布前预热 ETF／指数本地指标。扩展表和分钟更新同时清除维度分时缓存；环境与主线重算分别通知对应数据集，前端按查询键失效已有页面结果。
 
-[review_publication.py](../backend/app/services/review_publication.py) 在盘后管道成功后保存 `market_recap/date=YYYY-MM-DD.json`。`GET /api/market-recap/publication?date=...` 默认北京时间当日，返回 `as_of`、`published`、`published_at`、`overview`；未发布时 overview 为 null，复盘页显示“当日复盘尚未更新”。市场快照发布与 AI 成功独立，历史 AI 报告与手动生成入口保留。页面跨北京时间午夜切换当日查询键，查看历史报告时摘要查询跟随报告日期。复盘、财务、个股 AI 流经 [analysis_archive.py](../backend/app/services/analysis_archive.py) 在 collector 归档，完成事件含 `archived: true` 与 `report_id`，前端刷新历史而不重复保存。
+[review_publication.py](../backend/app/services/review_publication.py) 在盘后管道成功后保存 `market_recap/date=YYYY-MM-DD.json`。`GET /api/market-recap/publication?date=...` 默认北京时间当日，返回 `as_of`、`published`、`published_at`、`overview`；未发布时 overview 为 null，复盘页显示“该日市场摘要尚未发布”。市场快照发布独立于四步研判。复盘页按所选研判日期查询市场快照和龙虎榜。财务、个股 AI 流经 [analysis_archive.py](../backend/app/services/analysis_archive.py) 在 collector 归档，完成事件含 `archived: true` 与 `report_id`，前端刷新历史而不重复保存。
 
 
 页面事件入口为 `/api/intraday/stream`，由 `api/intraday.py` 与 `QuoteService` 管理订阅。collector 经内部事件连接传入 web，`Layout` 的 `useQuoteStream` 处理行情、告警与 `data_updated`，按数据集失效查询并合并焦点日 K；重连后补读数据与任务状态。
@@ -229,15 +229,13 @@ AI 点数和模型用量通过独立事务账本 `auth/ai_credits.sqlite3` 管�
 
 共享行情和系统配置仍在公共数据目录，个人文件位于 `data/users/<user_id>/`。`user_runtime.py` 按用户建立运行时，文件存储从 `user_context.py` / `private_storage.py` 解析归属，缺少归属时拒绝个人数据访问。管理员账号不具备读取其他用户个人数据的替代身份入口。首次启动迁移仅把旧个人文件复制给初始管理员，保留源文件、拒绝符号链接且不覆盖已有目标。
 
-后台任务、助手确认、报告归档和个人事件继承用户归属；助手执行与流式归档会重新核验会话。定时复盘保存配置管理员的 owner，执行和归档前检查其仍为有效管理员。外部通知只允许有效管理员，其他用户保留自己的站内记录与提示。策略引擎与因子发布共用 `strategy/code_validator.py` 的 AST 与 META 校验。网页不能保存或执行用户 Python 策略，也不能启用本地 CLI；服务端受信任策略仍由维护者管理。
+后台任务、助手确认、报告归档和个人事件继承用户归属；助手执行与流式归档会重新核验会话。晚报后的四步研判使用配置开关的管理员身份，执行前检查账号仍为有效管理员。外部通知只允许有效管理员，其他用户保留自己的站内记录与提示。策略引擎与因子发布共用 `strategy/code_validator.py` 的 AST 与 META 校验。网页不能保存或执行用户 Python 策略，也不能启用本地 CLI；服务端受信任策略仍由维护者管理。
 
 前端认证边界在业务页面挂载前验证会话，之后不定时轮询、不因页面聚焦或可见性变化额外检查，也不由本地到期计时器退出。业务请求返回 401 时统一锁定会话并显示登录界面；403 权限不足和普通网络错误不退出。EventSource 无法直接读取 HTTP 状态，仅在连接报错时按需核验会话，明确的会话失效事件则直接锁定；跨标签页的本地登录／退出通知仍即时同步。请求携带预期用户 ID 仅用于检测跨标签页 Cookie 变化，服务端身份始终来自有效会话。缓存和本地状态按账号分区，并在退出或身份切换时清理运行中订阅与任务引用。
 
 ## 前端与扩展边界
 
 自选和策略列表共用的 `MiniIntraday` 在存在有效成交量时显示底部量柱，按图宽合并相邻分钟，缺失或无效成交量不生成柱。迷你日 K 的 `daily-batch` 仅对不足请求根数的标的增加两轮有界历史读取，分别向前扩展 120、480 个自然日；股票保持批量读取，ETF／指数走各自仓库，截止日期不变。只补读已保存数据，不触发供应商采集；更久或尚未保存的历史允许不足。
-
-复盘页的个人提示词入口对所有已登录的有效账号开放（`guest` 和 `admin`），由 `/api/market-recap/prompt` 保存至当前用户偏好，最多 32,000 字符，留空跟随内置模板。生成前重新检查会话与账号启用状态；每份新报告记录实际模板内容、来源和 SHA-256，后续修改不改变历史报告。个人提示词独立于定时设置，定时复盘仍归属有效管理员并使用该管理员的模板。
 
 核心前端请求和类型集中在 [lib/api.ts](../frontend/src/lib/api.ts)，查询键与共享查询主要在 `queryKeys.ts`、`useSharedQueries.ts`。页面路由按需加载，`Layout` 负责跨页面状态与行情订阅。慢变查询可由 localStorage 恢复，但挂载后仍按查询策略刷新；快变行情不在持久化白名单。
 

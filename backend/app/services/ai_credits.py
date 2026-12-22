@@ -227,13 +227,15 @@ class CreditStore:
         user = _actor(owner, now)
         role = user["role"]
         period, _resets = _month(now)
-        using_personal_key = role != "admin"
+        features = {feature: {"available": True, "reason": None} for feature in FEATURES}
+        if role != "admin":
+            features["market_recap"] = {"available": False, "reason": "仅管理员可运行 AI 复盘"}
         return {
             "period": period,
             "role": role,
             "unlimited": True,
-            "using_personal_key": using_personal_key,
-            "features": {feature: {"available": True, "reason": None} for feature in FEATURES},
+            "using_personal_key": role != "admin",
+            "features": features,
         }
 
     def _create_task_row(

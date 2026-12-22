@@ -1,6 +1,6 @@
 """AI 报告 created_at 时区测试 — 必须是北京墙钟, 不随服务器时区漂移。
 
-三类 AI 报告(财务分析 / 个股分析 / 大盘复盘)共用 JsonReportStore 补 created_at,
+财务分析和个股分析报告共用 JsonReportStore 补 created_at,
 前端 fmtRelative 用 `new Date(created_at)` 按浏览器本地时区解析这串 naive 时间。
 服务端若用宿主机时钟(Docker 镜像默认 UTC), 刚生成的报告会被显示成「8 小时前」,
 「今天是否已生成过报告」的判定(created_at 前 10 位 == 浏览器今天)也会误判。

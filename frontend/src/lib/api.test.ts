@@ -55,14 +55,14 @@ it('reports timeout ApiError only when internal timeout controller actually abor
   expect(mocks.toast).toHaveBeenCalledWith(expect.stringContaining('请求超时'), 'error')
 })
 
-it('suppresses toast on 401 across all 4 AI streaming endpoints and forwards signal in rotationAnalyzeStream', async () => {
+it('suppresses toast on 401 across AI streaming endpoints and forwards signal in rotationAnalyzeStream', async () => {
   mocks.sessionFetch.mockImplementation(async () => new Response(JSON.stringify({ detail: '未认证' }), { status: 401 }))
   const ac = new AbortController()
 
   for (const stream of [
     () => api.financialAnalyzeStream('600000.SH'),
     () => api.stockAnalyzeStream('600000.SH'),
-    () => api.reviewStream('2026-10-22'),
+    () => api.recapPipelineRunStream('2026-10-22'),
     () => api.rotationAnalyzeStream(10, '', 'concept', undefined, ac.signal),
   ]) {
     await expect((async () => { for await (const _ of stream()) { /* consume */ } })()).rejects.toThrow('未认证')

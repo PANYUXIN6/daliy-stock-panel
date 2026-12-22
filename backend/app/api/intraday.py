@@ -177,7 +177,7 @@ def index_quotes(
 
 @router.get("/stream")
 async def quote_stream(request: Request):
-    """SSE 端点: 行情更新 + 告警推送 + 五档修正 + 复盘进度。
+    """SSE 端点: 行情更新 + 告警推送 + 五档修正。
 
     使用 sse-starlette EventSourceResponse:
     - 标准 SSE event 字段，前端按 event name 监听
@@ -236,14 +236,6 @@ async def quote_stream(request: Request):
                             "ts": int(time.time() * 1000),
                             "alerts": chunk,
                         }, ensure_ascii=False),
-                    }
-
-                # 复盘进度 (定时复盘流式生成时) — 前端 reviewStore 直接消费
-                # 事件已是 recap_market_stream 产出的 JSON 字符串, 逐条转发
-                for evt_json in data["reviews"]:
-                    yield {
-                        "event": "review_progress",
-                        "data": evt_json,
                     }
 
                 # 行情更新

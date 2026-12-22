@@ -9,31 +9,6 @@ export interface ReviewPublication {
   overview: OverviewMarket | null
 }
 
-export interface ReviewPromptSnapshot {
-  source: 'custom' | 'default'
-  text: string
-  sha256: string
-}
-
-export interface AiReviewReport {
-  id: string
-  as_of: string
-  focus?: string
-  content: string
-  summary?: string
-  emotion_score?: number | null
-  emotion_label?: string
-  system_prompt?: ReviewPromptSnapshot | null
-  created_at: string
-}
-
-export interface ReviewPromptConfig {
-  custom: string
-  default: string
-  customized: boolean
-  max_chars: number
-}
-
 // ===== 龙虎榜 (fuyao 专有, 复盘页) =====
 export interface DragonTigerStockItem {
   thscode: string

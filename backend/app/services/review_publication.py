@@ -1,4 +1,4 @@
-"""盘后市场复盘快照，与可选 AI 文字报告独立。"""
+"""盘后市场复盘快照，与四步研判归档独立。"""
 from __future__ import annotations
 
 import json

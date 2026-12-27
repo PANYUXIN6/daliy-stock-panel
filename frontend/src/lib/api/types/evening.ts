@@ -201,6 +201,53 @@ export interface EveningPersonalHistory {
   user_id: string
   records: EveningPersonalRecord[]
 }
+export interface ConsolidationWatchSummary {
+  total_count: number
+  watch_count: number
+  breakout_count: number
+  new_count: number
+  overlap_count: number
+  standalone_count: number
+  skipped_missing_count?: number
+  unverified_anchor_missing_count?: number
+}
+
+export interface ConsolidationWatchItem {
+  symbol: string
+  name: string
+  board?: string | null
+  anchor_date: string
+  first_signal_date: string
+  sessions_since_anchor: number
+  is_new?: boolean
+  state: 'watch' | 'breakout'
+  grade: 'strong' | 'normal' | null
+  held_ma5: boolean | null
+  anchor_return: number
+  close: number
+  raw_close?: number | null
+  change_pct?: number | null
+  ma5: number | null
+  bull_bear_line: number
+  prior_upper_close: number
+  distance_to_upper_close?: number | null
+  range_pct: number
+  volume_vs_anchor: number
+  breakout_volume_ratio?: number | null
+  anchor_body_mid?: number | null
+  primary_branch?: EveningBranch | null
+  selected_pool: PoolId | null
+  financial_risk?: Record<string, unknown> | null
+  abnormal_move?: AbnormalMoveSummary | null
+  risks?: string[]
+}
+
+export interface ConsolidationWatch {
+  rule_version: string
+  summary?: ConsolidationWatchSummary
+  items: ConsolidationWatchItem[]
+}
+
 export interface EveningReport {
   regime_route?: MindsetDecision
   mindset_decision?: MindsetDecision
@@ -231,6 +278,7 @@ export interface EveningReport {
   market: Record<string, unknown>
   records: EveningRecord[]
   selected: string[]
+  consolidation_watch?: ConsolidationWatch | null
   limitations?: string[]
   statistics: {
     scope_count: number

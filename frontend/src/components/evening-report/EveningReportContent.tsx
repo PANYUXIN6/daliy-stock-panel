@@ -3,6 +3,7 @@ import { useId, useState, type MouseEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Link, useInRouterContext } from 'react-router-dom'
 import type {
+  ConsolidationWatchItem,
   EveningRecord,
   EveningReport,
   EveningPersonalRecord,
@@ -19,6 +20,7 @@ import { SentimentClassification } from '@/components/SentimentClassification'
 import { Modal } from '@/components/Modal'
 import { EveningFilters, emptyEveningFilters, matchesEveningFilters, poolLabels, nicheLabels, boardLabels, dipLabel, eveningControl } from './EveningFilters'
 import { EveningObservationDetails, EveningPerformanceDetails } from './EveningObservationDetails'
+import { ConsolidationOverlapBadge, ConsolidationWatchSection } from './ConsolidationWatchSection'
 
 /** 只消费归档入选顺序；不从完整候选数据中补名额或重新排名。 */
 export function selectedReportStocks(report: EveningReport): EveningRecord[] {
@@ -113,6 +115,24 @@ export function EveningReportContent({ report, recapSummary, waveBadges, renderA
   const detailTitleId = useId()
   const sort = useTableSort<EveningRecord>(sortValue)
   const recordsBySymbol = new Map(personalRecords.map(record => [record.symbol, record]))
+  const selectedSymbols = new Set(selected.map(row => row.symbol))
+  const consolidationWatch = report.consolidation_watch ?? null
+  const consolidationBySymbol = new Map(
+    (consolidationWatch?.items ?? []).map(item => [item.symbol, item]),
+  )
+  const reportRecordsBySymbol = new Map(report.records.map(row => [row.symbol, row]))
+  const handleOpenConsolidationStock = onOpenStock
+    ? (item: ConsolidationWatchItem, list: ConsolidationWatchItem[]) => {
+      const toRecord = (target: ConsolidationWatchItem): EveningRecord =>
+        reportRecordsBySymbol.get(target.symbol) ?? {
+          symbol: target.symbol,
+          name: target.name,
+          selected: false,
+          observation: { board: target.board ?? null, values: {} },
+        }
+      onOpenStock(toRecord(item), list.map(toRecord))
+    }
+    : undefined
   const route = report.regime_route
   const branches = report.branches ?? []
   const themes = branches.map(b => ({ id: b.id, name: b.name }))
@@ -132,10 +152,12 @@ export function EveningReportContent({ report, recapSummary, waveBadges, renderA
     const className = 'px-3 py-3 align-top'
     if (column.id === 'stock') {
       const stockBadge = activeRecapSummary?.stock_badges?.[row.symbol]
+      const consolidationItem = consolidationBySymbol.get(row.symbol)
       return <td className={`${className} sticky left-0 z-[1] w-32 min-w-32 max-w-32 bg-surface sm:w-40 sm:min-w-40 sm:max-w-40`} data-report-stock={row.symbol}>
         <button className="block max-w-[104px] truncate text-left font-semibold text-foreground underline-offset-4 hover:text-accent hover:underline focus-visible:outline-accent sm:max-w-40" onClick={() => onOpenStock ? onOpenStock(row, visible) : openDetails(row.symbol)} aria-label={`${row.name}查看当前行情`}>{row.name}</button>
         <div className="mt-1 font-mono text-xs text-muted">{row.symbol}</div><div className="mt-1 text-[11px] text-secondary">{boardLabels[observation.board ?? ''] ?? '交易板块待核验'}</div>
         {stockBadge && <div className="mt-1"><ShadowBadge badge={stockBadge} date={summaryDate} fallbackStage="core_expectation" /></div>}
+        {consolidationItem && <div className="mt-1"><ConsolidationOverlapBadge item={consolidationItem} /></div>}
         <div className="mt-1 text-[11px] text-secondary sm:hidden">{observation.niche?.label} · {observation.pool?.reason}</div>
         <button className="mt-1 min-h-8 text-xs font-medium text-accent underline-offset-4 hover:underline" aria-haspopup="dialog" onClick={() => openDetails(row.symbol)}>查看详情</button>
       </td>
@@ -205,6 +227,14 @@ export function EveningReportContent({ report, recapSummary, waveBadges, renderA
       const rows = visible.filter(r => r.observation.pool?.id === id)
       return <section key={id} aria-label={poolLabels[id]}><h3 className="mb-2 font-semibold">{poolLabels[id]} · {rows.length} 只</h3>{rows.length ? <StockDataTable columns={columns} rows={rows} renderCell={renderCell} sort={sort.sort} onSortToggle={sort.toggle} sortableColumnIds={sortableColumns} minWidth={1280} className="overflow-x-auto rounded-lg border border-border bg-surface [&_th:first-child]:sticky [&_th:first-child]:left-0 [&_th:first-child]:z-[2] [&_th:first-child]:bg-elevated" /> : <p className="text-xs text-muted">当日无匹配股票</p>}</section>
     })}
+    {consolidationWatch && (
+      <ConsolidationWatchSection
+        watch={consolidationWatch}
+        tradeDate={report.trade_date}
+        selectedSymbols={selectedSymbols}
+        onOpenStock={handleOpenConsolidationStock}
+      />
+    )}
     {detailRow && createPortal(<Modal key={detailRow.symbol} onClose={closeDetails} labelledBy={detailTitleId}
       panelClassName="flex max-h-[85dvh] w-[calc(100vw-2rem)] max-w-4xl flex-col overflow-hidden break-words rounded-xl border border-border bg-surface text-foreground shadow-xl">
       <header className="flex shrink-0 items-start justify-between gap-4 border-b border-border p-4 sm:px-6 sm:py-5">

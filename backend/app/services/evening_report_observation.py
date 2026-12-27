@@ -6,8 +6,13 @@ from itertools import chain
 import polars as pl
 
 from app.price_limits import parse_listing_date
+from app.services.abnormal_moves import abnormal_risk_notes
 from app.services.evening_report_audit import annotate_audit
 from app.services.evening_report_branch import rank_branches
+from app.services.evening_report_consolidation import (
+    finalize_consolidation_watch,
+    select_consolidation_watch,
+)
 from app.services.evening_report_dip import dip_labels
 from app.services.evening_report_gem_washout import select_gem_washout
 from app.services.evening_report_mindset import mindset_from_market as route
@@ -289,8 +294,111 @@ def apply_observation(inputs, calendar, cancel):
     selected = [*selected, *(r["symbol"] for r in extra_rows)]
     rows = [*records.values(), *extra_rows]
     audit = annotate_audit(inputs, rows, branches)
+    consolidation_watch = _build_consolidation_watch(
+        norm_inputs,
+        str_prices,
+        calendar,
+        halts,
+        groups=groups,
+        records=records,
+        all_rows=rows,
+        indices=indices,
+        listings=listings,
+        fin_risks=fin_risks,
+        dump_today=dump_today,
+        cancel=cancel,
+    )
     return {"records": rows, "selected": selected, "branches": branches["top"], "route": regime, "audit": audit,
-            "scope_count": scope_count, "eligible_count": eligible_count, "wave_starts": starts}
+            "scope_count": scope_count, "eligible_count": eligible_count, "wave_starts": starts,
+            "consolidation_watch": consolidation_watch}
+
+
+def _build_consolidation_watch(
+    inputs,
+    str_prices: pl.DataFrame,
+    calendar: list[str],
+    halts,
+    *,
+    groups,
+    records: dict[str, dict],
+    all_rows: list[dict],
+    indices: dict,
+    listings: dict,
+    fin_risks: dict[str, dict],
+    dump_today: dict[str, list[str]],
+    cancel,
+) -> dict:
+    raw_watch = select_consolidation_watch(
+        str_prices,
+        inputs.metadata,
+        calendar,
+        halts,
+        trade_date=inputs.trade_date,
+        groups=groups,
+        cancel_check=cancel,
+    )
+    selected_pool_map = {
+        r["symbol"]: r["observation"]["pool"]["id"]
+        for r in all_rows
+        if r.get("selected") and (r["observation"].get("pool") or {}).get("id")
+    }
+    primary_branch_map = {
+        sym: pb
+        for sym, rec in records.items()
+        if (pb := rec["observation"].get("primary_branch")) is not None
+    }
+    existing_moves = {
+        r["symbol"]: r["observation"]["abnormal_move"]
+        for r in all_rows
+        if r["observation"].get("abnormal_move") is not None
+    }
+    abnormal_moves: dict[str, dict] = {}
+    extra_risks: dict[str, list[str]] = {}
+    for item in raw_watch.get("items") or []:
+        sym = item["symbol"]
+        if (fin_risks.get(sym) or {}).get("excluded") is True:
+            continue
+        cancel()
+        move = existing_moves.get(sym)
+        if move is None:
+            move = _compute_symbol_abnormal(
+                sym,
+                item["name"],
+                listings.get(sym),
+                groups.get((sym,)),
+                calendar,
+                indices,
+                halts[sym],
+                inputs.next_trade_date,
+                {
+                    "close": item["close"],
+                    "raw_close": item.get("raw_close"),
+                    "change_pct": item.get("change_pct"),
+                    "close_position": None,
+                },
+                board=item.get("board"),
+            )
+        sym_risks: list[str] = []
+        if move is not None:
+            abnormal_moves[sym] = move
+            sym_risks.extend(abnormal_risk_notes(move, item.get("board")))
+        if sym in dump_today:
+            sym_risks.append(f"高砸盘一日游席位参与（{'、'.join(dump_today[sym])}）")
+        if item.get("state") == "watch" and item.get("grade") is None:
+            sym_risks.append("缺失MA5，形态强度待核验")
+        elif item.get("held_ma5") is None:
+            sym_risks.append("整理期部分交易日缺失MA5，持续守线待核验")
+        if sym_risks:
+            extra_risks[sym] = sym_risks
+    return finalize_consolidation_watch(
+        raw_watch,
+        selected_pool_map=selected_pool_map,
+        primary_branch_map=primary_branch_map,
+        financial_risks=fin_risks,
+        abnormal_moves=abnormal_moves,
+        extra_risks=extra_risks,
+        exclude_confirmed_financial_risk=True,
+    )
 
 
 def _compute_symbol_abnormal(

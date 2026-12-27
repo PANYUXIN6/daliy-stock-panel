@@ -15,6 +15,7 @@ from app.tickflow.capabilities import Cap, CapabilityLimits, CapabilitySet
 
 def test_scheduler_registers_beijing_postmarket_and_keeps_maintenance(tmp_path, monkeypatch):
     monkeypatch.setattr(preferences, "_path", lambda: tmp_path / "preferences.json")
+    monkeypatch.setattr(daily_pipeline, "_app_state_ref", None)
     preferences._invalidate_cache()
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
     capset = CapabilitySet({Cap.DEPTH5_BATCH: CapabilityLimits()})

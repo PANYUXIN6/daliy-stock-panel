@@ -282,6 +282,7 @@ async def _application_lifespan(app: FastAPI):
         from app.services.evening_report_jobs import shutdown_background_recap_tasks
 
         await shutdown_background_recap_tasks()
+        daily_pipeline.set_app_state(None)
         ps = getattr(app.state, "pull_scheduler", None)
         if ps:
             ps.stop()

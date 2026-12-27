@@ -152,7 +152,8 @@ describe('PipelineStageCard', () => {
       expect(host.textContent).toContain('avg_consecutive_days')
       expect(host.textContent).toContain('护盘失真防御占优')
       expect(host.textContent).toContain('中位股亏钱效应证伪主线')
-      expect(host.textContent).toContain('已命中')
+      expect(host.textContent).toContain('完整参与')
+      expect(host.textContent).toContain('已被 AI 引用')
 
       // 受控模式：外部传入 auditExpanded=true 直接展开
       await act(async () => root.render(
@@ -174,6 +175,104 @@ describe('PipelineStageCard', () => {
       await act(async () => root.unmount())
     }
   })
+
+  it('renders full, degraded+cited dual badges, skipped memories, and version tags without leaking fact keys', async () => {
+    const richStageData: PipelineStageRuntime = {
+      ...sampleStageData,
+      injected_memories_snapshot: [
+        {
+          id: 'M_FULL',
+          stage: 'index_style',
+          title: '止跌次日确认',
+          condition: '单日长下影反抽',
+          principle: '次日放量站稳才确认止跌',
+          enabled: true,
+          source_note: '内置初始记忆卡',
+          updated_at: '2026-01-01T00:00:00+08:00',
+          verification_status: 'unassessed',
+          revision: 1,
+          injection_status: 'full',
+          missing_data: [],
+          runtime_constraint: null,
+        },
+        {
+          id: 'M_DEG',
+          stage: 'index_style',
+          title: '多维度转折窗口识别',
+          condition: '日线与60分钟结构接近低九窗口',
+          principle: '综合时间窗口与20日低点位置判断拐点',
+          invalidation_condition: '次日放量跌破窗口最低点',
+          enabled: true,
+          source_note: '候选模板',
+          updated_at: '2026-01-02T00:00:00+08:00',
+          verification_status: 'pending',
+          revision: 2,
+          data_requirements: { any_of: ['sh_daily_nine', 'sh_intraday_5d'], optional: ['sh_position_20d'] },
+          injection_status: 'degraded',
+          missing_data: ['上证60分钟线'],
+          runtime_constraint: '上证 60 分钟线缺失，禁止判断小时线低九或双周期共振',
+        },
+      ],
+      skipped_memories: [
+        {
+          id: 'M_SKIP',
+          revision: 3,
+          verification_status: 'verified',
+          title: '极致缩量与下跌效率衰减',
+          missing_data: ['上证20日连续日线', '沪深60日成交额分位'],
+          reason: '缺少必备数据：上证20日连续日线、沪深60日成交额分位',
+        },
+      ],
+      output: {
+        stage: 'index_style',
+        verdict_tag: '时间窗口观察',
+        summary_80c: '日线低九出现但小时线缺口，按降级范围观察',
+        key_points: ['仅确认日线窗口，未确认双周期共振'],
+        cited_memory_ids: ['M_DEG'],
+      },
+    }
+
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="index_style"
+          data={richStageData}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={false}
+          isRunningAny={false}
+          auditExpanded={true}
+        />,
+      ))
+      expect(host.textContent).toContain('记忆快照 2 张 · 跳过 1 张')
+      // 完整参与且未引用
+      expect(host.textContent).toContain('止跌次日确认')
+      expect(host.textContent).toContain('完整参与')
+      // 降级参与 + 已被 AI 引用双标签同时展示
+      const degCard = [...host.querySelectorAll('div')].find(
+        el => el.textContent?.includes('多维度转折窗口识别') && el.textContent?.includes('结论限制：'),
+      )!
+      expect(degCard).toBeTruthy()
+      expect(degCard.textContent).toContain('v2')
+      expect(degCard.textContent).toContain('部分数据缺失')
+      expect(degCard.textContent).toContain('已被 AI 引用')
+      expect(degCard.textContent).toContain('反证条件：次日放量跌破窗口最低点')
+      expect(degCard.textContent).toContain('缺失数据：上证60分钟线')
+      expect(degCard.textContent).toContain('结论限制：上证 60 分钟线缺失，禁止判断小时线低九或双周期共振')
+      // 因数据不足跳过
+      expect(host.textContent).toContain('极致缩量与下跌效率衰减')
+      expect(host.textContent).toContain('v3')
+      expect(host.textContent).toContain('因数据不足跳过')
+      expect(host.textContent).toContain('缺少必备数据：上证20日连续日线、沪深60日成交额分位')
+      // 不泄露内部数据依赖键名
+      expect(host.textContent).not.toContain('sh_intraday_5d')
+      expect(host.textContent).not.toContain('sh_daily_nine')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
 })
 
 describe('recapPipelineStore', () => {
@@ -187,7 +286,30 @@ describe('recapPipelineStore', () => {
         stage: 'index_style',
         data_slice: { index_distortion: true },
         upstream_tags: [],
-        injected_memories_snapshot: [],
+        injected_memories_snapshot: [
+          {
+            id: 'M_DEG',
+            stage: 'index_style',
+            title: '多维度转折窗口识别',
+            condition: '窗口接近低九',
+            principle: '分记时间与位置',
+            revision: 2,
+            verification_status: 'pending',
+            injection_status: 'degraded',
+            missing_data: ['上证60分钟线'],
+            runtime_constraint: '禁止判断双周期共振',
+          },
+        ],
+        skipped_memories: [
+          {
+            id: 'M_SKIP',
+            revision: 1,
+            verification_status: 'pending',
+            title: '极致缩量与下跌效率衰减',
+            missing_data: ['上证20日连续日线'],
+            reason: '缺少必备数据：上证20日连续日线',
+          },
+        ],
       }
       yield {
         type: 'stage_done',
@@ -211,6 +333,9 @@ describe('recapPipelineStore', () => {
     const state = getRecapPipelineState()
     expect(state.runsByDate['2026-10-09']?.phase).toBe('done')
     expect(state.runsByDate['2026-10-09']?.stages.index_style.output?.verdict_tag).toBe('护盘失真')
+    expect(state.runsByDate['2026-10-09']?.stages.index_style.injected_memories_snapshot[0]?.injection_status).toBe('degraded')
+    expect(state.runsByDate['2026-10-09']?.stages.index_style.skipped_memories).toHaveLength(1)
+    expect(state.runsByDate['2026-10-09']?.stages.index_style.skipped_memories?.[0]?.id).toBe('M_SKIP')
     expect(state.runsByDate['2026-10-08']).toBeUndefined()
     expect(onDone).toHaveBeenCalledWith('2026-10-09', 'completed')
   })

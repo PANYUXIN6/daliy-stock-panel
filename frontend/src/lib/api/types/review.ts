@@ -122,11 +122,22 @@ export type StageId =
   | 'branch_verdict'
   | 'core_expectation'
 
+export type VerificationStatus = 'unassessed' | 'pending' | 'verified' | 'deprecated'
+
+export type MemoryInjectionStatus = 'full' | 'degraded'
+
+export interface CardDataRequirements {
+  all_of?: string[]
+  any_of?: string[]
+  optional?: string[]
+}
+
 export interface MemoryDraftCard {
   stage: StageId
   title: string
   condition: string
   principle: string
+  invalidation_condition?: string
   source_note: string
 }
 
@@ -135,8 +146,11 @@ export interface MemoryCardCreate {
   title: string
   condition: string
   principle: string
+  invalidation_condition?: string
+  verification_status?: VerificationStatus
   enabled?: boolean
   source_note?: string
+  data_requirements?: CardDataRequirements | null
 }
 
 export interface MemoryCardUpdate {
@@ -144,8 +158,11 @@ export interface MemoryCardUpdate {
   title?: string
   condition?: string
   principle?: string
+  invalidation_condition?: string
+  verification_status?: VerificationStatus
   enabled?: boolean
   source_note?: string
+  data_requirements?: CardDataRequirements | null
 }
 
 export interface MemoryCard {
@@ -154,9 +171,40 @@ export interface MemoryCard {
   title: string
   condition: string
   principle: string
+  invalidation_condition?: string
+  verification_status?: VerificationStatus
+  revision?: number
+  data_requirements?: CardDataRequirements | null
   enabled: boolean
   source_note: string
   updated_at: string
+}
+
+export interface InjectedMemorySnapshot {
+  id: string
+  stage: StageId
+  title: string
+  condition: string
+  principle: string
+  invalidation_condition?: string
+  verification_status?: VerificationStatus
+  revision?: number
+  data_requirements?: CardDataRequirements | null
+  enabled?: boolean
+  source_note?: string
+  updated_at?: string
+  injection_status?: MemoryInjectionStatus
+  missing_data?: string[]
+  runtime_constraint?: string | null
+}
+
+export interface SkippedMemory {
+  id: string
+  revision?: number
+  verification_status?: VerificationStatus
+  title: string
+  missing_data?: string[]
+  reason: string
 }
 
 export interface MemoryListResponse {
@@ -192,6 +240,7 @@ export interface StageOutputBase {
   summary_80c: string
   key_points: string[]
   cited_memory_ids: string[]
+  invalidation?: string | null
   branch_verdicts?: BranchVerdict[]
   stock_warnings?: StockWarning[]
 }
@@ -201,7 +250,8 @@ export interface RecapStageResult {
   elapsed_ms: number
   data_slice: Record<string, unknown>
   upstream_tags: UpstreamTag[]
-  injected_memories_snapshot: MemoryCard[]
+  injected_memories_snapshot: InjectedMemorySnapshot[]
+  skipped_memories?: SkippedMemory[]
   output: StageOutputBase | null
   stale_upstream: boolean
   error: string | null
@@ -256,7 +306,8 @@ export type RecapPipelineStreamEvent =
       stage: StageId
       data_slice: Record<string, unknown>
       upstream_tags: UpstreamTag[]
-      injected_memories_snapshot: MemoryCard[]
+      injected_memories_snapshot: InjectedMemorySnapshot[]
+      skipped_memories?: SkippedMemory[]
     }
   | { type: 'stage_done'; stage: StageId; output: StageOutputBase; elapsed_ms: number }
   | { type: 'error'; stage?: StageId; code?: string; message: string }

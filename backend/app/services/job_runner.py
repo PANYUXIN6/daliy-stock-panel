@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures as _cf
+import contextvars
 import inspect
 import logging
 from collections.abc import Callable
@@ -24,6 +25,16 @@ _long_task_executor = _cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="
 logger = logging.getLogger(__name__)
 _tasks: set[asyncio.Task] = set()
 _storage_cache_invalidator: Callable[[], None] | None = None
+_on_index_minute_repaired: contextvars.ContextVar[Callable[[], None] | None] = (
+    contextvars.ContextVar("on_index_minute_repaired", default=None)
+)
+
+
+def mark_index_minute_repaired() -> None:
+    """通知当前管道任务本轮已落盘修复至少 1 组核心指数分钟，确保退出刷新发布 minute。"""
+    cb = _on_index_minute_repaired.get()
+    if cb is not None:
+        cb()
 
 
 def register_storage_cache_invalidator(fn: Callable[[], None]) -> None:
@@ -179,6 +190,7 @@ async def trigger_pipeline_job(
 
     day = cn_today()
     options = {"postmarket": True, "target_date": day} if postmarket else {"with_analysis": True}
+    repaired_index_minute = {"flag": False}
 
     def finalize() -> None:
         from app.services import preferences
@@ -186,13 +198,34 @@ async def trigger_pipeline_job(
         finalize_market_data(
             repo,
             quote_service,
-            include_minute=postmarket and preferences.get_minute_sync_enabled(),
+            include_minute=postmarket
+            and (preferences.get_minute_sync_enabled() or repaired_index_minute["flag"]),
         )
+
+    def make_run(progress):
+        def _run_pipeline() -> dict:
+            token = _on_index_minute_repaired.set(
+                lambda: repaired_index_minute.__setitem__("flag", True)
+            )
+            try:
+                res = daily_pipeline.run_now(repo, capset, on_progress=progress, **options)
+            except daily_pipeline.PipelineStageError as exc:
+                if getattr(exc, "index_minute_repaired", False):
+                    repaired_index_minute["flag"] = True
+                raise
+            finally:
+                _on_index_minute_repaired.reset(token)
+            index_minute = res.get("index_minute") if isinstance(res, dict) else None
+            if isinstance(index_minute, dict) and (index_minute.get("repaired_pairs") or 0) > 0:
+                repaired_index_minute["flag"] = True
+            return res
+
+        return _run_pipeline
 
     return await submit_job(
         repo,
         quote_service,
-        lambda progress: (lambda: daily_pipeline.run_now(repo, capset, on_progress=progress, **options)),
+        make_run,
         request_key=f"postmarket:{day}" if postmarket else "pipeline",
         finalize=finalize,
     )

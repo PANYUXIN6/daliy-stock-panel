@@ -1878,3 +1878,34 @@ it.each([
     expect(stage1.textContent).not.toContain('后台重跑结论B')
   } finally { await act(async () => root.unmount()); qc.clear() }
 })
+
+it('opens DistillDraftModal from MemoryPlaybookDrawer while keeping Review header trigger working', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  mocks.publication.mockResolvedValue({ as_of: '2026-10-08', published: false, overview: null })
+  mocks.pipelineArchive.mockResolvedValue({ status: 'ok', archive: sampleArchive('2026-10-08') })
+  const adminUser = { ...guestUser, id: 'admin-drawer-distill', role: 'admin' as const }
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  try {
+    await act(async () => root.render(
+      <AuthContext.Provider value={adminUser}>
+        <MemoryRouter initialEntries={['/review?date=2026-10-08']}>
+          <QueryClientProvider client={qc}><Review /></QueryClientProvider>
+        </MemoryRouter>
+      </AuthContext.Provider>,
+    ))
+    await settle()
+
+    // 抽屉内「AI 蒸馏」入口打开 DistillDraftModal
+    const drawerBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('长期记忆卡'))!
+    await act(async () => drawerBtn.click())
+    await settle()
+    const drawerDialog = host.querySelector('[role="dialog"][aria-label="长期记忆卡库"]')!
+    expect(drawerDialog).toBeTruthy()
+    const drawerDistillBtn = [...drawerDialog.querySelectorAll('button')].find(b => b.textContent?.includes('AI 蒸馏'))!
+    await act(async () => drawerDistillBtn.click())
+    await settle()
+    expect(host.querySelector('[role="dialog"][aria-label="复盘思路蒸馏"]')).toBeTruthy()
+  } finally { await act(async () => root.unmount()); qc.clear() }
+})

@@ -228,17 +228,23 @@ def test_admin_memories_crud_batch_and_distill_routes(pipeline_api_client, monke
     client, tmp_path, admin_token, _guest_token = pipeline_api_client
     client.cookies.set("tf_session", admin_token)
 
-    # CRUD
+    # CRUD (create defaults to pending + enabled=False + revision=1)
     created = client.post(
         "/api/market-recap/memories",
         json={"stage": "index_style", "title": "新卡", "condition": "条件", "principle": "准则"},
     )
     assert created.status_code == 201
-    card_id = created.json()["id"]
+    created_body = created.json()
+    card_id = created_body["id"]
+    assert created_body["enabled"] is False
+    assert created_body["verification_status"] == "pending"
+    assert created_body["revision"] == 1
+    assert created_body["invalidation_condition"] == ""
 
-    updated = client.put(f"/api/market-recap/memories/{card_id}", json={"enabled": False})
+    updated = client.put(f"/api/market-recap/memories/{card_id}", json={"enabled": True})
     assert updated.status_code == 200
-    assert updated.json()["enabled"] is False
+    assert updated.json()["enabled"] is True
+    assert updated.json()["revision"] == 1
     assert client.put("/api/market-recap/memories/M_missing", json={"title": "x"}).status_code == 404
 
     deleted = client.delete(f"/api/market-recap/memories/{card_id}")
@@ -246,18 +252,32 @@ def test_admin_memories_crud_batch_and_distill_routes(pipeline_api_client, monke
     assert deleted.json() == {"deleted": card_id}
     assert client.delete("/api/market-recap/memories/M_missing").status_code == 404
 
-    # Batch create
+    # Batch create defaults to pending + enabled=False + revision=1
     batch = client.post(
         "/api/market-recap/memories/batch",
         json={"cards": [{"stage": "branch_verdict", "title": "批卡", "condition": "c", "principle": "p"}]},
     )
     assert batch.status_code == 201
     assert len(batch.json()["cards"]) == 1
+    assert batch.json()["cards"][0]["enabled"] is False
+    assert batch.json()["cards"][0]["verification_status"] == "pending"
+    assert batch.json()["cards"][0]["revision"] == 1
 
-    # Distill 成功（200）
+    # Distill 成功（200，提取 invalidation_condition）
     async def good_distill(_msgs, **_kw):
         return json.dumps(
-            {"drafts": [{"stage": "core_expectation", "title": "蒸馏卡", "condition": "c", "principle": "p", "source_note": ""}]},
+            {
+                "drafts": [
+                    {
+                        "stage": "core_expectation",
+                        "title": "蒸馏卡",
+                        "condition": "c",
+                        "principle": "p",
+                        "invalidation_condition": "放量反包失效",
+                        "source_note": "",
+                    }
+                ]
+            },
             ensure_ascii=False,
         )
 
@@ -268,6 +288,7 @@ def test_admin_memories_crud_batch_and_distill_routes(pipeline_api_client, monke
     )
     assert ok_resp.status_code == 200
     assert ok_resp.json()["drafts"][0]["source_note"] == "复盘摘录"
+    assert ok_resp.json()["drafts"][0]["invalidation_condition"] == "放量反包失效"
 
     # Distill 重试仍非法 -> 502 AI_SCHEMA_INVALID，且任务结算为 failed
     async def bad_distill(_msgs, **_kw):
@@ -527,3 +548,178 @@ def test_pipeline_dates_picks_mainline_only_trade_date_and_ignores_bad_eye_files
     dates_resp = client.get("/api/market-recap/pipeline/dates")
     assert dates_resp.status_code == 200
     assert dates_resp.json() == {"dates": ["2026-11-26"], "default_date": "2026-11-27"}
+
+
+
+def test_memory_lifecycle_validation_and_pipeline_skipped_http_contracts(pipeline_api_client, monkeypatch):
+    client, _tmp_path, admin_token, _guest_token = pipeline_api_client
+    client.cookies.set("tf_session", admin_token)
+
+    # POST 校验：deprecated+enabled=True 与跨环节 data_requirements 均被拒绝（422）
+    bad_dep = client.post(
+        "/api/market-recap/memories",
+        json={"stage": "index_style", "title": "t", "condition": "c", "principle": "p", "verification_status": "deprecated", "enabled": True},
+    )
+    assert bad_dep.status_code == 422
+    bad_req = client.post(
+        "/api/market-recap/memories",
+        json={"stage": "branch_verdict", "title": "t", "condition": "c", "principle": "p", "data_requirements": {"all_of": ["sh_daily_2d"]}},
+    )
+    assert bad_req.status_code == 422
+
+    # 创建带 data_requirements 的 index_style 卡并验证状态与版本流转
+    created = client.post(
+        "/api/market-recap/memories",
+        json={
+            "stage": "index_style",
+            "title": "需缩量数据",
+            "condition": "条件",
+            "principle": "思路",
+            "data_requirements": {"all_of": ["market_amount_60d"]},
+        },
+    )
+    assert created.status_code == 201
+    cid = created.json()["id"]
+
+    # 切换 stage 时原有 data_requirements 不兼容 -> 400 INVALID_DATA_REQUIREMENTS（中文文案不暴露内部键）
+    bad_stage = client.put(f"/api/market-recap/memories/{cid}", json={"stage": "branch_verdict"})
+    assert bad_stage.status_code == 400
+    bad_stage_body = bad_stage.json()
+    assert bad_stage_body["code"] == "INVALID_DATA_REQUIREMENTS"
+    assert "沪深60日成交额分位" in bad_stage_body["detail"]
+    assert "分支主线与轮动证伪" in bad_stage_body["detail"]
+    assert "market_amount_60d" not in bad_stage_body["detail"]
+    assert "branch_verdict" not in bad_stage_body["detail"]
+
+    # verified 卡实质修改 -> 200, revision=2, verification_status="pending", enabled=False
+    client.put(f"/api/market-recap/memories/{cid}", json={"verification_status": "verified", "enabled": True})
+    reverted = client.put(f"/api/market-recap/memories/{cid}", json={"principle": "修改后思路"})
+    assert reverted.status_code == 200
+    assert reverted.json()["revision"] == 2
+    assert reverted.json()["verification_status"] == "pending"
+    assert reverted.json()["enabled"] is False
+
+    # deprecated 自动停用且拒绝再次启用 -> 400 DEPRECATED_CARD_CANNOT_ENABLE
+    dep = client.put(f"/api/market-recap/memories/{cid}", json={"verification_status": "deprecated"})
+    assert dep.status_code == 200 and dep.json()["enabled"] is False
+    reenable = client.put(f"/api/market-recap/memories/{cid}", json={"enabled": True})
+    assert reenable.status_code == 400 and reenable.json()["code"] == "DEPRECATED_CARD_CANNOT_ENABLE"
+
+    # 恢复启用后跑流水线，切片缺 market_amount_60d -> stage_slice 与 archive 返回 skipped_memories
+    client.put(f"/api/market-recap/memories/{cid}", json={"verification_status": "pending", "enabled": True})
+    monkeypatch.setattr(
+        recap_slices,
+        "check_slice_availability",
+        lambda _dir, _day: {"evening_report_available": True, "degraded_without_evening_report": False},
+    )
+    monkeypatch.setattr(
+        recap_slices,
+        "build_stage_slice",
+        lambda _dir, day, stage: (
+            {"as_of": day, "stage": stage, "market_amount": {"today": None, "prev": None, "percentile": {"60": None}}},
+            {"evening_report_available": True, "degraded_without_evening_report": False},
+        ),
+    )
+    idx = {"n": 0}
+
+    async def fake_gen(_msgs, **_kw):
+        s = STAGE_IDS[idx["n"] % 4]
+        idx["n"] += 1
+        return _stage_json(s)
+
+    monkeypatch.setattr(recap_pipeline.ai_provider, "generate_ai_text", fake_gen)
+    run_resp = client.post("/api/market-recap/pipeline/run", json={"as_of": "2026-10-20"})
+    assert run_resp.status_code == 200
+    evts = [json.loads(line) for line in run_resp.text.splitlines() if line.strip()]
+    s1_evt = next(e for e in evts if e["type"] == "stage_slice" and e["stage"] == "index_style")
+    assert [s["id"] for s in s1_evt["skipped_memories"]] == [cid]
+    assert s1_evt["skipped_memories"][0]["revision"] == 2
+
+    arch = client.get("/api/market-recap/pipeline/archive", params={"date": "2026-10-20"}).json()
+    assert [s["id"] for s in arch["archive"]["stages"]["index_style"]["skipped_memories"]] == [cid]
+
+
+
+def test_reordering_data_requirements_preserves_verified_status_and_revision(pipeline_api_client):
+    client, _tmp_path, admin_token, _guest_token = pipeline_api_client
+    client.cookies.set("tf_session", admin_token)
+
+    created = client.post(
+        "/api/market-recap/memories",
+        json={
+            "stage": "index_style",
+            "title": "多维条件排序测试卡",
+            "condition": "条件",
+            "principle": "思路",
+            "data_requirements": {
+                "all_of": ["sh_position_20d", "breadth_2d"],
+                "any_of": ["sh_daily_nine", "sh_intraday_5d"],
+                "optional": ["market_amount_ytd", "previous_view"],
+            },
+        },
+    )
+    assert created.status_code == 201
+    cid = created.json()["id"]
+
+    verified = client.put(
+        f"/api/market-recap/memories/{cid}",
+        json={"verification_status": "verified", "enabled": True},
+    )
+    assert verified.status_code == 200
+    assert verified.json()["revision"] == 1
+    assert verified.json()["verification_status"] == "verified"
+    assert verified.json()["enabled"] is True
+
+    # 仅重排 all_of / any_of / optional 顺序：语义未变，不递增 revision、不回落 pending、不自动停用，且持久化新顺序
+    reordered_reqs = {
+        "all_of": ["breadth_2d", "sh_position_20d"],
+        "any_of": ["sh_intraday_5d", "sh_daily_nine"],
+        "optional": ["previous_view", "market_amount_ytd"],
+    }
+    res = client.put(
+        f"/api/market-recap/memories/{cid}",
+        json={"data_requirements": reordered_reqs},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["revision"] == 1
+    assert body["verification_status"] == "verified"
+    assert body["enabled"] is True
+    assert body["data_requirements"] == reordered_reqs
+
+    # 再次 GET 确认新顺序已持久化
+    listed = client.get("/api/market-recap/memories", params={"stage": "index_style"}).json()["cards"]
+    stored = next(c for c in listed if c["id"] == cid)
+    assert stored["data_requirements"] == reordered_reqs
+    assert stored["revision"] == 1 and stored["verification_status"] == "verified" and stored["enabled"] is True
+
+    # 跨桶移动（previous_view 从 optional 移到 all_of）属于实质逻辑变更 -> revision=2、回落 pending、自动停用
+    moved = client.put(
+        f"/api/market-recap/memories/{cid}",
+        json={
+            "data_requirements": {
+                "all_of": ["breadth_2d", "sh_position_20d", "previous_view"],
+                "any_of": ["sh_intraday_5d", "sh_daily_nine"],
+                "optional": ["market_amount_ytd"],
+            }
+        },
+    )
+    assert moved.status_code == 200
+    assert moved.json()["revision"] == 2
+    assert moved.json()["verification_status"] == "pending"
+    assert moved.json()["enabled"] is False
+
+    # None 与空 CardDataRequirements() 语义等价，不触发改版回落
+    empty_card = client.post(
+        "/api/market-recap/memories",
+        json={"stage": "index_style", "title": "无依赖卡", "condition": "c", "principle": "p"},
+    ).json()
+    client.put(f"/api/market-recap/memories/{empty_card['id']}", json={"verification_status": "verified", "enabled": True})
+    noop_empty = client.put(
+        f"/api/market-recap/memories/{empty_card['id']}",
+        json={"data_requirements": {"all_of": [], "any_of": [], "optional": []}},
+    )
+    assert noop_empty.status_code == 200
+    assert noop_empty.json()["revision"] == 1
+    assert noop_empty.json()["verification_status"] == "verified"
+    assert noop_empty.json()["enabled"] is True

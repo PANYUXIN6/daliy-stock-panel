@@ -907,6 +907,9 @@ export function Review() {
       <MemoryPlaybookDrawer
         open={showMemoryDrawer}
         isAdmin={isAdmin}
+        aiAvailable={quota.available}
+        aiDisabledReason={quota.reason}
+        onOpenDistill={() => setShowDistillModal(true)}
         onClose={() => setShowMemoryDrawer(false)}
       />
 

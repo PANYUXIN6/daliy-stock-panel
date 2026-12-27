@@ -24,9 +24,58 @@ from app.data_providers.custom.mapper import (
 )
 from app.data_providers.normalizer import normalize_adj_factors, normalize_daily
 from app.market_time import cn_now
-from app.tickflow.rate_limits import chunked, sleep_between_batches
+from app.tickflow import rate_limits as _rate_limits
+from app.tickflow.rate_limits import batch_interval, chunked, sleep_between_batches
 
 logger = logging.getLogger(__name__)
+_DEFAULT_SLEEP_BETWEEN_BATCHES = sleep_between_batches
+
+
+class ProviderDeadlineExceededError(TimeoutError):
+    """自定义 HTTP 数据源超出调用方共享单调时钟时间预算。"""
+
+
+def _sleep_between_batches_bounded(
+    index: int,
+    rpm: int | None,
+    *,
+    deadline: float | None = None,
+    check_cancel: Callable[[], None] | None = None,
+) -> None:
+    if deadline is None and check_cancel is None:
+        sleep_between_batches(index, rpm)
+        return
+    if check_cancel is not None:
+        check_cancel()
+    if deadline is not None and deadline - time.monotonic() <= 0:
+        raise ProviderDeadlineExceededError("自定义数据源请求前时间预算已耗尽")
+    if sleep_between_batches is not _DEFAULT_SLEEP_BETWEEN_BATCHES:
+        sleep_between_batches(index, rpm)
+        if check_cancel is not None:
+            check_cancel()
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            raise ProviderDeadlineExceededError("自定义数据源限速等待后时间预算已耗尽")
+        return
+    interval = batch_interval(rpm)
+    if interval <= 0:
+        return
+    key = rpm if rpm and rpm > 0 else -1
+    with _rate_limits._slot_lock:
+        now = time.monotonic()
+        scheduled = max(now, _rate_limits._next_slot.get(key, now))
+        if deadline is not None and scheduled >= deadline:
+            raise ProviderDeadlineExceededError("自定义数据源限速等待超过剩余时间预算")
+        _rate_limits._next_slot[key] = scheduled + interval
+    while True:
+        if check_cancel is not None:
+            check_cancel()
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            raise ProviderDeadlineExceededError("自定义数据源限速等待超时")
+        wait = scheduled - now
+        if wait <= 0:
+            return
+        time.sleep(min(0.05, wait))
 
 _REQUIRED = {
     "daily": {"symbol", "date", "open", "high", "low", "close", "volume", "amount"},
@@ -304,6 +353,9 @@ class GenericHTTPProvider:
         asset_type: AssetType = "stock",
         freq: str = "1m",
         on_chunk_done: Callable[[int, int], None] | None = None,
+        *,
+        deadline: float | None = None,
+        check_cancel: Callable[[], None] | None = None,
     ) -> pl.DataFrame:
         """拉取分钟 K。
 
@@ -314,6 +366,7 @@ class GenericHTTPProvider:
         """
         return self._fetch_minute_dataset(
             "minute", symbols, start_time, end_time, asset_type, freq, on_chunk_done,
+            deadline=deadline, check_cancel=check_cancel,
         )
 
     def get_intraday_batch(
@@ -345,6 +398,9 @@ class GenericHTTPProvider:
         asset_type: AssetType = "stock",
         freq: str = "1m",
         on_chunk_done: Callable[[int, int], None] | None = None,
+        *,
+        deadline: float | None = None,
+        check_cancel: Callable[[], None] | None = None,
     ) -> pl.DataFrame:
         cfg = self._dataset(ds_name)
         override: dict[str, Any] = {}
@@ -355,11 +411,29 @@ class GenericHTTPProvider:
         frames: list[pl.DataFrame] = []
         chunks = chunked(symbols, cfg.batch)
         for i, chunk in enumerate(chunks):
-            sleep_between_batches(i, cfg.rpm)
-            rows = self._request_rows(
-                cfg, symbols=chunk, start_time=start_time, end_time=end_time,
-                override_params=override or None, override_body=override or None,
+            _sleep_between_batches_bounded(
+                i, cfg.rpm, deadline=deadline, check_cancel=check_cancel,
             )
+            if check_cancel is not None:
+                check_cancel()
+            timeout_override: float | None = None
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ProviderDeadlineExceededError("自定义分钟源发起 HTTP 请求前时间预算已耗尽")
+                timeout_override = min(cfg.timeout, remaining)
+            try:
+                rows = self._request_rows(
+                    cfg, symbols=chunk, start_time=start_time, end_time=end_time,
+                    override_params=override or None, override_body=override or None,
+                    timeout_override=timeout_override,
+                )
+            except httpx.TimeoutException as exc:
+                if deadline is not None and deadline - time.monotonic() <= 0:
+                    raise ProviderDeadlineExceededError("自定义分钟源 HTTP 请求超出时间预算") from exc
+                raise
+            if check_cancel is not None:
+                check_cancel()
             df = self._mapped_frame(cfg, rows)
             df = self._normalize_minute(df)
             if not df.is_empty():
@@ -512,6 +586,7 @@ class GenericHTTPProvider:
         end_time: datetime | None = None,
         override_params: dict[str, Any] | None = None,
         override_body: dict[str, Any] | None = None,
+        timeout_override: float | None = None,
     ) -> list[dict]:
         headers, auth_params = self._auth_parts()
         params = dict(cfg.params)
@@ -534,7 +609,8 @@ class GenericHTTPProvider:
             params.setdefault(cfg.end_param, end_value)
 
         method = cfg.method.upper()
-        request_kwargs: dict[str, Any] = {"headers": headers, "timeout": cfg.timeout}
+        effective_timeout = cfg.timeout if timeout_override is None else min(cfg.timeout, timeout_override)
+        request_kwargs: dict[str, Any] = {"headers": headers, "timeout": effective_timeout}
         if method == "GET":
             request_kwargs["params"] = params
         else:

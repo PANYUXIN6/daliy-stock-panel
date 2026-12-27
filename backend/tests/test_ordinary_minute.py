@@ -192,3 +192,31 @@ def test_ordinary_minute_preference_api_persists_independent_switch(tmp_path):
             assert preferences.get_ordinary_minute_enabled() is True
 
     asyncio.run(run())
+
+
+def test_collect_minutes_forces_raw_basis_for_index_only(tmp_path, monkeypatch):
+    from app.services import minute_adjust, shared_runtime
+
+    repo = KlineRepository(DataStore(tmp_path))
+    monkeypatch.setattr(minute_adjust, "minute_basis_is_raw", lambda _dir: False)
+    monkeypatch.setattr(shared_runtime, "publish_data_update", lambda *_args: None)
+    seen: list[tuple[str, bool]] = []
+
+    def fetch(symbols, **kwargs):
+        seen.append((kwargs["asset_type"], kwargs["raw_basis"]))
+        return pl.DataFrame({
+            "symbol": symbols,
+            "datetime": [datetime(2026, 10, 9, 10)] * len(symbols),
+            "close": [3500.0] * len(symbols),
+        })
+
+    monkeypatch.setattr(ordinary_minute.kline_sync, "sync_minute_batch", fetch)
+    capset = CapabilitySet({Cap.KLINE_MINUTE_BATCH: CapabilityLimits()})
+    ordinary_minute.collect_minutes(
+        repo,
+        capset,
+        {"stock": ["600000.SH"], "index": ["000001.SH"]},
+        datetime(2026, 10, 9, 9, 30),
+        datetime(2026, 10, 9, 10),
+    )
+    assert seen == [("stock", False), ("index", True)]

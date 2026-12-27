@@ -135,6 +135,11 @@ class StageOutputBase(BaseModel):
         return [str(item).strip() for item in value if str(item).strip()]
 
 
+class IndexStyleStageOutput(StageOutputBase):
+    stage: Literal["index_style"]
+    invalidation: str | None = Field(default=None, max_length=160)
+
+
 class BranchVerdictStageOutput(StageOutputBase):
     stage: Literal["branch_verdict"]
     branch_verdicts: list[BranchVerdict] = Field(default_factory=list)
@@ -146,7 +151,7 @@ class CoreExpectationStageOutput(StageOutputBase):
 
 
 _STAGE_OUTPUT_MODELS: dict[StageId, type[StageOutputBase]] = {
-    "index_style": StageOutputBase,
+    "index_style": IndexStyleStageOutput,
     "abnormal_ecology": StageOutputBase,
     "branch_verdict": BranchVerdictStageOutput,
     "core_expectation": CoreExpectationStageOutput,
@@ -156,6 +161,8 @@ _STAGE_ROLES: dict[StageId, str] = {
     "index_style": (
         "你负责第 1 步【指数与风格真伪】白盒研判。请基于给定切片判定真实周期基准、"
         "深 V 属于反转节点还是斜率修正、防御权重走强属于增量进攻还是存量避险。"
+        "previous_view 仅为上个交易日的待检验观点，不作行情证据。给出本次判断可观测的失效条件。"
+        "注明数据缺口，缺失周期不得视作已确认。不得将同源指标重复当作独立证据。"
     ),
     "abnormal_ecology": (
         "你负责第 2 步【投机异动生态周期】白盒研判。请基于给定切片识别市场当前奖励"
@@ -175,7 +182,7 @@ _STAGE_ROLES: dict[StageId, str] = {
 _STAGE_SCHEMAS: dict[StageId, str] = {
     "index_style": (
         '{"stage":"index_style","verdict_tag":"<=24字结论标签","summary_80c":"<=80字精炼摘要",'
-        '"key_points":["客观要点1","客观要点2"],"cited_memory_ids":["M01"]}'
+        '"key_points":["客观要点1","客观要点2"],"invalidation":"<=160字，可验证的失效条件","cited_memory_ids":["M01"]}'
     ),
     "abnormal_ecology": (
         '{"stage":"abnormal_ecology","verdict_tag":"<=24字结论标签","summary_80c":"<=80字精炼摘要",'
@@ -253,6 +260,41 @@ def list_dates(data_dir: Path) -> list[str]:
     return sorted(set(dates), reverse=True)
 
 
+def _normalize_archive(raw: dict[str, Any]) -> dict[str, Any]:
+    """向后兼容历史归档：补齐 skipped_memories、revision、verification_status 与当次注入状态默认值。"""
+    stages = raw.get("stages")
+    if not isinstance(stages, dict):
+        return raw
+    for entry in stages.values():
+        if not isinstance(entry, dict):
+            continue
+        snaps = entry.get("injected_memories_snapshot")
+        if isinstance(snaps, list):
+            for snap in snaps:
+                if not isinstance(snap, dict):
+                    continue
+                snap.setdefault("revision", 1)
+                snap.setdefault("verification_status", "unassessed")
+                snap.setdefault("invalidation_condition", "")
+                snap.setdefault("injection_status", "full")
+                if not isinstance(snap.get("missing_data"), list):
+                    snap["missing_data"] = []
+                snap.setdefault("runtime_constraint", None)
+        skipped = entry.get("skipped_memories")
+        if not isinstance(skipped, list):
+            entry["skipped_memories"] = []
+        else:
+            for item in skipped:
+                if not isinstance(item, dict):
+                    continue
+                item.setdefault("revision", 1)
+                item.setdefault("verification_status", "unassessed")
+                if not isinstance(item.get("missing_data"), list):
+                    item["missing_data"] = []
+                item.setdefault("reason", "")
+    return raw
+
+
 def get_archive(data_dir: Path, as_of: str | None = None) -> dict[str, Any] | None:
     """纯只读读取指定日期或最新日期的四步复盘归档；无归档或损坏返回 None。"""
     target_date = date.fromisoformat(as_of).isoformat() if as_of else (
@@ -268,7 +310,7 @@ def get_archive(data_dir: Path, as_of: str | None = None) -> dict[str, Any] | No
     except (OSError, UnicodeError, json.JSONDecodeError):
         logger.warning("复盘流水线归档损坏(%s)", path, exc_info=True)
         return None
-    return raw if isinstance(raw, dict) else None
+    return _normalize_archive(raw) if isinstance(raw, dict) else None
 
 
 def is_archive_complete(data_dir: Path, as_of: str) -> bool:
@@ -305,6 +347,24 @@ def _compute_archive_status(stages: dict[str, Any]) -> Literal["completed", "par
     return "failed"
 
 
+def _format_memory_for_llm(card: dict[str, Any]) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "id": card["id"],
+        "title": card["title"],
+        "condition": card["condition"],
+        "principle": card["principle"],
+    }
+    invalidation = str(card.get("invalidation_condition") or "").strip()
+    if invalidation:
+        payload["invalidation_condition"] = invalidation
+    if card.get("injection_status") == "degraded":
+        payload["data_status"] = "degraded"
+        payload["missing_data"] = list(card.get("missing_data") or [])
+        if card.get("runtime_constraint"):
+            payload["runtime_constraint"] = str(card["runtime_constraint"])
+    return payload
+
+
 def build_stage_messages(
     stage: StageId,
     data_slice: dict[str, Any],
@@ -317,15 +377,7 @@ def build_stage_messages(
     """构造严格 2-message ([system, user]) 的无状态单步提示词。"""
     memories_text = (
         json.dumps(
-            [
-                {
-                    "id": card["id"],
-                    "title": card["title"],
-                    "condition": card["condition"],
-                    "principle": card["principle"],
-                }
-                for card in injected_memories
-            ],
+            [_format_memory_for_llm(card) for card in injected_memories],
             ensure_ascii=False,
         )
         if injected_memories
@@ -334,12 +386,15 @@ def build_stage_messages(
     system_prompt = (
         f"{_STAGE_ROLES[stage]}\n\n"
         "反证与纪律要求：\n"
-        "1. 只能依据本环节客观数据切片与上游结论标签做判断，严禁编造切片中不存在的新闻、公告、行情或个股数据。\n"
+        "1. 只能依据本环节客观数据切片与上游结论标签做判断，严禁编造或脑补切片中不存在的新闻、公告、行情、缺失周期或个股数据。\n"
         "2. 仅在切片事实明确匹配下方注入的长期记忆卡时，在 cited_memory_ids 中引用该卡片 id；不匹配请留空数组 []。\n"
-        "3. verdict_tag 不超过 24 字，summary_80c 不超过 80 字。\n"
-        "4. 只输出一个合法 JSON 对象，不要附加额外说明。\n\n"
+        "3. 若记忆卡附带 invalidation_condition（反证条件），须核对切片是否命中反证特征并在结论中说明。\n"
+        '4. 遇到 data_status="degraded" 的记忆卡时，必须严格遵守其 runtime_constraint（结论限制），不得脑补 missing_data 中的缺失维度或越级下结论，并在 key_points 中明确注明数据缺口。\n'
+        "5. 时间信号（如日线或 60 分钟低九）与位置条件（如距 20 日低点距离）必须分开陈述，不得将观察到时间信号直接解释为全部条件均已满足。\n"
+        "6. verdict_tag 不超过 24 字，summary_80c 不超过 80 字。\n"
+        "7. 只输出一个合法 JSON 对象，不要附加额外说明。\n\n"
         f"严格输出 JSON Schema 示例：\n{_STAGE_SCHEMAS[stage]}\n\n"
-        f"本环节已启用长期记忆卡：\n{memories_text}"
+        f"本环节本次参与的长期记忆卡：\n{memories_text}"
     )
 
     user_sections = [
@@ -524,8 +579,8 @@ async def stream_pipeline_run(
             )
             archive["evening_report_available"] = meta["evening_report_available"]
             archive["degraded_without_evening_report"] = meta["degraded_without_evening_report"]
-            injected = await asyncio.to_thread(
-                recap_memories.freeze_stage_snapshot, stage, base,
+            injected, skipped = await asyncio.to_thread(
+                recap_memories.select_stage_memories, stage, data_slice, data_dir=base,
             )
             upstream_tags = _collect_upstream_tags(archive["stages"], stage)
             yield _emit({
@@ -534,6 +589,7 @@ async def stream_pipeline_run(
                 "data_slice": data_slice,
                 "upstream_tags": upstream_tags,
                 "injected_memories_snapshot": injected,
+                "skipped_memories": skipped,
             })
 
             try:
@@ -548,6 +604,7 @@ async def stream_pipeline_run(
                     "data_slice": data_slice,
                     "upstream_tags": upstream_tags,
                     "injected_memories_snapshot": injected,
+                    "skipped_memories": skipped,
                     "output": None,
                     "stale_upstream": False,
                     "error": exc.detail,
@@ -574,6 +631,7 @@ async def stream_pipeline_run(
                     "data_slice": data_slice,
                     "upstream_tags": upstream_tags,
                     "injected_memories_snapshot": injected,
+                    "skipped_memories": skipped,
                     "output": None,
                     "stale_upstream": False,
                     "error": msg,
@@ -592,6 +650,7 @@ async def stream_pipeline_run(
                 "data_slice": data_slice,
                 "upstream_tags": upstream_tags,
                 "injected_memories_snapshot": injected,
+                "skipped_memories": skipped,
                 "output": output,
                 "stale_upstream": False,
                 "error": None,
@@ -651,8 +710,8 @@ async def stream_pipeline_rerun(
             archive["evening_report_available"] = meta["evening_report_available"]
             archive["degraded_without_evening_report"] = meta["degraded_without_evening_report"]
 
-        injected = await asyncio.to_thread(
-            recap_memories.freeze_stage_snapshot, stage, base,
+        injected, skipped = await asyncio.to_thread(
+            recap_memories.select_stage_memories, stage, data_slice, data_dir=base,
         )
         upstream_tags = _collect_upstream_tags(stages, stage)
         yield _emit({
@@ -661,6 +720,7 @@ async def stream_pipeline_rerun(
             "data_slice": data_slice,
             "upstream_tags": upstream_tags,
             "injected_memories_snapshot": injected,
+            "skipped_memories": skipped,
         })
 
         try:
@@ -675,6 +735,7 @@ async def stream_pipeline_rerun(
                 "data_slice": data_slice,
                 "upstream_tags": upstream_tags,
                 "injected_memories_snapshot": injected,
+                "skipped_memories": skipped,
                 "output": None,
                 "stale_upstream": False,
                 "error": exc.detail,
@@ -700,6 +761,7 @@ async def stream_pipeline_rerun(
                 "data_slice": data_slice,
                 "upstream_tags": upstream_tags,
                 "injected_memories_snapshot": injected,
+                "skipped_memories": skipped,
                 "output": None,
                 "stale_upstream": False,
                 "error": msg,
@@ -718,6 +780,7 @@ async def stream_pipeline_rerun(
             "data_slice": data_slice,
             "upstream_tags": upstream_tags,
             "injected_memories_snapshot": injected,
+            "skipped_memories": skipped,
             "output": output,
             "stale_upstream": False,
             "error": None,

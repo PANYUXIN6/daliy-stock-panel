@@ -132,8 +132,9 @@ class PipelineStageError(RuntimeError):
     异常由任务边界记录为 failed，不能在复盘与收尾尚未完成时上报成功。
     """
 
-    def __init__(self, errors: list[str]) -> None:
+    def __init__(self, errors: list[str], *, index_minute_repaired: bool = False) -> None:
         self.errors = errors
+        self.index_minute_repaired = index_minute_repaired
         super().__init__("盘后管道部分阶段失败: " + "; ".join(errors))
 
 
@@ -1086,6 +1087,91 @@ def _run_now(
         stage_errors.append(f"paper_settle: {e}")
         emit.finish("failed", str(e))
 
+    # Step 2.85: 盘后四指数分钟自动核验与补采（仅自动盘后执行，不依赖全市场股票分钟开关，有界非阻塞）
+    index_minute_result: dict | None = None
+    if postmarket and not evening_only and not with_analysis:
+        from app.services import ordinary_minute
+
+        if not ordinary_minute.minute_allowed(capset):
+            skipped.append("sync_index_minute")
+            index_minute_result = {
+                "status": "skipped",
+                "as_of": today.isoformat(),
+                "days": [],
+                "expected_pairs": 0,
+                "initially_complete": 0,
+                "repaired_pairs": 0,
+                "still_missing": 0,
+                "timed_out": False,
+                "gaps": [],
+                "reason": "分钟能力不可用",
+            }
+            emit.task("sync_index_minute", "核验并补采核心指数分钟 K", "skipped", message="分钟能力不可用")
+            logger.info("sync_index_minute skipped: minute capability unavailable")
+        else:
+            last_progress = {"pct": 0, "msg": "核验最近 6 个交易日核心指数分钟 K…", "logged_final": False}
+
+            def _index_minute_progress(_stage: str, pct: int, msg: str) -> None:
+                last_progress["pct"] = pct
+                last_progress["msg"] = msg
+                if pct >= 100:
+                    last_progress["logged_final"] = True
+                emit("sync_index_minute", 94, msg, stage_pct=pct, skip_log=pct < 100)
+
+            def _check_index_minute_cancel() -> None:
+                emit(
+                    "sync_index_minute",
+                    94,
+                    last_progress["msg"],
+                    stage_pct=last_progress["pct"],
+                    skip_log=True,
+                )
+
+            try:
+                emit("sync_index_minute", 94, last_progress["msg"], stage_pct=0)
+                index_minute_result = ordinary_minute.ensure_core_index_minutes(
+                    repo,
+                    capset,
+                    today,
+                    on_progress=_index_minute_progress,
+                    check_cancel=_check_index_minute_cancel,
+                )
+                if index_minute_result.get("status") == "skipped":
+                    skipped.append("sync_index_minute")
+                    emit.finish("skipped")
+                    emit.task(
+                        "sync_index_minute",
+                        "核验并补采核心指数分钟 K",
+                        "skipped",
+                        message=index_minute_result.get("reason") or "已跳过",
+                    )
+                else:
+                    if (index_minute_result.get("repaired_pairs") or 0) > 0:
+                        _invalidate("minute")
+                    if not last_progress["logged_final"]:
+                        emit(
+                            "sync_index_minute",
+                            94,
+                            ordinary_minute.format_index_minute_summary(index_minute_result),
+                            stage_pct=100,
+                        )
+                    emit.finish()
+            except Exception as e:  # noqa: BLE001 -- 非阻塞阶段，失败只记告警与摘要，不计入 stage_errors；取消信号为 BaseException 继续向上传播
+                logger.warning("sync_index_minute failed (non-blocking): %s", e, exc_info=True)
+                index_minute_result = {
+                    "status": "error",
+                    "as_of": today.isoformat(),
+                    "days": [],
+                    "expected_pairs": 0,
+                    "initially_complete": 0,
+                    "repaired_pairs": 0,
+                    "still_missing": 0,
+                    "timed_out": False,
+                    "gaps": [],
+                    "reason": str(e),
+                }
+                emit.finish("failed", str(e))
+
     # Step 2.9: 分钟 K 同步(可选) — 未启用或无 capability 时静默跳过(不 emit)
     from app.services import preferences
     minute_on = preferences.get_minute_sync_enabled() and not with_analysis
@@ -1145,12 +1231,16 @@ def _run_now(
         "integrity_issues": len(integrity_issues),
         "skipped_stages": skipped,
         "stage_errors": stage_errors,
+        **({"index_minute": index_minute_result} if index_minute_result is not None else {}),
         **({"postmarket_date": today.isoformat(), "readiness": readiness} if postmarket else {}),
     }
 
     # 阶段失败时保留已写入数据，由任务边界刷新读取方并如实记录失败。
     if stage_errors:
-        raise PipelineStageError(stage_errors)
+        repaired_index_minute = bool(
+            isinstance(index_minute_result, dict) and (index_minute_result.get("repaired_pairs") or 0) > 0
+        )
+        raise PipelineStageError(stage_errors, index_minute_repaired=repaired_index_minute)
 
     if with_analysis:
         from app.services.sentiment_observations import analysis_readiness

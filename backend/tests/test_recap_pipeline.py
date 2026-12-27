@@ -380,3 +380,174 @@ async def test_already_acquired_generators_never_release_caller_lock_and_owner_t
     owner_c = recap_pipeline.acquire_run(as_of)
     assert owner_c is not None
     assert recap_pipeline.release_run(as_of, owner=owner_c) is True
+
+
+
+async def test_tiered_injection_prompt_whitelist_frozen_revision_and_reuse_slice(tmp_path, monkeypatch):
+    monkeypatch.setattr(recap_pipeline, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(recap_memories, "publish_data_update", lambda *_a, **_kw: None)
+
+    degraded_card = recap_memories.create_memory(
+        {
+            "stage": "index_style",
+            "title": "转折窗口卡",
+            "condition": "日线或小时线低九",
+            "principle": "分开记录时间与位置",
+            "invalidation_condition": "距20日低点超2%或破位失效",
+            "data_requirements": {"any_of": ["sh_daily_nine", "sh_intraday_5d"], "optional": ["sh_position_20d"]},
+        },
+        data_dir=tmp_path,
+    )
+    skipped_card = recap_memories.create_memory(
+        {
+            "stage": "index_style",
+            "title": "缩量衰减卡",
+            "condition": "60日缩量",
+            "principle": "记录卖压衰减",
+            "data_requirements": {"all_of": ["market_amount_60d"]},
+        },
+        data_dir=tmp_path,
+    )
+    # 设为 verified 后启用来验证归档冻结 revision/verification_status
+    recap_memories.update_memory(degraded_card.id, {"verification_status": "verified", "enabled": True}, data_dir=tmp_path)
+    recap_memories.update_memory(skipped_card.id, {"enabled": True}, data_dir=tmp_path)
+
+    old_slice = {
+        "as_of": "2026-10-20",
+        "evening_report_available": True,
+        "market_amount": {"today": None, "prev": None, "percentile": {"60": None}},
+        "indices": {
+            "000001.SH": {
+                "continuous_days": 14,
+                "daily_nine": {"direction": "low", "count": 9, "trigger": "low", "left_censored": False},
+                "levels": {},
+                "ma": {"20": None},
+            }
+        },
+        "intraday": {"indices": {"000001.SH": {"gaps": {"2026-10-20": "分钟不完整"}, "triggers": None}}},
+    }
+    monkeypatch.setattr(
+        recap_slices,
+        "check_slice_availability",
+        lambda _dir, _day: {"evening_report_available": True, "degraded_without_evening_report": False},
+    )
+    monkeypatch.setattr(
+        recap_slices,
+        "build_stage_slice",
+        lambda _dir, day, stage: (
+            old_slice if stage == "index_style" else {"as_of": day, "evening_report_available": True},
+            {"evening_report_available": True, "degraded_without_evening_report": False},
+        ),
+    )
+
+    captured_msgs: list[list[dict]] = []
+
+    async def fake_llm(messages, **_kw):
+        captured_msgs.append(list(messages))
+        stage = STAGE_IDS[len(captured_msgs) - 1]
+        if stage == "index_style":
+            return json.dumps(
+                {
+                    "stage": "index_style",
+                    "verdict_tag": "缩量观察",
+                    "summary_80c": "日线低九但小时线与20日位置缺失",
+                    "key_points": ["上证60分钟线存在缺口"],
+                    "invalidation": "放量破位",
+                    "cited_memory_ids": ["M01", degraded_card.id, skipped_card.id],
+                },
+                ensure_ascii=False,
+            )
+        return _valid_stage_json(stage)
+
+    monkeypatch.setattr(recap_pipeline.ai_provider, "generate_ai_text", fake_llm)
+    events = [json.loads(line) async for line in recap_pipeline.stream_pipeline_run(tmp_path, "2026-10-20")]
+
+    # stage_slice 事件包含 skipped_memories 与降级元数据
+    s1_slice_evt = next(e for e in events if e["type"] == "stage_slice" and e["stage"] == "index_style")
+    assert [s["id"] for s in s1_slice_evt["skipped_memories"]] == [skipped_card.id]
+    assert s1_slice_evt["skipped_memories"][0]["revision"] == 1
+    assert s1_slice_evt["skipped_memories"][0]["verification_status"] == "pending"
+
+    # LLM prompt 含 invalidation_condition、data_status="degraded"、runtime_constraint 且不含 skipped_card
+    sys_prompt = captured_msgs[0][0]["content"]
+    assert degraded_card.id in sys_prompt and skipped_card.id not in sys_prompt
+    assert "距20日低点超2%或破位失效" in sys_prompt
+    assert '"data_status": "degraded"' in sys_prompt
+    assert "2026-10-20 分钟不完整" in sys_prompt
+    assert "时间信号" in sys_prompt and "位置条件" in sys_prompt
+
+    # cited_memory_ids 仅来自 injected_memories_snapshot（允许 degraded，绝不含 skipped）
+    arch = recap_pipeline.get_archive(tmp_path, "2026-10-20")
+    assert arch is not None
+    s1 = arch["stages"]["index_style"]
+    assert s1["output"]["cited_memory_ids"] == ["M01", degraded_card.id]
+    deg_snap = next(c for c in s1["injected_memories_snapshot"] if c["id"] == degraded_card.id)
+    assert deg_snap["revision"] == 1 and deg_snap["verification_status"] == "verified"
+    assert deg_snap["injection_status"] == "degraded"
+
+    # 事后改版卡片递增 revision 并回落 pending，不影响已归档快照
+    recap_memories.update_memory(degraded_card.id, {"principle": "改版后思路"}, data_dir=tmp_path)
+    reloaded = recap_pipeline.get_archive(tmp_path, "2026-10-20")
+    reloaded_deg = next(c for c in reloaded["stages"]["index_style"]["injected_memories_snapshot"] if c["id"] == degraded_card.id)
+    assert reloaded_deg["revision"] == 1 and reloaded_deg["verification_status"] == "verified"
+
+    # reuse_slice=True 重跑必须按旧切片降级（不调用 build_stage_slice 借用最新行情）
+    recap_memories.update_memory(degraded_card.id, {"enabled": True}, data_dir=tmp_path)
+    monkeypatch.setattr(
+        recap_slices,
+        "build_stage_slice",
+        lambda *_a, **_kw: pytest.fail("reuse_slice=True 不得重建最新切片"),
+    )
+    monkeypatch.setattr(
+        recap_pipeline.ai_provider,
+        "generate_ai_text",
+        lambda _m, **_kw: _async_return(_valid_stage_json("index_style", suffix="复用")),
+    )
+    rerun_evts = [
+        json.loads(line)
+        async for line in recap_pipeline.stream_pipeline_rerun(tmp_path, "2026-10-20", "index_style", reuse_slice=True)
+    ]
+    rerun_slice_evt = next(e for e in rerun_evts if e["type"] == "stage_slice")
+    rerun_deg = next(c for c in rerun_slice_evt["injected_memories_snapshot"] if c["id"] == degraded_card.id)
+    assert rerun_deg["revision"] == 2 and rerun_deg["injection_status"] == "degraded"
+    assert "2026-10-20 分钟不完整" in rerun_deg["runtime_constraint"]
+    assert [s["id"] for s in rerun_slice_evt["skipped_memories"]] == [skipped_card.id]
+
+
+def test_legacy_archive_loads_with_safe_defaults(tmp_path):
+    legacy = {
+        "as_of": "2026-10-15",
+        "status": "completed",
+        "updated_at": "2026-10-15T16:10:00+08:00",
+        "evening_report_available": True,
+        "degraded_without_evening_report": False,
+        "stages": {
+            "index_style": {
+                "status": "done",
+                "elapsed_ms": 100,
+                "data_slice": {"as_of": "2026-10-15"},
+                "upstream_tags": [],
+                "injected_memories_snapshot": [
+                    {"id": "M01", "stage": "index_style", "title": "旧卡", "condition": "c", "principle": "p", "enabled": True}
+                ],
+                "output": {"stage": "index_style", "verdict_tag": "观察", "summary_80c": "旧摘要", "key_points": [], "cited_memory_ids": ["M01"]},
+                "stale_upstream": False,
+                "error": None,
+            }
+        },
+    }
+    path = recap_pipeline.archive_path(tmp_path, "2026-10-15")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+
+    loaded = recap_pipeline.get_archive(tmp_path, "2026-10-15")
+    assert loaded is not None
+    s1 = loaded["stages"]["index_style"]
+    assert s1["skipped_memories"] == []
+    snap = s1["injected_memories_snapshot"][0]
+    assert snap["revision"] == 1
+    assert snap["verification_status"] == "unassessed"
+    assert snap["invalidation_condition"] == ""
+    assert snap["injection_status"] == "full"
+    assert snap["missing_data"] == []
+    assert snap["runtime_constraint"] is None

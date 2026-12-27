@@ -28,6 +28,7 @@ from app.services.recap_memories import (
     MemoryCardCreate,
     MemoryCardUpdate,
     MemoryStorageReadError,
+    MemoryValidationError,
     RecapSchemaInvalidError,
     StageId,
 )
@@ -302,7 +303,7 @@ def create_recap_memory(request: Request, req: MemoryCardCreate):
     data_dir = request.app.state.repo.store.data_dir
     try:
         return recap_memories.create_memory(req, data_dir=data_dir).model_dump()
-    except MemoryStorageReadError as exc:
+    except (MemoryStorageReadError, MemoryValidationError) as exc:
         return _error_json(exc.status, exc.code, exc.detail)
 
 
@@ -313,7 +314,7 @@ def batch_create_recap_memories(request: Request, req: BatchMemoriesRequest):
     data_dir = request.app.state.repo.store.data_dir
     try:
         created = recap_memories.batch_create_memories(req.cards, data_dir=data_dir)
-    except MemoryStorageReadError as exc:
+    except (MemoryStorageReadError, MemoryValidationError) as exc:
         return _error_json(exc.status, exc.code, exc.detail)
     return {"cards": [card.model_dump() for card in created]}
 
@@ -356,7 +357,7 @@ def update_recap_memory(request: Request, card_id: str, req: MemoryCardUpdate):
     data_dir = request.app.state.repo.store.data_dir
     try:
         updated = recap_memories.update_memory(card_id, req, data_dir=data_dir)
-    except MemoryStorageReadError as exc:
+    except (MemoryStorageReadError, MemoryValidationError) as exc:
         return _error_json(exc.status, exc.code, exc.detail)
     if updated is None:
         raise HTTPException(404, f"记忆卡不存在: {card_id}")

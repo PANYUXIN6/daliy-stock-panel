@@ -13,7 +13,7 @@ import shutil
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from datetime import date, datetime, timedelta
 from datetime import time as clock_time
@@ -36,9 +36,10 @@ from app.market_time import CN_TZ, cn_now, cn_today
 from app.services import minute_adjust, preferences
 from app.services.daily_coverage import DailyCoverage
 from app.services.fs_utils import atomic_write_parquet as _atomic_write_parquet
+from app.tickflow import rate_limits as _rate_limits
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
-from app.tickflow.rate_limits import chunked, resolve_limit, sleep_between_batches
+from app.tickflow.rate_limits import batch_interval, chunked, resolve_limit, sleep_between_batches
 from app.tickflow.repository import KlineRepository
 
 if TYPE_CHECKING:
@@ -58,13 +59,23 @@ class SDKCallTimeoutError(TimeoutError):
     """单次 SDK 批量调用超过守护 deadline 仍未返回(调用线程已放弃等待)。"""
 
 
-def _sdk_call_with_deadline(fn: Callable[[], Any], *, timeout_s: float = _SDK_CALL_DEADLINE_S) -> Any:
+def _sdk_call_with_deadline(
+    fn: Callable[[], Any],
+    *,
+    timeout_s: float = _SDK_CALL_DEADLINE_S,
+    check_cancel: Callable[[], None] | None = None,
+) -> Any:
     """在 daemon 线程执行一次 SDK 调用, join 超时即放弃并抛 SDKCallTimeoutError。
 
     放弃后调用方按既有分块失败路径继续(记 warning / 标记本批失败), 协作式
     取消在下一分块边界生效, 重任务槽得以释放。被放弃的线程为 daemon:
     不阻塞进程退出, 迟到的结果被丢弃。
     """
+    if check_cancel is not None:
+        check_cancel()
+    if timeout_s <= 0:
+        raise SDKCallTimeoutError(f"SDK 调用剩余预算不足 ({timeout_s:.2f}s), 已放弃发起")
+
     outcome: dict[str, Any] = {}
 
     def _worker() -> None:
@@ -75,12 +86,82 @@ def _sdk_call_with_deadline(fn: Callable[[], Any], *, timeout_s: float = _SDK_CA
 
     t = threading.Thread(target=_worker, daemon=True, name="sdk-call-deadline")
     t.start()
-    t.join(timeout_s)
+    if check_cancel is None:
+        t.join(timeout_s)
+    else:
+        end = time.monotonic() + timeout_s
+        while t.is_alive():
+            check_cancel()
+            rem = end - time.monotonic()
+            if rem <= 0:
+                break
+            t.join(min(0.2, rem))
     if t.is_alive():
-        raise SDKCallTimeoutError(f"SDK 调用超过 {timeout_s:.0f}s 未返回, 已放弃等待")
+        raise SDKCallTimeoutError(f"SDK 调用超过 {timeout_s:.1f}s 未返回, 已放弃等待")
     if "error" in outcome:
         raise outcome["error"]
     return outcome.get("result")
+
+
+_DEFAULT_SDK_CALL_WITH_DEADLINE = _sdk_call_with_deadline
+
+
+def _call_sdk_bounded(
+    fn: Callable[[], Any],
+    *,
+    deadline: float | None = None,
+    check_cancel: Callable[[], None] | None = None,
+) -> Any:
+    if check_cancel is not None:
+        check_cancel()
+    if deadline is None and check_cancel is None:
+        return _sdk_call_with_deadline(fn)
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise SDKCallTimeoutError("分钟同步超过时间预算")
+        if check_cancel is not None and _sdk_call_with_deadline is _DEFAULT_SDK_CALL_WITH_DEADLINE:
+            return _sdk_call_with_deadline(fn, timeout_s=rem, check_cancel=check_cancel)
+        return _sdk_call_with_deadline(fn, timeout_s=rem)
+    if _sdk_call_with_deadline is _DEFAULT_SDK_CALL_WITH_DEADLINE:
+        return _sdk_call_with_deadline(fn, check_cancel=check_cancel)
+    return _sdk_call_with_deadline(fn)
+
+
+def _sleep_between_batches_bounded(
+    step: int,
+    rpm: int | None,
+    *,
+    deadline: float | None = None,
+    check_cancel: Callable[[], None] | None = None,
+) -> None:
+    if deadline is None and check_cancel is None:
+        sleep_between_batches(step, rpm)
+        return
+    if check_cancel is not None:
+        check_cancel()
+    if deadline is not None and deadline - time.monotonic() <= 0:
+        raise SDKCallTimeoutError("分钟同步超过时间预算")
+    interval = batch_interval(rpm)
+    if interval <= 0:
+        return
+    key = rpm if rpm and rpm > 0 else -1
+    with _rate_limits._slot_lock:
+        now = time.monotonic()
+        scheduled = max(now, _rate_limits._next_slot.get(key, now))
+        if deadline is not None and scheduled >= deadline:
+            raise SDKCallTimeoutError("分钟同步限速等待超过剩余时间预算")
+        _rate_limits._next_slot[key] = scheduled + interval
+    while True:
+        if check_cancel is not None:
+            check_cancel()
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            raise SDKCallTimeoutError("分钟同步限速等待超时")
+        wait = scheduled - now
+        if wait <= 0:
+            return
+        time.sleep(min(0.1, wait))
 
 
 def _normalize_daily(df_in, default_symbol: str | None = None,
@@ -979,6 +1060,71 @@ def _write_minute_partition(
     return written
 
 
+def replace_minute_partition_pairs(
+    df: pl.DataFrame,
+    minute_dir: Path,
+    pairs: Iterable[tuple[str, date | str]],
+    on_persist: Callable[[int], None] | None = None,
+) -> int:
+    """按 (symbol, day) 整组原子替换分钟分区记录，保留同分区其余标的。
+
+    绝不将旧行与新行按 (symbol, datetime) 合并去重：若旧数据为 239 根起点标签、
+    新数据为 241 根终点标签，整组剔除旧行后写入新行，避免合并变 242 根。
+    返回实际替换的 (symbol, day) 组数。
+    """
+    if df.is_empty():
+        return 0
+    by_date: dict[date, set[str]] = {}
+    for sym, raw_day in pairs:
+        trade_date = date.fromisoformat(raw_day) if isinstance(raw_day, str) else raw_day
+        by_date.setdefault(trade_date, set()).add(sym)
+    if not by_date:
+        return 0
+
+    replaced_pairs = 0
+    for trade_date, target_symbols in sorted(by_date.items()):
+        new_rows = df.filter(
+            pl.col("symbol").is_in(sorted(target_symbols))
+            & pl.col("datetime").is_not_null()
+            & (pl.col("datetime").dt.date() == trade_date)
+        )
+        if new_rows.is_empty():
+            continue
+        present_symbols = sorted(new_rows["symbol"].unique().to_list())
+        part_dir = Path(minute_dir) / f"date={trade_date.isoformat()}"
+        out = part_dir / "part.parquet"
+        part_dir.mkdir(parents=True, exist_ok=True)
+        existing_files = sorted(part_dir.glob("*.parquet"))
+        extra_files = [p for p in existing_files if p != out]
+        if existing_files:
+            if len(existing_files) == 1:
+                existing = pl.read_parquet(existing_files[0])
+            else:
+                existing = pl.concat(
+                    [pl.read_parquet(p) for p in existing_files],
+                    how="diagonal_relaxed",
+                )
+            if "datetime" in existing.columns:
+                existing = existing.filter(pl.col("datetime").is_not_null())
+            other = existing.filter(~pl.col("symbol").is_in(present_symbols))
+            day_df = (
+                pl.concat([other, new_rows], how="diagonal_relaxed")
+                if not other.is_empty()
+                else new_rows
+            )
+        else:
+            day_df = new_rows
+        day_df = day_df.sort("symbol", "datetime")
+        _atomic_write_parquet(day_df, out)
+        for stale_file in extra_files:
+            with suppress(OSError):
+                stale_file.unlink()
+        replaced_pairs += len(present_symbols)
+        if on_persist is not None:
+            on_persist(day_df.height)
+    return replaced_pairs
+
+
 def _resolve_minute_provider(provider_name: str) -> GenericHTTPProvider | None:
     """返回可用的自定义分钟源。插件不可用时由调用方按原生能力路由。"""
     if provider_name == "tickflow":
@@ -999,29 +1145,84 @@ def _try_custom_minute(
     asset_type: AssetType,
     freq: str = "1m",
     on_chunk_done: Callable[[int, int, str], None] | None = None,
+    *,
+    deadline: float | None = None,
+    check_cancel: Callable[[], None] | None = None,
 ) -> pl.DataFrame | None:
     """返回自定义源的北京墙钟分钟帧。空帧是有效响应，None 表示走原生路由。"""
+    if check_cancel is not None:
+        check_cancel()
     provider_name = preferences.get_minute_data_provider()
     provider = _resolve_minute_provider(provider_name)
     if provider is None:
         return None
+    if deadline is not None and deadline - time.monotonic() <= 0:
+        raise SDKCallTimeoutError("自定义分钟源调用前时间预算已耗尽")
 
-    # 包装 on_chunk_done: provider 调 2 参 → 补 seg_label="custom" → 转发上层 3 参
+    # 包装 on_chunk_done: provider 调 2 参 → 补 seg_label="custom" → 转发上层 3 参；
+    # 若守护超时已放弃等待，屏蔽迟到 daemon 线程的回调，并让内部批次循环感知停止。
+    import inspect
+
+    from app.data_providers.custom.provider import ProviderDeadlineExceededError
+
+    abandoned = threading.Event()
     wrapped_cb: Callable[[int, int], None] | None = None
     if on_chunk_done is not None:
         def _wrapped_cb(cur: int, total: int) -> None:
-            on_chunk_done(cur, total, "custom")
+            if not abandoned.is_set():
+                on_chunk_done(cur, total, "custom")
         wrapped_cb = _wrapped_cb
 
-    try:
-        df = provider.get_minute(
+    def _inner_check_cancel() -> None:
+        if abandoned.is_set():
+            raise ProviderDeadlineExceededError("自定义分钟源已超时放弃")
+        if check_cancel is not None:
+            check_cancel()
+
+    extra_kwargs: dict[str, Any] = {}
+    if deadline is not None or check_cancel is not None:
+        try:
+            params = inspect.signature(provider.get_minute).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if deadline is not None and (has_var_kw or "deadline" in params):
+            extra_kwargs["deadline"] = deadline
+        if has_var_kw or "check_cancel" in params:
+            extra_kwargs["check_cancel"] = _inner_check_cancel
+
+    def _call_provider() -> pl.DataFrame:
+        return provider.get_minute(
             symbols, start_time=start_time, end_time=end_time,
             asset_type=asset_type, freq=freq, on_chunk_done=wrapped_cb,
+            **extra_kwargs,
         )
-    except Exception as e:  # noqa: BLE001 — 第三方分钟 provider 任意异常沿用现有路由失败契约
+
+    try:
+        if deadline is not None or check_cancel is not None:
+            df = _call_sdk_bounded(_call_provider, deadline=deadline, check_cancel=check_cancel)
+        else:
+            df = _call_provider()
+    except (SDKCallTimeoutError, ProviderDeadlineExceededError) as exc:
+        abandoned.set()
+        logger.warning(
+            "custom minute provider %s timed out within budget, aborting without fallback: %s",
+            provider_name, exc,
+        )
+        raise SDKCallTimeoutError(str(exc)) from exc
+    except Exception as e:
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            abandoned.set()
+            logger.warning(
+                "custom minute provider %s failed after budget exhausted, aborting without fallback: %s",
+                provider_name, e,
+            )
+            raise SDKCallTimeoutError(f"自定义分钟源异常且时间预算已耗尽: {e}") from e
         logger.warning("custom minute provider %s call failed, falling back to TickFlow: %s",
                        provider_name, e, exc_info=True)
         return None
+    finally:
+        abandoned.set()
     try:
         # 时区契约守卫: 插件/自定义源帧同样收口为北京墙钟 (CONTRIBUTING §3.3)
         df = _enforce_minute_beijing_wallclock(df, source=provider_name)
@@ -1044,6 +1245,8 @@ def sync_minute_batch(
     on_segment: Callable[[pl.DataFrame], None] | None = None,
     asset_type: AssetType = "stock",
     raw_basis: bool = False,
+    timeout_s: float | None = None,
+    check_cancel: Callable[[], None] | None = None,
 ) -> pl.DataFrame:
     """批量拉取多股分钟 K。
 
@@ -1060,16 +1263,31 @@ def sync_minute_batch(
         传入时走「流式落盘」: 段内结果累积到 seg_out, 段末 concat 后回调并清空,
         不进入全局 out → 内存峰值从「全量」降到「单段」。适用于 sync_and_persist_minute。
         普通分时采集不传回调，直接取回本次所有分段的结果。
+    timeout_s: 可选共享时间预算(秒)。传入时按单一单调时钟截止时间约束自定义源、
+        自定义失败回退 TickFlow、限速等待与每批 SDK 调用；耗尽即抛 SDKCallTimeoutError
+        止损，不再继续下一批或触发回退。
     """
+    if check_cancel is not None:
+        check_cancel()
+    deadline = (time.monotonic() + timeout_s) if timeout_s is not None else None
+    if deadline is not None and deadline - time.monotonic() <= 0:
+        raise SDKCallTimeoutError("分钟同步调用前时间预算已耗尽")
+
     df = _try_custom_minute(
         symbols, start_time=start_time, end_time=end_time,
         asset_type=asset_type, freq="1m", on_chunk_done=on_chunk_done,
+        deadline=deadline, check_cancel=check_cancel,
     )
     if df is not None:
         if on_segment and not df.is_empty():
             on_segment(df)
             return pl.DataFrame()
         return df
+
+    if check_cancel is not None:
+        check_cancel()
+    if deadline is not None and deadline - time.monotonic() <= 0:
+        raise SDKCallTimeoutError("分钟同步回退 TickFlow 前时间预算已耗尽")
 
     tf = get_client()
 
@@ -1109,25 +1327,38 @@ def sync_minute_batch(
             seg_label = "最新"
         chunks = chunked(symbols, batch_size)
         for chunk in chunks:
-            sleep_between_batches(step, rpm)
+            _sleep_between_batches_bounded(
+                step, rpm, deadline=deadline, check_cancel=check_cancel,
+            )
             step += 1
             try:
                 if cur_start and cur_end:
-                    raw = _sdk_call_with_deadline(lambda chunk=chunk, cur_start=cur_start, cur_end=cur_end: tf.klines.batch(
-                        chunk, period="1m",
-                        start_time=_datetime_to_ms(cur_start),
-                        end_time=_datetime_to_ms(cur_end),
-                        count=10000,
-                        adjust="none" if raw_basis else "forward",
-                        as_dataframe=False, show_progress=False,
-                    ))
+                    raw = _call_sdk_bounded(
+                        lambda chunk=chunk, cur_start=cur_start, cur_end=cur_end: tf.klines.batch(
+                            chunk, period="1m",
+                            start_time=_datetime_to_ms(cur_start),
+                            end_time=_datetime_to_ms(cur_end),
+                            count=10000,
+                            adjust="none" if raw_basis else "forward",
+                            as_dataframe=False, show_progress=False,
+                        ),
+                        deadline=deadline,
+                        check_cancel=check_cancel,
+                    )
                 else:
-                    raw = _sdk_call_with_deadline(lambda chunk=chunk: tf.klines.batch(
-                        chunk, period="1m", count=count or 1200,
-                        adjust="none" if raw_basis else "forward",
-                        as_dataframe=False, show_progress=False))
+                    raw = _call_sdk_bounded(
+                        lambda chunk=chunk: tf.klines.batch(
+                            chunk, period="1m", count=count or 1200,
+                            adjust="none" if raw_basis else "forward",
+                            as_dataframe=False, show_progress=False,
+                        ),
+                        deadline=deadline,
+                        check_cancel=check_cancel,
+                    )
             except SDKCallTimeoutError as e:
                 logger.warning("minute batch fetch timed out for %d symbols: %s", len(chunk), e)
+                if deadline is not None:
+                    raise
                 if on_chunk_done:
                     # 心跳: 持续超时时保留进度上报与取消检查点(分钟路径的成功
                     # 分支才回调, 这里补齐失败分支), 防僵尸线程滞留独占槽。

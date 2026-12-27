@@ -37,7 +37,6 @@ const Settings = lazy(() => import('./pages/Settings').then(m => ({ default: m.S
 const Regime = lazy(() => import('./pages/Regime').then(m => ({ default: m.Regime })))
 const AuctionBoard = lazy(() => import('./pages/AuctionBoard').then(m => ({ default: m.AuctionBoard })))
 const AbnormalMoves = lazy(() => import('./pages/AbnormalMoves').then(m => ({ default: m.AbnormalMoves })))
-const Dev = lazy(() => import('./pages/Dev').then(m => ({ default: m.Dev })))
 // Auth 只在登录页用到, 按需加载。
 
 
@@ -46,7 +45,6 @@ const CORE_ROUTE_PATHS = new Set([
   '/evening-report',
   '/evening-report/history',
   '/evening-report/overview',
-  '/overview',
   '/analysis',
   '/analysis/:menuId',
   '/concept-analysis',
@@ -56,9 +54,6 @@ const CORE_ROUTE_PATHS = new Set([
   '/sector-review',
   '/watchlist',
   '/screener',
-  '/backtest',
-  '/factors',
-  '/mining',
   '/financials',
   '/data',
   '/monitor',
@@ -72,9 +67,6 @@ const CORE_ROUTE_PATHS = new Set([
   '/abnormal',
   '/auction',
   '/settings',
-  '/dev',
-  '/settings/keys',
-  '/settings/ai',
 ])
 
 finalizeFrontendExtensions(CORE_ROUTE_PATHS)
@@ -94,7 +86,6 @@ export const router = createBrowserRouter([
       { path: 'evening-report', element: <EveningReport /> },
       { path: 'evening-report/history', element: <EveningHistory /> },
       { path: 'evening-report/overview', element: <EveningFeedbackOverview /> },
-      { path: 'overview', element: <Navigate to="/" replace /> },
       { path: 'analysis', element: <Navigate to="/settings?tab=ext-pages" replace /> },
       { path: 'analysis/:menuId', element: <AnalysisDetail /> },
       { path: 'concept-analysis', element: <ConceptAnalysis /> },
@@ -104,9 +95,6 @@ export const router = createBrowserRouter([
       { path: 'sector-review', element: <SectorReview /> },
       { path: 'watchlist', element: <Watchlist /> },
       { path: 'screener', element: <Screener /> },
-      { path: 'backtest', element: <Navigate to="/evening-report" replace /> },
-      { path: 'factors', element: <Navigate to="/evening-report" replace /> },
-      { path: 'mining', element: <Navigate to="/evening-report" replace /> },
       { path: 'financials', element: <Financials /> },
       { path: 'data', element: <AdminOnly><Data /></AdminOnly> },
       { path: 'monitor', element: <AdminOnly><Monitor /></AdminOnly> },
@@ -120,11 +108,6 @@ export const router = createBrowserRouter([
       { path: 'auction', element: <AuctionBoard /> },
       { path: 'abnormal', element: <AbnormalMoves /> },
       { path: 'settings', element: <Settings /> },
-      // 隐藏路由：开发者工具（不暴露在菜单，仅供调试）
-      { path: 'dev', element: <AdminOnly><Dev /></AdminOnly> },
-      // 旧路由兼容重定向
-      { path: 'settings/keys', element: <Navigate to="/settings?tab=data-sources" replace /> },
-      { path: 'settings/ai', element: <Navigate to="/settings?tab=ai" replace /> },
       ...frontendExtensionRoutes.map(route => {
         const ExtensionPage = route.component
         return {
@@ -136,6 +119,7 @@ export const router = createBrowserRouter([
           ),
         }
       }),
+      { path: '*', element: <Navigate to="/" replace /> },
     ],
   },
 ])

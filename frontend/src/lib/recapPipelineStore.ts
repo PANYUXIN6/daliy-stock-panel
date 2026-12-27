@@ -118,7 +118,7 @@ export interface RecapPipelineStoreState {
   runsByDate: Record<string, RecapPipelineRunState>
 }
 
-export function createEmptyStage(): PipelineStageRuntime {
+function createEmptyStage(): PipelineStageRuntime {
   return {
     status: 'idle',
     elapsed_ms: null,
@@ -191,15 +191,9 @@ export function subscribeRecapPipeline(listener: Listener): () => void {
   return () => { listeners.delete(listener) }
 }
 
-export function isRecapPipelineRunning(asOf?: string): boolean {
+function isRecapPipelineRunning(asOf?: string): boolean {
   if (asOf) return storeState.runsByDate[asOf]?.phase === 'running'
   return Object.values(storeState.runsByDate).some(r => r.phase === 'running')
-}
-
-export function getRunningPipelineDates(): string[] {
-  return Object.values(storeState.runsByDate)
-    .filter(r => r.phase === 'running')
-    .map(r => r.asOf)
 }
 
 export function cancelRecapPipelineRun(asOf: string): void {

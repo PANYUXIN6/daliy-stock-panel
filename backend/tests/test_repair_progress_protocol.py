@@ -20,7 +20,7 @@ async def test_repair_entry_forwards_progress_and_refreshes_partial_writes(tmp_p
     monkeypatch.setattr(pipeline_jobs, "_run_slot_owner", None)
     monkeypatch.setattr(pipeline_jobs, "_CANCEL_FLAGS", {})
     monkeypatch.setattr(heavy_job_limiter, "shared_heavy_job_limiter",
-                        heavy_job_limiter.HeavyJobLimiter(capacity=2))
+                        heavy_job_limiter.HeavyJobLimiter())
     monkeypatch.setattr(job_runner, "_tasks", set())
     publish = Mock()
     monkeypatch.setattr(shared_runtime, "publish_data_update", publish)

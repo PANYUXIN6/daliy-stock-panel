@@ -12,15 +12,14 @@
 | `backend/app/factors/dsl.py` | 公式解析、校验、依赖推导与 Polars 编译 |
 | `backend/app/factors/store.py` | 个人自定义／复合因子定义持久化与加载 |
 | `backend/app/factors/ext_factors.py` | 将扩展数据字段同步为可用因子 |
-| `backend/app/strategy/scoring.py` | 虚拟因子表达式与统一物化，供研究和策略复用 |
-| `backend/app/backtest/factor.py` | Rank IC、分层、多空、分年、衰减与分环境检验 |
-| `backend/app/backtest/stats_v2.py` | Newey-West、BH-FDR 和 Deflated Sharpe 统计函数 |
-| `backend/app/api/factors.py` | 因子目录、公式试算、个人定义和状态接口 |
+| `backend/app/factors/fundamentals.py` | 点时版本化财报指标时间线构建与附加 |
+| `backend/app/factors/trial.py` | 因子轻量试算与策略包导入校验 |
+| `backend/app/strategy/scoring.py` | 虚拟因子表达式与统一物化，供策略评分与信号条件复用 |
 
 ```text
 注册表元数据／个人定义
   → 依赖与预热推导 → materialize_scoring_columns
-  → 因子检验／策略评分／矩阵回测
+  → 策略评分／声明式条件信号／矩阵选股
 ```
 
 注册表统一目录元数据、虚拟依赖和预热声明；内置虚拟因子的计算表达式仍在 `scoring.py`。`FACTOR_COLUMNS` 与 `VIRTUAL_SCORING_DEPENDENCIES` 是兼容视图，不再维护另一份目录。
@@ -230,31 +229,26 @@ zscore(x) = (x − 截面均值) / 截面样本标准差
 
 可继续研究的因子包括特质动量（个股对基准回归残差累计）、基于点时公告股本的规模因子、E/P、SUE（同比盈利差除以历史差分波动）、应收／存货及商誉质量指标。财报必须遵循当前版本可用时间，所需字段、报告频率、股本与源覆盖先核实。EWMA 条件波动、波动的波动等公式可在实际研究需要时评估；不把原候选清单当作已注册目录。
 
-## 10. 当前 API
+## 10. 当前对外入口
+
+策略评分与声明式信号通过以下接口读取因子目录：
 
 | 端点 | 方法与用途 |
 | --- | --- |
-| `/api/factors` | GET，目录及元数据，可按资产类型过滤 |
-| `/api/factors/validate` | POST，公式校验、依赖与预热 |
-| `/api/factors/trial` | POST，最近交易日公式试算与 IC |
-| `/api/factors/custom` | POST，保存自定义公式 |
-| `/api/factors/composite` | POST，保存成员权重复合因子 |
-| `/api/factors/custom/{id}/update` | POST，更新自定义公式与信息 |
-| `/api/factors/custom/{id}/status`、`/group` | POST，更新状态或分组 |
-| `/api/factors/custom/{id}` | DELETE，引用检查后删除，支持显式 force |
-| `/api/backtest/factor/columns`、`/run`、`/batch` | 目录、单因子与批量研究 |
+| `/api/screener/scoring-columns` | GET，读取策略评分可用的因子列与元数据 |
+| `/api/custom-signals/options` | GET，读取自定义信号与叠加条件可用的字段元数据 |
 
-请求和响应以 `api/factors.py`、`api/backtest.py` 与 `frontend/src/lib/api.ts` 为准。鉴权继承当前 SQLite 账号会话与业务权限，个人定义经 `private_storage` 限定归属；旧部署口令不构成当前身份。没有原提案的 `/catalog`、`/preview`、命名宇宙或 `/api/factor-research/*` API。
+鉴权继承当前 SQLite 账号会话与权限边界，个人定义经 `private_storage` 限定归属。
 
-## 11. 页面与研究流转
+## 11. 界面流转
 
-当前入口为 `/factors` 的检验、因子库、编辑器、组合、挖掘五个 tab；页面行为、策略桥接与未完成事项见 [因子平台](factor-platform-plan.md)。原来的 Settings 因子库、ResearchProfile 和独立巡检页线框不代表已实现界面。
+当前网页端通过选股策略的评分配置与信号条件编辑器消费因子目录；晚报历史回放与统计位于 `/evening-report/overview`，背景口径见 [因子平台](factor-platform-plan.md)。
 
 ## 12. 缓存与数据更新
 
-当前 DSL 编译缓存按公式及个人注册表修订分区；研究和评分通过共享物化路径计算，不将个人公式列落入 enriched 存储。行情、财务版本及扩展表更新仍需沿各自既有失效链核对。
+当前 DSL 编译缓存按公式及个人注册表修订分区；评分通过共享物化路径计算，不将个人公式列落入 enriched 存储。行情、财务版本及扩展表更新仍需沿各自既有失效链核对。
 
-若接入宇宙、中性化、自动权重或新方法论，所有影响数值的配置与数据 generation 都需进入相应缓存身份，并随候选保存与恢复。原提案中的具体 `fr:*` 键、spec 哈希和性能数字尚未落地，不作为当前缓存接口或性能承诺。
+若后续扩展研究方法论，所有影响数值的配置与数据 generation 都需进入相应缓存身份。
 
 ## 13. 定向验证入口
 
@@ -262,10 +256,8 @@ zscore(x) = (x − 截面均值) / 截面样本标准差
 | --- | --- |
 | 注册表与目录 | `test_factor_registry.py`、`test_factor_expansion.py`、`test_factor_library_v2.py` |
 | DSL | `test_factor_dsl.py` |
-| API、存储与删除 | `test_factor_api.py`、`test_factor_store.py`、`test_factor_delete_fail_closed.py` |
+| 持久化存储 | `test_factor_store.py` |
 | 评分与条件信号 | `test_strategy_scoring.py`、`test_custom_signals_factor_conditions.py` |
-| 统计函数 | `test_stats_v2.py` |
-| 研究与矩阵 | `backtest/test_factor_batch.py`、`backtest/test_factor_metrics.py`、`backtest/test_factor_rank_research.py` |
-| 前端检验 | `frontend/src/pages/backtest/FactorDiscovery.test.tsx` |
+| 点时财务因子 | `test_fundamental_factors.py`、`test_financial_versions.py` |
 
 修改公式或统计口径时，用固定样本数值断言覆盖 null、零方差、预热、缺列和时间边界；扩展研究设想时再补对应行为验证。

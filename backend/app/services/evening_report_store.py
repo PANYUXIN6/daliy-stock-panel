@@ -64,6 +64,11 @@ def read_json(path: Path) -> dict | None:
         return None
 
 
+def is_live_original(report: dict) -> bool:
+    # 盘后已提交的 D 日任务可在午夜后定稿。
+    return report.get('kind') == 'original' and report.get('mode', 'live') == 'live'
+
+
 def discard_stale_abnormal_move(observation: dict) -> None:
     """只在读取副本上淘汰过期的异动快照。"""
     move = observation.get('abnormal_move')
@@ -184,13 +189,10 @@ class EveningReportStore:
                 if isinstance(watch, dict) and isinstance(watch.get('items'), list) and watch['items']
                 else None
             )
-            if consolidation_items:
-                refresh_report_moves(
-                    self.root.parent, day, result["records"],
-                    consolidation_items=consolidation_items,
-                )
-            else:
-                refresh_report_moves(self.root.parent, day, result["records"])
+            refresh_report_moves(
+                self.root.parent, day, result["records"],
+                consolidation_items=consolidation_items,
+            )
         return result
 
     def has_original(self, day: str) -> bool:

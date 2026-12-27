@@ -770,7 +770,6 @@ it('五池为空时仍独立展示强势整理观察区，含突破单列、观�
       breakout_count: 1,
       new_count: 1,
       overlap_count: 0,
-      standalone_count: 3,
     },
     items: [
       consolidationItem({
@@ -853,7 +852,6 @@ it('同股已入 W 池时只在 W 池行附形态标签，独立区不重复展�
       breakout_count: 0,
       new_count: 1,
       overlap_count: 1,
-      standalone_count: 1,
     },
     items: [
       consolidationItem({ symbol: '300508.SZ', name: '维宏股份', selected_pool: 'W' }),
@@ -909,7 +907,7 @@ it('禁止开仓时仍展示 P 池观察区且不展示交易预案', async () =
   }
   report.consolidation_watch = {
     rule_version: 'consolidation-v1',
-    summary: { total_count: 1, watch_count: 1, breakout_count: 0, new_count: 0, overlap_count: 0, standalone_count: 1 },
+    summary: { total_count: 1, watch_count: 1, breakout_count: 0, new_count: 0, overlap_count: 0 },
     items: [consolidationItem()],
   }
   mocks.get.mockResolvedValue(report)
@@ -930,14 +928,14 @@ it('历史旧报告缺 consolidation_watch 时正常渲染，items 为空时展�
   dayWithWatch.date = dayWithWatch.trade_date = '2026-12-23'
   dayWithWatch.consolidation_watch = {
     rule_version: 'consolidation-v1',
-    summary: { total_count: 1, watch_count: 1, breakout_count: 0, new_count: 0, overlap_count: 0, standalone_count: 1 },
+    summary: { total_count: 1, watch_count: 1, breakout_count: 0, new_count: 0, overlap_count: 0 },
     items: [consolidationItem()],
   }
   const dayEmptyWatch = fixture('v1')
   dayEmptyWatch.date = dayEmptyWatch.trade_date = '2026-12-22'
   dayEmptyWatch.consolidation_watch = {
     rule_version: 'consolidation-v1',
-    summary: { total_count: 0, watch_count: 0, breakout_count: 0, new_count: 0, overlap_count: 0, standalone_count: 0 },
+    summary: { total_count: 0, watch_count: 0, breakout_count: 0, new_count: 0, overlap_count: 0 },
     items: [],
   }
   const legacyDay = fixture('v1')

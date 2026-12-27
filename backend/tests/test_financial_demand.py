@@ -229,7 +229,6 @@ def test_financial_fetch_requires_admin_while_guest_can_read_local(env, monkeypa
         assert client.post("/api/financials/fetch", json=payload).status_code == 401
         client.cookies.set("tf_session", guest_token)
         assert client.post("/api/financials/fetch", json=payload).status_code == 403
-        assert client.post("/api/financials/sync/income").status_code == 403
         assert env.fetch.call_count == 0
         client.cookies.set("tf_session", admin_token)
         response = client.post("/api/financials/fetch", json=payload)
@@ -240,8 +239,6 @@ def test_financial_fetch_requires_admin_while_guest_can_read_local(env, monkeypa
         assert client.post("/api/financials/fetch", json=payload, headers={"Origin": "https://foreign.test"}).status_code == 403
         assert client.post("/api/financials/fetch", json=payload).json()["reused"] is True
         assert env.fetch.call_count == 1
-        monkeypatch.setattr(financial_sync, "_financial_is_custom", lambda: True)
-        assert client.post("/api/financials/sync/all").status_code == 410
         client.cookies.set("tf_session", guest_token)
         assert client.get("/api/financials/income", params={"symbol": "600000.SH"}).json()["data"]
 

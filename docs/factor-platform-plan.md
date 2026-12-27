@@ -16,55 +16,38 @@
 
 目录元数据来自 `backend/app/factors/registry.py`。当前内置因子、个人公式、复合因子和扩展字段共用目录与依赖解析；不在文档中维护固定数量或复制整份因子清单。
 
-## 2. 页面与导航
+## 2. 因子模块与现行入口
 
-`frontend/src/pages/Factors.tsx` 承载 `/factors`，tab 状态存于 URL：
+因子注册表、公式 DSL、点时财务因子与试算模块位于 `backend/app/factors/`，供策略评分（`GET /api/screener/scoring-columns`）、信号条件（`GET /api/custom-signals/options`）和策略包导入校验复用。
 
-| 参数 | 页面 | 实现 |
-| --- | --- | --- |
-| `tab=inspect`（默认） | 批量／单因子检验 | `pages/backtest/FactorDiscovery.tsx`、`FactorBacktest.tsx` |
-| `tab=library` | 因子目录与详情 | `pages/factors/FactorLibrary.tsx` |
-| `tab=editor` | 公式编辑、校验与试算 | `pages/factors/FactorEditor.tsx` |
-| `tab=composite` | 成员权重组合 | `pages/factors/FactorComposite.tsx` |
-| `tab=mining` | 因子与策略挖掘 | `pages/backtest/MiningWorkbench.tsx` |
+## 3. 历史检验与挖掘口径（参考）
 
-因子库“去检验”使用 `?tab=inspect&focus=<id>`；编辑使用 `?tab=editor&edit=<id>`。`/backtest?tab=factor`、`/backtest?tab=mining` 和 `/mining` 的兼容跳转保留已有查询参数。
+### 3.1 检验口径
 
-因子页和回测页共用 `ResearchCandidatesDialog`。管理员可将候选带入策略回测页复测；候选定义与存储由 `backtest/candidates.py` 管理，不能因前端搬动入口而改变历史配置。
+原单因子与批量检验用于计算 Rank IC、分层净值、多空、覆盖率、换手及分年／衰减／分环境结果。虚拟、自定义、复合因子均通过共享物化路径补齐依赖。
 
-## 3. 检验
+财务依赖按需准备，时间可用性由财报版本门控；读取已有结果不自动补数。
 
-### 3.1 计算入口
+### 3.2 因子预设与分组
 
-单因子与批量检验调用 `/api/backtest/factor/run` 和 `/batch`，由 `FactorBacktestService` 计算 Rank IC、分层净值、多空、覆盖率、换手及分年／衰减／分环境结果。虚拟、自定义、复合因子先通过共享物化路径补齐依赖。
+因子预设按注册表分组动态生成，数量随当前目录变化。
 
-财务依赖在显式研究任务中按需准备，时间可用性仍由财报版本门控；读取已有研究结果不自动补数。成本、资产类型、时间窗口、调仓频率和权重方式属于研究配置，保存候选时继续保留。
+### 3.3 结果判读参考
 
-### 3.2 选择与预设
+历史检验按以下经验门槛展示徽章：
 
-检验页提供全面、快速、趋势动量、超跌反转、量价资金和财务价值预设。它们从接口目录按分组生成，数量随当前目录变化；搜索只过滤展示，手工选择保留在当前配置中。
+- 有 NW t 时：显著性为 `|t|≥2` 且 q 缺失或 `q≤0.1`；预测力为 `|IC|≥0.02`。两者均满足为有效，只满足其一为边缘。
+- 无 NW t 时：退回 `|IC|≥0.02`、`|IR|≥0.3` 的经验规则，两者均满足为有效，只满足其一为边缘。
 
-### 3.3 结果判读
+经验阈值和统计显著性不能证明样本外持续有效。多空为理论组合，A 股可执行性和成交约束须另行模拟验证。
 
-`FactorDiscovery.tsx::verdictOf` 当前按下列条件展示徽章：
+### 3.4 自动挖掘口径
 
-- 有 NW t 时：显著性为 `|t|≥2` 且 q 缺失或 `q≤0.1`；预测力为 `|IC|≥0.02`。两者均满足显示有效，只满足其一显示边缘。
-- 无 NW t 时：退回 `|IC|≥0.02`、`|IR|≥0.3` 的经验规则，两者均满足显示有效，只满足其一显示边缘。
-- 计算失败单独显示错误；其他结果显示无效。
+自动挖掘的组合筛选、相关性剪枝、束搜索、嵌套样本外和晋升口径记录见 [挖掘说明](mining.md)。
 
-t/q 由后端计算，徽章由前端根据这些数值推导，并非服务端返回 verdict。经验阈值和统计显著性不能证明样本外持续有效。多空为理论组合，A 股可执行性和成交约束仍需策略回测。
+### 3.5 因子方向
 
-### 3.4 单因子与候选
-
-批量结果可进入单因子详情并返回，研究结果可保存为候选。单因子图表和表格复用检验引擎输出，不另写计算公式；候选保存不等于晋升或自动交易。
-
-### 3.5 自动挖掘
-
-检验页可发起 `/api/backtest/mining/auto`。`services/auto_mining.py` 先按所选门槛筛选因子并记录达标清单和失败原因，再复用相关性剪枝、束搜索、嵌套样本外和晋升规则。组合搜索本身不依赖 LLM；任务执行与恢复见 [挖掘说明](mining.md)。
-
-### 3.6 因子方向
-
-结果中的方向取本次样本 `ic_mean` 符号：正值表示值大看多，负值表示值小看多，空值和错误不显示。它描述当前样本，不是因子永久方向。注册表默认 `direction=none`，策略可通过 `scoring_directions` 明确覆盖。
+结果中的方向取样本 `ic_mean` 符号：正值表示值大看多，负值表示值小看多，空值和错误不显示。它描述当前样本，不是因子永久方向。注册表默认 `direction=none`，策略可通过 `scoring_directions` 明确覆盖。
 
 ## 4. 因子库与公式编辑
 
@@ -103,6 +86,6 @@ t/q 由后端计算，徽章由前端根据这些数值推导，并非服务端�
 
 ## 8. 维护与验证
 
-前端请求与类型在 `frontend/src/lib/api.ts`，查询键在 `queryKeys.ts`。改动后按 [维护约定](../CONTRIBUTING.md#9-验证矩阵) 选择定向验证；后端公式、目录、存储、统计和研究测试入口见 [研究口径](factor-system-design.md#13-定向验证入口)，前端现有 `FactorDiscovery.test.tsx`。
+前端请求与类型在 `frontend/src/lib/api.ts`，查询键在 `queryKeys.ts`。改动后按 [维护约定](../CONTRIBUTING.md#9-验证矩阵) 选择定向验证；后端公式、目录、存储与评分测试入口见 [研究口径](factor-system-design.md#13-定向验证入口)。
 
 源码检查用于确认接口和路径；公式或交互变更还需对应的数值与页面验证。

@@ -20,8 +20,8 @@
 ### 2.1 技术栈
 
 - 后端：Python 3.11+、FastAPI、Pydantic v2、Polars、DuckDB、PyArrow。
-- 回测边界允许使用 pandas；业务数据计算优先使用 Polars。`vectorbt` 是可选依赖，不得让未安装它的主流程失效。
-- 前端：React 18、TypeScript、Vite、TanStack Query、Tailwind CSS、ECharts、lightweight-charts。
+- 业务数据计算优先使用 Polars。
+- 前端：React 18、TypeScript、Vite、TanStack Query、Tailwind CSS、ECharts。
 - 包管理和验证命令：后端使用 `uv`，前端使用 `pnpm`。
 
 ### 2.2 主数据流
@@ -31,7 +31,7 @@
   -> services 同步、校验与标准化
   -> DataStore / KlineRepository / Parquet
   -> indicators pipeline 生成 enriched 数据
-  -> 策略 / 监控 / 回测 / 分析服务
+  -> 策略 / 监控 / 晚报 / 分析服务
   -> FastAPI API / SSE
   -> frontend API 类型 + TanStack Query
   -> 页面和共享组件
@@ -50,7 +50,6 @@
 | `backend/app/plugins/` | 插件发现、加载和插件协议 | 插件失败不得破坏未启用插件的主流程 |
 | `backend/app/indicators/` | 指标计算和 enriched 流水线 | 保持向量化，明确原始价、复权价和输出单位 |
 | `backend/app/strategy/` | 策略注册、执行、监控和 AI 策略 | 内置与自定义策略尽量共享执行契约，不能各自形成不同口径 |
-| `backend/app/backtest/` | 回测、优化、步进优化和 worker | 严格隔离信号生成与成交模拟，防止未来函数 |
 | `frontend/src/lib/api.ts` | 前端 API 请求和类型契约 | 后端契约变化必须同步更新类型与调用方 |
 | `frontend/src/lib/queryKeys.ts` | TanStack Query 查询键 | 查询键集中维护，不在组件内拼出平行键 |
 | `frontend/src/lib/useSharedQueries.ts` 等 | 跨页面共享查询 | 相同数据优先共享缓存，避免每张卡片重复请求 |
@@ -100,7 +99,7 @@
 
 ## 4. 数据源与能力路由
 
-数据源已经插件化。任何通用功能都必须通过 provider 能力和标准化数据集访问数据，不能把 TickFlow SDK 调用硬编码到策略、监控、回测、API 或前端流程中。
+数据源已经插件化。任何通用功能都必须通过 provider 能力和标准化数据集访问数据，不能把 TickFlow SDK 调用硬编码到策略、监控、分析、API 或前端流程中。
 
 - 使用现有的 `get_provider()`、`provider_has_dataset()` 和 preferences 路由能力。
 - 支持的数据集包括但不限于 `daily`、`adj_factor`、`minute`、`full_minute`（盘中全市场分钟落盘）、`realtime`、`depth5`、`financial`；新增数据集应先定义清晰的输入输出契约。
@@ -144,19 +143,9 @@
 - 通知文案使用用户可理解的中文名称，不泄漏内部枚举名、模块名或调试字段。
 - 同一事件的去重、冷却和恢复状态必须可测试，重启后的行为要与持久化设计一致。
 
-### 5.3 回测、优化与步进优化
-
-- 信号生成和成交模拟是两个阶段。必须明确区分信号时间、可成交时间和使用的价格。
-- 严禁未来函数：交易日只能使用当时已经公开且可获得的数据。
-- 股票规则需保持 T+1、手续费、滑点、涨跌停不可成交等约束；新成交选项不得绕过这些规则。
-- 日线回测不能声称“信号触发瞬间成交”。分钟精确成交只有在分钟数据完整覆盖目标窗口时才能启用。
-- 卖出信号的“当日收盘”“次日开盘”“次分钟开盘”等选项必须分别测试时间对齐和边界数据缺失。
-- 优化和步进优化共享矩阵时，矩阵必须覆盖每个 fold 的完整窗口；缓存键必须包含会改变矩阵结果的输入。
-- 修改选股、评分或排序逻辑时，同时核对历史策略结果、回测交易记录和 UI 展示是否使用同一候选集和排序方向。
-
 ## 6. 缓存、并发与性能
 
-项目同时存在仓库缓存、enriched 历史缓存、实时聚合、筛选缓存、策略结果缓存、回测矩阵缓存、mtime 缓存、SSE 和前端 TanStack Query。修改读写路径时必须列出受影响的缓存层。
+项目同时存在仓库缓存、enriched 历史缓存、实时聚合、筛选缓存、策略结果缓存、mtime 缓存、SSE 和前端 TanStack Query。修改读写路径时必须列出受影响的缓存层。
 
 ### 6.1 缓存一致性
 
@@ -213,7 +202,6 @@
 | 数据源或插件 | provider 契约测试、缺少能力、空数据、字段/单位标准化测试 |
 | 指标、复权、换手率、涨跌停 | 固定样本数值断言，覆盖历史边界和降级路径 |
 | 策略或监控 | 参数变更、缓存失效、资产切换、重启/并发相关路径 |
-| 回测 | 信号日与成交日、T+1、费用、滑点、不可成交、数据缺口 |
 | 缓存或性能 | 命中/失效测试、并发快照测试；必要时提供前后基准 |
 | 前端组件或页面 | `pnpm build`，并手工检查加载、空、错、切换和实时刷新状态 |
 | 前后端契约同时变化 | 后端定向测试 + 前端构建 + 对应页面联调 |

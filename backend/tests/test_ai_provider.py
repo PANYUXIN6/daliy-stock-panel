@@ -374,7 +374,7 @@ def test_check_input_budget_passes_within_window(monkeypatch):
 @pytest.mark.asyncio
 async def test_generate_ai_text_clamps_max_tokens_to_config_cap(monkeypatch):
     captured: dict = {}
-    monkeypatch.setattr(ai_provider, "is_codex_cli_provider", lambda: False)
+    monkeypatch.setattr(ai_provider, "current_ai_provider", lambda: ai_provider.OPENAI_COMPAT_PROVIDER)
     monkeypatch.setattr(ai_provider, "current_ai_max_output_tokens", lambda: 3000)
     monkeypatch.setattr(ai_provider, "current_ai_context_window", lambda: 64000)
 
@@ -394,7 +394,7 @@ async def test_generate_ai_text_clamps_max_tokens_to_config_cap(monkeypatch):
 async def test_generate_ai_text_default_cap_and_none_passthrough(monkeypatch):
     """默认 3000 且被钳制; 显式 None 贯穿为不限制。"""
     captured: dict = {}
-    monkeypatch.setattr(ai_provider, "is_codex_cli_provider", lambda: False)
+    monkeypatch.setattr(ai_provider, "current_ai_provider", lambda: ai_provider.OPENAI_COMPAT_PROVIDER)
     monkeypatch.setattr(ai_provider, "current_ai_max_output_tokens", lambda: 4000)
     monkeypatch.setattr(ai_provider, "current_ai_context_window", lambda: 64000)
 
@@ -543,6 +543,6 @@ async def test_iter_openai_text_rejects_stream_without_content():
 # Legacy CLI configurations remain unavailable through the public status API.
 
 
-def test_codex_cli_status_never_launches_process(monkeypatch):
+def test_unsupported_provider_never_launches_process(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("CLI launched"))
-    assert ai_provider.codex_cli_available() is False
+    assert ai_provider.ai_configured("codex_cli") is False

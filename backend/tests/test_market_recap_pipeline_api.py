@@ -138,14 +138,15 @@ def test_prechecks_fail_before_creating_orphan_credit_tasks(pipeline_api_client,
         "check_slice_availability",
         lambda _dir, _day: {"evening_report_available": True, "degraded_without_evening_report": False},
     )
-    assert recap_pipeline.try_acquire_run("2026-10-20") is True
+    lock_token = recap_pipeline.acquire_run("2026-10-20")
+    assert lock_token is not None
     try:
         resp3 = client.post("/api/market-recap/pipeline/run", json={"as_of": "2026-10-20"})
         assert resp3.status_code == 409
         assert resp3.json()["code"] == "PIPELINE_ALREADY_RUNNING"
         assert _count_credit_tasks(tmp_path) == 0
     finally:
-        recap_pipeline.release_run("2026-10-20")
+        recap_pipeline.release_run("2026-10-20", owner=lock_token)
 
 
 def test_admin_pipeline_run_rerun_push_and_guest_shared_read(pipeline_api_client, monkeypatch):
@@ -433,7 +434,6 @@ async def test_asgi_abc_lock_handoff_prevents_concurrent_entry(tmp_path, monkeyp
         # 1) 启动 A；当 A 生成器结束但外层 ASGI 响应尚未退出 finally 时，锁仍由 A 持有，B 必须返回 409
         task_a = asyncio.create_task(client.post("/api/market-recap/pipeline/run", json={"as_of": as_of}))
         await asyncio.wait_for(a_paused_in_outer_finally.wait(), timeout=5.0)
-        assert recap_pipeline.is_date_running(as_of) is True
         resp_b_early = await client.post("/api/market-recap/pipeline/run", json={"as_of": as_of})
         assert resp_b_early.status_code == 409
         assert resp_b_early.json()["code"] == "PIPELINE_ALREADY_RUNNING"
@@ -452,7 +452,6 @@ async def test_asgi_abc_lock_handoff_prevents_concurrent_entry(tmp_path, monkeyp
         assert resp_a.status_code == 200
 
         # 此时 B 仍在运行，锁必须仍归 B 持有 -> C 返回 409 PIPELINE_ALREADY_RUNNING
-        assert recap_pipeline.is_date_running(as_of) is True
         resp_c_conflict = await client.post("/api/market-recap/pipeline/run", json={"as_of": as_of})
         assert resp_c_conflict.status_code == 409
         assert resp_c_conflict.json()["code"] == "PIPELINE_ALREADY_RUNNING"
@@ -461,13 +460,11 @@ async def test_asgi_abc_lock_handoff_prevents_concurrent_entry(tmp_path, monkeyp
         release_b.set()
         resp_b = await asyncio.wait_for(task_b, timeout=5.0)
         assert resp_b.status_code == 200
-        assert recap_pipeline.is_date_running(as_of) is False
 
         active_phase["mode"] = "C"
         active_phase["idx"] = 0
         resp_c_ok = await client.post("/api/market-recap/pipeline/run", json={"as_of": as_of})
         assert resp_c_ok.status_code == 200
-        assert recap_pipeline.is_date_running(as_of) is False
 
 
 def test_pipeline_dates_exposes_latest_available_trade_date_on_weekend(pipeline_api_client, monkeypatch):

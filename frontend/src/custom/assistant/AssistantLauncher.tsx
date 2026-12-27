@@ -30,7 +30,6 @@ const PAGE_LABELS: Record<string, string> = {
   '/sector-review': '板块复盘',
   '/etf-flow': 'ETF资金看板',
   '/paper': '模拟盘',
-  '/dev': '开发工具',
   '/watchlist': '自选',
   '/screener': '策略',
   '/stock-analysis': '个股分析',

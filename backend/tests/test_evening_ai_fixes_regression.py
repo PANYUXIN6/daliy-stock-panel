@@ -254,7 +254,7 @@ def test_assistant_evening_report_exposes_v3_fields_and_refreshes_once(tmp_path,
     refresh_calls: list[tuple[str, int]] = []
     monkeypatch.setattr(
         abnormal_moves, "refresh_report_moves",
-        lambda _root, d, recs: refresh_calls.append((d, len(recs))),
+        lambda _root, d, recs, **_kw: refresh_calls.append((d, len(recs))),
     )
     monkeypatch.setattr(er_tool, "cn_today", lambda: date(2026, 10, 15))
     monkeypatch.setattr(evening_report_jobs, "status", lambda _root, _d: {"status": "published"})

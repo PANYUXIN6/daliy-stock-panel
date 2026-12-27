@@ -20,14 +20,13 @@ UID_B = 'b' * 32
 def test_background_users_skip_idle_engines_but_keep_offline_tasks(tmp_path, monkeypatch):
     from unittest.mock import Mock
 
-    from app.services import auth, preferences
+    from app.services import auth, user_deletion  # noqa: F401
     from app.services.user_runtime import UserRuntimeRegistry
     from app.strategy import monitor_rules, paper
 
     users = [{'id': UID_A, 'role': 'admin'}, {'id': UID_B, 'role': 'user'}]
     monkeypatch.setattr(auth, 'get_store', lambda root: SimpleNamespace(list_active_users=lambda: users))
     monkeypatch.setattr(monitor_rules, 'load_all', lambda root: [])
-    monkeypatch.setattr(preferences, 'get_strategy_monitor_enabled', lambda: False)
     registry = UserRuntimeRegistry(SimpleNamespace(repo=SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))))
     get = Mock(side_effect=lambda user: SimpleNamespace(user=user))
     monkeypatch.setattr(registry, 'get', get)
@@ -90,99 +89,47 @@ def runtime_client(tmp_path, monkeypatch):
     app.state.user_runtimes.shutdown()
 
 
-@pytest.fixture
-def admin_runtime_client(runtime_client):
-    client, state, owners = runtime_client
-    token, _ = state.auth_store.login('admin', 'initial-password', 'test', '')
-    client.cookies.set('tf_session', token)
-    return client, state, list(reversed(owners))
+def _enable_manual_tasks(monkeypatch, as_of: str = '2026-10-13', *, minute_files=None):
+    from datetime import datetime
+
+    from app.market_time import CN_TZ
+    from app.services import heavy_job_limiter, review_publication, screener_tasks
+
+    monkeypatch.setattr(
+        screener_tasks, 'cn_now', lambda: datetime.fromisoformat(f'{as_of}T16:30:00').replace(tzinfo=CN_TZ),
+    )
+    monkeypatch.setattr(
+        review_publication, 'latest_strategy_publication',
+        lambda _root, _day, _asset: {'as_of': as_of, 'stock_generation': 'g1'},
+    )
+    monkeypatch.setattr(heavy_job_limiter, '_memory_admission_ok', lambda: True)
+    if minute_files is not None:
+        monkeypatch.setattr(screener_tasks, '_minute_files', lambda *_args: minute_files)
 
 
-@pytest.mark.parametrize('update,active', [
-    ({'strategy_monitor_enabled': False}, set()),
-    ({'strategy_monitor_ids': ['trusted_two']}, {'trusted_two'}),
-])
-def test_monitor_preferences_reload_only_the_current_users_rules(admin_runtime_client, tmp_path, update, active):
-    from app.services import preferences
-    from app.strategy import monitor_rules
+def _run_manual_task(client, strategy_id: str, as_of: str = '2026-10-13') -> dict:
+    import time
 
-    client, state, owners = admin_runtime_client
-    monitors = []
-    for owner in owners:
-        with user_scope(owner):
-            preferences.set_realtime_monitor_config({
-                'strategy_monitor_enabled': True, 'strategy_monitor_ids': ['trusted_one'],
-            })
-        monitor = state.user_runtimes.get(owner).monitor_engine
-        with user_scope(owner):
-            monitor.evaluate(pl.DataFrame({'symbol': ['X'], 'close': [10.0]}))
-        assert set(monitor.latest_strategy_results()) == ({'trusted_one'} if owner.role == 'admin' else set())
-        monitors.append(monitor)
-    response = client.put('/api/settings/preferences/realtime-monitor', json=update)
-    assert response.status_code == 200, response.text
-    with user_scope(owners[0]):
-        rules = monitor_rules.load_all(tmp_path)
-        assert {rule['strategy_id'] for rule in rules if rule['enabled']} == active
-        if active:
-            assert monitor_rules.load_one(tmp_path, 'mr_strategy_trusted_two')['name'] == '策略监控 · 可信测试策略'
-    assert {rule['strategy_id'] for rule in monitors[0].rules.values()} == active
-    assert monitors[0].latest_strategy_results() == {}
-    with user_scope(owners[1]):
-        assert monitor_rules.load_one(tmp_path, 'mr_strategy_trusted_one')['enabled'] is True
-        assert preferences.get_strategy_monitor_enabled() is True
-    assert monitors[1].rules == {}
-    assert monitors[1].latest_strategy_results() == {}
-
-
-def test_runtime_reconciles_previously_disabled_monitors(runtime_client, tmp_path):
-    from app.services import preferences
-    from app.strategy import monitor_rules
-
-    _client, state, owners = runtime_client
-    with user_scope(owners[0]):
-        preferences.set_realtime_monitor_config({
-            'strategy_monitor_enabled': False, 'strategy_monitor_ids': ['trusted_one'],
-        })
-        monitor_rules.migrate_strategy_monitors(tmp_path, ['trusted_one'], {'trusted_one': '旧规则'})
-    monitor = state.user_runtimes.get(owners[0]).monitor_engine
-    with user_scope(owners[0]):
-        assert monitor_rules.load_one(tmp_path, 'mr_strategy_trusted_one')['enabled'] is False
-    assert monitor.has_rule_type('strategy') is False
-
-
-@pytest.mark.parametrize('initialized', [False, True])
-def test_monitor_preferences_report_reload_failure_and_allow_retry(admin_runtime_client, tmp_path, monkeypatch, initialized):
-    from app.services import preferences
-    from app.strategy import monitor_rules
-
-    client, state, owners = admin_runtime_client
-    with user_scope(owners[0]):
-        preferences.set_realtime_monitor_config({
-            'strategy_monitor_enabled': True, 'strategy_monitor_ids': ['trusted_one'],
-        })
-        monitor_rules.migrate_strategy_monitors(tmp_path, ['trusted_one'], {'trusted_one': '旧规则'})
-    monitor = state.user_runtimes.get(owners[0]).monitor_engine if initialized else None
-
-    def fail_reload(_rules):
-        raise RuntimeError('reload failed')
-
-    def fail_initialization(*_args):
-        raise OSError('migration failed')
-
-    with monkeypatch.context() as patch:
-        if initialized:
-            patch.setattr(monitor, 'set_rules', fail_reload)
+    response = client.post(f'/api/screener/tasks/{strategy_id}', json={'as_of': as_of})
+    assert response.status_code in (200, 202), response.text
+    task = response.json().get('task')
+    if task is not None:
+        run_id = task['run_id']
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            status = client.get(f'/api/screener/run-status/{run_id}').json()
+            if status['done']:
+                assert not status['error'] and not status['errors'], status
+                break
+            time.sleep(0.01)
         else:
-            patch.setattr(monitor_rules, 'migrate_strategy_monitors', fail_initialization)
-        response = client.put('/api/settings/preferences/realtime-monitor', json={'strategy_monitor_enabled': False})
-    assert response.status_code == 503
-    with user_scope(owners[0]):
-        assert preferences.get_strategy_monitor_enabled() is False
-    if initialized:
-        assert monitor.has_rule_type('strategy') is True
-    retried = client.put('/api/settings/preferences/realtime-monitor', json={'strategy_monitor_enabled': False})
-    assert retried.status_code == 200, retried.text
-    assert state.user_runtimes.get(owners[0]).monitor_engine.has_rule_type('strategy') is False
+            pytest.fail(f'manual task {strategy_id} did not finish')
+    cached = client.get(
+        f'/api/screener/cached-result/{strategy_id}',
+        params={'manual': 'true', 'as_of': as_of},
+    )
+    assert cached.status_code == 200, cached.text
+    return cached.json()['result']
 
 
 @pytest.mark.parametrize('source', ['custom', 'ai', 'composite'])
@@ -212,7 +159,7 @@ def test_web_cannot_load_or_run_archived_personal_python(runtime_client, tmp_pat
         asset_type='stock', timeframe='1d', as_of=date(2026, 10, 13),
         current=pl.DataFrame({'symbol': ['X'], 'close': [10.0]}),
     ))
-    response = client.post('/api/screener/run_preset', json={'strategy_id': sid, 'as_of': '2026-10-13'})
+    response = client.post(f'/api/screener/tasks/{sid}', json={'as_of': '2026-10-13'})
     assert response.status_code == 404, response.text
     assert imported == []
     listing = client.get('/api/strategies')
@@ -229,6 +176,7 @@ def test_web_composite_still_saves_and_runs_trusted_children(runtime_client, tmp
     from app.strategy.engine import StrategyDataContext
 
     client, _state, owners = runtime_client
+    _enable_manual_tasks(monkeypatch)
     imported = []
     archive = tmp_path / 'users' / owners[0].id / 'strategies' / 'composite' / 'archived_runtime.py'
     code = (_runtime_strategy_code('archived_runtime') + '\nIMPORT_PROBE = pl.lit(731503)\n').encode('utf-8')
@@ -263,9 +211,8 @@ def test_web_composite_still_saves_and_runs_trusted_children(runtime_client, tmp
     reloaded = client.post('/api/strategies/reload')
     assert reloaded.status_code == 200, reloaded.text
     for sid in ('trusted_one', 'composite_private'):
-        result = client.post('/api/screener/run_preset', json={'strategy_id': sid, 'as_of': '2026-10-13'})
-        assert result.status_code == 200, result.text
-        assert [row['symbol'] for row in result.json()['rows']] == ['X']
+        result = _run_manual_task(client, sid)
+        assert [row['symbol'] for row in result['rows']] == ['X']
     updated = client.post('/api/strategies/composite/save', json={
         'strategy_id': 'composite_private', 'name': '更新叠加', 'mode': 'update',
         'children': [{'strategy_id': 'trusted_two', 'weight': 1.0}],
@@ -274,11 +221,10 @@ def test_web_composite_still_saves_and_runs_trusted_children(runtime_client, tmp
     reloaded = client.post('/api/strategies/reload')
     assert reloaded.status_code == 200, reloaded.text
     assert client.get('/api/strategies/composite_private').json()['name'] == '更新叠加'
-    result = client.post('/api/screener/run_preset', json={'strategy_id': 'composite_private', 'as_of': '2026-10-13'})
-    assert result.status_code == 200, result.text
-    assert result.json()['rows'] == []
-    assert client.post('/api/screener/run_preset', json={
-        'strategy_id': 'archived_runtime', 'as_of': '2026-10-13',
+    result = _run_manual_task(client, 'composite_private')
+    assert result['rows'] == []
+    assert client.post('/api/screener/tasks/archived_runtime', json={
+        'as_of': '2026-10-13',
     }).status_code == 404
     assert imported == []
     if archive_kind != 'absent':
@@ -315,6 +261,7 @@ def test_runtime_minute_strategy_keeps_personal_declarative_signals(runtime_clie
     from app.strategy.engine import StrategyDataContext
 
     client, _state, owners = runtime_client
+    _enable_manual_tasks(monkeypatch, minute_files=[['kline_minute/date=2026-10-13/part.parquet', 100, 1]])
     trusted = tmp_path / 'strategies' / 'templates' / 'trusted_minute.py'
     trusted.write_text('''import polars as pl
 META = {"id": "trusted_minute", "name": "分钟测试", "asset_types": ["stock"], "timeframes": ["1m"]}
@@ -336,13 +283,10 @@ def filter_minute_history(df, params):
         'volume': [100.0, 100.0], 'amount': [90000.0, 110000.0],
     })
     monkeypatch.setattr(ScreenerService, 'build_strategy_context', lambda *args, **kwargs: StrategyDataContext(
-        asset_type='stock', timeframe='1m', as_of=date(2026, 10, 13), history=bars,
+        asset_type='stock', timeframe='1m', as_of=date(2026, 10, 13), current=bars, history=bars,
     ))
-    result = client.post('/api/screener/run_preset', json={
-        'strategy_id': 'trusted_minute', 'as_of': '2026-10-13', 'timeframe': '1m',
-    })
-    assert result.status_code == 200, result.text
-    assert [(row['symbol'], row['close']) for row in result.json()['rows']] == [('X', 11.0)]
+    result = _run_manual_task(client, 'trusted_minute')
+    assert [(row['symbol'], row['close']) for row in result['rows']] == [('X', 11.0)]
 
 
 def test_migration_is_initial_owner_only_and_never_overwrites(tmp_path):

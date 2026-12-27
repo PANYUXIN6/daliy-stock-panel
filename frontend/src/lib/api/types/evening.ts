@@ -207,9 +207,6 @@ export interface ConsolidationWatchSummary {
   breakout_count: number
   new_count: number
   overlap_count: number
-  standalone_count: number
-  skipped_missing_count?: number
-  unverified_anchor_missing_count?: number
 }
 
 export interface ConsolidationWatchItem {

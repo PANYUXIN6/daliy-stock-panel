@@ -50,7 +50,7 @@ class _FakeEngine:
     def reload(self):
         self.reloads += 1
 
-    def list_strategies(self, include_research=False):
+    def list_strategies(self):
         return [{"id": "builtin_1", "name": "内置", "description": "", "tags": [],
                  "asset_types": ["stock"], "timeframes": ["1d"], "execution_backend": "polars_expr",
                  "source": "builtin", "params": []}]

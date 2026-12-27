@@ -279,6 +279,9 @@ async def _application_lifespan(app: FastAPI):
         app.state.user_runtimes.shutdown()
         if app.state.scheduler:
             app.state.scheduler.shutdown(wait=False)
+        from app.services.evening_report_jobs import shutdown_background_recap_tasks
+
+        await shutdown_background_recap_tasks()
         ps = getattr(app.state, "pull_scheduler", None)
         if ps:
             ps.stop()
@@ -402,8 +405,6 @@ def create_app(role: str | None = None) -> FastAPI:
     app.middleware("http")(proxy_middleware)
 
     from app.services.auth_access import install_auth_middleware
-    from app.services.business_access import business_middleware
-    app.middleware("http")(business_middleware)
     install_auth_middleware(app)
 
     # Browser writes use same-origin cookies; authentication enforces Origin/Referer.
@@ -474,32 +475,6 @@ def create_app(role: str | None = None) -> FastAPI:
         )
 
     from app.tickflow.capabilities import CapabilityDenied
-
-
-    @app.get("/api/openapi.json", include_in_schema=False)
-    async def openapi_contract_view(tier: str = "a"):
-        """Tier A 契约视图: 只保留对外开放 (Token 可达) 的端点 = 稳定承诺面。
-
-        开放清单的权威来源是 api_gateway 的规则表 — 规则表即契约, 单源维护。
-        二开方以此生成客户端; 未出现在此视图的端点属内部实现, 随时变化。
-        """
-        spec = app.openapi()
-        if tier == "a":
-            from app.services import api_gateway
-
-            kept_paths: dict = {}
-            for path, ops in spec.get("paths", {}).items():
-                kept_ops = {}
-                for method, op in ops.items():
-                    if method in ("get", "post", "put", "delete", "patch") and api_gateway.required_scope(
-                        method.upper(), path,
-                    ):
-                        kept_ops[method] = op
-                if kept_ops:
-                    kept_paths[path] = kept_ops
-            spec = {**spec, "paths": kept_paths, "x-tier": "a"}
-        return JSONResponse(spec)
-
 
     @app.exception_handler(CapabilityDenied)
     async def capability_denied_handler(request: Request, exc: CapabilityDenied) -> JSONResponse:

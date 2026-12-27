@@ -24,7 +24,7 @@ from app.services.ai_metering import (
 
 OPENAI_COMPAT_PROVIDER = "openai_compat"
 OPENAI_PROVIDER = "openai"
-CODEX_CLI_PROVIDER = "codex_cli"
+_SUPPORTED_PROVIDERS = frozenset({OPENAI_COMPAT_PROVIDER, OPENAI_PROVIDER})
 OPENAI_DEFAULT_REASONING_EFFORT = "high"
 
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
@@ -213,10 +213,6 @@ def _check_input_budget(
         )
 
 
-def is_codex_cli_provider(provider: str | None = None) -> bool:
-    return (provider or current_ai_provider()) == CODEX_CLI_PROVIDER
-
-
 _VERSION_SEGMENT_RE = re.compile(r"/v\d+(?:\.\d+)?$", re.IGNORECASE)
 
 
@@ -235,16 +231,11 @@ def normalize_openai_base_url(url: str) -> str:
     return f"{base}/v1"
 
 
-def codex_cli_available() -> bool:
-    """Local CLI execution is disabled for the multi-user server."""
-    return False
-
-
 def ai_configured(provider: str | None = None) -> bool:
     if secrets_store.is_personal_ai_user():
         return bool(secrets_store.get_personal_ai_key())
     provider = provider or current_ai_provider()
-    if is_codex_cli_provider(provider):
+    if provider not in _SUPPORTED_PROVIDERS:
         return False
     return bool(secrets_store.get_ai_key())
 
@@ -265,8 +256,8 @@ async def generate_ai_text(
     """
     max_tokens = _resolve_max_tokens(max_tokens)
     _check_input_budget(messages, max_tokens=max_tokens)
-    if is_codex_cli_provider():
-        raise RuntimeError("本地 Codex CLI 模式已停用，请配置模型 API")
+    if current_ai_provider() not in _SUPPORTED_PROVIDERS:
+        raise RuntimeError("当前 AI 供应商已停用或不受支持，请配置模型 API")
     return await _run_openai_once(
         messages,
         temperature=temperature,
@@ -292,8 +283,8 @@ async def stream_ai_text(
     """
     max_tokens = _resolve_max_tokens(max_tokens)
     _check_input_budget(messages, max_tokens=max_tokens)
-    if is_codex_cli_provider():
-        raise RuntimeError("本地 Codex CLI 模式已停用，请配置模型 API")
+    if current_ai_provider() not in _SUPPORTED_PROVIDERS:
+        raise RuntimeError("当前 AI 供应商已停用或不受支持，请配置模型 API")
 
     async for chunk in _stream_openai(
         messages,

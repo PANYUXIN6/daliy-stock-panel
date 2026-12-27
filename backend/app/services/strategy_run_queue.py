@@ -1,21 +1,15 @@
-"""策略 run_all 渐进式执行 — 单飞后台执行 + 快策略先返回。
+"""选股任务队列 — 单飞后台执行与状态查询。
 
-页面进入策略页时 run_all 全量跑需要 ~2 分钟, 用户只能盯着空卡片等。此模块把
-执行拆成「提交取得任务编号 + 后台计算 + 状态查询」:
+此模块把选股执行拆分为「提交取得任务编号 + 后台计算 + 状态查询」：
 
-- 全局同一时刻只执行一个选股任务 (包括单策略、分钟和 run_all),
-  按用户轮转调度; 相同 key (资产/周期/日期/策略集) 的重复请求
-  直接搭车现有执行, 不重复算。
-- 按历史耗时升序执行: 页面提交立即返回任务编号，快策略先完成，
-  慢策略留在后台继续；原有调用方仍可短暂等待首批结果。
-- 每个策略算完立刻增量写入 strategy_cache, 前端轮询任务状态获知完成或失败，
-  并刷新 cached-summary 逐个点亮卡片数字。
+- 全局同一时刻只执行一个选股任务，按用户轮转调度；相同 key
+  （资产/周期/日期/策略集）的重复请求直接搭车现有执行，不重复计算。
+- 通过任务状态接口暴露运行进度、完成或失败结果，支持取消排队及在途任务。
 """
 from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import time
 import uuid
@@ -26,63 +20,14 @@ from contextvars import copy_context
 from copy import deepcopy
 from pathlib import Path
 
-from app.services.private_storage import private_path
 from app.services.task_scheduler import TaskScheduler
 from app.services.user_context import current_user, user_scope
 
 logger = logging.getLogger(__name__)
 
-_TIMINGS_FILENAME = "strategy_run_timings.json"
-_timings_lock = threading.Lock()
 _STATUS_TTL = 30 * 60
 _MAX_COMPLETED_STATUSES = 256
 _CAPACITY_WAIT_TIMEOUT_S = 300.0
-
-
-def _timings_path(data_dir: Path) -> Path:
-    return private_path(data_dir, "user_data", _TIMINGS_FILENAME)
-
-
-def load_run_timings(data_dir: Path) -> dict[str, float]:
-    """读取各策略上次执行耗时 (ms); 无文件/损坏时返回空。"""
-    with _timings_lock:
-        try:
-            data = json.loads(_timings_path(data_dir).read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError, OSError):
-            return {}
-    if not isinstance(data, dict):
-        return {}
-    return {str(k): float(v) for k, v in data.items() if isinstance(v, (int, float))}
-
-
-def record_run_timings(data_dir: Path, elapsed_ms: dict[str, float]) -> None:
-    """批量记录策略耗时 (ms), 与已有文件合并后原子重写。"""
-    if not elapsed_ms:
-        return
-    with _timings_lock:
-        path = _timings_path(data_dir)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        merged: dict[str, float] = {}
-        try:
-            old = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(old, dict):
-                merged = {str(k): float(v) for k, v in old.items() if isinstance(v, (int, float))}
-        except (FileNotFoundError, ValueError, OSError):
-            pass
-        merged.update({sid: float(ms) for sid, ms in elapsed_ms.items()})
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(merged, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, path)
-
-
-def order_strategy_ids(all_ids: list[str], timings: dict[str, float]) -> list[str]:
-    """快策略先算: 有历史耗时的按耗时升序, 未知耗时的保持原顺序排在后面。"""
-    known = sorted(
-        (timings[sid], i, sid) for i, sid in enumerate(all_ids) if sid in timings
-    )
-    known_ids = {sid for _, _, sid in known}
-    unknown = [sid for sid in all_ids if sid not in known_ids]
-    return [sid for _, _, sid in known] + unknown
 
 
 class StrategyRunHandle:
@@ -306,7 +251,7 @@ class StrategyRunManager:
             # require an exclusive reservation; nested loads reuse this slot.
             handle.set_phase("waiting")
             with shared_heavy_job_limiter.slot(
-                "exclusive", timeout=_CAPACITY_WAIT_TIMEOUT_S, cancel_event=handle.cancel_event,
+                timeout=_CAPACITY_WAIT_TIMEOUT_S, cancel_event=handle.cancel_event,
             ):
                 handle.checkpoint()
                 handle.set_phase("running")

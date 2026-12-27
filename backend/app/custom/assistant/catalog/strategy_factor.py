@@ -15,9 +15,9 @@ from .common import (
 logger = logging.getLogger(__name__)
 
 def list_strategies(engine) -> dict[str, Any]:
-    """序列化策略目录: StrategyEngine.list_strategies(include_research=True) 精简视图。"""
+    """序列化策略目录: StrategyEngine.list_strategies() 精简视图。"""
     strategies = []
-    for meta in engine.list_strategies(include_research=True):
+    for meta in engine.list_strategies():
         strategies.append(
             {
                 "id": meta.get("id"),
@@ -121,7 +121,7 @@ TOOLS = (
         "guest",
         handler=_list_strategies,
         parameters=parameters({}, []),
-        model_description="检索已加载的策略目录 (含 research_only 研究模板)。返回策略 id、名称、描述、标签、适用资产/周期、可调参数与执行后端, 用于参考已有策略或路由。",
+        model_description="检索已加载的策略目录。返回策略 id、名称、描述、标签、适用资产/周期、可调参数与执行后端, 用于参考已有策略或路由。",
         prompt_guidance="查询可用选股策略用 list_strategies。",
         summarizer=_summarize_list_strategies,
     ),

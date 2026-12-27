@@ -12,24 +12,29 @@ def observation(row, key):
     return next(o for o in row["sentiment"]["observations"] if o["key"] == key)
 
 
+def _series(rows):
+    now = so.cn_now()
+    return so._build_observations(rows, str(now.date()), now.hour >= 15)
+
+
 def test_fixed_window_no_future_and_revision_cache():
     rows = [dict(date=date(2020, 1, 1) + timedelta(days=i), method_version=so.VERSION,
                  exclude_st=True, is_complete_day=True, total_count=10, up_pct=i) for i in range(510)]
-    result = so.observations_series(rows)
+    result = _series(rows)
     assert observation(result[499], "up_pct")["percentile"] is None
     assert observation(result[500], "up_pct")["percentile"] == 100
     assert observation(result[509], "up_pct")["extreme_streak"] == 10
     assert observation(result[509], "up_pct")["change_5d"] == 5
-    assert so.observations_series(rows[:505])[-1] == result[504]
+    assert _series(rows[:505])[-1] == result[504]
     rows[509]["up_pct"] = 0
-    assert observation(so.observations_series(rows)[-1], "up_pct")["percentile"] == 0
+    assert observation(_series(rows)[-1], "up_pct")["percentile"] == 0
 
 
 def test_intraday_not_ranked_or_added_to_history(monkeypatch):
     monkeypatch.setattr(so, "cn_now", lambda: datetime(2022, 1, 1, 10))
     rows = [dict(date=date(2022, 1, 1)-timedelta(days=500-i), method_version=so.VERSION,
                  is_complete_day=True, up_pct=i) for i in range(501)]
-    last = so.observations_series(rows)[-1]
+    last = _series(rows)[-1]
     assert last["sentiment"]["coverage"]["is_complete_day"] is False
     assert observation(last, "up_pct")["percentile"] is None
 
@@ -61,11 +66,11 @@ def test_old_method_and_st_change_not_ranked():
     rows = [dict(date=date(2020, 1, 1)+timedelta(days=i), method_version=so.VERSION,
                  exclude_st=True, is_complete_day=True, up_pct=0) for i in range(501)]
     rows[-1]["exclude_st"] = False
-    last = so.observations_series(rows)[-1]
+    last = _series(rows)[-1]
     assert observation(last, "up_pct")["percentile"] is None
     assert observation(last, "up_pct")["history_sample_count"] == 0
     del rows[-1]["method_version"]
-    assert so.observations_series(rows)[-1]["sentiment"]["coverage"]["method_current"] is False
+    assert _series(rows)[-1]["sentiment"]["coverage"]["method_current"] is False
 
 
 def test_overview_uses_identical_persisted_statistics(tmp_path, monkeypatch):
@@ -81,7 +86,7 @@ def test_overview_uses_identical_persisted_statistics(tmp_path, monkeypatch):
     monkeypatch.setattr(overview, "_dimension_rank", lambda *a, **kw: {"leading": [], "lagging": []})
     monkeypatch.setattr(preferences, "get_sentiment_exclude_st", lambda: True)
     result = overview.build_market_overview(repo)
-    assert result["sentiment"] == so.observations_series(daily.to_dicts())[-1]["sentiment"]
+    assert result["sentiment"] == _series(daily.to_dicts())[-1]["sentiment"]
     assert result["emotion"]["score"] is None
 
 
@@ -124,7 +129,7 @@ def test_latest_overview_uses_previous_drawable_radar_until_today_is_confirmed(t
 
 
 def test_history_api_ranks_before_query_and_file_cache_invalidates(tmp_path):
-    from app.api.regime import regime_history, regime_latest
+    from app.api.regime import regime_history, regime_observations
     rows = [dict(date=date(2020, 1, 1)+timedelta(days=i), method_version=so.VERSION,
                  exclude_st=True, is_complete_day=True, up_pct=i) for i in range(501)]
     rb.upsert_regime_history(tmp_path, pl.DataFrame(rows))
@@ -132,7 +137,7 @@ def test_history_api_ranks_before_query_and_file_cache_invalidates(tmp_path):
     day = rows[-1]["date"]
     result = regime_history(request, start=day, end=day, limit=120)["rows"][0]
     assert observation(result, "up_pct")["percentile"] == 100
-    assert result["sentiment"] == regime_latest(request)["row"]["sentiment"]
+    assert result["sentiment"] == regime_observations(request)["sentiment"]
     rows[-1]["up_pct"] = -1
     rb.upsert_regime_history(tmp_path, pl.DataFrame([rows[-1]]))
     result = regime_history(request, start=day, end=day, limit=120)["rows"][0]
@@ -142,12 +147,12 @@ def test_history_api_ranks_before_query_and_file_cache_invalidates(tmp_path):
 def test_midrank_constant_and_discrete_series():
     rows = [dict(date=date(2020, 1, 1) + timedelta(days=i), method_version=so.VERSION,
                  exclude_st=True, is_complete_day=True, limit_down=0) for i in range(501)]
-    obs = observation(so.observations_series(rows)[-1], "limit_down")
+    obs = observation(_series(rows)[-1], "limit_down")
     assert obs["percentile"] == 50
     assert obs["extreme_streak"] == 0
     for row in rows[:250]:
         row["limit_down"] = 1
-    assert observation(so.observations_series(rows)[-1], "limit_down")["percentile"] == 25
+    assert observation(_series(rows)[-1], "limit_down")["percentile"] == 25
 
 
 def test_invalid_volume_and_partial_signal_values_are_not_zero():
@@ -164,7 +169,7 @@ def test_invalid_volume_and_partial_signal_values_are_not_zero():
 
 def test_missing_breadth_has_no_directional_context():
     row = dict(date="2020-01-01", method_version=so.VERSION, up_count=0, down_count=0)
-    assert so.observations_series([row])[0]["sentiment"]["context"] == []
+    assert _series([row])[0]["sentiment"]["context"] == []
 
 
 def test_selected_cache_isolated_and_no_whole_history_serialization(tmp_path, monkeypatch):
@@ -202,9 +207,9 @@ def test_history_only_last_observation_and_api_nan_safe(tmp_path, monkeypatch):
 def test_amount_window_excludes_unclosed_history():
     rows = [dict(date=date(2020, 1, 1) + timedelta(days=i), method_version=so.VERSION,
                  exclude_st=True, is_complete_day=True, total_amount=100.) for i in range(20)]
-    assert observation(so.observations_series(rows)[-1], "amount_ratio_5_20")["value"] == 1
+    assert observation(_series(rows)[-1], "amount_ratio_5_20")["value"] == 1
     rows[3]["is_complete_day"] = False
-    missing = observation(so.observations_series(rows)[-1], "amount_ratio_5_20")
+    missing = observation(_series(rows)[-1], "amount_ratio_5_20")
     assert missing["value"] is None
     assert "当前有效19/20日" in missing["missing_reason"]
     assert "2020-01-04收盘口径未确认" in missing["missing_reason"]
@@ -212,7 +217,7 @@ def test_amount_window_excludes_unclosed_history():
     # Replacing the source with a confirmed close restores the ratio, while
     # its historical percentile still needs the separate 500-day window.
     rows[3]["is_complete_day"] = True
-    restored = observation(so.observations_series(rows)[-1], "amount_ratio_5_20")
+    restored = observation(_series(rows)[-1], "amount_ratio_5_20")
     assert restored["value"] == 1
     assert restored["missing_reason"] is None
     assert "当前有效0/500日" in restored["percentile_reason"]
@@ -227,14 +232,14 @@ def test_amount_gap_explains_the_required_repair(change, reason):
     rows = [dict(date=date(2020, 1, 1) + timedelta(days=i), method_version=so.VERSION,
                  exclude_st=True, is_complete_day=True, total_amount=100.) for i in range(20)]
     rows[3].update(change)
-    obs = observation(so.observations_series(rows)[-1], "amount_ratio_5_20")
+    obs = observation(_series(rows)[-1], "amount_ratio_5_20")
     assert obs["value"] is None
     assert "当前有效19/20日" in obs["missing_reason"]
     assert reason in obs["missing_reason"]
 
 
 def test_changed_st_marks_raw_history_and_recompute_stale(tmp_path, monkeypatch):
-    from app.api.regime import regime_history, regime_latest
+    from app.api.regime import regime_history, regime_observations
     from app.services import preferences
     day = date(2020, 1, 1)
     rb.upsert_regime_history(tmp_path, pl.DataFrame([dict(date=day, method_version=so.VERSION,
@@ -244,10 +249,11 @@ def test_changed_st_marks_raw_history_and_recompute_stale(tmp_path, monkeypatch)
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)))
     monkeypatch.setattr(preferences, "get_sentiment_exclude_st", lambda: True)
     assert regime_history(request, limit=120)["rows"][0]["method_current"] is True
+    assert regime_observations(request)["sentiment"]["coverage"]["method_current"] is True
     assert rb.detect_stale_dates(tmp_path, repo) == []
     monkeypatch.setattr(preferences, "get_sentiment_exclude_st", lambda: False)
     assert regime_history(request, limit=120)["rows"][0]["method_current"] is False
-    assert regime_latest(request)["row"]["method_current"] is False
+    assert regime_observations(request)["sentiment"]["coverage"]["method_current"] is False
     assert rb.detect_stale_dates(tmp_path, repo) == [day]
 
 
@@ -424,12 +430,12 @@ def test_unknown_or_unclosed_record_is_not_a_rank_sample(complete):
                  exclude_st=True, is_complete_day=True, up_pct=0.) for i in range(502)]
     rows[500]["is_complete_day"] = complete
     rows[500]["up_pct"] = 100.
-    result = so.observations_series(rows)
+    result = _series(rows)
     assert result[500]["sentiment"]["coverage"]["is_complete_day"] is False
     assert observation(result[500], "up_pct")["percentile"] is None
     assert observation(result[501], "up_pct")["history_sample_count"] == 499
     del rows[500]["is_complete_day"]
-    assert so.observations_series(rows)[500]["sentiment"]["coverage"]["is_complete_day"] is False
+    assert _series(rows)[500]["sentiment"]["coverage"]["is_complete_day"] is False
 
 
 @pytest.mark.parametrize("snapshot_hour,newer_formal_day", [

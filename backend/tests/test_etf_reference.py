@@ -486,7 +486,7 @@ def test_real_pending_cancel_blocks_automatic_retry_before_service_entry(cancell
 
     rt = cancellation_runtime
     limiter = shared_heavy_job_limiter
-    assert limiter.acquire("exclusive", timeout=0)
+    assert limiter.acquire(timeout=0)
 
     async def scenario():
         try:
@@ -503,7 +503,7 @@ def test_real_pending_cancel_blocks_automatic_retry_before_service_entry(cancell
             assert rt.calls == []
             assert rt.store.get(first["job_id"])["outcome"] == "cancelled"
         finally:
-            limiter.release("exclusive")
+            limiter.release()
             rt.gate.set()
         rt.now[0] = rt.now[0].replace(hour=17)
         automatic = await ref.run_scheduled(rt.repo)

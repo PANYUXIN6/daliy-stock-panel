@@ -783,7 +783,7 @@ def run_with_capacity(job_id: str, fn: Callable[[], _Result]) -> _Result:
         if isinstance(configured, (int, float)) and configured > 0:
             wait_s = configured
     try:
-        with shared_heavy_job_limiter.slot("exclusive", timeout=wait_s, cancel_event=cancel_event):
+        with shared_heavy_job_limiter.slot(timeout=wait_s, cancel_event=cancel_event):
             if is_cancelled(job_id):
                 raise JobCancelledError(job_id)
             job_store.start(job_id)

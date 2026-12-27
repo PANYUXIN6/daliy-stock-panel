@@ -287,17 +287,22 @@ ABNORMAL_RISK_LABELS = frozenset({
 })
 
 
-def abnormal_risk_notes(move: dict | None, board: str | None = None) -> list[str]:
-    """根据异动推演结果生成统一风险提示文案（供晚报 P 池生成与历史视图补数共用）。"""
+def abnormal_risk_notes(
+    move: dict | None,
+    board: str | None = None,
+    *,
+    include_severe: bool = True,
+) -> list[str]:
+    """根据异动推演结果生成统一风险提示文案（供晚报主线观察、P 池生成与历史视图补数共用）。"""
     if not move:
         return []
     risks: list[str] = []
     status = move.get("status")
-    if status == "severe_triggered":
+    if include_severe and status == "severe_triggered":
         risks.append("严重异动")
     elif status == "ordinary_triggered":
         risks.append("一般异动")
-    if (move.get("key_monitoring") or {}).get("active"):
+    if include_severe and (move.get("key_monitoring") or {}).get("active"):
         risks.append("重点监控期间")
     windows = move.get("windows") or {}
     if any(0.7 <= (windows.get(k) or {}).get("closeness", 0) < 1 for k in ("10d", "30d", "same_dir_10d")):
@@ -305,12 +310,14 @@ def abnormal_risk_notes(move: dict | None, board: str | None = None) -> list[str
     headroom = move.get("next_day_headroom") or {}
     if headroom.get("status") == "known":
         half_limit = 0.10 if board == "chinext" else 0.05
+        severe_hd = headroom.get("severe_headroom_pct")
         if headroom.get("d1_limit_triggers_severe"):
             risks.append("次日涨停触及严重异动")
         elif (
-            isinstance(headroom.get("severe_headroom_pct"), (int, float))
-            and isfinite(headroom["severe_headroom_pct"])
-            and headroom["severe_headroom_pct"] < half_limit
+            isinstance(severe_hd, (int, float))
+            and not isinstance(severe_hd, bool)
+            and isfinite(severe_hd)
+            and severe_hd < half_limit
         ):
             risks.append("严重异动空间受限")
     return risks

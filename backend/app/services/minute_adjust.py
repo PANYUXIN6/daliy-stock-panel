@@ -60,11 +60,6 @@ def mark_minute_basis_raw(data_dir: Path | str) -> None:
     p.touch()
 
 
-def minute_fetch_adjust(data_dir: Path | str) -> str:
-    """TickFlow 分钟拉取的 adjust 参数: 已迁移 → 'none' (原始), 否则 'forward' (旧行为)。"""
-    return "none" if minute_basis_is_raw(data_dir) else "forward"
-
-
 def _factor_table_dir(data_dir: Path, asset_type: str) -> Path:
     return data_dir / ("adj_factor_etf" if asset_type == "etf" else "adj_factor")
 

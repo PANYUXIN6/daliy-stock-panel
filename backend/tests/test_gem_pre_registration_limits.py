@@ -13,10 +13,10 @@ import polars as pl
 import pytest
 
 from app.price_limits import (
-    numpy_price_limit_matrix,
     polars_is_risk_warning_name,
     polars_price_limit_pct,
     price_limit_pct,
+    write_numpy_price_limit_matrix,
 )
 
 BEFORE = date(2020, 8, 21)
@@ -59,4 +59,10 @@ def test_polars_and_numpy_gem_limit_before_registration():
     ])
     polars_values = panel["pct"].to_numpy().reshape(len(dates), len(symbols))
     np.testing.assert_allclose(polars_values, expected)
-    np.testing.assert_allclose(numpy_price_limit_matrix(dates, symbols, names), expected, rtol=1e-6)
+    np.testing.assert_allclose(
+        write_numpy_price_limit_matrix(
+            np.empty((len(dates), len(symbols)), dtype=np.float32), dates, symbols, names,
+        ),
+        expected,
+        rtol=1e-6,
+    )

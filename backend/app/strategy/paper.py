@@ -257,26 +257,6 @@ def list_account_ids(data_dir: Path) -> list[str]:
     return [aid for _, aid in sorted(out)]
 
 
-def list_accounts(data_dir: Path) -> list[dict]:
-    """账户列表 (带最新净值摘要, 供切换器展示)。"""
-    out: list[dict] = []
-    for aid in list_account_ids(data_dir):
-        acc = get_account(data_dir, aid)
-        if acc is None:
-            continue
-        nav = load_nav(data_dir, aid)
-        out.append({
-            "id": acc["id"],
-            "name": acc.get("name", acc["id"]),
-            "status": acc.get("status", "active"),
-            "initial_cash": acc.get("initial_cash"),
-            "cash": acc.get("cash"),
-            "latest_nav": nav[-1]["nav"] if nav else acc.get("cash"),
-            "created_at": acc.get("created_at"),
-        })
-    return out
-
-
 def update_settings(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID, **fields) -> dict:
     """更新账户设置 (涨跌停排队 / 费用三参数); 未知字段忽略。返回更新后账户。
 
@@ -661,18 +641,6 @@ def _materialize(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
     """由台账重建 positions.json (每次成交后调用, 保持物化缓存与台账一致)。"""
     positions, _cash = replay_positions(data_dir, account_id=account_id)
     _write_positions(data_dir, positions, account_id)
-
-
-def rebuild_positions(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> dict[str, dict]:
-    """修复兜底: 强制由台账重建物化持仓。"""
-    with PAPER_LOCK:
-        positions, cash = replay_positions(data_dir, account_id=account_id)
-        acc = get_account(data_dir, account_id)
-        if acc is not None:
-            acc["cash"] = cash
-            save_account(data_dir, acc, account_id)
-        _write_positions(data_dir, positions, account_id)
-        return positions
 
 
 # ── 撮合 ────────────────────────────────────────────────

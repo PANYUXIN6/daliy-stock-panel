@@ -547,10 +547,6 @@ def is_configured() -> bool:
     return get_store().configured()
 
 
-def is_valid_session(token: str) -> bool:
-    return get_store().session(token) is not None
-
-
 def require_current_session() -> dict:
     """Recheck identity before delayed user actions; captured contexts aren't credentials."""
     from app.services.user_context import current_user

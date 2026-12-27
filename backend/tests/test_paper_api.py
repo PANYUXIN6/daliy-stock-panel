@@ -42,7 +42,7 @@ def test_multi_account_isolation_and_settings(client: TestClient):
     assert r.status_code == 200 and r.json()["account"]["name"] == "策略A"
 
     # 账户列表
-    ids = {a["id"] for a in client.get("/api/paper/accounts").json()["accounts"]}
+    ids = {a["account"] for a in client.get("/api/paper/compare").json()["accounts"]}
     assert ids == {"default", "acc_a"}
 
     # 订单隔离: 同一笔下单只出现在对应账户

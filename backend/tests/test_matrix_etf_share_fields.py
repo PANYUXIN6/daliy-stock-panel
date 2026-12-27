@@ -1,43 +1,65 @@
 """ETF/指数策略依赖解析与运行期基础过滤不得依赖股票专属字段。"""
 from __future__ import annotations
 
-from pathlib import Path
+from types import SimpleNamespace
 
 from app.strategy.dependencies import StrategyDependencyResolver, _basic_filter_for_asset
-from app.strategy.engine import DEFAULT_BASIC_FILTER, StrategyEngine
-
-_BUILTIN = Path(__file__).resolve().parents[1] / "app" / "strategy" / "builtin"
+from app.strategy.engine import DEFAULT_BASIC_FILTER
 
 
-def _engine() -> StrategyEngine:
-    return StrategyEngine(strategy_dirs=[_BUILTIN, _BUILTIN.parent / "custom"])
+class _TurnoverMatrixStrategy:
+    def required_fields(self) -> tuple[str, ...]:
+        return ("turnover_rate",)
+
+    def required_signals(self) -> tuple[str, ...]:
+        return ()
+
+    def required_fields_for_params(self, params: dict) -> tuple[str, ...]:
+        scoring = params.get("scoring") or {}
+        return tuple(scoring) if isinstance(scoring, dict) else ()
+
+    def required_warmup_bars(self, params: dict) -> int:
+        return 1
 
 
-def _resolve_research_plan(engine: StrategyEngine, asset_type: str = "stock"):
-    research = engine.get("factor_rank_research")
+def _stub_strategy() -> SimpleNamespace:
+    return SimpleNamespace(
+        meta={"id": "stub_matrix", "scoring": {}},
+        basic_filter={**DEFAULT_BASIC_FILTER, "market_cap_min": 5e9},
+        entry_signals=[],
+        exit_signals=[],
+        required_features=(),
+        required_signals=(),
+        execution_backend="matrix_native",
+        matrix_strategy=_TurnoverMatrixStrategy(),
+        composite=None,
+    )
+
+
+def _resolve_plan(asset_type: str = "stock"):
+    strategy = _stub_strategy()
     return StrategyDependencyResolver().resolve(
-        research,
+        strategy,
         params={
             "scoring": {"turnover_rate": 1.0},
             "directions": {"turnover_rate": "high"},
         },
-        basic_filter=dict(research.basic_filter),
-        entry_signals=research.entry_signals,
-        exit_signals=research.exit_signals,
+        basic_filter=dict(strategy.basic_filter),
+        entry_signals=strategy.entry_signals,
+        exit_signals=strategy.exit_signals,
         overrides={},
         asset_type=asset_type,
     )
 
 
 def test_etf_plan_does_not_require_share_fields():
-    engine = _engine()
-    assert engine.get("factor_rank_research").basic_filter.get("market_cap_min") is not None
+    assert _stub_strategy().basic_filter.get("market_cap_min") is not None
 
-    etf_plan = _resolve_research_plan(engine, asset_type="etf")
+    etf_plan = _resolve_plan(asset_type="etf")
     assert "total_shares" not in etf_plan.instrument_columns
     assert "float_shares" not in etf_plan.instrument_columns
 
-    stock_plan = _resolve_research_plan(engine, asset_type="stock")
+    stock_plan = _resolve_plan(asset_type="stock")
     assert "total_shares" in stock_plan.instrument_columns
 
 

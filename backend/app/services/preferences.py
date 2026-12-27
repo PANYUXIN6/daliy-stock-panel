@@ -23,7 +23,6 @@ logger = logging.getLogger(__name__)
 PERSONAL_KEYS = frozenset({
     "watchlist_groups_in_nav", "nav_order", "nav_hidden", "watchlist_columns",
     "screener_result_columns", "dashboard_layout", "sse_refresh_pages",
-    "strategy_monitor_enabled", "strategy_monitor_ids", "screener_auto_run",
     "webhook_enabled_default", "webhook_default_channels", "monitor_ext_fields",
     "market_recap_system_prompt", "stock_info_bar_fields",
 })
@@ -404,16 +403,6 @@ def get_pipeline_pull_index() -> bool:
     return load().get("pipeline_pull_index", True)
 
 
-def get_pipeline_regime_enabled() -> bool:
-    """盘后管道是否自动计算市场环境(regime)。默认 False。
-
-    regime 是本地聚合计算(非拉取), 首次/regime 表为空时需全量回填多日,
-    内存与耗时较高, 故默认关闭; 用户可在数据页「市场环境」卡片设置里开启,
-    或直接在该页面点「重算」手动触发(不受此开关影响)。
-    """
-    return load().get("pipeline_regime_enabled", False)
-
-
 # regime 全量回填分批参数范围:
 # - batch_days: 每批目标交易日数。越小内存越省、批次越多越慢; ma20 需 20 交易日,
 #   故下限 25(留 warmup 余量), 上限 500(约 2 年)。
@@ -707,36 +696,6 @@ SSE_REFRESH_PAGES_DEFAULT = {
 }
 
 
-# ===== 盘中实时行情范围 (独立于盘后管道范围) =====
-# 指数不在其中: 展示层固定核心四只 (app.services.index_const), 不开放配置。
-
-
-def get_realtime_pull_stock() -> bool:
-    return load().get("realtime_pull_stock", True)
-
-
-def get_realtime_pull_etf() -> bool:
-    # 老用户兼容: ETF 实时默认关闭，避免升级后请求量/写盘量突然增加。
-    return load().get("realtime_pull_etf", False)
-
-
-def set_realtime_quote_scope(cfg: dict) -> dict:
-    updates = {}
-    for key in ("realtime_pull_stock", "realtime_pull_etf"):
-        if key in cfg and cfg[key] is not None:
-            updates[key] = bool(cfg[key])
-    if updates:
-        save(updates)
-    return get_realtime_quote_scope()
-
-
-def get_realtime_quote_scope() -> dict:
-    return {
-        "realtime_pull_stock": get_realtime_pull_stock(),
-        "realtime_pull_etf": get_realtime_pull_etf(),
-    }
-
-
 def get_sse_refresh_pages() -> dict[str, bool]:
     """返回每个页面的 SSE 刷新开关。"""
     stored = load().get("sse_refresh_pages", {})
@@ -744,11 +703,6 @@ def get_sse_refresh_pages() -> dict[str, bool]:
     result = dict(SSE_REFRESH_PAGES_DEFAULT)
     result.update(stored)
     return result
-
-
-def get_strategy_monitor_enabled() -> bool:
-    """策略告警评估总开关。"""
-    return load().get("strategy_monitor_enabled", False)
 
 
 def get_feishu_webhook_url() -> str:
@@ -936,27 +890,11 @@ def set_webhook_default_channels(channels: list[str]) -> list[str]:
     return cleaned
 
 
-def get_screener_auto_run() -> bool:
-    """选股页进入时是否自动运行所有策略 (获取命中数)。默认开。"""
-    return load().get("screener_auto_run", True)
-
-
-def get_strategy_monitor_ids() -> list[str]:
-    """返回监控池中的策略 ID。"""
-    return load().get("strategy_monitor_ids", [])
-
-
 def set_realtime_monitor_config(cfg: dict) -> dict:
     """批量更新实时监控配置。"""
     updates = {}
     if "sse_refresh_pages" in cfg:
         updates["sse_refresh_pages"] = cfg["sse_refresh_pages"]
-    if "strategy_monitor_enabled" in cfg:
-        updates["strategy_monitor_enabled"] = cfg["strategy_monitor_enabled"]
-    if "strategy_monitor_ids" in cfg:
-        updates["strategy_monitor_ids"] = cfg["strategy_monitor_ids"]
-    if "screener_auto_run" in cfg:
-        updates["screener_auto_run"] = bool(cfg["screener_auto_run"])
     if "minute_intraday_refresh" in cfg:
         updates["minute_intraday_refresh"] = bool(cfg["minute_intraday_refresh"])
     if "minute_intraday_refresh_interval" in cfg:
@@ -986,9 +924,6 @@ def get_realtime_monitor_config() -> dict:
     """返回完整的实时监控配置。"""
     return {
         "sse_refresh_pages": get_sse_refresh_pages(),
-        "strategy_monitor_enabled": get_strategy_monitor_enabled(),
-        "strategy_monitor_ids": get_strategy_monitor_ids(),
-        "screener_auto_run": get_screener_auto_run(),
         "minute_intraday_refresh": get_minute_intraday_refresh(),
         "minute_intraday_refresh_interval": get_minute_intraday_refresh_interval(),
         "minute_refresh_enabled": get_minute_refresh_enabled(),

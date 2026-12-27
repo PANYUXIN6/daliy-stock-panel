@@ -1,16 +1,13 @@
 from datetime import date, datetime
 
-import numpy as np
 import polars as pl
 import pytest
 
 from app.factors.fundamentals import (
     attach_fundamental_factors,
-    build_fundamental_matrices,
     load_fundamental_snapshot,
 )
 from app.services.financial_versions import record_versions
-from app.strategy.matrix import build_market_data_matrix
 
 
 def _row(period="2025-06-30", updated="2025-08-15", **values):
@@ -32,15 +29,7 @@ def _values(tmp_path, dates, names):
         "close": [5.] * len(dates), "raw_close": [10.] * len(dates), "volume": [100.] * len(dates),
     })
     snapshot = load_fundamental_snapshot(tmp_path)
-    attached = attach_fundamental_factors(panel, snapshot, names)
-    market = build_market_data_matrix(panel, field_columns={"raw_close"})
-    matrices = build_fundamental_matrices(market, snapshot, names)
-    for name in names:
-        np.testing.assert_allclose(
-            matrices[name][:, 0], [np.nan if v is None else v for v in attached[name]],
-            equal_nan=True, rtol=1e-6,
-        )
-    return attached
+    return attach_fundamental_factors(panel, snapshot, names)
 
 
 def test_revision_is_append_only_and_does_not_rewrite_old_backtest(tmp_path):
@@ -182,5 +171,3 @@ def test_missing_raw_price_does_not_fall_back_to_adjusted_price(tmp_path):
     panel = pl.DataFrame({"symbol": ["600519.SH"], "date": [date(2025, 9, 2)],
                           "open": [5.], "high": [6.], "low": [4.], "close": [5.], "volume": [100.]})
     assert attach_fundamental_factors(panel, snapshot, ["pb_latest"])["pb_latest"].item() is None
-    market = build_market_data_matrix(panel)
-    assert np.isnan(build_fundamental_matrices(market, snapshot, ["pb_latest"])["pb_latest"]).all()

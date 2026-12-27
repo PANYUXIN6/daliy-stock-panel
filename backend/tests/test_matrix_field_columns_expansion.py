@@ -1,9 +1,8 @@
 """每日信号路径的字段依赖展开回归测试。
 
-挖掘发布的 FactorRankResearchMatrixStrategy 把因子权重放在类级 SCORING,
-META["scoring"] 为空。每日信号/实时矩阵路径通过 _matrix_field_columns 决定
-矩阵字段, 必须展开 required_fields_for_params 的虚拟因子依赖
-(limit_up_count_* -> consecutive_limit_ups), 否则 compute_signals 抛
+矩阵策略若通过 required_fields_for_params 声明虚拟因子依赖
+(limit_up_count_* -> consecutive_limit_ups)，_matrix_field_columns 必须
+将其展开为底层矩阵字段，否则 compute_signals 会抛
 "MarketDataMatrix missing field: consecutive_limit_ups"。
 """
 from __future__ import annotations
@@ -11,20 +10,39 @@ from __future__ import annotations
 import types
 from datetime import date, timedelta
 
+import numpy as np
 import polars as pl
 
-from app.strategy.builtin.factor_rank_research import FactorRankResearchMatrixStrategy
 from app.strategy.engine import StrategyEngine
-from app.strategy.matrix import build_market_data_matrix
+from app.strategy.matrix import SignalMatrix, build_market_data_matrix
+
+
+class _ParamVirtualFactorMatrixStrategy:
+    def required_fields(self) -> tuple[str, ...]:
+        return ()
+
+    def required_signals(self) -> tuple[str, ...]:
+        return ()
+
+    def required_fields_for_params(self, params: dict) -> tuple[str, ...]:
+        return ("amplitude", "limit_up_count_60d")
+
+    def compute_signals(self, market, params: dict) -> SignalMatrix:
+        _ = market.field("amplitude")
+        _ = market.field("consecutive_limit_ups")
+        zeros = np.zeros(market.shape, dtype=bool)
+        return SignalMatrix(
+            entry=zeros,
+            exit=zeros,
+            score=np.zeros(market.shape, dtype=np.float32),
+            entry_signal_code=np.zeros(market.shape, dtype=np.int16),
+            exit_signal_code=np.zeros(market.shape, dtype=np.int16),
+        )
 
 
 def _mined_limit_up_strategy() -> types.SimpleNamespace:
-    strategy = FactorRankResearchMatrixStrategy(
-        {"amplitude": 2.0, "limit_up_count_60d": 1.0},
-        {"amplitude": "low", "limit_up_count_60d": "low"},
-    )
     return types.SimpleNamespace(
-        matrix_strategy=strategy,
+        matrix_strategy=_ParamVirtualFactorMatrixStrategy(),
         basic_filter=None,
         meta={"scoring": {}},
     )

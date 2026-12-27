@@ -64,10 +64,6 @@ class UpsertAnalysisMenu(BaseModel):
     order: int = 0
 
 
-class ReorderMenusReq(BaseModel):
-    ids: list[str] = Field(..., min_length=1)
-
-
 def _data_dir(request: Request) -> Path:
     return request.app.state.repo.store.data_dir
 
@@ -127,43 +123,17 @@ def _save(request: Request, menu: AnalysisMenu) -> AnalysisMenu:
     return menu
 
 
-def _default_menus(request: Request) -> list[AnalysisMenu]:
-    """自动生成的默认分析菜单。
-
-    历史上会扫描扩展数据配置,对含「概念」字段的表自动生成一个「概念分析」菜单。
-    现已关闭自动生成 —— 内置的概念分析页(/concept-analysis)已覆盖该场景,
-    自动菜单会造成导航重复。需要时用户可在「设置 → 扩展页面」手动创建。
-    """
-    return []
-
-
 @router.get("")
 def list_menus(request: Request):
-    saved = _load_saved(request)
-    saved_ids = {m.id for m in saved}
-    defaults = [m for m in _default_menus(request) if m.id not in saved_ids]
-    return {"items": _ordered(saved + defaults)}
+    return {"items": _ordered(_load_saved(request))}
 
 
 @router.get("/{menu_id}")
 def get_menu(request: Request, menu_id: str):
-    for menu in _ordered(_load_saved(request) + _default_menus(request)):
+    for menu in _ordered(_load_saved(request)):
         if menu.id == menu_id:
             return menu
     raise HTTPException(404, f"分析菜单 '{menu_id}' 不存在")
-
-
-@router.post("/reorder")
-def reorder_menus(request: Request, body: ReorderMenusReq):
-    saved = {m.id: m for m in _load_saved(request)}
-    defaults = {m.id: m for m in _default_menus(request)}
-    for idx, menu_id in enumerate(body.ids):
-        menu = saved.get(menu_id) or defaults.get(menu_id)
-        if not menu:
-            continue
-        menu.order = idx
-        _save(request, menu)
-    return {"items": _ordered(_load_saved(request))}
 
 
 @router.post("/{menu_id}")
@@ -182,6 +152,6 @@ def upsert_menu(request: Request, menu_id: str, body: UpsertAnalysisMenu):
 def delete_menu(request: Request, menu_id: str):
     p = _path(request, menu_id)
     if not p.exists():
-        raise HTTPException(404, f"分析菜单 '{menu_id}' 不存在或为默认菜单")
+        raise HTTPException(404, f"分析菜单 '{menu_id}' 不存在")
     p.unlink()
     return {"status": "deleted"}

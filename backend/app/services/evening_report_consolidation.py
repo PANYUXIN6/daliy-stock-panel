@@ -88,8 +88,6 @@ def _make_outcome(
     reason: str,
     *,
     missing_data: bool = False,
-    affected_anchor: bool = False,
-    unverified_anchor_missing: bool = False,
     detail_date: str | None = None,
     first_signal_date: str | None = None,
 ) -> dict:
@@ -99,8 +97,6 @@ def _make_outcome(
         "status": status,
         "reason": reason,
         "missing_data": missing_data,
-        "affected_anchor": affected_anchor,
-        "unverified_anchor_missing": unverified_anchor_missing,
         "detail_date": detail_date,
         "first_signal_date": first_signal_date,
     }
@@ -195,24 +191,13 @@ def _evaluate_anchor(
         return None, _make_outcome(
             anchor_date, k_total, "skipped", f"anchor_{a_err}",
             missing_data=True,
-            affected_anchor=False,
-            unverified_anchor_missing=(a_err != "halted"),
             detail_date=anchor_date,
         )
     prev_err = _check_bar_fields(rows.get(prev_day), prev_day, halted_days)
     if prev_err is not None:
-        a_row = rows[anchor_date]
-        a_chg = a_row.get("change_pct")
-        affected = bool(
-            compare(float(a_row["close"]), float(a_row["open"]), "gt") is True
-            and finite(a_chg)
-            and compare(float(a_chg), threshold, "ge") is True
-        )
         return None, _make_outcome(
             anchor_date, k_total, "skipped", f"anchor_prev_{prev_err}",
             missing_data=True,
-            affected_anchor=affected,
-            unverified_anchor_missing=False,
             detail_date=prev_day,
         )
 
@@ -243,7 +228,7 @@ def _evaluate_anchor(
         if err is not None:
             return None, _make_outcome(
                 anchor_date, k_total, "skipped", f"window_{err}",
-                missing_data=True, affected_anchor=True, detail_date=day_t,
+                missing_data=True, detail_date=day_t,
                 first_signal_date=calendar[first_signal_idx] if first_signal_idx is not None else None,
             )
 
@@ -292,7 +277,7 @@ def _evaluate_anchor(
         if any(not finite(v, positive=True) for v in prev3_vols):
             return None, _make_outcome(
                 anchor_date, k_total, "skipped", "window_invalid_prev3_volume",
-                missing_data=True, affected_anchor=True, detail_date=day_t,
+                missing_data=True, detail_date=day_t,
                 first_signal_date=calendar[first_signal_idx],
             )
         mean_prev3 = fmean(float(v) for v in prev3_vols)  # type: ignore[arg-type]
@@ -389,15 +374,7 @@ def evaluate_symbol_consolidation(
     if trade_date is not None:
         target = str(trade_date)
         cal = [d for d in cal if d <= target]
-    empty_res = {
-        "item": None,
-        "candidates": [],
-        "outcomes": [],
-        "has_missing_skip": False,
-        "has_affected_missing_skip": False,
-        "has_unverified_anchor_missing": False,
-        "skipped_reasons": [],
-    }
+    empty_res = {"item": None, "outcomes": []}
     if not cal or (trade_date is not None and cal[-1] != str(trade_date)):
         return empty_res
     if board not in ANCHOR_RETURN_THRESHOLDS:
@@ -421,17 +398,9 @@ def evaluate_symbol_consolidation(
             candidates.append(item)
 
     winner = _select_winning_candidate(candidates)
-    skipped = [o for o in outcomes if o["missing_data"]]
-    affected_skipped = [o for o in skipped if o["affected_anchor"]]
-    unverified_skipped = [o for o in skipped if o["unverified_anchor_missing"]]
     return {
         "item": winner,
-        "candidates": candidates,
         "outcomes": outcomes,
-        "has_missing_skip": bool(skipped),
-        "has_affected_missing_skip": bool(affected_skipped),
-        "has_unverified_anchor_missing": bool(unverified_skipped),
-        "skipped_reasons": skipped,
     }
 
 
@@ -459,12 +428,7 @@ def sort_consolidation_items(items: list[dict]) -> list[dict]:
     return sorted(items, key=_consolidation_sort_key)
 
 
-def build_consolidation_summary(
-    items: list[dict],
-    *,
-    skipped_missing_count: int = 0,
-    unverified_anchor_missing_count: int = 0,
-) -> dict:
+def build_consolidation_summary(items: list[dict]) -> dict:
     """根据最终观察项计算标准统计摘要。"""
     total = len(items)
     watch_count = sum(1 for it in items if it.get("state") == "watch")
@@ -477,9 +441,6 @@ def build_consolidation_summary(
         "breakout_count": breakout_count,
         "new_count": new_count,
         "overlap_count": overlap_count,
-        "standalone_count": total - overlap_count,
-        "skipped_missing_count": int(skipped_missing_count),
-        "unverified_anchor_missing_count": int(unverified_anchor_missing_count),
     }
 
 
@@ -533,16 +494,9 @@ def finalize_consolidation_watch(
         out_items.append(item)
 
     sorted_items = sort_consolidation_items(out_items)
-    prev_summary = watch.get("summary") or {}
-    skipped = int(prev_summary.get("skipped_missing_count") or 0)
-    unverified = int(prev_summary.get("unverified_anchor_missing_count") or 0)
     return {
         "rule_version": watch.get("rule_version") or RULE_VERSION,
-        "summary": build_consolidation_summary(
-            sorted_items,
-            skipped_missing_count=skipped,
-            unverified_anchor_missing_count=unverified,
-        ),
+        "summary": build_consolidation_summary(sorted_items),
         "items": sorted_items,
     }
 
@@ -571,9 +525,6 @@ def _prescreen_anchor_symbols(
         orient="row",
     )
     cols = ["symbol", "date", "open", "close", "formal"]
-    has_chg = "change_pct" in prices.columns
-    if has_chg:
-        cols.append("change_pct")
 
     sub = (
         ensure_str_date(prices.select(cols))
@@ -583,7 +534,6 @@ def _prescreen_anchor_symbols(
             pl.col("open").cast(pl.Float64, strict=False),
             pl.col("close").cast(pl.Float64, strict=False),
             pl.col("formal").cast(pl.Boolean, strict=False),
-            *([pl.col("change_pct").cast(pl.Float64, strict=False)] if has_chg else []),
         )
         .join(day_index_df, on="date", how="inner")
         .join(board_df, on="symbol", how="inner")
@@ -629,62 +579,7 @@ def _prescreen_anchor_symbols(
         & prev_ok
         & ((pl.col("close") / pl.col("_prev_close") - 1.0) >= pl.col("_thresh") - 1e-12)
     )
-    cond = direct_anchor
-    if has_chg:
-        missing_prev_anchor = (
-            candle_ok
-            & ~prev_ok
-            & pl.col("change_pct").is_finite().fill_null(False)
-            & (pl.col("change_pct") >= pl.col("_thresh") - 1e-12)
-        )
-        cond = direct_anchor | missing_prev_anchor
-    return set(sub.filter(cond)["symbol"].unique().to_list())
-
-
-_ANCHOR_REQUIRED_COLS = ("formal", "open", "high", "low", "close", "volume")
-
-
-def _count_unverified_anchor_missing(
-    prices: pl.DataFrame,
-    meta_map: Mapping[str, dict],
-    anchor_days: set[str],
-    halts: Mapping[str, set[str]],
-) -> int:
-    """向量化统计基础池中在 anchor_days 存在非停牌且缺有效正式 OHLCV 日期的去重股票数。"""
-    if not meta_map or not anchor_days:
-        return 0
-    total_anchor_days = len(anchor_days)
-    expected_by_sym = {
-        sym: total_anchor_days - len(anchor_days.intersection(halts.get(sym, ())))
-        for sym in meta_map
-    }
-    if prices.is_empty() or not ({"symbol", "date", *_ANCHOR_REQUIRED_COLS} <= set(prices.columns)):
-        return sum(1 for exp in expected_by_sym.values() if exp > 0)
-
-    anchor_list = sorted(anchor_days)
-    sub = (
-        ensure_str_date(prices.select(["symbol", "date", *_ANCHOR_REQUIRED_COLS]))
-        .filter(pl.col("symbol").is_in(list(meta_map)) & pl.col("date").is_in(anchor_list))
-        .unique(subset=["symbol", "date"], keep="last", maintain_order=True)
-    )
-    if sub.is_empty():
-        return sum(1 for exp in expected_by_sym.values() if exp > 0)
-
-    halt_pairs = [(sym, d) for sym in meta_map for d in anchor_days.intersection(halts.get(sym, ()))]
-    if halt_pairs:
-        h_df = pl.DataFrame(halt_pairs, schema={"symbol": pl.String, "date": pl.String}, orient="row")
-        sub = sub.join(h_df, on=["symbol", "date"], how="anti")
-
-    valid_expr = pl.col("formal").cast(pl.Boolean, strict=False).eq(True).fill_null(False)
-    for field in ("open", "high", "low", "close", "volume"):
-        col = pl.col(field).cast(pl.Float64, strict=False)
-        valid_expr = valid_expr & col.is_finite().fill_null(False) & (col > 0).fill_null(False)
-
-    valid_df = sub.filter(valid_expr).group_by("symbol").len(name="_valid_days")
-    valid_counts = dict(valid_df.iter_rows())
-    return sum(
-        1 for sym, exp in expected_by_sym.items() if exp > 0 and valid_counts.get(sym, 0) < exp
-    )
+    return set(sub.filter(direct_anchor)["symbol"].unique().to_list())
 
 
 def _eligible_meta_map(
@@ -720,78 +615,44 @@ def select_consolidation_watch(
     *,
     trade_date: str | None = None,
     groups: Mapping[tuple[str], pl.DataFrame] | None = None,
-    selected_pool_map: Mapping[str, str] | None = None,
-    primary_branch_map: Mapping[str, dict] | None = None,
-    financial_risks: Mapping[str, dict] | None = None,
-    abnormal_moves: Mapping[str, dict] | None = None,
-    extra_risks: Mapping[str, list[str]] | None = None,
-    exclude_confirmed_financial_risk: bool = True,
     cancel_check: Callable[[], None] | None = None,
 ) -> dict:
     """批量识别晚报强势整理观察池（P 池），返回标准结构（rule_version / summary / items）。"""
     check = cancel_check or (lambda: None)
     check()
+    empty = {
+        "rule_version": RULE_VERSION,
+        "summary": build_consolidation_summary([]),
+        "items": [],
+    }
     cal = [str(d) for d in calendar]
     if trade_date is not None:
         target = str(trade_date)
         cal = [d for d in cal if d <= target]
     if not cal or (trade_date is not None and cal[-1] != str(trade_date)):
-        return {
-            "rule_version": RULE_VERSION,
-            "summary": build_consolidation_summary([], skipped_missing_count=0),
-            "items": [],
-        }
+        return empty
 
     target_day = cal[-1]
     d_idx = len(cal) - 1
     if d_idx < MIN_SESSIONS + 1:
-        return {
-            "rule_version": RULE_VERSION,
-            "summary": build_consolidation_summary([], skipped_missing_count=0),
-            "items": [],
-        }
+        return empty
 
     norm_halts: dict[str, set[str]] = {
         str(sym): {str(d) for d in days} for sym, days in (halts or {}).items()
     }
     meta_map = _eligible_meta_map(metadata, target_day, norm_halts)
-    if not meta_map:
-        return {
-            "rule_version": RULE_VERSION,
-            "summary": build_consolidation_summary([], skipped_missing_count=0),
-            "items": [],
-        }
+    if not meta_map or prices.is_empty():
+        return empty
 
     win_start = max(0, d_idx - (MAX_SESSIONS + 1))
     cal_window = cal[win_start : d_idx + 1]
     anchor_days = set(cal[max(1, d_idx - MAX_SESSIONS) : d_idx - MIN_SESSIONS + 1])
-    unverified_anchor_missing_count = _count_unverified_anchor_missing(
-        prices, meta_map, anchor_days, norm_halts
-    )
-    if prices.is_empty():
-        return {
-            "rule_version": RULE_VERSION,
-            "summary": build_consolidation_summary(
-                [],
-                skipped_missing_count=0,
-                unverified_anchor_missing_count=unverified_anchor_missing_count,
-            ),
-            "items": [],
-        }
 
     candidate_symbols = sorted(
         _prescreen_anchor_symbols(prices, meta_map, cal_window, anchor_days, norm_halts)
     )
     if not candidate_symbols:
-        return {
-            "rule_version": RULE_VERSION,
-            "summary": build_consolidation_summary(
-                [],
-                skipped_missing_count=0,
-                unverified_anchor_missing_count=unverified_anchor_missing_count,
-            ),
-            "items": [],
-        }
+        return empty
 
     check()
     cand_groups: Mapping[tuple[str], pl.DataFrame]
@@ -805,7 +666,6 @@ def select_consolidation_watch(
 
     window_set = set(cal_window)
     items: list[dict] = []
-    skipped_missing_count = 0
     for sym in candidate_symbols:
         check()
         meta = meta_map[sym]
@@ -827,30 +687,10 @@ def select_consolidation_watch(
         )
         if res["item"] is not None:
             items.append(res["item"])
-        elif res["has_affected_missing_skip"]:
-            skipped_missing_count += 1
 
     sorted_items = sort_consolidation_items(items)
-    watch = {
+    return {
         "rule_version": RULE_VERSION,
-        "summary": build_consolidation_summary(
-            sorted_items,
-            skipped_missing_count=skipped_missing_count,
-            unverified_anchor_missing_count=unverified_anchor_missing_count,
-        ),
+        "summary": build_consolidation_summary(sorted_items),
         "items": sorted_items,
     }
-    if any(
-        arg is not None
-        for arg in (selected_pool_map, primary_branch_map, financial_risks, abnormal_moves, extra_risks)
-    ):
-        return finalize_consolidation_watch(
-            watch,
-            selected_pool_map=selected_pool_map,
-            primary_branch_map=primary_branch_map,
-            financial_risks=financial_risks,
-            abnormal_moves=abnormal_moves,
-            extra_risks=extra_risks,
-            exclude_confirmed_financial_risk=exclude_confirmed_financial_risk,
-        )
-    return watch

@@ -286,9 +286,6 @@ def test_consolidation_watch_independent_when_five_pools_empty_and_no_open():
         "breakout_count": 1,
         "new_count": 0,
         "overlap_count": 0,
-        "standalone_count": 2,
-        "skipped_missing_count": 0,
-        "unverified_anchor_missing_count": 0,
     }
     assert [it["symbol"] for it in watch["items"]] == ["300888.SZ", "600888.SH"]
     breakout, watching = watch["items"]
@@ -447,8 +444,8 @@ def test_consolidation_watch_overlap_with_mainline_c_pool_and_five_pools_unchang
     assert watch_by_sym["600888.SH"]["state"] == "watch"
     assert watch_by_sym["600888.SH"]["selected_pool"] is None
     assert watch_by_sym["600888.SH"]["primary_branch"] is None
+    assert rep_ov["consolidation_watch"]["summary"]["total_count"] == 2
     assert rep_ov["consolidation_watch"]["summary"]["overlap_count"] == 1
-    assert rep_ov["consolidation_watch"]["summary"]["standalone_count"] == 1
 
 
 def test_consolidation_watch_financial_risk_screen_and_missing_ma5_and_dump_seats():
@@ -514,3 +511,29 @@ def test_consolidation_watch_financial_risk_screen_and_missing_ma5_and_dump_seat
     assert "财务待核验" in unverified["risks"]
     assert "缺失MA5，形态强度待核验" in unverified["risks"]
     assert any("某拉萨席位" in r for r in unverified["risks"])
+
+
+def test_abnormal_risk_notes_include_severe_and_bool_guard():
+    """验证 abnormal_risk_notes 的 include_severe 开关与 bool 排除与主线/P 池行为等价。"""
+    from app.services.abnormal_moves import abnormal_risk_notes
+
+    severe_move = {
+        "status": "severe_triggered",
+        "key_monitoring": {"active": True},
+        "windows": {"10d": {"closeness": 0.85}},
+        "next_day_headroom": {"status": "known", "d1_limit_triggers_severe": False, "severe_headroom_pct": 0.03},
+    }
+    assert abnormal_risk_notes(severe_move, "main") == [
+        "严重异动", "重点监控期间", "严重异动接近", "严重异动空间受限",
+    ]
+    assert abnormal_risk_notes(severe_move, "main", include_severe=False) == [
+        "严重异动接近", "严重异动空间受限",
+    ]
+
+    # bool 不得作为 int 参与 severe_headroom_pct < half_limit 判断
+    bool_hd_move = {
+        "status": "ordinary_triggered",
+        "windows": {},
+        "next_day_headroom": {"status": "known", "d1_limit_triggers_severe": False, "severe_headroom_pct": False},
+    }
+    assert abnormal_risk_notes(bool_hd_move, "main", include_severe=False) == ["一般异动"]

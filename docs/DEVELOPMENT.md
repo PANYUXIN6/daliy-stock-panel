@@ -63,11 +63,11 @@ collector 启动会创建或使用数据目录、恢复任务并启动调度、�
 
 行业／概念轮动的自动榜保留当天曾有分钟数据的板块，最新时段仅更新少数股票时，其余板块已有曲线仍可查看，未更新时段和当前涨幅、排名、综合分留空。强弱切换优先从具有当前值与历史对照值的板块中抽样，不把缺数据当作走弱。页面分别提示当日与最新时段的行业／概念覆盖数，覆盖数不代表全部成分股已经齐全。新一天仅有单股分钟时继续使用新日期并提示覆盖不足，不把昨天的数据当作今天行情；可通过上述普通分钟历史同步补采。
 
-可选依赖按需安装：`backtest` 提供 vectorbt，`legacy-cpu` 提供兼容 Polars 内核。矩阵回测与 vectorbt 信号回测是不同路径。容器发布和 CPU 兼容见 [deployment.md](deployment.md)。
+可选依赖按需安装：`legacy-cpu` 提供兼容 Polars 内核。容器发布和 CPU 兼容见 [deployment.md](deployment.md)。
 
 ## 验证入口
 
-- 箱体结构：既有 `test_box_oscillation.py`、`test_box_oscillation_service.py`；离线评估增加 `test_box_evaluation.py`、`test_box_evaluation_service.py`、`test_box_oscillation_baseline.py`。在 `backend/` 使用 `uv run python scripts/evaluate_box_oscillation.py baseline --output /tmp/box-baseline.json` 复核合成完整输出；标注格式、时间隔离和真实质量待校准状态见[箱体评估规范](box-oscillation-evaluation.md)。输出路径必须尚不存在。
+- 箱体结构：覆盖 `test_box_oscillation.py`、`test_box_activity.py`、`test_box_oscillation_service.py` 与合成基线回归 `test_box_oscillation_baseline.py`，算法与边界见[箱体震荡设计](box-oscillation-design.md)。
 
 只改文档时核对链接、源码位置和最终差异。代码修改按 [维护约定](../CONTRIBUTING.md#9-验证矩阵) 选择受影响模块；类型检查和构建不能代替业务行为验证。
 
@@ -86,9 +86,6 @@ uv run --frozen pytest tests -q
 cd frontend
 pnpm build
 pnpm exec vitest run src/pages/Review.test.tsx src/pages/Financials.test.tsx
-
-# 指数页专用脚本
-pnpm test:indices
 ```
 
 ```bash
@@ -98,7 +95,7 @@ git diff --stat
 git status --short
 ```
 
-后端测试位于 `backend/tests/`，回测测试集中在 `backend/tests/backtest/`。双服务和本地查询可先看 `test_shared_runtime.py`、`test_local_market_reads.py`；财务按需路径可看 `test_financial_demand.py`、`test_financial_preparation.py`、`test_financial_candidate_sync.py`、`test_fundamental_factors.py`。
+后端测试位于 `backend/tests/`。双服务和本地查询可先看 `test_shared_runtime.py`、`test_local_market_reads.py`；财务按需路径可看 `test_financial_demand.py`、`test_financial_preparation.py`、`test_financial_candidate_sync.py`、`test_fundamental_factors.py`。
 
 前端测试靠近模块，使用 `*.test.ts` 或 `*.test.tsx`。部分测试使用 `node:test`，先检查导入再选择运行器；例如支持类型剥离的 Node 可运行 `node --experimental-strip-types --test src/lib/neighborPrefetch.test.ts`。测试是否联网以 fixture 和测试体为准。
 
@@ -108,7 +105,7 @@ git status --short
 
 - 多用户与个人数据：`test_multiuser_auth.py`、`test_multiuser_ai.py`、`test_user_private_stores.py`、`test_user_runtime_boundaries.py`、`test_research_ownership.py` 使用独立临时目录，验证账号与存储隔离。
 - 定制模块：后端 `test_extensions.py`、`test_custom_assistant.py`、`test_assistant_actions.py`；前端结合类型构建和界面验证，入口见 [扩展说明](secondary-development.md)。
-- Polars 并发：`backend/scripts/stress_polars_concurrency.py`；供应商能力：`backend/scripts/probe_tickflow_pro.py`，其中 `--live` 会发真实请求。
+- Polars 并发：`backend/scripts/stress_polars_concurrency.py`（升级 Polars 前后复测并发行为）。
 - 预发部署：[ci_deploy.sh](../scripts/ci_deploy.sh) 为 GitHub runner 入口，[deploy_preproduction.sh](../scripts/deploy_preproduction.sh) 在服务器构建、切换和验收。`test_ci_deploy.py` 与 `test_preproduction_deploy.py` 使用临时目录和命令替身，不访问真实服务器。设置见 [部署指南](deployment.md#github-自动发布预发)。
 
 ## 领域资料

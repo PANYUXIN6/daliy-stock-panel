@@ -22,7 +22,6 @@ from app.price_limits import (
 from app.services import watchlist
 from app.services.watchlist_csv import import_watchlist_codes, import_watchlist_csv
 from app.services.watchlist_ocr import import_watchlist_image
-from app.services.watchlist_ocr.provider import get_ocr_provider
 
 logger = logging.getLogger(__name__)
 
@@ -223,13 +222,6 @@ def clear_group(group_id: str, request: Request):
     except KeyError as e:
         raise HTTPException(404, "自选分组不存在") from e
     return {"symbols": _with_names(rows, request)}
-
-
-@router.get("/ocr-status")
-def ocr_status():
-    """当前 OCR 引擎是否可用（前端可据此提示安装依赖）。"""
-    provider = get_ocr_provider()
-    return {"provider": provider.name, "available": provider.available()}
 
 
 @router.post("/import-image")

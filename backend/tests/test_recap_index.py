@@ -11,9 +11,8 @@ from app.api.market_recap import BatchMemoriesRequest
 from app.services import recap_index as ri
 from app.services import recap_memories, recap_pipeline, recap_slices
 from app.services import recap_minutes as rm
-from scripts.evaluate_recap_index import classify, summarize
 
-SH, CYB = ri.PRIMARY
+SH = ri.PRIMARY[0]
 
 
 def _dates(count):
@@ -136,53 +135,6 @@ def test_index_asof_excludes_future_prices_and_breaks_at_gap():
     assert facts["levels"]["20"]["high"] == 161
     del bars[SH, days[-3]]
     assert ri.index_facts(SH, days, bars, {}, {})["ma"]["5"] is None
-
-
-def test_four_observations_and_missing_intraday():
-    sh = {
-        "continuous_days": 20,
-        "daily": [[None, 100, 102, 99, 100, -0.01, 0.33]] * 19
-        + [[None, 101, 104, 100, 103, 0.03, 0.75]],
-        "levels": {"20": {"low": 99}},
-        "daily_nine": {"trigger": "low"},
-        "structure": {
-            "low_tests": [
-                {"low": 100, "amount": 200, "close_position": 0.3, "breadth": {"down_pct": 0.7}},
-                {"amount": 100},
-            ]
-        },
-    }
-    indices = {SH: sh, CYB: {"continuous_days": 2, "daily": [[None, 0, 0, 0, 0, 0.01]]}}
-    amounts = {"percentile": {"60": 0.1}, "delta_pct": -0.1}
-    breadth = {"last10": [{"values": {"down_pct": v}} for v in (0.6, 0.3)]}
-    hour = {"indices": {SH: {"triggers": [["10:30", "low"]]}}}
-    groups = classify(indices, amounts, breadth, hour)
-    assert groups == {
-        "1_exhaustion": True,
-        "1_without_location": True,
-        "2_retest": True,
-        "3_window": True,
-        "3_dual_period": True,
-        "3_dual_without_location": True,
-        "4_start": True,
-    }
-    missing = {"last10": [{"values": None}, {"values": None}]}
-    sh["levels"]["20"]["low"] = 96
-    assert classify({SH: sh, CYB: {}}, amounts, missing, hour) == {"3_dual_without_location": True}
-    hour["indices"][SH]["triggers"] = None
-    groups = classify(indices, amounts, breadth, hour)
-    assert "3_window" not in groups and "3_dual_period" not in groups
-
-
-def test_repeated_signals_are_also_reported_without_overlapping_horizons():
-    events = [
-        dict(date=d, end=e, hit=hit, break_low=False, return_5d=0.01)
-        for d, e, hit in (("01", "06", False), ("06", "11", True), ("07", "12", True))
-    ]
-    stats = summarize(events)
-    assert stats["all"]["match"]["n"] == 2
-    assert stats["non_overlapping"]["match"]["n"] == 1
-    assert stats["non_overlapping"]["control"]["n"] == 1
 
 
 def test_only_previous_trading_day_view_and_disabled_templates(tmp_path):

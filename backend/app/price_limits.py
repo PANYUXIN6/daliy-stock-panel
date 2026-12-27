@@ -233,30 +233,6 @@ def numpy_gem_pre_registration_vector(
     return result
 
 
-def numpy_limit_pct_for_date(
-    trade_date: date,
-    pre_gem: np.ndarray,
-    legacy: np.ndarray,
-    current: np.ndarray,
-) -> np.ndarray:
-    """Pick the per-asset limit vector that applies on ``trade_date``."""
-    if trade_date < GEM_20PCT_LIMIT_START_DATE:
-        return pre_gem
-    if trade_date < MAIN_BOARD_ST_LIMIT_CHANGE_DATE:
-        return legacy
-    return current
-
-
-def numpy_price_limit_matrix(
-    trading_dates: Sequence[date],
-    symbols: Sequence[str],
-    names: Sequence[str],
-) -> np.ndarray:
-    """Build a float32 time-by-asset matrix only for strategies that request it."""
-    result = np.empty((len(trading_dates), len(symbols)), dtype=np.float32)
-    return write_numpy_price_limit_matrix(result, trading_dates, symbols, names)
-
-
 def write_numpy_price_limit_matrix(
     target: np.ndarray,
     trading_dates: Sequence[date],
@@ -292,21 +268,3 @@ def write_numpy_price_limit_matrix(
     if valid is not None:
         target[~valid] = np.nan
     return target
-
-
-def numpy_limit_price(
-    previous: np.ndarray,
-    limit_pct: np.ndarray,
-    *,
-    up: bool,
-) -> np.ndarray:
-    """NumPy counterpart of :func:`polars_limit_price`."""
-    sign = 1 if up else -1
-    numerator = np.rint((1.0 + sign * limit_pct) * 100.0).astype(np.int64)
-    result = np.full(previous.shape, np.nan, dtype=np.float64)
-    finite = np.isfinite(previous)
-    cents = np.floor(previous[finite] * 100.0 + 0.5).astype(np.int64)
-    result[finite] = (
-        ((cents * numerator[finite] + 50) // 100).astype(np.float64) / 100.0
-    )
-    return result

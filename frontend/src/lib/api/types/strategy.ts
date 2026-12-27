@@ -46,7 +46,6 @@ export interface StrategyDetail {
   description: string
   tags: string[]
   source: 'builtin' | 'custom' | 'composite'
-  research_only?: boolean
   realtime_supported?: boolean
   execution_backend: 'polars_expr' | 'matrix_native' | 'python_history_legacy' | 'composite' | 'minute_filter'
   asset_types: string[]
@@ -82,7 +81,6 @@ export interface StrategyCodeSaveResult {
   source: 'custom' | 'composite'
   path: string
   meta: Record<string, any>
-  research_only?: boolean
 }
 
 // ===== Custom Signals (自定义信号) =====

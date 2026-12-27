@@ -96,7 +96,6 @@ async def test_chat_tool_round_and_restored_followup_keep_reasoning(monkeypatch,
         return {"ok": True, "result": {}}
 
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
-    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda: False)
     monkeypatch.setattr(chat_service, "current_reasoning_context_key", lambda: context)
     monkeypatch.setattr(chat_service, "stream_openai_round", round_)
     monkeypatch.setattr(assistant_tools, "execute_assistant_tool", execute)
@@ -129,7 +128,6 @@ def test_http_followup_roundtrips_reasoning_with_existing_credit_response(monkey
                "reasoning_context": context}
 
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
-    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda: False)
     monkeypatch.setattr(chat_service, "current_reasoning_context_key", lambda: context)
     monkeypatch.setattr(chat_service, "stream_openai_round", round_)
     monkeypatch.setattr("app.services.user_runtime.runtime_for", lambda request: SimpleNamespace(strategy_engine=None))
@@ -187,7 +185,6 @@ async def test_tool_reasoning_counts_toward_next_round_budget(monkeypatch):
         return {"ok": True, "result": {}}
 
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
-    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda: False)
     monkeypatch.setattr(chat_service, "build_system_prompt", lambda *args, **kwargs: "s")
     monkeypatch.setattr(chat_service, "current_ai_context_window", lambda: 100)
     monkeypatch.setattr(chat_service, "current_ai_max_output_tokens", lambda: 10)

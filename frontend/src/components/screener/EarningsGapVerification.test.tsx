@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
   screenerCancelRun: vi.fn(), strategyReload: vi.fn(), submitTask: vi.fn(),
   activeTasks: {} as Record<string, any>,
   pool: ['earnings_breakout_gap'], prune: vi.fn(),
-  prefs: { screener_auto_run: true },
+  prefs: {},
   status: { enriched: { latest_date: '2026-10-16', earliest_date: '2026-01-01' } },
 }))
 vi.mock('@/lib/api', () => ({ api: {
@@ -92,7 +92,6 @@ beforeEach(() => {
   mocks.pool = ['earnings_breakout_gap']
   mocks.activeTasks = {}
   mocks.submitTask.mockResolvedValue({ task: null, notice: null })
-  mocks.prefs.screener_auto_run = true
   mocks.verify.mockResolvedValue({ job_id: 'verify-1', reused: false })
   mocks.pipelineJob.mockImplementation(async (id: string) => ({
     id, status: 'running', stage: 'financials', progress: 40,

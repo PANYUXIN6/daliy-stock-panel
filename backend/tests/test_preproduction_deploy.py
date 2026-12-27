@@ -423,20 +423,17 @@ def test_failed_https_update_restores_previous_caddy_image_and_release_configura
     assert state["tls_requests"][-1]["check_hostname"] is True
 
 
-@pytest.mark.parametrize("kind", ["pipeline", "mining"])
-def test_active_tasks_abort_before_replacing_containers(deployment, kind):
+def test_active_tasks_abort_before_replacing_containers(deployment):
     runtime, state_file, _, _ = deployment
-    relative = "job_store/active.json" if kind == "pipeline" else "users/admin/research/mining/runs/active/manifest.json"
+    relative = "job_store/active.json"
     target = runtime / "data" / relative
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"status": "running", "request_key": "etf_flow"} if kind == "pipeline" else {"status": "cancelling"}
-    target.write_text(json.dumps(payload))
+    target.write_text(json.dumps({"status": "running", "request_key": "etf_flow"}))
     result = _run(deployment)
     assert result.returncode != 0
     assert "task status prevents deployment" in result.stderr
     assert relative in result.stderr
-    if kind == "pipeline":
-        assert "request_key=etf_flow" in result.stderr
+    assert "request_key=etf_flow" in result.stderr
     assert not any("up" in call for call in json.loads(state_file.read_text())["calls"])
 
 

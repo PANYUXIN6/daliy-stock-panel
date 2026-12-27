@@ -2,11 +2,8 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import math
-import threading
-from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
 
@@ -61,50 +58,6 @@ def filter_universe(df: pl.DataFrame, excluded_symbols=()) -> pl.DataFrame:
     if "volume" in df.columns and "change_pct" in df.columns:
         df = df.filter(~((pl.col("volume") == 0) & pl.col("change_pct").is_finite() & (pl.col("change_pct") == 0)).fill_null(False))
     return df
-
-
-_SERIES_CACHE_LOCK = threading.Lock()
-_SERIES_CACHE_MAX = 8
-_SERIES_CACHE: OrderedDict[tuple[bytes, str, bool], tuple[list[dict], dict[str, dict]]] = OrderedDict()
-
-
-def _rows_digest(rows: list[dict]) -> bytes:
-    """流式哈希轻量指纹，避免每次全量 json.dumps + json.loads 多年历史序列。"""
-    hasher = hashlib.blake2b(digest_size=16)
-    hasher.update(f"{len(rows)}:".encode())
-    for row in rows:
-        hasher.update(b"{")
-        for k in sorted(row):
-            hasher.update(str(k).encode("utf-8", errors="replace"))
-            hasher.update(b"=")
-            hasher.update(repr(row[k]).encode("utf-8", errors="replace"))
-            hasher.update(b";")
-        hasher.update(b"}")
-    return hasher.digest()
-
-
-def observations_series(rows: list[dict], target_date: str | None = None) -> list[dict]:
-    now = cn_now()
-    today, after_close = str(now.date()), now.hour >= 15
-    cache_key = (_rows_digest(rows), today, after_close)
-    with _SERIES_CACHE_LOCK:
-        cached = _SERIES_CACHE.get(cache_key)
-        if cached is not None:
-            _SERIES_CACHE.move_to_end(cache_key)
-    if cached is None:
-        built = _build_observations(rows, today, after_close)
-        by_date = {str(r["date"]): r for r in built}
-        cached = (built, by_date)
-        with _SERIES_CACHE_LOCK:
-            _SERIES_CACHE[cache_key] = cached
-            _SERIES_CACHE.move_to_end(cache_key)
-            while len(_SERIES_CACHE) > _SERIES_CACHE_MAX:
-                _SERIES_CACHE.popitem(last=False)
-    built, by_date = cached
-    if target_date:
-        hit = by_date.get(target_date)
-        return [copy.deepcopy(hit)] if hit is not None else []
-    return copy.deepcopy(built)
 
 
 def _build_observations(rows: list[dict], today: str, after_close: bool) -> list[dict]:

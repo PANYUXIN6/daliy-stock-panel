@@ -429,7 +429,7 @@ export function CreateExtDialog({ onClose }: { onClose: () => void }) {
               />
               <span className="text-[10px] text-secondary">
                 市场级数据
-                <span className="ml-1 text-muted" title="行 = 全市场每日一条, 无标的代码列。适用于市场环境/情绪指数/择时状态等序列, 跳过标的关联; 通过 /rows 与 /values 接口消费">
+                <span className="ml-1 text-muted" title="行 = 全市场每日一条, 无标的代码列。适用于市场环境/情绪指数/择时状态等序列, 跳过标的关联; 通过 /rows 接口消费">
                   每行是全市场一条 (无标的列), 跳过标的关联
                 </span>
               </span>

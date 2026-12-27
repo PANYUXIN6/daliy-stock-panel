@@ -11,12 +11,11 @@ from app.indicators import pipeline
 from app.price_limits import (
     is_no_limit_day,
     no_limit_window_days,
-    numpy_limit_price,
-    numpy_price_limit_matrix,
     polars_is_risk_warning_name,
     polars_limit_price,
     polars_price_limit_pct,
     price_limit_pct,
+    write_numpy_price_limit_matrix,
 )
 
 
@@ -57,7 +56,9 @@ def test_polars_and_numpy_price_limit_rules_match():
         ).alias("limit_pct")
     )
     polars_values = panel["limit_pct"].to_numpy().reshape(len(dates), len(symbols))
-    numpy_values = numpy_price_limit_matrix(dates, symbols, names)
+    numpy_values = write_numpy_price_limit_matrix(
+        np.empty((len(dates), len(symbols)), dtype=np.float32), dates, symbols, names,
+    )
     np.testing.assert_allclose(polars_values, numpy_values)
 
 
@@ -69,20 +70,16 @@ def test_chinext_302_registration_window_uses_growth_board_date():
     assert not is_no_limit_day("302001.SZ", listing, date(2021, 6, 8), day_rank=6)
 
 
-def test_polars_and_numpy_limit_prices_use_identical_half_up_rounding():
-    previous = np.array([18.90, 10.00], dtype=np.float64)
-    limits = np.array([0.05, 0.10], dtype=np.float64)
-    frame = pl.DataFrame({"previous": previous, "limit": limits})
-
-    for up in (True, False):
-        polars_values = frame.select(
-            polars_limit_price(
-                pl.col("previous"), pl.col("limit"), up=up,
-            ).alias("price")
-        )["price"].to_numpy()
-        numpy_values = numpy_limit_price(previous, limits, up=up)
-        np.testing.assert_allclose(polars_values, numpy_values)
-    assert numpy_limit_price(previous, limits, up=False)[0] == pytest.approx(17.96)
+def test_polars_limit_prices_use_half_up_rounding():
+    frame = pl.DataFrame({"previous": [18.90, 10.00], "limit": [0.05, 0.10]})
+    up_values = frame.select(
+        polars_limit_price(pl.col("previous"), pl.col("limit"), up=True).alias("price")
+    )["price"].to_numpy()
+    down_values = frame.select(
+        polars_limit_price(pl.col("previous"), pl.col("limit"), up=False).alias("price")
+    )["price"].to_numpy()
+    np.testing.assert_allclose(up_values, [19.85, 11.00])
+    np.testing.assert_allclose(down_values, [17.96, 9.00])
 
 
 class _InstrumentRepo:

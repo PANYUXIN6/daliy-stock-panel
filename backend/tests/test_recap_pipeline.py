@@ -245,7 +245,8 @@ async def test_same_day_concurrency_and_background_admin_idempotency(tmp_path, m
     credit_store = CreditStore(tmp_path)
 
     # 模拟同日并发锁已被占用
-    assert recap_pipeline.try_acquire_run("2026-10-20") is True
+    lock_token = recap_pipeline.acquire_run("2026-10-20")
+    assert lock_token is not None
     try:
         with pytest.raises(PipelineRunningError) as conflict:
             async for _ in recap_pipeline.stream_pipeline_run(tmp_path, "2026-10-20"):
@@ -255,7 +256,7 @@ async def test_same_day_concurrency_and_background_admin_idempotency(tmp_path, m
         skipped = await recap_pipeline.run_admin_background_pipeline(tmp_path, "2026-10-20", admin["id"])
         assert skipped == {"status": "skipped", "reason": "already_running"}
     finally:
-        recap_pipeline.release_run("2026-10-20")
+        recap_pipeline.release_run("2026-10-20", owner=lock_token)
 
     # 正常后台运行：通过 begin_admin_background_task 记账，不推送外部渠道
     pushed_calls: list = []
@@ -353,7 +354,6 @@ async def test_already_acquired_generators_never_release_caller_lock_and_owner_t
         ]
         assert run_events[-1]["type"] == "done"
         # already_acquired=True 时，生成器结束不得提前释放外层持有的锁
-        assert recap_pipeline.is_date_running(as_of) is True
         assert recap_pipeline.acquire_run(as_of) is None
 
         rerun_events = [
@@ -363,7 +363,7 @@ async def test_already_acquired_generators_never_release_caller_lock_and_owner_t
             )
         ]
         assert rerun_events[-1]["type"] == "done"
-        assert recap_pipeline.is_date_running(as_of) is True
+        assert recap_pipeline.acquire_run(as_of) is None
     finally:
         assert recap_pipeline.release_run(as_of, owner=owner_a) is True
 
@@ -372,7 +372,6 @@ async def test_already_acquired_generators_never_release_caller_lock_and_owner_t
     assert owner_b is not None
     try:
         assert recap_pipeline.release_run(as_of, owner=owner_a) is False
-        assert recap_pipeline.is_date_running(as_of) is True
         assert recap_pipeline.acquire_run(as_of) is None
     finally:
         assert recap_pipeline.release_run(as_of, owner=owner_b) is True

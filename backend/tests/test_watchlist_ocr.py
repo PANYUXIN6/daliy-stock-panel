@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from PIL import Image
 
 from app.api import watchlist as watchlist_api
-from app.api.watchlist import BatchAddRequest, add_batch, import_from_image, ocr_status
+from app.api.watchlist import BatchAddRequest, add_batch, import_from_image
 from app.config import settings
 from app.services import watchlist
 from app.services.watchlist_ocr.pipeline import (
@@ -166,22 +166,6 @@ def test_preprocess_downsamples_large_edge():
     # 2500×1000 = 2.5M 像素未超限，但长边 > 2000，应降采样
     out = preprocess_for_ocr(_png_bytes(2500, 1000))
     assert max(out.size) <= 2000
-
-
-def test_ocr_status_reflects_provider(monkeypatch):
-    monkeypatch.setattr(
-        watchlist_api,
-        "get_ocr_provider",
-        lambda: _FakeOcr("", available=True),
-    )
-    assert ocr_status() == {"provider": "fake", "available": True}
-
-    monkeypatch.setattr(
-        watchlist_api,
-        "get_ocr_provider",
-        lambda: _FakeOcr("", available=False),
-    )
-    assert ocr_status() == {"provider": "fake", "available": False}
 
 
 @pytest.mark.asyncio

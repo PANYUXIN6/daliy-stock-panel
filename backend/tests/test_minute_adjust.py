@@ -123,9 +123,8 @@ def test_apply_adjustment_etf_routing(tmp_path):
 # ================================================================
 
 def test_fetch_adjust_param_gated_by_marker(tmp_path):
-    assert minute_adjust.minute_fetch_adjust(tmp_path) == "forward"
+    assert minute_adjust.minute_basis_is_raw(tmp_path) is False
     minute_adjust.mark_minute_basis_raw(tmp_path)
-    assert minute_adjust.minute_fetch_adjust(tmp_path) == "none"
     assert minute_adjust.minute_basis_is_raw(tmp_path) is True
 
 

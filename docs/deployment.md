@@ -151,9 +151,8 @@ docker compose up --build -d
 
 ```bash
 # 后端
-cd backend && uv sync --extra backtest   # 含回测依赖
+cd backend && uv sync --frozen
 # 老 CPU: uv sync --extra legacy-cpu
-# 老 CPU + 回测: uv sync --extra legacy-cpu --extra backtest
 # 第一个终端：唯一采集服务
 uv run uvicorn app.collector:app --no-proxy-headers --host 127.0.0.1 --port 3019
 
@@ -219,14 +218,9 @@ docker compose up -d
 
 ```ini
 BACKEND_EXTRAS=legacy-cpu          # 兼容老 CPU
-BACKEND_EXTRAS=legacy-cpu backtest # 兼容老 CPU + 回测依赖
 ```
 
 手动启动源码时，也可以在 `backend/` 目录直接执行 `uv sync --extra legacy-cpu`。不要设置 `POLARS_SKIP_CPU_CHECK`，它只会隐藏警告，实际执行不支持的指令时仍可能崩溃。
-
-### 回测依赖说明
-
-vectorbt → numba 体积较大,作为可选 extras(`uv sync --extra backtest`)。macOS / Intel 无预构建 wheel 时需 `brew install cmake` 现场编译。
 
 ---
 

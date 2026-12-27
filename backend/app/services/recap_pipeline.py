@@ -212,10 +212,6 @@ def acquire_run(as_of: str, owner: str | None = None) -> str | None:
         return token
 
 
-def try_acquire_run(as_of: str, owner: str | None = None) -> bool:
-    return acquire_run(as_of, owner=owner) is not None
-
-
 def release_run(as_of: str, owner: str | None = None) -> bool:
     """释放同日运行锁；提供 owner 时仅在持有者匹配时释放，防止误释他人锁。"""
     iso = date.fromisoformat(as_of).isoformat()
@@ -227,12 +223,6 @@ def release_run(as_of: str, owner: str | None = None) -> bool:
             return False
         del _running_dates[iso]
         return True
-
-
-def is_date_running(as_of: str) -> bool:
-    iso = date.fromisoformat(as_of).isoformat()
-    with _running_lock:
-        return iso in _running_dates
 
 
 def archive_path(data_dir: Path, as_of: str) -> Path:

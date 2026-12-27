@@ -74,7 +74,7 @@ def closing(tmp_path, monkeypatch):
     monkeypatch.setattr(daily_pipeline, "cn_now", lambda: datetime(2026, 10, 16, 16, tzinfo=CN_TZ))
     monkeypatch.setattr(preferences, "load", lambda: {
         "pipeline_pull_a_share": False, "pipeline_pull_index": False,
-        "pipeline_regime_enabled": False, "minute_sync_enabled": True,
+        "minute_sync_enabled": True,
     })
     monkeypatch.setattr(daily_pipeline, "_invalidate", lambda *_: None)
     monkeypatch.setattr(daily_pipeline, "_refresh_single_view", lambda *_: None)
@@ -230,7 +230,6 @@ def test_automatic_order_forces_core_inputs_and_environment_but_keeps_manual_pre
     assert result["readiness"]["enriched"]["symbols"] == 2
     assert result["index_minute"]["status"] == "complete"
     assert result["index_minute"]["expected_pairs"] == 4
-    assert preferences.get_pipeline_regime_enabled() is False
 
 
 def test_manual_evening_preparation_reuses_acceptance_and_stops_after_required_inputs(closing, monkeypatch):
@@ -286,7 +285,6 @@ def test_user_workflows_complete_analysis_and_leave_minutes_independent(closing,
     assert result["analysis"]["as_of"] == DAY.isoformat()
     assert result["analysis"]["radar_ready"] is False
     assert result["analysis"]["radar_history_min"] == 0
-    assert preferences.get_pipeline_regime_enabled() is False
     assert preferences.get_minute_sync_enabled() is True
 
 
@@ -800,7 +798,7 @@ def test_sync_index_minute_runs_when_stock_minute_disabled_and_skips_evening_or_
     repo, caps, steps, _ = closing
     monkeypatch.setattr(preferences, "load", lambda: {
         "pipeline_pull_a_share": False, "pipeline_pull_index": False,
-        "pipeline_regime_enabled": False, "minute_sync_enabled": False,
+        "minute_sync_enabled": False,
     })
     res_post = daily_pipeline.run_now(repo, caps, postmarket=True)
     assert "index_minute" in steps
@@ -947,7 +945,7 @@ def test_real_postmarket_pipeline_preserves_partial_repaired_pairs_and_publishes
 
     monkeypatch.setattr(preferences, "load", lambda: {
         "pipeline_pull_a_share": False, "pipeline_pull_index": False,
-        "pipeline_regime_enabled": False, "minute_sync_enabled": False,
+        "minute_sync_enabled": False,
     })
     monkeypatch.setattr(ordinary_minute, "ensure_core_index_minutes", ENSURE_CORE_INDEX_MINUTES)
 

@@ -435,8 +435,9 @@ def test_missing_data_suspension_and_ma5_degradation():
     # 1) 中途停牌 -> 不拼接，跳过并记 window_halted
     r_halt = evaluate_symbol_consolidation("300508.SZ", base, cal[:5], halted_days={cal[3]}, board="chinext", trade_date=cal[4])
     assert r_halt["item"] is None
-    assert r_halt["has_affected_missing_skip"] is True
-    assert {o["anchor_date"]: o["reason"] for o in r_halt["outcomes"]}[cal[1]] == "window_halted"
+    halt_outcome = {o["anchor_date"]: o for o in r_halt["outcomes"]}[cal[1]]
+    assert halt_outcome["reason"] == "window_halted"
+    assert halt_outcome["missing_data"] is True
 
     # 2) 中途缺行 -> 不拼接，记 window_missing_formal_bar
     missing_row = {k: v for k, v in base.items() if k != cal[3]}
@@ -597,7 +598,7 @@ def test_sort_consolidation_items_order():
 
 
 def test_select_and_finalize_consolidation_watch_batch():
-    """验证批量入口基础池过滤、缺数计数、五池重合统计与财务硬排雷过滤。"""
+    """验证批量入口基础池过滤、五池重合统计与财务硬排雷过滤。"""
     cal = _calendar("2026-12-01", 6)
 
     def make_series(sym: str, *, amount: float = 5e8, drop_day: str | None = None, close_a: float = 11.0):
@@ -614,7 +615,7 @@ def test_select_and_finalize_consolidation_watch_batch():
         *make_series("300508.SZ"),                  # 正常命中（后续关联到五池 W）
         *make_series("600519.SH", close_a=10.8),    # 正常命中（独立展示）
         *make_series("300600.SZ"),                  # 正常命中但财务硬风险 excluded -> 应被过滤
-        *make_series("300700.SZ", drop_day=cal[3]), # 窗口缺行 -> 计入 skipped_missing_count
+        *make_series("300700.SZ", drop_day=cal[3]), # 窗口缺行 -> 跳过不入池
         *make_series("688001.SH"),                  # 非基础池（in_scope=False）-> 过滤
         *make_series("300800.SZ"),                  # qualification_pause=True -> 过滤
     ]
@@ -636,9 +637,6 @@ def test_select_and_finalize_consolidation_watch_batch():
         "breakout_count": 0,
         "new_count": 3,
         "overlap_count": 0,
-        "standalone_count": 3,
-        "skipped_missing_count": 1,
-        "unverified_anchor_missing_count": 0,
     }
     assert {it["symbol"] for it in raw_watch["items"]} == {"300508.SZ", "600519.SH", "300600.SZ"}
 
@@ -659,9 +657,6 @@ def test_select_and_finalize_consolidation_watch_batch():
         "breakout_count": 0,
         "new_count": 2,
         "overlap_count": 1,
-        "standalone_count": 1,
-        "skipped_missing_count": 1,
-        "unverified_anchor_missing_count": 0,
     }
     by_sym = {it["symbol"]: it for it in final_watch["items"]}
     assert set(by_sym) == {"300508.SZ", "600519.SH"}
@@ -670,7 +665,7 @@ def test_select_and_finalize_consolidation_watch_batch():
     assert by_sym["600519.SH"]["selected_pool"] is None
     assert by_sym["600519.SH"]["risks"] == ["财务待核验", "禁止开仓"]
 
-    # 同时验证复用预分组 groups 参数结果严格一致
+    # 同时验证复用预分组 groups 参数结果与 raw_watch 严格一致
     groups = prices.partition_by("symbol", as_dict=True)
     via_groups = select_consolidation_watch(
         prices,
@@ -678,16 +673,8 @@ def test_select_and_finalize_consolidation_watch_batch():
         cal[:5],
         trade_date=cal[4],
         groups=groups,
-        selected_pool_map={"300508.SZ": "W"},
-        primary_branch_map={"300508.SZ": {"id": "sec1", "name": "工业软件", "rank": 1}},
-        financial_risks={
-            "300508.SZ": {"status": "passed", "excluded": False, "reason": None, "risk_note": None},
-            "600519.SH": {"status": "unverified", "excluded": False, "reason": None, "risk_note": "财务待核验"},
-            "300600.SZ": {"status": "excluded", "excluded": True, "reason": "资不抵债", "risk_note": "资不抵债"},
-        },
-        extra_risks={"600519.SH": ["禁止开仓"]},
     )
-    assert via_groups == final_watch
+    assert via_groups == raw_watch
 
 
 def test_winning_candidate_tiebreak_and_liquidity_point_in_time_and_date_dtype():
@@ -735,7 +722,7 @@ def test_winning_candidate_tiebreak_and_liquidity_point_in_time_and_date_dtype()
 
 
 def test_missing_skip_classification_prior_halt_vs_missing_vs_post_anchor():
-    """P3-02 回归：区分启动前无关停牌、启动前非停牌缺行与启动后窗口缺数，互不误计。"""
+    """验证启动前无关停牌/缺行不影响后续真实启动日，启动后窗口内停牌/缺行则跳过。"""
     cal = _calendar("2026-12-01", 10)  # D = cal[9]，候选启动日 A ∈ [cal[1], cal[6]]
 
     def build_series(sym: str, *, break_after: bool = False):
@@ -750,14 +737,12 @@ def test_missing_skip_classification_prior_halt_vs_missing_vs_post_anchor():
         seq.append(_bar(cal[9], open_=11.1, close=11.15, volume=1200.0, amount=5e8, ma5=10.8, bull_bear_line=10.5, symbol=sym))
         return seq
 
-    # 1) 真实启动日前（cal[3]）存在无关确认停牌日：两项缺数统计均为 0，选股结果不变；离线诊断仍保留 anchor_halted
+    # 1) 真实启动日前（cal[3]）存在无关确认停牌日：选股结果不变；离线诊断仍保留 anchor_halted
     meta_a = [_meta("300508.SZ", name="正常命中", board="chinext"), _meta("300509.SZ", name="破位淘汰", board="chinext")]
     df_halt = pl.DataFrame([*build_series("300508.SZ"), *build_series("300509.SZ", break_after=True)])
     halts_prior = {"300508.SZ": {cal[3]}, "300509.SZ": {cal[3]}}
     w_halt = select_consolidation_watch(df_halt, meta_a, cal, halts=halts_prior, trade_date=cal[9])
     assert [it["symbol"] for it in w_halt["items"]] == ["300508.SZ"]
-    assert w_halt["summary"]["skipped_missing_count"] == 0
-    assert w_halt["summary"]["unverified_anchor_missing_count"] == 0
 
     single_halt = evaluate_symbol_consolidation(
         "300508.SZ",
@@ -767,25 +752,19 @@ def test_missing_skip_classification_prior_halt_vs_missing_vs_post_anchor():
         board="chinext",
         trade_date=cal[9],
     )
-    assert {o["anchor_date"]: o["reason"] for o in single_halt["skipped_reasons"]}[cal[3]] == "anchor_halted"
-    assert single_halt["has_affected_missing_skip"] is False
-    assert single_halt["has_unverified_anchor_missing"] is False
+    skipped_outcomes = {o["anchor_date"]: o["reason"] for o in single_halt["outcomes"] if o["missing_data"]}
+    assert skipped_outcomes[cal[3]] == "anchor_halted"
 
-    # 2) 真实启动日前（cal[3]）存在无关非停牌缺正式行情日：skipped_missing_count == 0，unverified_anchor_missing_count == 1
+    # 2) 真实启动日前（cal[3]）存在无关非停牌缺正式行情日：不影响真实启动日命中
     rows_prior_miss = [r for r in build_series("300508.SZ") if r["date"] != cal[3]]
     w_unverified = select_consolidation_watch(
         pl.DataFrame(rows_prior_miss), [_meta("300508.SZ", name="前缺行", board="chinext")], cal, trade_date=cal[9],
     )
     assert [it["symbol"] for it in w_unverified["items"]] == ["300508.SZ"]
-    assert w_unverified["summary"]["skipped_missing_count"] == 0
-    assert w_unverified["summary"]["unverified_anchor_missing_count"] == 1
-    # finalize_consolidation_watch 透传 unverified_anchor_missing_count
     final_unverified = finalize_consolidation_watch(w_unverified, selected_pool_map={"300508.SZ": "W"})
-    assert final_unverified["summary"]["unverified_anchor_missing_count"] == 1
-    assert final_unverified["summary"]["skipped_missing_count"] == 0
     assert final_unverified["summary"]["overlap_count"] == 1
 
-    # 3) 真实启动阳线确认后，在 [A+1..D]（cal[8]）出现停牌或缺数：skipped_missing_count == 1，unverified == 0
+    # 3) 真实启动阳线确认后，在 [A+1..D]（cal[8]）出现停牌或缺数：不入池
     w_post_halt = select_consolidation_watch(
         pl.DataFrame(build_series("300508.SZ")),
         [_meta("300508.SZ", name="窗内停牌", board="chinext")],
@@ -794,21 +773,17 @@ def test_missing_skip_classification_prior_halt_vs_missing_vs_post_anchor():
         trade_date=cal[9],
     )
     assert w_post_halt["items"] == []
-    assert w_post_halt["summary"]["skipped_missing_count"] == 1
-    assert w_post_halt["summary"]["unverified_anchor_missing_count"] == 0
 
     rows_post_miss = [r for r in build_series("300508.SZ") if r["date"] != cal[8]]
     w_post_miss = select_consolidation_watch(
         pl.DataFrame(rows_post_miss), [_meta("300508.SZ", name="窗内缺行", board="chinext")], cal, trade_date=cal[9],
     )
     assert w_post_miss["items"] == []
-    assert w_post_miss["summary"]["skipped_missing_count"] == 1
-    assert w_post_miss["summary"]["unverified_anchor_missing_count"] == 0
 
 
 def test_finalize_five_pool_overlap_mapping_and_anchor_prev_missing():
-    """显式验证 finalize_consolidation_watch 对 A/B/C/W/S 五池映射与 overlap_count，以及 A-1 缺行归类。"""
-    # 1) 纯函数层五池（A/B/C/W/S）映射与独立项统计
+    """显式验证 finalize_consolidation_watch 对 A/B/C/W/S 五池映射与 overlap_count，以及 A-1 缺行跳过。"""
+    # 1) 纯函数层五池（A/B/C/W/S）映射与重合统计
     raw_items = [
         {"symbol": f"30000{i}.SZ", "state": "watch", "grade": "strong", "held_ma5": True,
          "range_pct": 0.03, "volume_vs_anchor": 0.60, "is_new": True, "selected_pool": None, "risks": []}
@@ -818,8 +793,7 @@ def test_finalize_five_pool_overlap_mapping_and_anchor_prev_missing():
         "rule_version": RULE_VERSION,
         "summary": {
             "total_count": 6, "watch_count": 6, "breakout_count": 0, "new_count": 6,
-            "overlap_count": 0, "standalone_count": 6, "skipped_missing_count": 2,
-            "unverified_anchor_missing_count": 3,
+            "overlap_count": 0,
         },
         "items": raw_items,
     }
@@ -841,14 +815,11 @@ def test_finalize_five_pool_overlap_mapping_and_anchor_prev_missing():
         "breakout_count": 0,
         "new_count": 6,
         "overlap_count": 5,
-        "standalone_count": 1,
-        "skipped_missing_count": 2,
-        "unverified_anchor_missing_count": 3,
     }
     # 确认原 watch 未被原地变异
     assert all(it["selected_pool"] is None for it in raw_items)
 
-    # 2) A 有效大阳线（change_pct >= threshold）但 A-1 缺行 -> 计入 skipped_missing_count == 1
+    # 2) A 有效大阳线但 A-1 缺行 -> 跳过不入池，单股 outcomes 记 anchor_prev_missing_formal_bar
     cal = _calendar("2026-12-01", 5)
     rows_missing_prev = [
         {**_bar(cal[1], open_=10.1, close=11.1, volume=2000.0, amount=6e8, ma5=10.3, bull_bear_line=10.1, symbol="300508.SZ"), "change_pct": 0.11},
@@ -860,90 +831,7 @@ def test_finalize_five_pool_overlap_mapping_and_anchor_prev_missing():
         pl.DataFrame(rows_missing_prev), [_meta("300508.SZ", name="缺前收样例", board="chinext")], cal, trade_date=cal[4],
     )
     assert w_prev_miss["items"] == []
-    assert w_prev_miss["summary"]["skipped_missing_count"] == 1
-    assert w_prev_miss["summary"]["unverified_anchor_missing_count"] == 0
-
-
-def test_unverified_anchor_missing_count_includes_non_candidate_symbols_and_matches_single():
-    """P3-06 回归：全量基础池向量化统计未确认启动日缺数，与单股评估严格等价且不漏计非候选股。"""
-    cal = _calendar("2026-12-01", 10)  # D = cal[9]，anchor_days = cal[1..6]
-
-    def flat_series(sym: str, *, drop_days: set[str] | None = None):
-        return [
-            _bar(cal[i], open_=10.0, close=10.05, volume=1000.0, amount=4e8, ma5=10.0, bull_bear_line=9.9, symbol=sym)
-            for i in range(10)
-            if cal[i] not in (drop_days or set())
-        ]
-
-    # 1) 无任何启动阳线（candidate_symbols 为空）但 000698.SZ 在 cal[4] 缺行 -> unverified == 1
-    meta_only_flat = [_meta("000698.SZ", name="平盘缺行", board="main")]
-    df_only_flat = pl.DataFrame(flat_series("000698.SZ", drop_days={cal[4]}))
-    w_empty_cand = select_consolidation_watch(df_only_flat, meta_only_flat, cal, trade_date=cal[9])
-    assert w_empty_cand["items"] == []
-    assert w_empty_cand["summary"]["skipped_missing_count"] == 0
-    assert w_empty_cand["summary"]["unverified_anchor_missing_count"] == 1
-
-    # 2) 同场景若 cal[4] 有确认停牌标记 -> unverified == 0
-    w_halted = select_consolidation_watch(
-        df_only_flat, meta_only_flat, cal, halts={"000698.SZ": {cal[4]}}, trade_date=cal[9],
+    single_prev = evaluate_symbol_consolidation(
+        "300508.SZ", {r["date"]: r for r in rows_missing_prev}, cal, board="chinext", trade_date=cal[4],
     )
-    assert w_halted["summary"]["unverified_anchor_missing_count"] == 0
-
-    # 3) 同一股票多个缺失候选日（缺行 + formal=False + volume=0）按 symbol 去重只计 1
-    multi_bad = flat_series("000698.SZ", drop_days={cal[2]})
-    for r in multi_bad:
-        if r["date"] == cal[4]:
-            r["formal"] = False
-        elif r["date"] == cal[5]:
-            r["volume"] = 0.0
-    w_multi = select_consolidation_watch(pl.DataFrame(multi_bad), meta_only_flat, cal, trade_date=cal[9])
-    assert w_multi["summary"]["unverified_anchor_missing_count"] == 1
-
-    # 4) 空 prices 表（非全停牌）仍准确计数
-    empty_prices = pl.DataFrame(schema=df_only_flat.schema)
-    w_empty_df = select_consolidation_watch(empty_prices, meta_only_flat, cal, trade_date=cal[9])
-    assert w_empty_df["summary"]["unverified_anchor_missing_count"] == 1
-
-    # 5) 混合场景：批量统计与逐股 evaluate_symbol_consolidation 完全一致（含重复行 keep="last"、非基础池排除）
-    dup_bad = flat_series("000699.SZ")
-    dup_bad.append({**dup_bad[3], "formal": False})  # cal[3] 最新一条非正式 -> 应计 1
-    hit_series = [
-        *[_bar(cal[i], open_=9.9, close=10.0, volume=1000.0, amount=5e8, ma5=9.9, bull_bear_line=9.8, symbol="300508.SZ") for i in range(6)],
-        _bar(cal[6], open_=10.1, close=11.1, volume=2000.0, amount=6e8, ma5=10.2, bull_bear_line=10.0, symbol="300508.SZ"),
-        _bar(cal[7], open_=11.1, close=11.2, volume=1600.0, amount=5e8, ma5=10.5, bull_bear_line=10.2, symbol="300508.SZ"),
-        _bar(cal[8], open_=11.2, close=11.1, volume=1400.0, amount=5e8, ma5=10.7, bull_bear_line=10.4, symbol="300508.SZ"),
-        _bar(cal[9], open_=11.1, close=11.15, volume=1200.0, amount=5e8, ma5=10.8, bull_bear_line=10.5, symbol="300508.SZ"),
-    ]
-    mixed_rows = [
-        *hit_series,                                          # 命中股，全完整 -> 0
-        *flat_series("000698.SZ", drop_days={cal[4]}),        # 无启动阳线缺行 -> 1
-        *dup_bad,                                             # 重复行最新无效 -> 1
-        *flat_series("000700.SZ", drop_days={cal[3]}),        # 确认停牌 -> 0
-        *flat_series("688001.SH", drop_days={cal[4]}),        # 非基础池 -> 不计
-    ]
-    mixed_meta = [
-        _meta("300508.SZ", name="命中股", board="chinext"),
-        _meta("000698.SZ", name="缺行股", board="main"),
-        _meta("000699.SZ", name="重复无效股", board="main"),
-        _meta("000700.SZ", name="停牌股", board="main"),
-        _meta("688001.SH", name="科创排除", board="star", in_scope=False),
-    ]
-    mixed_halts = {"000700.SZ": {cal[3]}}
-    mixed_df = pl.DataFrame(mixed_rows)
-    w_mixed = select_consolidation_watch(mixed_df, mixed_meta, cal, halts=mixed_halts, trade_date=cal[9])
-    assert [it["symbol"] for it in w_mixed["items"]] == ["300508.SZ"]
-    assert w_mixed["summary"]["skipped_missing_count"] == 0
-    assert w_mixed["summary"]["unverified_anchor_missing_count"] == 2
-
-    # 逐股核对口径 100% 一致
-    single_count = 0
-    for m in mixed_meta:
-        if m["in_scope"] is not True:
-            continue
-        sym = m["symbol"]
-        rows_map = {r["date"]: r for r in mixed_rows if r["symbol"] == sym}
-        res = evaluate_symbol_consolidation(
-            sym, rows_map, cal, halted_days=mixed_halts.get(sym), board=m["board"], trade_date=cal[9],
-        )
-        single_count += int(res["has_unverified_anchor_missing"])
-    assert w_mixed["summary"]["unverified_anchor_missing_count"] == single_count
+    assert {o["anchor_date"]: o["reason"] for o in single_prev["outcomes"]}[cal[1]] == "anchor_prev_missing_formal_bar"

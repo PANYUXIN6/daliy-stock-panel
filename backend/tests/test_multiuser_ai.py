@@ -68,7 +68,6 @@ async def test_legacy_cli_configuration_cannot_launch_process(monkeypatch):
     monkeypatch.setattr(ai_provider, 'current_ai_provider', lambda: 'codex_cli')
     monkeypatch.setattr(subprocess, 'run', lambda *args, **kwargs: pytest.fail('CLI launched'))
     assert not ai_provider.ai_configured()
-    assert not ai_provider.codex_cli_available()
     with pytest.raises(RuntimeError, match='停用'):
         await ai_provider.generate_ai_text([{'role': 'user', 'content': 'test'}])
     with pytest.raises(RuntimeError, match='停用'):

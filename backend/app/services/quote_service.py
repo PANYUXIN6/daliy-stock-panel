@@ -815,7 +815,6 @@ class QuoteService:
         now_ts = time.perf_counter()
 
         try:
-            from app.services import preferences
             all_index_symbols = set(self._repo.get_index_symbol_set()) if self._repo else set()
             core_index_symbols = set(CORE_INDEX_SYMBOLS)
             all_index_symbols.update(core_index_symbols)
@@ -828,18 +827,13 @@ class QuoteService:
                 if not etf_inst.is_empty() and "symbol" in etf_inst.columns:
                     all_etf_symbols = set(etf_inst["symbol"].cast(pl.Utf8).to_list())
 
-            universes: list[str] = []
-            if preferences.get_realtime_pull_stock():
-                universes.append("CN_Equity_A")
-            if preferences.get_realtime_pull_etf() and all_etf_symbols:
-                universes.append("CN_ETF")
+            universes: list[str] = ["CN_Equity_A"]
 
             resp = []
-            if universes:
-                _u0 = time.perf_counter()
-                logger.info("拉取全市场行情 (universes=%s, SDK超时=30s×重试3)", universes)
-                resp.extend(tf.quotes.get_by_universes(universes=universes) or [])
-                logger.info("全市场行情拉取完成: %d 条 (%.2fs)", len(resp), time.perf_counter() - _u0)
+            _u0 = time.perf_counter()
+            logger.info("拉取全市场行情 (universes=%s, SDK超时=30s×重试3)", universes)
+            resp.extend(tf.quotes.get_by_universes(universes=universes) or [])
+            logger.info("全市场行情拉取完成: %d 条 (%.2fs)", len(resp), time.perf_counter() - _u0)
             # 指数: 固定核心四只 + 偏离值基准指数 + 监控规则标的, 按码显式拉取
             from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS
             _core_syms = sorted(

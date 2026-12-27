@@ -14,7 +14,6 @@ from app.services import ai_reports
 from app.services.financial_analyzer import analyze_financials_stream
 from app.services.financial_snapshot import read_table
 from app.services.financial_sync import FINANCIAL_TABLES
-from app.tickflow.capabilities import Cap
 
 logger = logging.getLogger(__name__)
 
@@ -59,21 +58,6 @@ def fetch_financials(request: Request, req: FetchRequest):
     except Exception as exc:
         logger.exception("单股财务获取失败")
         raise HTTPException(502, "财务数据获取失败，请稍后重试") from exc
-
-
-def _financial_allowed(capset) -> bool:
-    """是否有财务数据访问权限 (TickFlow FINANCIAL 套餐 或 custom 财务源)。"""
-    if capset.has(Cap.FINANCIAL):
-        return True
-    from app.services.financial_sync import _financial_is_custom
-    return _financial_is_custom()
-
-
-def _require_financial(capset) -> None:
-    """_require_financial(capset) 的 custom 感知版本。"""
-    if not _financial_allowed(capset):
-        from app.tickflow.capabilities import CapabilityDenied
-        raise CapabilityDenied(Cap.FINANCIAL)
 
 
 @router.get("/status")
@@ -166,12 +150,6 @@ def _table_data(request: Request, table: str, symbol: str | None) -> dict:
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
     return result
-
-
-@router.post("/sync/{table}")
-async def sync_table(request: Request, table: str):
-    _require_financial(request.app.state.capabilities)
-    raise HTTPException(410, "财务数据已改为按需获取，请在个股财务页或运行策略、因子时获取")
 
 
 class AnalyzeRequest(BaseModel):

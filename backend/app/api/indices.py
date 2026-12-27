@@ -102,22 +102,6 @@ def get_index_minute(
             "source": "future" if day > today else "local" if not df.is_empty() else "none"}
 
 
-@router.post("/sync_instruments")
-async def sync_index_instruments(request: Request):
-    from app.api.pipeline import _submit_job
-    repo = request.app.state.repo
-
-    def make_run(progress):
-        def run():
-            progress("sync_index", 0, "同步指数名单…")
-            count = index_sync.sync_index_instruments(repo)
-            progress("done", 100, "指数名单完成")
-            return {"count": count}
-        return run
-    return await _submit_job(repo, getattr(request.app.state, "quote_service", None), make_run,
-                             request_key="index_instruments", datasets=["daily"])
-
-
 @router.post("/sync_daily")
 async def sync_index_daily(request: Request, days: int = Query(365, ge=30, le=5000)):
     from app.api.pipeline import _submit_job

@@ -2,8 +2,6 @@
 
 盘前 9:10 调用 tf.exchanges.get_instruments("SH"/"SZ"/"BJ", type="stock")
 获取全量标的元数据，flatten ext 字段，写入 instruments.parquet。
-
-Starter+ 盘后可用 quotes.get(universes) 顺便补充 name。
 """
 from __future__ import annotations
 
@@ -245,65 +243,3 @@ def instruments_synced_on(data_dir: Path, day: date) -> bool:
     except (OSError, pl.exceptions.PolarsError) as exc:
         logger.warning("instruments 同步日期不可读取，不作为完成证据: %s", exc)
         return False
-
-
-def enrich_names_from_quotes(
-    data_dir: Path,
-    quotes_data: list[dict],
-) -> int:
-    """从 quotes 响应中提取 name，更新 instruments 维表（兜底补充）。
-
-    盘后 quotes.get(universes) 返回的数据中包含 ext.name，
-    用来补充 instruments 中可能缺失的 name。
-    """
-    if not quotes_data:
-        return 0
-
-    # 构建 symbol → name 映射
-    name_map: dict[str, str] = {}
-    for q in quotes_data:
-        symbol = q.get("symbol", "")
-        ext = q.get("ext") or {}
-        name = ext.get("name") or q.get("name", "")
-        if symbol and name:
-            name_map[symbol] = name
-
-    if not name_map:
-        return 0
-
-    inst_path = data_dir / "instruments" / "instruments.parquet"
-    if not inst_path.exists():
-        return 0
-
-    df = pl.read_parquet(inst_path)
-
-    # 行情可替换空名或沿用的旧名；显式声明的风险警示状态仍由来源负责。
-    name_map = {symbol: name for symbol, name in name_map.items() if _valid_name(name, symbol)}
-    if not name_map:
-        return 0
-    for column, dtype in (("is_st", pl.Boolean), ("is_st_source", pl.String), ("name_observed_at", pl.String)):
-        if column not in df.columns:
-            df = df.with_columns(pl.lit(None, dtype=dtype).alias(column))
-    updates = pl.DataFrame({
-        "symbol": list(name_map.keys()),
-        "_new_name": list(name_map.values()),
-    })
-    df = df.join(updates, on="symbol", how="left")
-    carried = pl.col("name_carried_forward") if "name_carried_forward" in df.columns else pl.lit(False)
-    fill_name = (pl.col("name").is_null() | (pl.col("name") == "") | carried) & pl.col("_new_name").is_not_null()
-    fill_st = fill_name & (pl.col("is_st_source").fill_null("") != "provider_explicit")
-    df = df.with_columns(
-        (carried & ~fill_name).alias("name_carried_forward"),
-        pl.when(fill_name).then(pl.col("_new_name")).otherwise(pl.col("name")).alias("name"),
-        pl.when(fill_st)
-        .then(pl.col("_new_name").map_elements(is_risk_warning_name, return_dtype=pl.Boolean))
-        .otherwise(pl.col("is_st")).alias("is_st"),
-        pl.when(fill_st).then(pl.lit("quote_name"))
-        .otherwise(pl.col("is_st_source")).alias("is_st_source"),
-        pl.when(fill_name).then(pl.lit(cn_now().isoformat()))
-        .otherwise(pl.col("name_observed_at")).alias("name_observed_at"),
-    ).drop("_new_name")
-
-    atomic_write_parquet(df, inst_path)
-    logger.info("instruments name enriched from quotes: %d names", len(name_map))
-    return len(name_map)

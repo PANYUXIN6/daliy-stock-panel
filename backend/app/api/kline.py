@@ -758,45 +758,6 @@ def get_minute_fetch_job(job_id: str):
     return job
 
 
-async def _sync_daily_job(request: Request, symbols: list[str], days: int) -> dict:
-    repo = request.app.state.repo
-    capset = request.app.state.capabilities
-
-    def make_run(progress):
-        def run():
-            progress("sync_daily", 0, "同步日线…")
-            zero = []
-            rows = kline_sync.sync_and_persist_daily_batch(
-                symbols, repo, capset, count=days, zero_row_out=zero,
-                on_chunk_done=lambda cur, total: progress("sync_daily", int(cur * 95 / max(total, 1)), f"日线 {cur}/{total}"),
-            )
-            progress("done", 100, f"日线完成，写入 {rows} 行")
-            return {"symbols": symbols, "rows_written": rows, "zero_row_symbols": zero}
-        return run
-
-    return await submit_job(repo, getattr(request.app.state, "quote_service", None), make_run,
-                            request_key=f"daily:{','.join(sorted(set(symbols)))}:{days}", datasets=["daily"])
-
-
-@router.post("/sync")
-async def sync_symbol(request: Request, symbol: str, days: int = Query(250, ge=10, le=2000)):
-    return {"status": "started", "symbol": symbol, **await _sync_daily_job(request, [symbol], days)}
-
-
-@router.post("/sync_batch")
-async def sync_batch(request: Request, symbols: list[str], days: int = Query(250, ge=10, le=2000)):
-    return {"status": "started", "symbols": symbols, **await _sync_daily_job(request, symbols, days)}
-
-
-@router.post("/refresh_views")
-def refresh_views(request: Request):
-    """刷新所有 DuckDB 视图(解决视图状态不一致问题)。"""
-    from app.jobs.daily_pipeline import _refresh_views
-    repo = request.app.state.repo
-    _refresh_views(repo)
-    return {"status": "ok"}
-
-
 @router.post("/sync_minute")
 async def sync_minute(request: Request):
     """手动触发分钟 K 同步(全市场)。返回 pipeline job_id 可轮询进度。

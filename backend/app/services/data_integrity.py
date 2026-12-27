@@ -73,8 +73,8 @@ def active_daily_tables() -> tuple[str, ...]:
     from app.services import preferences
 
     enabled = (
-        preferences.get_pipeline_pull_a_share() or preferences.get_realtime_pull_stock(),
-        preferences.get_pipeline_pull_etf() or preferences.get_realtime_pull_etf(),
+        True,
+        preferences.get_pipeline_pull_etf(),
         preferences.get_pipeline_pull_index(),
     )
     return tuple(table for table, on in zip(_DAILY_TABLES, enabled, strict=True) if on)

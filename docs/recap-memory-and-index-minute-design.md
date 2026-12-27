@@ -138,7 +138,7 @@ class CardDataRequirements(BaseModel):
     optional: list[DataFactId] = Field(default_factory=list) # 增强/高阶证据：缺失不跳过 -> degraded 并施加明确结论限制
 ```
 
-校验以纯函数直接检查当日 `data_slice`（零 I/O），严格区分**“底层数据缺失”**与**“当日行情未触发形态”**。以下注册表对齐 [recap_index.py](../backend/app/services/recap_index.py)、[recap_minutes.py](../backend/app/services/recap_minutes.py) 与 [evaluate_recap_index.py](../backend/scripts/evaluate_recap_index.py)：
+校验以纯函数直接检查当日 `data_slice`（零 I/O），严格区分**“底层数据缺失”**与**“当日行情未触发形态”**。以下注册表对齐 [recap_index.py](../backend/app/services/recap_index.py) 与 [recap_minutes.py](../backend/app/services/recap_minutes.py)：
 
 | `DataFactId` | 适用环节 | 精确完备性判定（基于 `data_slice`） | 缺失时的结论限制（注入给模型） |
 | --- | --- | --- | --- |
@@ -155,7 +155,7 @@ class CardDataRequirements(BaseModel):
 | `market_amount_ytd` | `index_style` | `market_amount.ytd_low` 非空（全年至今无缺日且覆盖上年） | 年初至今成交额覆盖不全，仅可评价 60 日分位，**禁止宣称年内地量** |
 | `breadth_2d` | `index_style` | `breadth_history.last10` 末两日 `values.down_pct` 均非空 | 缺少同口径今昨两日市场广度，禁止确认下跌面收窄或广度共振 |
 | `breadth_loss_metrics` | `index_style` | 当日 `breadth_history` 的 `strong_down_pct`、`limit_down`、`prev_lu_big_loss_rate` 均非空 | 缺少极端亏钱效应反证指标，输出须注明强跌/跌停/昨涨停大亏率缺失 |
-| `attack_mainline_2d` | `index_style` | `attack.top5_by_day` 今昨均非空、重叠概念 `limit_up_count` 非空，且 `attack.prior_leaders` 非空满足 **`valid == sample > 0`**（对齐 [evaluate_recap_index.py:85](../backend/scripts/evaluate_recap_index.py#L85)） | 缺少完整主线扩散或昨日标杆全样本反馈，禁止确认行情升级 |
+| `attack_mainline_2d` | `index_style` | `attack.top5_by_day` 今昨均非空、重叠概念 `limit_up_count` 非空，且 `attack.prior_leaders` 非空满足 **`valid == sample > 0`** | 缺少完整主线扩散或昨日标杆全样本反馈，禁止确认行情升级 |
 | `previous_view` | `index_style` | `previous_view` 非空 | 缺少上一交易日第一步观点，跳过前日观点回检 |
 | `evening_report` | 全环节 | `evening_report_available is True` | 当日无正式 v4 晚报定稿，当前基于降级切片判断 |
 
@@ -187,7 +187,7 @@ class CardDataRequirements(BaseModel):
   - 日线低九 + 60m 低九全齐 → 可判断是否双周期共振；单缺其一 → 仅判断另一周期时间窗口并注明缺失周期；两者均缺 → 跳过整卡。
   - 缺 `sh_position_20d` → 禁止确认处于 20 日低点支撑区域。
   - **时间信号与位置条件分记**：即使出现双周期低九（如 2026-12-24 距 20 日低点 2.90% > 2%），模型须分别记录时间信号与 20 日位置距离，保留严格条件边界，不得把观察到时间信号直接解释为全部条件满足。
-- **卡 04（四级递进结论上限，对齐 [evaluate_recap_index.py:71](../backend/scripts/evaluate_recap_index.py#L71)）**：
+- **卡 04（四级递进结论上限）**：
   - 仅具 `sh_daily_2d` → 最高允许**止跌观察**（低点变化、收盘位置）；
   - 叠加 `cyb_daily_2d` + `breadth_2d`（缺 `sh_position_20d`）→ 最高允许**短期反弹、指数共振观察**（**禁止确认启动**）；
   - 再叠加 `sh_position_20d` 且满足原始行情前提（前五日至少一天距 20 日最低 ≤2%、当日收涨）→ 方可进入**启动确认**；

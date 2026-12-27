@@ -204,7 +204,6 @@ def test_job_store_create_registers_cancel_flag_before_exposing_active_id(tmp_pa
 
 
 def test_background_active_sig_detects_real_monitor_rules_and_paper_paths(tmp_path: Path, monkeypatch):
-    from app.services import preferences
     from app.strategy import monitor_rules, paper
 
     uid_a, uid_b = "a" * 32, "b" * 32
@@ -222,7 +221,6 @@ def test_background_active_sig_detects_real_monitor_rules_and_paper_paths(tmp_pa
         return users
 
     monkeypatch.setattr(auth_mod, "get_store", lambda _root: SimpleNamespace(list_active_users=_list_users))
-    monkeypatch.setattr(preferences, "get_strategy_monitor_enabled", lambda: False)
 
     registry = UserRuntimeRegistry(SimpleNamespace(repo=SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))))
     monkeypatch.setattr(registry, "get", lambda user: SimpleNamespace(user=user))

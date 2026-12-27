@@ -1,10 +1,10 @@
 # 晚报强势整理观察池设计（P 池）
 
-2026-12-24 · 开发提案，尚未实现。现行行为以[每日晚报](evening-report.md)为准。
+状态：已实现（`consolidation-v1`），已集成至每日晚报独立观察区。晚报完整规格见[每日晚报](evening-report.md)。
 
 **大阳线启动后，股价缩量横盘，收盘守住多空线即可进入观察。守住五日线的排在前面。** 希望在平台突破前发现个股，并在启动涨幅移出五日窗口后继续跟踪。
 
-第一版建议在晚报增加独立的「强势整理」观察区。允许跨题材发现个股，保留市场环境、主线归属和风险提示。A/B/C/W/S 的名单、配额、顺序、预案和统计维持原样。P 只解释形态，不生成交易计划、竞价任务、托管监控或模拟盘订单。
+晚报提供独立的「强势整理」观察区（P 池）。允许跨题材发现个股，保留市场环境、主线归属和风险提示。A/B/C/W/S 的名单、配额、顺序、预案和统计维持原样。P 只解释形态，不生成交易计划、竞价任务、托管监控或模拟盘订单。
 
 ## 1. 先用维宏股份走一遍
 
@@ -59,23 +59,30 @@
 
 **展示与排序。** 突破单列。观察区按强势、正常、待核验排序，同档依次比较持续守住 MA5、平台宽度升序、当日量相对启动日比例升序、证券代码升序，未知值靠后。暂不限制总数，记录每日新增数和存量。阳线实体中点、振幅收敛、多空线斜率、板块分歧日超额、距前收盘上沿可供复盘，先不设为硬门槛。
 
-## 4. 建议实现路径
+## 4. 实现路径与返回结构
 
-### 先做纯识别，再接晚报
+### 纯识别与晚报接入
 
-- 在 `backend/app/services/evening_report_consolidation.py` 新增纯识别函数。输入已对齐的正式日线、指标、交易日历和板块，输出形态及判定依据。批量预筛启动阳线，只对少量候选推进状态。复用已有历史，不扩大共享缓存窗口，不逐股请求数据源。
-- 在 [apply_observation](../backend/app/services/evening_report_observation.py) 复用已分组的行情、停牌和资格判断。当前非入围分支成员会提前跳过，需在该分支之前收集候选，或单独用同一基础池批量计算。处理完 W/S 后再关联正式名单。同股已入五池时只给原行附形态标签，独立区不重复展示，统计另列重合数。
+- [evening_report_consolidation.py](../backend/app/services/evening_report_consolidation.py) 提供纯识别与汇总入口（`evaluate_symbol_consolidation`、`select_consolidation_watch`、`finalize_consolidation_watch`、`build_consolidation_summary`）。输入已对齐的正式日线、指标、交易日历和板块，先批量预筛启动阳线，再对少量候选推进逐日状态机。复用已有历史，不扩大共享缓存窗口，不逐股请求数据源。
+- [apply_observation](../backend/app/services/evening_report_observation.py) 在基础池上复用已分组的行情、停牌和资格判断调用 `select_consolidation_watch`，处理完主线与 W/S 后再为命中标的关联五池归属、主分支、点时财务排雷与异动风险（复用 `abnormal_moves.abnormal_risk_notes(...)`，默认 `include_severe=True`），经 `finalize_consolidation_watch` 过滤已确认硬财务风险、排序并汇总。同股已入五池时在原行附形态标签，独立区不重复展示，统计另列重合数。
 - 复用 D 日点时财务排雷，已确认硬风险不展示，未核验明确标注。保留禁止开仓、异常监控等已有风险提示，缺证据不标安全。P 独立观察不改变现有开仓闸门，不扩大线上财报补拉范围。
-- 在 [build_report](../backend/app/services/evening_report_engine.py) 增加可选顶层字段 `consolidation_watch`，与五池 `selected`、`records`、`calculations` 分开。避免影响正式跟踪、名单审计、回测与模拟盘。同步[永久归档字段](../backend/app/services/evening_report_archive.py)和 [report_view](../backend/app/services/evening_report_store.py)，直接复用[晚报查询](../backend/app/api/evening_report.py)。
+- [build_report](../backend/app/services/evening_report_engine.py) 输出可选顶层字段 `consolidation_watch`，与五池 `selected`、`records`、`calculations` 分开，不影响正式跟踪、名单审计、回测与模拟盘。该字段已纳入[永久归档字段](../backend/app/services/evening_report_archive.py)与 [report_view](../backend/app/services/evening_report_store.py)（并在历史异动刷新 `refresh_report_moves` 中与 `records` 同步补算），直接复用[晚报查询](../backend/app/api/evening_report.py)。
 
 ### 返回结构示例
 
-下例仅展示 12-23 的形态字段，假设该股未与五池重合。价格和比例为展示精度，正式输出保留计算精度。
+下例仅展示 12-23 的形态字段，假设该股未与五池重合。价格和比例为展示精度，正式输出保留计算精度。`summary` 固定输出 5 个计数字段：`total_count`、`watch_count`、`breakout_count`、`new_count`、`overlap_count`。
 
 ```json
 {
   "consolidation_watch": {
     "rule_version": "consolidation-v1",
+    "summary": {
+      "total_count": 1,
+      "watch_count": 1,
+      "breakout_count": 0,
+      "new_count": 0,
+      "overlap_count": 0
+    },
     "items": [
       {
         "symbol": "300508.SZ",
@@ -100,9 +107,9 @@
 }
 ```
 
-`items` 含重合项，`selected_pool` 由五池结果关联，前端按代码分流。状态取 `watch / breakout`，突破行附 `breakout_volume_ratio`，强度取 `strong / normal / null`，突破行无需分级。退出原因供离线验证，不作为次日候选。旧报告缺字段表示当时未计算，空数组表示已计算但无命中。
+`items` 含重合项，`selected_pool` 由五池结果关联，前端按代码分流。状态取 `watch / breakout`，突破行附 `breakout_volume_ratio`，强度取 `strong / normal / null`，突破行无需分级。退出原因在纯识别 `outcomes` 中返回，供单测与离线核验使用，不进入线上定稿。旧报告缺字段表示当时未计算，空数组表示已计算但无命中。
 
-在[前端晚报类型](../frontend/src/lib/api/types/evening.ts)补可选字段，在[晚报正文](../frontend/src/components/evening-report/EveningReportContent.tsx)独立渲染，避免五池零入选时隐藏 P。复用原报告按日期、版本、模式的[查询键](../frontend/src/lib/queryKeys.ts)，切换日期不得沿用上日结果。建议一行说明依据：
+[前端晚报类型](../frontend/src/lib/api/types/evening.ts) 定义 `ConsolidationWatch` / `ConsolidationWatchSummary` / `ConsolidationWatchItem`；[ConsolidationWatchSection.tsx](../frontend/src/components/evening-report/ConsolidationWatchSection.tsx) 在[晚报正文](../frontend/src/components/evening-report/EveningReportContent.tsx)独立渲染，五池零入选时仍正常展示 P 池。复用原报告按日期、版本、模式的[查询键](../frontend/src/lib/queryKeys.ts)，切换日期不得沿用上日结果。单行依据示例：
 
 > 维宏股份 · 强势横盘第 5 天 · 启动日 +20.00% · 收盘区间宽 4.77% · 成交量为启动日 68% · 连续守住 MA5 · 距前收盘上沿 0.16%
 
@@ -133,4 +140,4 @@
 | 第 8 天仍有效、第 9 天无新启动、停牌或关键行情缺失 | 第 8 天仍展示，第 9 天过期。数据断档单列原因，不能拼接成有效平台 |
 | 五池为空、同股已入 W、禁止开仓、历史报告缺字段 | 分别验证独立显示、只标一次、无交易预案、历史可读。五池名单和计数逐项不变 |
 
-建议在[横向轨测试](../backend/tests/test_evening_horizontal_tracks.py)、[晚报存储测试](../backend/tests/test_evening_report_storage.py)和[页面测试](../frontend/src/pages/EveningReport.test.tsx)验证集成，纯形态另测边界。上线前按主板和创业板分开做时间外回放，报告每日新增量、与五池重合率、后续破位率，以及同股在 F 后五日首次进入正式名单的比例和提前天数。未入正式名单的样本保留在分母中。若评估交易收益，另按[维护约定](../CONTRIBUTING.md)模拟可成交时点、涨跌停、T+1、费用与滑点。
+纯形态边界与集成覆盖在[强势整理测试](../backend/tests/test_evening_report_consolidation.py)、[横向轨测试](../backend/tests/test_evening_horizontal_tracks.py)、[晚报存储测试](../backend/tests/test_evening_report_storage.py)和[页面测试](../frontend/src/pages/EveningReport.test.tsx)验证。若后续评估交易收益，另按[维护约定](../CONTRIBUTING.md)模拟可成交时点、涨跌停、T+1、费用与滑点。

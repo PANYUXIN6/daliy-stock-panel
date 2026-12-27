@@ -127,38 +127,3 @@ def test_sync_tickflow_path_normalizes_and_reports_zero(monkeypatch, tmp_path):
     assert captured["symbols"] == ["600000.SH", "000001.SH"]
     # 回报用调用方原始写法
     assert zero == ["600000", "000001.SH"]
-
-
-async def test_api_sync_batch_returns_zero_row_symbols(monkeypatch, tmp_path):
-    from app.api import kline as kline_api
-
-    _write_instruments(tmp_path, ["600000.SH"])
-    repo = KlineRepository(DataStore(tmp_path))
-    monkeypatch.setattr(
-        kline_sync, "sync_daily_batch", lambda symbols, **kwargs: pl.DataFrame()
-    )
-    monkeypatch.setattr(
-        kline_sync.preferences, "get_daily_data_provider", lambda: "tickflow"
-    )
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
-        repo=repo, capabilities=SimpleNamespace(has=lambda cap: True, limits=lambda cap: None),
-    )))
-
-    import asyncio
-
-    from app.api import pipeline
-    from app.services import pipeline_jobs
-
-    jobs = pipeline_jobs.JobStore(store_dir=tmp_path / 'jobs')
-    monkeypatch.setattr(pipeline_jobs, 'job_store', jobs)
-    monkeypatch.setattr(pipeline, 'job_store', jobs)
-    monkeypatch.setattr(pipeline_jobs, '_run_slot_owner', None)
-    resp = await kline_api.sync_batch(request, symbols=["600000", "000001.SH"], days=250)
-    assert resp['status'] == 'started'
-    await asyncio.gather(*list(pipeline._tasks))
-    job = jobs.get(resp['job_id'])
-    assert job['status'] == 'succeeded'
-    resp = job['result']
-    repo.db.close()
-    assert resp["rows_written"] == 0
-    assert resp["zero_row_symbols"] == ["600000", "000001.SH"]

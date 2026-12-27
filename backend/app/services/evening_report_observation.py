@@ -544,15 +544,5 @@ def _position_details(inputs, records, calendar, *, groups=None):
         )
         if move is not None:
             obs["abnormal_move"] = move
-            if move.get("status") == "ordinary_triggered":
-                risks.append("一般异动")
-            if any(.7 <= (move["windows"].get(k) or {}).get("closeness", 0) < 1 for k in ("10d", "30d", "same_dir_10d")):
-                risks.append("严重异动接近")
-            headroom = move.get("next_day_headroom") or {}
-            if headroom.get("status") == "known":
-                half_limit = .10 if obs.get("board") == "chinext" else .05
-                if headroom.get("d1_limit_triggers_severe"):
-                    risks.append("次日涨停触及严重异动")
-                elif finite(headroom.get("severe_headroom_pct")) and headroom["severe_headroom_pct"] < half_limit:
-                    risks.append("严重异动空间受限")
+            risks.extend(abnormal_risk_notes(move, obs.get("board"), include_severe=False))
     return indices, listings

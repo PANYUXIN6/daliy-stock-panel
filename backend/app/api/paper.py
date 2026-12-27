@@ -85,12 +85,6 @@ def _last_close(data_dir: Path, symbol: str, asset_type: str) -> float | None:
     return paper.latest_close(data_dir, symbol, asset_type)
 
 
-@router.get("/accounts")
-def list_accounts(request: Request):
-    """账户列表 (带最新净值摘要, 供前端切换器)。"""
-    return {"accounts": paper.list_accounts(_data_dir(request))}
-
-
 @router.get("/account")
 def get_account(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     acc = paper.get_account(_data_dir(request), _acc(request, account))
@@ -203,12 +197,6 @@ def list_trades(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)
     return {"fills": fills}
 
 
-@router.get("/positions")
-def list_positions(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
-    ov = overview(request, account)
-    return {"holdings": ov.get("holdings", []), "initialized": ov.get("initialized", False)}
-
-
 @router.get("/nav")
 def list_nav(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     return {"nav": paper.load_nav(_data_dir(request), _acc(request, account))}
@@ -301,13 +289,6 @@ def compare_accounts(request: Request):
             "auto_enabled": sum(1 for r in rules if r.get("enabled")),
         })
     return {"accounts": rows}
-
-
-@router.post("/rebuild")
-def rebuild(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
-    """由成交台账重建物化持仓与现金 (修复兜底)。"""
-    positions = paper.rebuild_positions(_data_dir(request), _acc(request, account))
-    return {"symbols": len(positions)}
 
 
 @router.post("/freeze")

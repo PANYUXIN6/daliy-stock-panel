@@ -931,15 +931,13 @@ def _run_now(
 
     # Step 2.6: 市场环境(regime) 增量计算 — enriched 已就绪后聚合环境指标。
     # 双检测(缺口+stale)，自动补算遗漏/被覆写的日。
-    # 用户更新与自动盘后固定计算；内部旧调用保留原偏好行为。
     regime_days = 0
-    from app.services import preferences as _prefs_regime
-    regime_enabled = postmarket or with_analysis or _prefs_regime.get_pipeline_regime_enabled()
+    regime_enabled = postmarket or with_analysis
     new_regime = pl.DataFrame()
     if not regime_enabled:
         skipped.append("regime")
-        emit.task("compute_regime", "计算市场环境", "skipped", message="手动同步未启用环境计算")
-        logger.info("compute_regime skipped: user disabled (pipeline_regime_enabled=False)")
+        emit.task("compute_regime", "计算市场环境", "skipped", message="本次同步未启用环境计算")
+        logger.info("compute_regime skipped: postmarket=False and with_analysis=False")
     else:
         try:
             emit("compute_regime", 90, "计算市场环境…")

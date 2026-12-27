@@ -12,7 +12,6 @@ from app.factors import ext_factors
 from app.factors.dsl import FACTOR_COLUMN, compile_formula
 from app.factors.fundamentals import (
     attach_fundamental_factors,
-    clear_fundamental_snapshot_cache,
     load_fundamental_snapshot,
 )
 from app.factors.registry import all_factors, get_factor
@@ -175,7 +174,6 @@ def test_fundamentals_attach_drops_internal_cols_and_caches_snapshot(tmp_path):
     assert second["roe_latest"].to_list() == [12.0, 12.0]
 
     # 版本目录签名缓存: 空目录命中 None 缓存, 写入后自动刷新
-    clear_fundamental_snapshot_cache()
     assert load_fundamental_snapshot(tmp_path) is None
     vdir = tmp_path / "financials" / "versions" / "metrics"
     vdir.mkdir(parents=True)

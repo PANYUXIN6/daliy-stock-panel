@@ -43,7 +43,7 @@ def test_delete_empty_account(client: TestClient, tmp_path: Path):
     r = client.delete("/api/paper/account?account=del_me")
     assert r.status_code == 200 and r.json()["ok"] is True
     assert not (private_path(tmp_path, "paper") / "accounts" / "del_me").exists()
-    ids = {a["id"] for a in client.get("/api/paper/accounts").json()["accounts"]}
+    ids = {a["account"] for a in client.get("/api/paper/compare").json()["accounts"]}
     assert "del_me" not in ids
 
 
@@ -82,8 +82,9 @@ def test_delete_with_holding_requires_force(client: TestClient, tmp_path: Path):
         "side": "buy", "qty": 100, "price": 1500.0, "fee": 5.0, "kind": "fill",
     }
     fills.write_text(json.dumps(fill, ensure_ascii=False) + "\n", encoding="utf-8")
-    # 物化持仓 (rebuild 由台账重建)
-    assert client.post("/api/paper/rebuild?account=del_me").status_code == 200
+    from app.strategy import paper
+
+    paper._materialize(tmp_path, "del_me")
 
     r = client.delete("/api/paper/account?account=del_me")
     assert r.status_code == 400 and "持仓" in r.json()["detail"]
@@ -136,7 +137,13 @@ def test_compare_with_live_snapshot(client: TestClient, tmp_path: Path, monkeypa
         "symbol": "600519.SH", "asset_type": "stock", "side": "buy", "qty": 100,
         "price": 100.0, "fee": 5.0, "kind": "fill",
     }, ensure_ascii=False) + "\n", encoding="utf-8")
-    client.post("/api/paper/rebuild?account=cmp_a")
+    from app.strategy import paper
+
+    positions, cash = paper.replay_positions(tmp_path, account_id="cmp_a")
+    acc = paper.get_account(tmp_path, "cmp_a")
+    acc["cash"] = cash
+    paper.save_account(tmp_path, acc, "cmp_a")
+    paper._write_positions(tmp_path, positions, "cmp_a")
 
     monkeypatch.setattr("app.api.paper.in_continuous_session", lambda: True)
     # mock quote_service: 当日 enriched 快照, 现价 120 → 估算总资产 = 现金 + 100*120
@@ -157,9 +164,8 @@ def test_compare_with_live_snapshot(client: TestClient, tmp_path: Path, monkeypa
     part = tmp_path / "kline_daily" / f"date={day}"
     part.mkdir(parents=True)
     pl.DataFrame({"symbol": ["600519.SH"], "date": [day], "close": [105.]}).write_parquet(part / "data.parquet")
-    for path in ("overview", "positions"):
-        holdings = client.get(f"/api/paper/{path}?account=cmp_a").json()["holdings"]
-        assert holdings[0]["last_price"] == 105.
+    holdings = client.get("/api/paper/overview?account=cmp_a").json()["holdings"]
+    assert holdings[0]["last_price"] == 105.
     settled = client.get("/api/paper/compare").json()["accounts"][0]
     assert settled["market_value"] == 10500.
     assert settled["estimating"] is False

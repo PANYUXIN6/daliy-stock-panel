@@ -16,7 +16,7 @@ function distanceToUpper(item: ConsolidationWatchItem): number | null {
 }
 
 /** 供五池重合行与 P 池头部共用的简短形态标签。 */
-export function formatConsolidationTag(item: ConsolidationWatchItem): string {
+function formatConsolidationTag(item: ConsolidationWatchItem): string {
   if (item.state === 'breakout') return '放量突破'
   const day = `第 ${item.sessions_since_anchor} 天`
   if (item.grade === 'strong') return `强势横盘${day}`
@@ -32,7 +32,7 @@ function badgeToneClass(item: ConsolidationWatchItem): string {
 }
 
 /** 按设计文档约定生成单行形态判定依据。 */
-export function formatConsolidationEvidence(item: ConsolidationWatchItem): string {
+function formatConsolidationEvidence(item: ConsolidationWatchItem): string {
   const parts: string[] = [item.name]
   const dist = distanceToUpper(item)
 

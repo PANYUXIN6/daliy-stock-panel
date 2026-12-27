@@ -322,8 +322,6 @@ def test_consolidation_watch_archived_and_legacy_reports_readable(tmp_path):
             'breakout_count': 0,
             'new_count': 0,
             'overlap_count': 0,
-            'standalone_count': 1,
-            'skipped_missing_count': 0,
         },
         'items': [{
             'symbol': '300508.SZ',
@@ -422,8 +420,7 @@ def test_consolidation_watch_abnormal_move_recovers_on_view_without_mutating_arc
         'rule_version': 'consolidation-v1',
         'summary': {
             'total_count': 2, 'watch_count': 1, 'breakout_count': 1,
-            'new_count': 0, 'overlap_count': 0, 'standalone_count': 2,
-            'skipped_missing_count': 0,
+            'new_count': 0, 'overlap_count': 0,
         },
         'items': [
             {
@@ -608,8 +605,7 @@ def test_consolidation_watch_headroom_invariant_across_ex_dividend_and_unknown_o
             'rule_version': 'consolidation-v1',
             'summary': {
                 'total_count': 5, 'watch_count': 5, 'breakout_count': 0,
-                'new_count': 0, 'overlap_count': 0, 'standalone_count': 5,
-                'skipped_missing_count': 0,
+                'new_count': 0, 'overlap_count': 0,
             },
             'items': [
                 _make_item('600608.SH', '除权对照股', 16.0, 16.0),

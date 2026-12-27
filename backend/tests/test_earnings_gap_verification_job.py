@@ -99,6 +99,22 @@ def verification(env):
     return (cached or {}).get("results", {}).get(STRATEGY_ID, {})
 
 
+def _run_ordinary(env):
+    from app.services.screener import ScreenerService
+
+    engine = env.request.app.state.user_runtimes.get(env.owner).strategy_engine
+    overrides = strategy_config.load_override(env.root, STRATEGY_ID)
+    params = dict(overrides.get("params") or {})
+    svc = ScreenerService(env.repo)
+    context = svc.build_strategy_context(
+        engine, DAY, [STRATEGY_ID],
+        params_map={STRATEGY_ID: params}, overrides_map={STRATEGY_ID: overrides or {}},
+        prepare_financials=True,
+    )
+    result = engine.run(STRATEGY_ID, context, params=params, overrides=overrides or None)
+    return {"total": result.total, "rows": result.rows}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("overrides", [
     {"basic_filter": {"enabled": True, "price_min": 100}},
@@ -109,7 +125,7 @@ async def test_verified_financial_evidence_still_obeys_saved_personal_filters(en
     strategy_config.save_override(env.root, STRATEGY_ID, overrides)
     monkeypatch.setattr(financial_sync, "sync_candidate_income", lambda *args, **kwargs: {"errors": {}})
 
-    ordinary = api.run_preset(api.PresetRequest(strategy_id=STRATEGY_ID, as_of=DAY), env.request)
+    ordinary = _run_ordinary(env)
     assert ordinary["total"] == 0
     result = await api.verify_earnings_gap(api.EarningsGapVerifyRequest(as_of=DAY), env.request)
     assert (await terminal(env.jobs, result["job_id"]))["status"] == "succeeded"
@@ -135,7 +151,7 @@ async def test_verified_results_share_saved_scoring_order_and_display_limit(env,
         "scoring": {"volume": 1.}, "scoring_directions": {"volume": "low"}, "display_limit": 1,
     })
     monkeypatch.setattr(financial_sync, "sync_candidate_income", lambda *args, **kwargs: {"errors": {}})
-    ordinary = api.run_preset(api.PresetRequest(strategy_id=STRATEGY_ID, as_of=DAY), env.request)
+    ordinary = _run_ordinary(env)
     assert [(row["symbol"], row["score"]) for row in ordinary["rows"]] == [("600001.SH", 0.)]
 
     result = await api.verify_earnings_gap(api.EarningsGapVerifyRequest(as_of=DAY), env.request)
@@ -178,7 +194,7 @@ async def test_only_price_gap_candidates_are_updated_and_only_confirmed_enter_re
     assert "600001.SH" not in cached["today_ever_rows"][STRATEGY_ID]
     response = api.get_cached_result(STRATEGY_ID, env.request, ext_columns=None)
     assert response["result"]["verification"] == details
-    brief = api.get_cached_summary(env.request)["results"][STRATEGY_ID]["verification"]
+    brief = strategy_cache.read_summary(env.root)["results"][STRATEGY_ID]["verification"]
     assert brief["pending_count"] == 1 and "candidates" not in brief
     assert len(calls) == 1  # 读取缓存明细与摘要不触发采集。
 

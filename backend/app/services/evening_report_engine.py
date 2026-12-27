@@ -99,5 +99,6 @@ def build_report(inputs: EveningInputs, cancel_check: Callable | None = None) ->
             "summary": summary + no_open_note, "branches": branches,
             "market": inputs.market, "provenance": inputs.provenance, "industry_status": inputs.provenance.get("industry_status"),
             "statistics": stats, "selected": selected, "records": candidates, "calculations": rows,
+            "consolidation_watch": result["consolidation_watch"],
             "audit": result["audit"], "wave_starts": result["wave_starts"],
             "variable_definitions": variable_definitions(result["audit"]["feature_keys"], inputs)}

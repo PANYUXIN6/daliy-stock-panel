@@ -6,7 +6,7 @@
 文件, 之后读侧整条链路报错。下面这些持久化文件仍是直接覆盖写:
 
 - ext_data.write_ext_parquet / fix_symbol_format — 用户上传/推送的扩展数据
-- instrument_sync.sync_instruments / enrich_names_from_quotes — 标的维表
+- instrument_sync.sync_instruments — 标的维表
 - financial_sync._write_table — 财务表
 - market_mainline.upsert_mainline_history — 主线历史 (读旧→合并→写回)
 - regime_builder.refresh_phase_labels / upsert_regime_history — 市场情绪时序 (读旧→合并→写回)
@@ -157,23 +157,6 @@ def test_sync_instruments_interrupted_keeps_existing_table(tmp_path: Path, crash
     crash.armed = False
     assert instrument_sync.sync_instruments(tmp_path) == 1
     assert pl.read_parquet(target)["symbol"].to_list() == ["600036.SH"]
-    assert _no_tmp_left(target)
-
-
-def test_enrich_names_interrupted_keeps_existing_table(tmp_path: Path, crash) -> None:
-    target = tmp_path / "instruments" / "instruments.parquet"
-    old = _instruments(["", "平安银行"])
-    _seed(old, target)
-    quotes = [{"symbol": "600000.SH", "ext": {"name": "浦发银行"}}]
-
-    crash.armed = True
-    with pytest.raises(OSError, match="simulated kill"):
-        instrument_sync.enrich_names_from_quotes(tmp_path, quotes)
-    assert_frame_equal(pl.read_parquet(target), old)
-
-    crash.armed = False
-    assert instrument_sync.enrich_names_from_quotes(tmp_path, quotes) == 1
-    assert pl.read_parquet(target)["name"].to_list() == ["浦发银行", "平安银行"]
     assert _no_tmp_left(target)
 
 

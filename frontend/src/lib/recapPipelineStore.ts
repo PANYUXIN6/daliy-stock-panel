@@ -8,10 +8,11 @@
 import {
   api,
   friendlyStreamError,
-  type MemoryCard,
+  type InjectedMemorySnapshot,
   type RecapPipelineArchive,
   type RecapPipelineStreamEvent,
   type RecapStageResult,
+  type SkippedMemory,
   type StageId,
   type StageOutputBase,
   type UpstreamTag,
@@ -65,7 +66,8 @@ export interface PipelineStageRuntime {
   elapsed_ms: number | null
   data_slice: Record<string, unknown> | null
   upstream_tags: UpstreamTag[]
-  injected_memories_snapshot: MemoryCard[]
+  injected_memories_snapshot: InjectedMemorySnapshot[]
+  skipped_memories?: SkippedMemory[]
   output: StageOutputBase | null
   stale_upstream: boolean
   error: string | null
@@ -116,13 +118,14 @@ export interface RecapPipelineStoreState {
   runsByDate: Record<string, RecapPipelineRunState>
 }
 
-export function createEmptyStage(): PipelineStageRuntime {
+function createEmptyStage(): PipelineStageRuntime {
   return {
     status: 'idle',
     elapsed_ms: null,
     data_slice: null,
     upstream_tags: [],
     injected_memories_snapshot: [],
+    skipped_memories: [],
     output: null,
     stale_upstream: false,
     error: null,
@@ -139,6 +142,7 @@ export function stageResultToRuntime(result?: RecapStageResult | null): Pipeline
     data_slice: result.data_slice ?? null,
     upstream_tags: result.upstream_tags ?? [],
     injected_memories_snapshot: result.injected_memories_snapshot ?? [],
+    skipped_memories: result.skipped_memories ?? [],
     output: result.output ?? null,
     stale_upstream: Boolean(result.stale_upstream),
     error: result.error ?? null,
@@ -187,15 +191,9 @@ export function subscribeRecapPipeline(listener: Listener): () => void {
   return () => { listeners.delete(listener) }
 }
 
-export function isRecapPipelineRunning(asOf?: string): boolean {
+function isRecapPipelineRunning(asOf?: string): boolean {
   if (asOf) return storeState.runsByDate[asOf]?.phase === 'running'
   return Object.values(storeState.runsByDate).some(r => r.phase === 'running')
-}
-
-export function getRunningPipelineDates(): string[] {
-  return Object.values(storeState.runsByDate)
-    .filter(r => r.phase === 'running')
-    .map(r => r.asOf)
 }
 
 export function cancelRecapPipelineRun(asOf: string): void {
@@ -335,6 +333,7 @@ async function consumePipelineStream(
               data_slice: evt.data_slice ?? null,
               upstream_tags: evt.upstream_tags ?? [],
               injected_memories_snapshot: evt.injected_memories_snapshot ?? [],
+              skipped_memories: evt.skipped_memories ?? [],
               output: null,
               hasFreshSlice: true,
             },

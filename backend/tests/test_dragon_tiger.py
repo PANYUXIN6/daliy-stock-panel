@@ -1,7 +1,7 @@
 """龙虎榜服务测试 (不依赖真实网络)。
 
 覆盖: 历史日 JSON 缓存命中与落盘、fuyao 未配置降级、目标日失败不回退前日、
-彻底失败 no_data、AI 复盘摘要段构建。
+彻底失败 no_data。
 日期用 2026-08-27/28 (写作时为过去交易日), 与仓库既有绝对日期测试风格一致。
 """
 
@@ -125,22 +125,6 @@ def test_corrupt_cache_requires_explicit_collection(data_dir, monkeypatch):
     out = dt.sync_dragon_tiger(data_dir, date(2026, 8, 28))
     assert out["state"] == "ok"
     assert provider.calls  # 缓存损坏 → 重新拉取
-
-
-# ---- AI 复盘摘要 ----
-
-def test_build_recap_context_contains_summary(data_dir, monkeypatch):
-    _use_provider(monkeypatch, _FakeProvider())
-    dt.sync_dragon_tiger(data_dir)
-    ctx = dt.build_recap_context(data_dir)
-    assert "净买入居前" in ctx and "贵州茅台" in ctx
-    assert "机构净买居前" in ctx
-    assert "宁波桑田路" in ctx
-
-
-def test_build_recap_context_empty_without_source(data_dir, monkeypatch):
-    monkeypatch.setattr(dt, "_provider", lambda: None)
-    assert dt.build_recap_context(data_dir) == ""
 
 
 def test_new_and_cached_boards_normalize_null_codes_without_read_side_writes(data_dir, monkeypatch):

@@ -48,26 +48,6 @@ from app.share_capital import apply_historical_float_shares, load_share_history
 logger = logging.getLogger(__name__)
 
 
-# 共享行情不加载个人信号表达式；个人公式在所属用户的策略和监控输入中注入。
-_custom_signal_exprs: dict[str, pl.Expr] | None = None
-_custom_signal_exprs_today: dict[str, pl.Expr] | None = None
-
-
-def _get_custom_signal_exprs() -> dict[str, pl.Expr]:
-    # Shared market frames must never contain one user's private formulas.
-    # Personal expressions are injected into owner-local strategy/monitor inputs.
-    return {}
-
-
-def _get_custom_signal_exprs_today() -> dict[str, pl.Expr]:
-    return {}
-
-
-def invalidate_custom_signals() -> None:
-    from app.strategy.custom_signals import invalidate_intraday_cache
-    invalidate_intraday_cache()
-
-
 # enriched parquet 持久化列
 ENRICHED_STORAGE_COLS = [
     "symbol", "date",
@@ -608,13 +588,8 @@ INDICATOR_COLUMNS: frozenset[str] = frozenset(
 
 
 def get_signal_dependencies() -> dict[str, frozenset[str]]:
-    """返回内置与 JSON 自定义信号的唯一依赖映射。"""
-    from app.strategy import custom_signals
-
-    return {
-        **SIGNAL_DEPENDENCIES,
-        **custom_signals.expression_dependencies(_get_custom_signal_exprs()),
-    }
+    """返回内置信号的依赖映射。"""
+    return dict(SIGNAL_DEPENDENCIES)
 
 def compute_signals(
     df: pl.DataFrame, needed: set[str] | None = None, *,
@@ -671,18 +646,12 @@ def compute_signals(
     if want:
         df = df.with_columns([expressions[name] for name in SIGNAL_DEPENDENCIES if name in want])
 
-    # 自定义信号（用户配置的字段+运算符+值组合，编译为布尔列）。
     # 扩展表数值列先行 join (ext_ 因子列 = 帧上已有列): 信号条件与评分引用
     # 都按列存在性解析。历史多日帧仅注入时序模式 —— 快照代表"最新值",
     # 历史回看注入会引入未来数据 (CONTRIBUTING §5.3)。
     from app.factors import ext_factors
     if attach_extensions:
         df = ext_factors.attach_ext_columns(df, include_snapshot=False)
-    # 条件引用的注册表因子列先复用评分物化管线补算 (虚拟/自定义/复合均可)。
-    from app.strategy import custom_signals
-    exprs = _get_custom_signal_exprs()
-    df = custom_signals.materialize_factor_columns(df, exprs, needed=needed)
-    df = custom_signals.inject(df, exprs, needed=needed)
 
     return df
 
@@ -2369,10 +2338,6 @@ def compute_enriched_today(
     # 帧缓存由 ext_factors 按分区/文件签名管理, 写入端变更自动失效。
     from app.factors import ext_factors
     df = ext_factors.attach_ext_columns(df, include_snapshot=True)
-
-    # 共享日级实时帧保持个人公式隔离，此处表达式集合为空。
-    from app.strategy import custom_signals
-    df = custom_signals.inject(df, _get_custom_signal_exprs_today())
 
     # 清理 NaN / Inf
     float_cols = [c for c in df.columns if df[c].dtype.is_float()]

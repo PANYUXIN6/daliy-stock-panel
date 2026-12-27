@@ -19,7 +19,7 @@ _OWNER_PREFIXES = (
     '/api/screener/run-status', '/api/screener/tasks', '/api/evening-report/status',
 )
 _OWNER_READS = {'/api/auction-board/status', '/api/data/status', '/api/data/integrity', '/api/financials/collection-options', '/api/screener/cached',
-                '/api/screener/scoring-columns', '/api/screener/cached-summary', '/api/screener/strategies'}
+                '/api/screener/scoring-columns'}
 _WRITE_PREFIXES = (
     '/api/auction-board', '/api/kline', '/api/index', '/api/etf-flow', '/api/intraday', '/api/data', '/api/watchlist',
     '/api/screener', '/api/ext-data', '/api/financials', '/api/stock-analysis',

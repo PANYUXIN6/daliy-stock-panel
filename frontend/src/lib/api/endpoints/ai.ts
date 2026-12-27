@@ -18,7 +18,6 @@ import type {
   StockLevels,
 } from '../types/financials'
 import type {
-  AiReviewReport,
   AuctionBenchmarkPayload,
   AuctionOverview,
   AuctionStatus,
@@ -32,8 +31,6 @@ import type {
   RecapPipelineStreamEvent,
   RecapPipelineSummary,
   RecapPushResult,
-  ReviewPromptConfig,
-  ReviewPromptSnapshot,
   ReviewPublication,
   StageId,
 } from '../types/review'
@@ -165,15 +162,8 @@ export const aiEndpoints = {
   },
 
   // ===== 大盘复盘 =====
-  reviewPrompt: () => request<ReviewPromptConfig>('/api/market-recap/prompt'),
-  updateReviewPrompt: (prompt: string) => request<ReviewPromptConfig>('/api/market-recap/prompt', {
-    method: 'PUT', body: JSON.stringify({ prompt }),
-  }),
   reviewPublication: (date?: string) =>
     request<ReviewPublication>(`/api/market-recap/publication${date ? `?date=${encodeURIComponent(date)}` : ''}`),
-
-  reviewReportsList: () =>
-    request<{ reports: AiReviewReport[] }>('/api/market-recap/reports'),
 
   /** 龙虎榜三榜 (fuyao 专有; 历史日按服务端缓存, 当日未发布自动回退上一期) */
   dragonTiger: (date?: string) =>
@@ -194,32 +184,6 @@ export const aiEndpoints = {
     request<AuctionBenchmarkPayload>(
       `/api/market-recap/auction-benchmark${date ? `?date=${encodeURIComponent(date)}` : ''}`,
     ),
-
-  reviewReportDelete: (reportId: string) =>
-    request<{ ok: boolean }>(`/api/market-recap/reports/${encodeURIComponent(reportId)}`, { method: 'DELETE' }),
-
-  /**
-   * AI 大盘复盘 — 流式调用(NDJSON,与个股/财务分析同协议)。
-   * meta 里带 as_of / emotion_score / emotion_label / summary,供前端先渲染信号灯。
-   */
-  async *reviewStream(asOf?: string, focus?: string, signal?: AbortSignal): AsyncGenerator<{
-    type: 'meta' | 'delta' | 'error' | 'done' | 'ping'
-    archived?: boolean
-    report_id?: string
-    as_of?: string
-    emotion_score?: number
-    emotion_label?: string
-    summary?: string
-    system_prompt?: ReviewPromptSnapshot
-    content?: string
-    message?: string
-  }> {
-    yield* runAiGeneration(
-      'market_recap',
-      creditHeaders => streamNdjson('/api/market-recap/analyze', { as_of: asOf ?? null, focus: focus ?? '' }, { headers: creditHeaders, signal }),
-      signal,
-    )
-  },
 
   // ===== 四步白盒复盘与长期记忆库 =====
   async *recapPipelineRunStream(

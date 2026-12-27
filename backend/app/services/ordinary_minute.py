@@ -3,10 +3,19 @@ from __future__ import annotations
 
 import logging
 import threading
+import time as time_mod
+from contextlib import nullcontext
 from datetime import date, datetime, time
 
-from app.market_time import cn_now, cn_today, in_continuous_session
-from app.services import kline_sync, minute_adjust, preferences, trading_day, watchlist
+from app.market_time import CN_TZ, cn_now, cn_today, in_continuous_session
+from app.services import (
+    kline_sync,
+    minute_adjust,
+    preferences,
+    recap_minutes,
+    trading_day,
+    watchlist,
+)
 from app.services.index_const import CORE_INDEX_SYMBOLS
 from app.strategy import monitor_rules
 from app.tickflow.capabilities import Cap
@@ -74,7 +83,8 @@ def collect_minutes(repo, capset, groups: dict[str, list[str]], start: datetime,
             on_progress("sync_minute", 0, f"获取 {len(symbols)} 只{asset}分钟K…")
         df = kline_sync.sync_minute_batch(
             symbols, start_time=start, end_time=end, asset_type=asset,
-            batch_size=limits.batch, rpm=limits.rpm, raw_basis=raw_basis,
+            batch_size=limits.batch, rpm=limits.rpm,
+            raw_basis=True if asset == "index" else raw_basis,
             on_chunk_done=progress,
         )
         if df.is_empty():
@@ -92,6 +102,322 @@ def collect_minutes(repo, capset, groups: dict[str, list[str]], start: datetime,
     if total:
         publish_data_update(repo.store.data_dir, ["minute"])
     return total
+
+
+def format_index_minute_summary(result: dict) -> str:
+    """按 (指数, 交易日) 组数格式化核心指数分钟核验与补采摘要。"""
+    status = result.get("status")
+    if status == "skipped":
+        return f"核心指数分钟数据：已跳过（{result.get('reason') or '分钟能力不可用'}）"
+    if status == "error":
+        reason = result.get("reason") or "未知错误"
+        if (result.get("expected_pairs") or 0) > 0 or (result.get("repaired_pairs") or 0) > 0:
+            return (
+                f"核心指数分钟数据：应核验 {result.get('expected_pairs', 0)} 组，"
+                f"原有完整 {result.get('initially_complete', 0)} 组，"
+                f"补齐 {result.get('repaired_pairs', 0)} 组，"
+                f"仍缺 {result.get('still_missing', 0)} 组（部分异常：{reason}）"
+            )
+        return f"核心指数分钟数据：核验异常（{reason}），已降级放行"
+    base = (
+        f"核心指数分钟数据：应核验 {result['expected_pairs']} 组，"
+        f"原有完整 {result['initially_complete']} 组，"
+        f"补齐 {result['repaired_pairs']} 组，"
+        f"仍缺 {result['still_missing']} 组"
+    )
+    notes: list[str] = []
+    if result.get("timed_out"):
+        notes.append("时间预算耗尽")
+    if result.get("reason"):
+        notes.append(f"部分异常：{result['reason']}")
+    if notes:
+        return f"{base}（{'；'.join(notes)}）"
+    return base
+
+
+def _backfill_core_index_day(
+    repo,
+    day_str: str,
+    day_symbols: list[str],
+    bars: dict,
+    limits,
+    *,
+    deadline: float,
+    check_cancel,
+    current_gaps: dict[tuple[str, str], str],
+) -> tuple[int, bool]:
+    """补采单日缺失核心指数分钟：写前按单一权威验真，通过后整组原子替换。"""
+    import polars as pl
+
+    check_cancel()
+    remaining = deadline - time_mod.monotonic()
+    if remaining <= 0:
+        return 0, True
+
+    day_date = date.fromisoformat(day_str)
+    start_dt = datetime.combine(day_date, time(9, 30), tzinfo=CN_TZ)
+    end_dt = datetime.combine(day_date, time(15, 0), tzinfo=CN_TZ)
+    try:
+        df = kline_sync.sync_minute_batch(
+            day_symbols,
+            start_time=start_dt,
+            end_time=end_dt,
+            asset_type="index",
+            batch_size=limits.batch,
+            rpm=limits.rpm,
+            raw_basis=True,
+            timeout_s=remaining,
+            check_cancel=check_cancel,
+        )
+    except kline_sync.SDKCallTimeoutError as exc:
+        logger.warning("核心指数分钟补采 %s 超时 (%s)，中止剩余补采", day_str, exc)
+        return 0, True
+    except Exception as exc:  # noqa: BLE001 — 采集层非阻塞，单日拉取异常记录告警并保留缺口
+        logger.warning("核心指数分钟补采 %s 失败: %s", day_str, exc)
+        return 0, False
+
+    check_cancel()
+    if deadline - time_mod.monotonic() <= 0:
+        logger.warning("核心指数分钟补采 %s 返回时时间预算已耗尽，放弃写盘", day_str)
+        return 0, True
+    if (
+        df.is_empty()
+        or not {"symbol", "datetime"}.issubset(df.columns)
+        or not isinstance(df.schema.get("datetime"), pl.Datetime)
+    ):
+        logger.warning("核心指数分钟补采 %s 返回空数据或缺少必要时间列，保留原分区", day_str)
+        return 0, False
+
+    day_df = df.filter(
+        pl.col("symbol").is_in(day_symbols)
+        & pl.col("datetime").is_not_null()
+        & pl.col("datetime").is_between(start_dt.replace(tzinfo=None), end_dt.replace(tzinfo=None))
+    )
+    valid_pairs: list[tuple[str, date]] = []
+    for sym in day_symbols:
+        sess, reason = recap_minutes.verify_minute_day_frame(
+            day_df, sym, day_str, bars.get((sym, day_str)), require_ohlcv=True,
+        )
+        if sess is not None and reason is None:
+            valid_pairs.append((sym, day_date))
+        else:
+            gap_reason = reason or recap_minutes.GAP_INCOMPLETE_MINUTES
+            current_gaps[(sym, day_str)] = gap_reason
+            logger.warning(
+                "核心指数分钟写前验收未通过 (%s %s: %s)，拒绝覆盖原分区",
+                sym,
+                day_str,
+                gap_reason,
+            )
+    if not valid_pairs:
+        return 0, False
+
+    check_cancel()
+    if deadline - time_mod.monotonic() <= 0:
+        logger.warning("核心指数分钟写盘前预算耗尽 (%s)，放弃写盘", day_str)
+        return 0, True
+
+    write_lock = getattr(repo, "_write_lock", None)
+    with MINUTE_COLLECTION_LOCK, (write_lock if write_lock is not None else nullcontext()):
+        check_cancel()
+        if deadline - time_mod.monotonic() <= 0:
+            logger.warning("核心指数分钟持锁后预算耗尽 (%s)，放弃写盘", day_str)
+            return 0, True
+        replaced = kline_sync.replace_minute_partition_pairs(
+            day_df,
+            repo.store.data_dir / MINUTE_TABLES["index"],
+            valid_pairs,
+        )
+    if replaced > 0:
+        from app.services import job_runner
+
+        job_runner.mark_index_minute_repaired()
+    for sym, _ in valid_pairs:
+        current_gaps.pop((sym, day_str), None)
+    return replaced, False
+
+
+def ensure_core_index_minutes(
+    repo,
+    capset,
+    as_of: date | str,
+    *,
+    lookback_days: int = 6,
+    budget_s: float = 120.0,
+    on_progress=None,
+    check_cancel=None,
+) -> dict:
+    """盘后核验并按共享预算补采最近 lookback_days 个确认交易日的四核心指数分钟 K。"""
+    from app.jobs.daily_pipeline import _refresh_single_view
+    from app.services.shared_runtime import publish_data_update
+
+    as_of_date = date.fromisoformat(as_of) if isinstance(as_of, str) else as_of
+    as_of_str = as_of_date.isoformat()
+    cancel_fn = check_cancel or (lambda: None)
+
+    def emit(pct: int, msg: str) -> None:
+        if on_progress is not None:
+            on_progress("sync_index_minute", pct, msg)
+
+    cancel_fn()
+    if not minute_allowed(capset):
+        return {
+            "status": "skipped",
+            "as_of": as_of_str,
+            "days": [],
+            "expected_pairs": 0,
+            "initially_complete": 0,
+            "repaired_pairs": 0,
+            "still_missing": 0,
+            "timed_out": False,
+            "gaps": [],
+            "reason": "分钟能力不可用",
+        }
+
+    cal = trading_day.calendar_status(repo.store.data_dir)
+    cal_days = sorted(
+        str(d)[:10] for d in (cal.get("days") or []) if str(d)[:10] <= as_of_str
+    )
+    target_days = cal_days[-max(1, int(lookback_days)):]
+    if not target_days:
+        return {
+            "status": "skipped",
+            "as_of": as_of_str,
+            "days": [],
+            "expected_pairs": 0,
+            "initially_complete": 0,
+            "repaired_pairs": 0,
+            "still_missing": 0,
+            "timed_out": False,
+            "gaps": [],
+            "reason": "本地交易日历尚未就绪",
+        }
+
+    emit(0, f"核验最近 {len(target_days)} 个交易日核心指数分钟 K…")
+    cancel_fn()
+    inspection = recap_minutes.inspect_core_index_minutes(repo.store.data_dir, target_days)
+    expected_pairs = len(CORE_INDEX_SYMBOLS) * len(target_days)
+    initially_complete = len(inspection["valid"])
+    bars = inspection["bars"]
+    current_gaps: dict[tuple[str, str], str] = {
+        (item["symbol"], item["date"]): item["reason"]
+        for item in inspection["missing_pairs"]
+    }
+
+    if not current_gaps:
+        result = {
+            "status": "complete",
+            "as_of": as_of_str,
+            "days": target_days,
+            "expected_pairs": expected_pairs,
+            "initially_complete": initially_complete,
+            "repaired_pairs": 0,
+            "still_missing": 0,
+            "timed_out": False,
+            "gaps": [],
+        }
+        emit(100, format_index_minute_summary(result))
+        return result
+
+    fetch_by_day: dict[str, list[str]] = {}
+    for day_str in target_days:
+        for sym in CORE_INDEX_SYMBOLS:
+            reason = current_gaps.get((sym, day_str))
+            if reason is None:
+                continue
+            if reason == recap_minutes.GAP_MISSING_DAILY or (sym, day_str) not in bars:
+                continue
+            fetch_by_day.setdefault(day_str, []).append(sym)
+
+    deadline = time_mod.monotonic() + max(0.0, float(budget_s))
+    limits = resolve_limit(
+        capset, Cap.KLINE_MINUTE_BATCH, default_batch=100, default_rpm=30, default_rpm_when_unset=False,
+    )
+    repaired_pairs = 0
+    timed_out = False
+    errors: list[str] = []
+    days_desc = sorted(fetch_by_day.keys(), reverse=True)
+    try:
+        for idx, day_str in enumerate(days_desc):
+            cancel_fn()
+            if deadline - time_mod.monotonic() <= 0:
+                timed_out = True
+                logger.warning(
+                    "核心指数分钟补采时间预算耗尽 (budget=%.1fs)，跳过剩余 %d 天",
+                    budget_s,
+                    len(days_desc) - idx,
+                )
+                break
+            day_symbols = fetch_by_day[day_str]
+            emit(
+                int(90 * idx / max(len(days_desc), 1)),
+                f"补采核心指数分钟 K {day_str}（{len(day_symbols)} 只）…",
+            )
+            try:
+                replaced, day_timed_out = _backfill_core_index_day(
+                    repo,
+                    day_str,
+                    day_symbols,
+                    bars,
+                    limits,
+                    deadline=deadline,
+                    check_cancel=cancel_fn,
+                    current_gaps=current_gaps,
+                )
+            except Exception as exc:  # noqa: BLE001 — 单日异常（如写盘 OSError）保留已提交组数并降级记录，取消信号为 BaseException 继续向上传播
+                logger.warning(
+                    "核心指数分钟补采/写盘异常 (%s: %s)，已保留本轮已补齐 %d 组",
+                    day_str,
+                    exc,
+                    repaired_pairs,
+                    exc_info=True,
+                )
+                errors.append(f"{day_str}: {exc}")
+                break
+            repaired_pairs += replaced
+            if day_timed_out:
+                timed_out = True
+                break
+    finally:
+        if repaired_pairs > 0:
+            try:
+                write_lock = getattr(repo, "_write_lock", None)
+                with MINUTE_COLLECTION_LOCK, (write_lock if write_lock is not None else nullcontext()):
+                    _refresh_single_view(repo, MINUTE_TABLES["index"])
+                publish_data_update(repo.store.data_dir, ["minute"])
+            except Exception as exc:  # noqa: BLE001 — 视图刷新/通知异常不抹掉已落盘计数
+                logger.warning("核心指数分钟刷新视图或发布通知失败: %s", exc, exc_info=True)
+                errors.append(f"refresh: {exc}")
+
+    symbol_order = {sym: idx for idx, sym in enumerate(CORE_INDEX_SYMBOLS)}
+    gaps_list = [
+        {"symbol": sym, "date": day_str, "reason": reason}
+        for (sym, day_str), reason in sorted(
+            current_gaps.items(),
+            key=lambda item: (item[0][1], symbol_order.get(item[0][0], 99)),
+        )
+    ]
+    still_missing = len(gaps_list)
+    result = {
+        "status": "complete" if still_missing == 0 else "partial",
+        "as_of": as_of_str,
+        "days": target_days,
+        "expected_pairs": expected_pairs,
+        "initially_complete": initially_complete,
+        "repaired_pairs": repaired_pairs,
+        "still_missing": still_missing,
+        "timed_out": timed_out,
+        "gaps": gaps_list,
+    }
+    if errors:
+        result["reason"] = "; ".join(errors)
+    summary = format_index_minute_summary(result)
+    if still_missing > 0 or timed_out or errors:
+        logger.warning("%s；缺口明细: %s", summary, gaps_list)
+    else:
+        logger.info("%s", summary)
+    emit(100, summary)
+    return result
 
 
 def sync_symbol_minutes(repo, capset, symbol: str, days: int, on_progress=None) -> dict:

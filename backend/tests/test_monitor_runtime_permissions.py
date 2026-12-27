@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import polars as pl
 import pytest
 
-from app.services import alert_store, ordinary_minute, preferences
+from app.services import alert_store, ordinary_minute
 from app.services.auth import AuthStore
 from app.services.quote_service import QuoteService
 from app.services.user_context import UserContext, current_user, user_scope
@@ -148,8 +148,18 @@ def test_downgrade_clears_old_monitor_results_and_restricts_minute_subscription_
         monitor_rules.save_one(env.root, {**rules[0], "id": "legacy_index", "asset_type": "index",
                                          "symbols": ["000016.SH"]})
         monitor_rules.save_one(env.root, {**rules[0], "id": "legacy_unused_stock", "symbols": [SYMBOLS[1]]})
-        preferences.set_realtime_monitor_config({"strategy_monitor_enabled": True,
-                                                "strategy_monitor_ids": ["permission_demo"]})
+        monitor_rules.save_one(env.root, monitor_rules.normalize({
+            "id": "mr_strategy_permission_demo",
+            "name": "策略监控 · permission_demo",
+            "type": "strategy",
+            "scope": "all",
+            "strategy_id": "permission_demo",
+            "direction": "entry",
+            "notify_events": ["pool_entry", "pool_exit"],
+            "conditions": [],
+            "cooldown_seconds": 3600,
+            "enabled": True,
+        }))
     runtime = _tick(env, admin, 22)
     assert runtime.monitor_engine.latest_strategy_results()
     downgraded = UserContext(admin.id, "guest", env.root)

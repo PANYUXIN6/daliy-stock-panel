@@ -36,7 +36,7 @@ def capacity(monkeypatch, tmp_path):
     monkeypatch.setattr(pipeline_jobs, "_CANCEL_FLAGS", {})
     monkeypatch.setattr(pipeline_jobs, "_run_slot_owner", None)
     store = JobStore(store_dir=tmp_path / "jobs")
-    limiter = HeavyJobLimiter(capacity=2, cancel_poll_interval=0.005)
+    limiter = HeavyJobLimiter(cancel_poll_interval=0.005)
     monkeypatch.setattr(pipeline_jobs, "job_store", store)
     monkeypatch.setattr(heavy_job_limiter, "shared_heavy_job_limiter", limiter)
     return store, limiter
@@ -50,7 +50,7 @@ def test_queued_pipeline_is_cancellable_and_reaped_when_stalled(capacity):
     无任何超时兜底, 只能重启进程。
     """
     store, limiter = capacity
-    assert limiter.acquire("normal", timeout=0)  # 占一半预算, exclusive 需全量 → 排队
+    assert limiter.acquire(timeout=0)  # 占住独占槽 → 后续重任务排队
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             # 1) 排队中手动取消 → 协作式退出(limiter cancel_event), fn 不执行
@@ -81,7 +81,7 @@ def test_queued_pipeline_is_cancellable_and_reaped_when_stalled(capacity):
             assert not called2.is_set()
             assert limiter.in_use == 1
     finally:
-        limiter.release("normal")
+        limiter.release()
     assert limiter.in_use == 0
 
 
@@ -101,8 +101,8 @@ def test_cancel_does_not_release_running_worker_capacity(capacity):
             assert entered.wait(1)
             store.terminate(jid, "cancelled while computing")
             assert store.get(jid)["status"] == "failed"
-            assert limiter.in_use == 2
-            assert not limiter.acquire("normal", timeout=0)
+            assert limiter.in_use == 1
+            assert not limiter.acquire(timeout=0)
         finally:
             finish.set()
         with pytest.raises(JobCancelledError):
@@ -115,18 +115,18 @@ def test_cache_refresh_queues_and_can_nest_in_pipeline(capacity, monkeypatch):
     repo = object.__new__(KlineRepository)
     calls = []
     monkeypatch.setattr(repo, "_refresh_enriched_impl", lambda: calls.append(limiter.in_use))
-    assert limiter.acquire("normal", timeout=0)
+    assert limiter.acquire(timeout=0)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(repo._refresh_enriched)
         try:
             wait_for(lambda: bool(limiter._waiters))
             assert calls == []
         finally:
-            limiter.release("normal")
+            limiter.release()
         future.result(timeout=1)
     jid, _ = store.create()
     run_with_capacity(jid, repo._refresh_enriched)
-    assert calls == [2, 2]
+    assert calls == [1, 1]
     assert limiter.in_use == 0
 
 
@@ -151,7 +151,7 @@ def test_api_jobs_wait_before_computing(
     entered, finish = threading.Event(), threading.Event()
 
     def compute(*args, **kwargs):
-        assert limiter.in_use == 2
+        assert limiter.in_use == 1
         entered.set()
         assert finish.wait(3)
         return result
@@ -171,7 +171,7 @@ def test_api_jobs_wait_before_computing(
         earliest_daily_date=lambda: None,
     )
     app.state.capabilities = SimpleNamespace(has=lambda _: True)
-    assert limiter.acquire("normal", timeout=0)
+    assert limiter.acquire(timeout=0)
     released = False
     with TestClient(app) as client:
         try:
@@ -181,17 +181,17 @@ def test_api_jobs_wait_before_computing(
             wait_for(lambda: waiting(store, jid))
             assert not entered.is_set()
             assert client.get(f"/api/pipeline/jobs/{jid}").json()["status"] == "pending"
-            limiter.release("normal")
+            limiter.release()
             released = True
             assert entered.wait(2)
-            assert not limiter.acquire("normal", timeout=0)
+            assert not limiter.acquire(timeout=0)
             finish.set()
             wait_for(lambda: store.get(jid)["status"] in ("succeeded", "failed"))
             assert store.get(jid)["status"] == "succeeded", store.get(jid)
         finally:
             finish.set()
             if not released:
-                limiter.release("normal")
+                limiter.release()
     wait_for(lambda: limiter.in_use == 0)
 
 
@@ -208,7 +208,7 @@ def test_manual_pipeline_holds_capacity_through_refresh_off_event_loop(capacity,
         return {"rows": 3}
 
     def refresh():
-        assert limiter.in_use == 2
+        assert limiter.in_use == 1
         refreshing.set()
         assert finish.wait(3)
 
@@ -222,7 +222,7 @@ def test_manual_pipeline_holds_capacity_through_refresh_off_event_loop(capacity,
         try:
             jid = client.post("/api/pipeline/run").json()["job_id"]
             assert refreshing.wait(1)
-            assert not limiter.acquire("normal", timeout=0)
+            assert not limiter.acquire(timeout=0)
             # This request must complete while the worker is blocked in refresh.
             assert client.get(f"/api/pipeline/jobs/{jid}").json()["status"] == "running"
             finish.set()
@@ -241,11 +241,11 @@ def test_scheduled_pipeline_shares_capacity(capacity, monkeypatch):
     called = threading.Event()
 
     def compute(*args, **kwargs):
-        assert limiter.in_use == 2
+        assert limiter.in_use == 1
         called.set()
         return {}
 
-    assert limiter.acquire("normal", timeout=0)
+    assert limiter.acquire(timeout=0)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(daily_pipeline._run_tracked, compute, "test")
         try:
@@ -255,7 +255,7 @@ def test_scheduled_pipeline_shares_capacity(capacity, monkeypatch):
             assert store.get(jid)["status"] == "pending"
             assert not called.is_set()
         finally:
-            limiter.release("normal")
+            limiter.release()
         wait_for(lambda: store.get(jid)["status"] == "succeeded")
         assert future.result(timeout=1)
     assert called.is_set()

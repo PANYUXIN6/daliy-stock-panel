@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import polars as pl
 import pytest
@@ -314,61 +313,3 @@ def test_engine_skips_injection_without_definitions(tmp_path: Path):
     df = _bars([10.0, 10.1])
     out = engine._inject_intraday_signal_columns(df)
     assert out is df or out.equals(df)
-
-
-# ══ 回放 API ═════════════════════════════════════════════
-
-
-def _seed_repo(tmp_path: Path):
-    from app.tickflow.repository import DataStore, KlineRepository
-
-    def minute(day: str, prices: list[float]):
-        part = tmp_path / "kline_minute" / f"date={day}" / "part.parquet"
-        part.parent.mkdir(parents=True, exist_ok=True)
-        _bars(prices, start=datetime.fromisoformat(f"{day}T09:30:00")).with_columns(
-            pl.col("datetime").cast(pl.Datetime("us"))
-        ).write_parquet(part)
-
-    def daily(day: str, closes: dict[str, float]):
-        part = tmp_path / "kline_daily" / f"date={day}" / "part.parquet"
-        part.parent.mkdir(parents=True, exist_ok=True)
-        pl.DataFrame({"symbol": list(closes), "close": list(closes.values())}).write_parquet(part)
-
-    minute("2026-09-03", [10.0, 9.9, 9.8, 9.9, 10.0, 10.1])
-    minute("2026-09-04", [10.0, 10.0, 9.0, 9.0, 10.5, 10.6])
-    daily("2026-09-02", {SYMBOL: 9.95})
-    daily("2026-09-03", {SYMBOL: 10.0})
-    return KlineRepository(DataStore(tmp_path))
-
-
-def test_intraday_replay_endpoint(tmp_path: Path):
-    from app.api.signals import IntradayReplayRequest, intraday_replay
-
-    repo = _seed_repo(tmp_path)
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)))
-
-    sig = _intraday_sig(id="replay_sig")
-    sig_dir = user_data_dir(tmp_path) / "user_data" / "custom_signals"
-    sig_dir.mkdir(parents=True, exist_ok=True)
-    (sig_dir / "replay_sig.json").write_text(json.dumps(sig), encoding="utf-8")
-    daily_sig = {
-        "id": "daily_sig", "name": "日线信号", "kind": "entry",
-        "conditions": [{"left": "close", "op": ">", "right": "1"}],
-    }
-    (sig_dir / "daily_sig.json").write_text(json.dumps(daily_sig), encoding="utf-8")
-
-    result = intraday_replay(IntradayReplayRequest(
-        signal_id="replay_sig", start_date="2026-09-03", end_date="2026-09-04",
-        symbols=[SYMBOL],
-    ), request)
-    assert result["days_scanned"] == 2
-    times = [(t["date"], t["time"]) for t in result["triggers"]]
-    # 09-03: 10.0→9.x→10.0 上穿在 idx4(09:34); 09-04: 上穿在 idx4(09:34)
-    assert times == [("2026-09-03", "09:34:00"), ("2026-09-04", "09:34:00")]
-
-    # 日线信号不可回放
-    with pytest.raises(Exception, match="盘中"):
-        intraday_replay(IntradayReplayRequest(
-            signal_id="daily_sig", start_date="2026-09-03", end_date="2026-09-04",
-            symbols=[SYMBOL],
-        ), request)

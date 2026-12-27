@@ -84,6 +84,7 @@ export function DistillDraftModal({
       if (vars.session !== sessionRef.current) return
       const next = (res.drafts ?? []).map((item, idx) => ({
         ...item,
+        invalidation_condition: item.invalidation_condition ?? '',
         _key: `${Date.now()}-${idx}`,
         selected: true,
       }))
@@ -164,8 +165,10 @@ export function DistillDraftModal({
       title: d.title.trim(),
       condition: d.condition.trim(),
       principle: d.principle.trim(),
+      invalidation_condition: (d.invalidation_condition ?? '').trim(),
+      verification_status: 'pending',
       source_note: d.source_note.trim(),
-      enabled: true,
+      enabled: false,
     }))
     const session = sessionRef.current
     setErrorMsg(null)
@@ -175,7 +178,7 @@ export function DistillDraftModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-2 sm:p-4"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-2 sm:p-4"
       onClick={handleClose}
       role="dialog"
       aria-modal="true"
@@ -336,7 +339,8 @@ export function DistillDraftModal({
                     maxLength={300}
                     value={item.condition}
                     onChange={e => updateDraft(item._key, { condition: e.target.value })}
-                    placeholder="适用前提（≤300字）"
+                    placeholder="适用场景（≤300字）"
+                    aria-label={`草稿 ${idx + 1} 适用场景`}
                     className="w-full resize-y rounded-btn border border-border bg-base px-2.5 py-1.5 text-xs text-foreground focus:border-accent/50 focus:outline-none"
                   />
                   <textarea
@@ -344,7 +348,17 @@ export function DistillDraftModal({
                     maxLength={500}
                     value={item.principle}
                     onChange={e => updateDraft(item._key, { principle: e.target.value })}
-                    placeholder="判断准则（≤500字）"
+                    placeholder="复盘思路（≤500字）"
+                    aria-label={`草稿 ${idx + 1} 复盘思路`}
+                    className="w-full resize-y rounded-btn border border-border bg-base px-2.5 py-1.5 text-xs text-foreground focus:border-accent/50 focus:outline-none"
+                  />
+                  <textarea
+                    rows={2}
+                    maxLength={300}
+                    value={item.invalidation_condition ?? ''}
+                    onChange={e => updateDraft(item._key, { invalidation_condition: e.target.value })}
+                    placeholder="反证条件（可选，≤300字）"
+                    aria-label={`草稿 ${idx + 1} 反证条件`}
                     className="w-full resize-y rounded-btn border border-border bg-base px-2.5 py-1.5 text-xs text-foreground focus:border-accent/50 focus:outline-none"
                   />
                 </div>
@@ -355,7 +369,7 @@ export function DistillDraftModal({
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-3 sm:px-5">
           <span className="text-[11px] text-muted">
-            草稿仅预览不落盘，确认勾选后批量写入全局记忆库
+            草稿仅预览不落盘，确认勾选后按「待验证 · 未启用」批量写入长期记忆库
           </span>
           <div className="flex items-center gap-2">
             <button

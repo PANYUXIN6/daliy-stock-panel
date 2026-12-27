@@ -233,12 +233,9 @@ export interface Preferences {
   data_source_long_job_timeout_s: number
   minute_batch_compress: boolean
   daily_batch_compress: boolean
-  realtime_pull_stock?: boolean
-  realtime_pull_etf?: boolean
   pipeline_pull_a_share: boolean
   pipeline_pull_etf: boolean
   pipeline_pull_index: boolean
-  pipeline_regime_enabled: boolean
   regime_batch_days: number
   regime_warmup_days: number
   pipeline_schedule: { hour: number; minute: number }
@@ -247,13 +244,9 @@ export interface Preferences {
   index_daily_batch_size: number
   limit_ladder_monitor_enabled: boolean
   depth_polling_interval: number
-  review_schedule: { enabled: boolean; hour: number; minute: number }
   review_push_channels: string[]
-  review_push_mode?: 'auto' | 'manual'
   recap_pipeline_auto_run?: RecapPipelineAutoRunConfig
   sse_refresh_pages: Record<string, boolean>
-  strategy_monitor_enabled: boolean
-  strategy_monitor_ids: string[]
   feishu_webhook_url?: string
   feishu_webhook_secret?: string
   wecom_webhook_url?: string
@@ -269,7 +262,6 @@ export interface Preferences {
   nav_hidden: string[]
   /** 看板自定义布局; null/缺省 = 未自定义(前端内置默认布局) */
   dashboard_layout: { v: number; items: Array<{ i: string; t: string; x: number; y: number; w: number; h: number; p?: Record<string, string> }> } | null
-  screener_auto_run: boolean
   minute_intraday_refresh: boolean
   minute_intraday_refresh_interval: number
   monitor_ext_fields: { concept: MonitorExtFieldItem | null; industry: MonitorExtFieldItem | null }

@@ -98,11 +98,6 @@ def test_live_deviations_use_formal_bases_and_current_quotes(tmp_path, monkeypat
 
 @pytest.mark.parametrize("with_history_cache", [False, True])
 def test_screen_without_ex_rights_survives_other_factor_sync(tmp_path, monkeypatch, bars, private_owner, with_history_cache):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from app.api.screener import router
-
     for module in (pipeline, quote_service):
         monkeypatch.setattr(module, "cn_today", lambda: TARGET)
     monkeypatch.setattr("app.services.screener.cn_today", lambda: TARGET)
@@ -113,23 +108,18 @@ def test_screen_without_ex_rights_survives_other_factor_sync(tmp_path, monkeypat
     service.set_repo(repo)
     service._index_quotes_cache = pl.DataFrame({"symbol": ["000002.SH"], "change_pct": 0., "timestamp": _ten_am(TARGET)})
     today = bars.filter(pl.col("date") == TARGET).with_columns(pl.lit(_ten_am(TARGET)).alias("quote_ts"))
-    app = FastAPI()
-    app.include_router(router)
-    app.state.repo = repo
-    with TestClient(app) as client:
-        for synced in (False, True):
-            if synced:
-                pl.DataFrame({"symbol": [INTRADAY_GAIN], "trade_date": TARGET, "ex_factor": 1.1}).write_parquet(
-                    tmp_path / "adj_factor" / "all.parquet"
-                )
-            service._flush_live_enriched(today)
-            response = client.post("/api/screener/run", json={
-                "as_of": str(TARGET), "conditions": ["NOT ex_rights AND deviate_10d > .05"],
-            })
-            assert response.status_code == 200, response.text
-            selected = {row["symbol"]: row["deviate_10d"] for row in response.json()["rows"]}
-            expected = {FORMAL_GAIN: .06} if synced else {FORMAL_GAIN: .06, INTRADAY_GAIN: .06}
-            assert selected == pytest.approx(expected)
+    for synced in (False, True):
+        if synced:
+            pl.DataFrame({"symbol": [INTRADAY_GAIN], "trade_date": TARGET, "ex_factor": 1.1}).write_parquet(
+                tmp_path / "adj_factor" / "all.parquet"
+            )
+        service._flush_live_enriched(today)
+        rows = ScreenerService(repo).run(
+            as_of=TARGET, conditions=["NOT ex_rights AND deviate_10d > .05"],
+        ).rows
+        selected = {row["symbol"]: row["deviate_10d"] for row in rows}
+        expected = {FORMAL_GAIN: .06} if synced else {FORMAL_GAIN: .06, INTRADAY_GAIN: .06}
+        assert selected == pytest.approx(expected)
 
 
 def test_historical_screen_masks_intraday_rows_in_latest_and_shared_cache(tmp_path, monkeypatch):
@@ -211,10 +201,6 @@ def test_disk_screens_recompute_after_snapshot_replaced_by_close(tmp_path, monke
 
 
 def test_factor_sync_live_and_recovered_ex_date_screen(tmp_path, monkeypatch, private_owner):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from app.api import screener
     from app.data_providers import custom
     from app.jobs import daily_pipeline
     from app.tickflow.capabilities import CapabilitySet
@@ -251,18 +237,13 @@ def test_factor_sync_live_and_recovered_ex_date_screen(tmp_path, monkeypatch, pr
     previous, _ = repo.get_enriched_latest()
     assert previous.filter(pl.col("symbol") == FORMAL_GAIN).select("raw_close", "close").row(0) == pytest.approx((11., 10.))
 
-    app = FastAPI()
-    app.include_router(screener.router)
-    app.state.repo = repo
-    client = TestClient(app)
+    state = SimpleNamespace(repo=repo)
     fields = ["deviate_3d", "deviate_10d", "deviate_30d"]
 
     def check_screen(as_of, *, ex_rights, prev_close, ma5):
-        response = client.post("/api/screener/run", json={
-            "as_of": as_of.isoformat(), "conditions": [f"{col} > .05" for col in fields],
-        })
-        assert response.status_code == 200, response.text
-        rows = response.json()["rows"]
+        rows = ScreenerService(state.repo).run(
+            as_of=as_of, conditions=[f"{col} > .05" for col in fields],
+        ).rows
         assert [row["symbol"] for row in rows] == [FORMAL_GAIN]
         row = rows[0]
         assert row["ex_rights"] is ex_rights
@@ -275,7 +256,7 @@ def test_factor_sync_live_and_recovered_ex_date_screen(tmp_path, monkeypatch, pr
 
     def publish_live(prev_close):
         service = quote_service.QuoteService()
-        service.set_repo(app.state.repo)
+        service.set_repo(state.repo)
         service._index_quotes_cache = pl.DataFrame({
             "symbol": ["000002.SH"], "timestamp": [_ten_am(day)], "change_pct": [0.],
         })
@@ -289,8 +270,8 @@ def test_factor_sync_live_and_recovered_ex_date_screen(tmp_path, monkeypatch, pr
     repo.append_daily(today)
     repo.flush_live_enriched(today.filter(pl.col("symbol") != FORMAL_GAIN))
     day = TARGET + timedelta(days=3)
-    app.state.repo = repository.KlineRepository(repository.DataStore(tmp_path))
-    app.state.repo.refresh_cache()
+    state.repo = repository.KlineRepository(repository.DataStore(tmp_path))
+    state.repo.refresh_cache()
     check_screen(TARGET, ex_rights=True, prev_close=10., ma5=10.12)
     publish_live(10.6)
     check_screen(day, ex_rights=False, prev_close=10.6, ma5=10.24)

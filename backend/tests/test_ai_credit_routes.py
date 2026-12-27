@@ -19,7 +19,6 @@ ROUTES = [
     ("/api/custom/assistant/chat", {"messages": [{"role": "user", "content": "市场如何？"}]}, 3),
     ("/api/stock-analysis/analyze", {"symbol": "000001.SZ"}, 5),
     ("/api/financials/analyze", {"symbol": "000001.SZ"}, 5),
-    ("/api/market-recap/analyze", {}, 5),
     ("/api/rps/rotation-analyze", {"kind": "concept"}, 5),
     ("/api/rps/rotation-analyze", {"kind": "industry"}, 5),
 ]
@@ -28,10 +27,10 @@ ROUTES = [
 @pytest.fixture
 def credit_client(tmp_path, monkeypatch):
     from app import secrets_store
-    from app.api import ai_credits, financials, market_recap, rps, stock_analysis, strategy
+    from app.api import ai_credits, financials, rps, stock_analysis, strategy
     from app.config import settings
     from app.custom.assistant import routes as assistant_routes
-    from app.services import ai_provider, preferences, shared_runtime, user_runtime
+    from app.services import ai_provider, shared_runtime, user_runtime
     from app.services.ai_credits import current_credit_task
     from app.services.auth import AuthStore
     from app.services.auth_access import install_auth_middleware
@@ -76,13 +75,11 @@ def credit_client(tmp_path, monkeypatch):
     monkeypatch.setattr(assistant_routes, "chat_stream", events)
     monkeypatch.setattr(stock_analysis, "analyze_stock_stream", events)
     monkeypatch.setattr(financials, "analyze_financials_stream", events)
-    monkeypatch.setattr(market_recap, "recap_market_stream", events)
     monkeypatch.setattr(rps, "analyze_rotation_stream", events)
     monkeypatch.setattr(ai_provider, "generate_ai_text", connection_test)
     monkeypatch.setattr(user_runtime, "runtime_for", lambda _request: SimpleNamespace(strategy_engine=None))
     monkeypatch.setattr(shared_runtime, "publish_data_update", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(preferences, "get_review_push_mode", lambda: "manual")
-    for module in (stock_analysis.stock_reports, financials.ai_reports, market_recap.market_recap_reports):
+    for module in (stock_analysis.stock_reports, financials.ai_reports):
         monkeypatch.setattr(module, "save_report", lambda _report: {"id": "saved-report"})
 
     app = FastAPI()
@@ -90,7 +87,7 @@ def credit_client(tmp_path, monkeypatch):
     app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
     app.state.service_role = "collector"
     for router in (
-        stock_analysis.router, financials.router, market_recap.router,
+        stock_analysis.router, financials.router,
         rps.router, strategy.router, ai_credits.router,
     ):
         app.include_router(router)
@@ -132,7 +129,7 @@ def test_each_generation_entry_uses_personal_key_without_point_limit(credit_clie
     assert status["key_configured"] is True
     expected_feature = {
         "/api/custom/assistant/chat": "assistant", "/api/stock-analysis/analyze": "stock_analysis",
-        "/api/financials/analyze": "financial_analysis", "/api/market-recap/analyze": "market_recap",
+        "/api/financials/analyze": "financial_analysis",
         "/api/rps/rotation-analyze": f"{payload.get('kind')}_rotation",
     }[path]
     assert set(model["features"]) == {expected_feature}
@@ -396,7 +393,7 @@ async def test_charged_stream_counts_stage_done_as_valid_result(tmp_path, monkey
     assert empty_state == "failed"
 
 
-def test_recap_pipeline_auto_run_route_admin_gate_and_ai_key_check(tmp_path, monkeypatch):
+def test_recap_settings_admin_gate_and_auto_run_ai_key_check(tmp_path, monkeypatch):
     from app import secrets_store
     from app.api import settings as settings_api
     from app.config import settings
@@ -431,9 +428,15 @@ def test_recap_pipeline_auto_run_route_admin_gate_and_ai_key_check(tmp_path, mon
         guest_prefs = client.get("/api/settings/preferences")
         assert guest_prefs.status_code == 200
         assert "recap_pipeline_auto_run" not in guest_prefs.json()
+        assert "review_push_channels" not in guest_prefs.json()
+        channels_path = "/api/settings/preferences/review-push"
+        channels = {"channels": ["feishu", "email"]}
+        assert client.put(channels_path, json=channels).status_code == 403
 
         # 管理员：缺 AI Key 开启返 400
         client.cookies.set("tf_session", admin_token)
+        saved = client.put(channels_path, json=channels)
+        assert saved.json() == {"review_push_channels": channels["channels"]}
         missing_key = client.put("/api/settings/preferences/recap-pipeline-auto-run", json={"enabled": True})
         assert missing_key.status_code == 400
 
@@ -445,6 +448,7 @@ def test_recap_pipeline_auto_run_route_admin_gate_and_ai_key_check(tmp_path, mon
 
         admin_prefs = client.get("/api/settings/preferences")
         assert admin_prefs.status_code == 200
+        assert admin_prefs.json()["review_push_channels"] == channels["channels"]
         assert admin_prefs.json()["recap_pipeline_auto_run"] == {"enabled": True, "owner_id": admin["id"]}
 
         # 即使 AI Key 清空也允许关闭开关

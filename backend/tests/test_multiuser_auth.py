@@ -249,17 +249,15 @@ def test_ordinary_user_cannot_read_secrets_or_change_shared_monitor_config(tmp_p
         )
         assert (
             client.put(
-                "/api/settings/preferences/realtime-monitor", json={"screener_auto_run": True}
+                "/api/settings/preferences/realtime-monitor",
+                json={"sse_refresh_pages": {"screener": True}},
             ).status_code
             == 200
         )
-        for payload in (
-            {"strategy_monitor_enabled": True},
-            {"strategy_monitor_ids": ["demo"]},
-            {"monitor_ext_fields": {}},
-        ):
-            response = client.put('/api/settings/preferences/realtime-monitor', json=payload)
-            assert response.status_code == 403
+        response = client.put(
+            "/api/settings/preferences/realtime-monitor", json={"monitor_ext_fields": {}}
+        )
+        assert response.status_code == 403
 
 
 @pytest.mark.parametrize("operation", ["create", "promote", "role", "expiry", "disable", "reset", "revoke"])
@@ -354,11 +352,10 @@ def test_admin_can_manage_ordinary_users_and_change_own_password(tmp_path):
 
 
 @pytest.mark.parametrize('path', [
-    '/api/kline/sync', '/api/kline/sync_batch', '/api/kline/refresh_views',
     '/api/kline/sync_minute', '/api/kline/sync_minute_single', '/api/kline/minute-migrate',
     '/api/kline/clear_minute', '/api/kline/repair_daily',
-    '/api/kline/rebuild_enriched', '/api/index/sync_instruments', '/api/index/sync_daily',
-    '/api/financials/sync/balance', '/api/intraday/refresh', '/api/analysis-menus',
+    '/api/kline/rebuild_enriched', '/api/index/sync_daily',
+    '/api/intraday/refresh', '/api/analysis-menus',
 ])
 def test_shared_maintenance_gate(path):
     from app.services.auth_access import admin_required

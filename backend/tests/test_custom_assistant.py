@@ -56,7 +56,7 @@ def _stream_script(script: list[dict[str, Any]], capture: dict[str, Any] | None 
 class _StubEngine:
     """只实现 list_strategies, 供 list_strategies 工具调用的最小引擎。"""
 
-    def list_strategies(self, include_research: bool = False) -> list[dict]:
+    def list_strategies(self) -> list[dict]:
         return [
             {"id": "demo_a", "name": "演示A", "description": "", "tags": []},
             {"id": "demo_b", "name": "演示B", "description": "", "tags": []},
@@ -93,15 +93,16 @@ async def test_chat_stream_fails_closed_without_key(monkeypatch: pytest.MonkeyPa
     assert events[-1]["type"] == "done"
 
 
-async def test_chat_stream_fails_closed_for_codex_provider(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
-    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda provider=None: True)
+async def test_chat_stream_fails_closed_for_unsupported_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services import ai_provider
+
+    monkeypatch.setattr(ai_provider, "current_ai_provider", lambda: "codex_cli")
     events = await _collect(await _drain(chat_service.chat_stream(
         history=[{"role": "user", "content": "hi"}],
     )))
 
     assert events[0]["type"] == "error"
-    assert events[0]["kind"] == "provider"
+    assert events[0]["kind"] == "no_key"
     assert events[-1]["type"] == "done"
 
 
@@ -109,7 +110,6 @@ async def test_chat_stream_streams_text_deltas_word_by_word(monkeypatch: pytest.
     """纯文本回答: 逐字 delta 顺序产出, 内容按序拼接。"""
     script = [{"text_pieces": ["你", "好", "共有 ", "2 ", "个策略。"]}]
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
-    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda provider=None: False)
     monkeypatch.setattr(chat_service, "stream_openai_round", _stream_script(script))
 
     events = await _collect(await _drain(chat_service.chat_stream(
@@ -128,7 +128,6 @@ async def test_chat_stream_emits_tool_events_in_order(monkeypatch: pytest.Monkey
         {"text_pieces": ["你共有 ", "2 个策略。"]},
     ]
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
-    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda provider=None: False)
     monkeypatch.setattr(chat_service, "stream_openai_round", _stream_script(script, captured))
 
     events = await _collect(await _drain(chat_service.chat_stream(
@@ -177,7 +176,6 @@ async def test_chat_stream_rounds_checkpoint_prompts_and_stops(monkeypatch: pyte
         for i in range(3)
     ]
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
-    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda provider=None: False)
     monkeypatch.setattr(chat_service, "stream_openai_round", _stream_script(script))
     monkeypatch.setattr(chat_service, "_round_checkpoint", lambda: 2)
     # 只测试连续工具轮次，用本地桩提供能力清单。
@@ -206,7 +204,6 @@ async def test_chat_stream_truncates_long_history(monkeypatch: pytest.MonkeyPatc
     captured: dict[str, Any] = {}
     script = [{"text_pieces": ["好的"]}]
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
-    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda provider=None: False)
     monkeypatch.setattr(chat_service, "stream_openai_round", _stream_script(script, captured))
 
     history = []
@@ -231,7 +228,6 @@ async def test_chat_stream_surfaces_generate_failure(monkeypatch: pytest.MonkeyP
         yield  # pragma: no cover
 
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
-    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda provider=None: False)
     monkeypatch.setattr(chat_service, "stream_openai_round", failing_round)
 
     events = await _collect(await _drain(chat_service.chat_stream(

@@ -13,6 +13,26 @@ export interface PipelineTask {
   error?: string | null
 }
 
+export interface IndexMinuteGap {
+  symbol: string
+  date: string
+  reason: string
+}
+
+export interface IndexMinuteResult {
+  status: 'complete' | 'partial' | 'skipped' | 'error' | string
+  as_of?: string
+  days?: string[]
+  expected_pairs: number
+  initially_complete: number
+  repaired_pairs: number
+  still_missing: number
+  timed_out: boolean
+  gaps: IndexMinuteGap[]
+  /** 跳过原因，或核验/部分补采出现中途异常时的错误摘要 */
+  reason?: string | null
+}
+
 export interface PipelineJob {
   id: string
   request_key?: string | null
@@ -41,6 +61,7 @@ export interface PipelineJob {
     enriched_days?: number
     index_count?: number
     index_daily_rows?: number
+    index_minute?: IndexMinuteResult | null
     minute_rows?: number
     /** 单标的、指定日期的分钟补采行数。 */
     rows?: number

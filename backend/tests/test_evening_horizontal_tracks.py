@@ -195,3 +195,345 @@ def test_gem_washout_segmented_volume_caps_and_a_pool_tight_stop():
     g_plan = next_day_plan(floor_gem)
     assert g_plan["stop_basis"] == "4.5%兜底"
     assert g_plan["stop_price"] == pytest.approx(12.0 * 0.955)
+
+
+def _consolidation_rows(
+    days: list[str],
+    symbol: str,
+    *,
+    board: str = "main",
+    anchor_offset: int = 5,
+    anchor_return: float = 0.08,
+    breakout_today: bool = False,
+    missing_ma5_today: bool = False,
+) -> list[dict]:
+    """生成从 D-anchor_offset 启动阳线后缩量横盘（可选当日放量突破）的完整日线。"""
+    n = len(days)
+    a_idx = n - 1 - anchor_offset
+    base_price = 10.0
+    anchor_close = base_price * (1.0 + anchor_return)
+    amt_base = 5.0e8 if board == "chinext" else 3.5e8
+    rows = []
+    for i, d in enumerate(days):
+        if i < a_idx:
+            c, o, h, lo, vol, amt = base_price, base_price * 0.995, base_price * 1.01, base_price * 0.99, 1_000_000.0, amt_base
+            bbl, ma5 = base_price * 0.97, base_price * 0.99
+        elif i == a_idx:
+            c, o = anchor_close, base_price * 1.01
+            h, lo = anchor_close * 1.01, o * 0.995
+            vol, amt = 2_000_000.0, amt_base * 1.5
+            bbl, ma5 = anchor_close * 0.94, anchor_close * 0.96
+        elif breakout_today and i == n - 1:
+            c = anchor_close * 1.07
+            o, h, lo = anchor_close * 1.01, c * 1.01, anchor_close * 1.005
+            vol, amt = 1_800_000.0, amt_base * 1.6
+            bbl, ma5 = anchor_close * 0.96, anchor_close * 0.99
+        else:
+            step = i - a_idx
+            c = anchor_close * (1.01 if step % 2 == 1 else 0.995)
+            o, h, lo = c * 0.995, c * 1.01, c * 0.985
+            vol, amt = 1_200_000.0, amt_base
+            bbl, ma5 = anchor_close * 0.95, anchor_close * 0.98
+        if missing_ma5_today and i == n - 1:
+            ma5 = None
+        rows.append({
+            "symbol": symbol, "date": d, "close": c, "open": o, "high": h, "low": lo,
+            "raw_close": c, "raw_open": o, "raw_high": h, "raw_low": lo,
+            "ma5": ma5, "ma10": bbl, "ma20": base_price * 0.95, "bull_bear_line": bbl,
+            "atr_14": 0.2, "high_60d": max(c, anchor_close) * 1.05, "amount": amt, "volume": vol,
+            "formal": True, "signal_limit_up": False, "signal_limit_down": False, "consecutive_limit_ups": 0,
+        })
+    return rows
+
+
+def test_consolidation_watch_independent_when_five_pools_empty_and_no_open():
+    days = [(date(2026, 6, 1) + timedelta(days=i)).isoformat() for i in range(40)]
+    prices = [
+        *_consolidation_rows(days, "600888.SH", board="main", anchor_offset=5, anchor_return=0.08),
+        *_consolidation_rows(days, "300888.SZ", board="chinext", anchor_offset=6, anchor_return=0.12, breakout_today=True),
+    ]
+    meta = [
+        {"symbol": "600888.SH", "name": "整理主板", "board": "main", "in_scope": True,
+         "trading_normal": True, "regime": "10%", "qualification_pause": False},
+        {"symbol": "300888.SZ", "name": "突破创业", "board": "chinext", "in_scope": True,
+         "trading_normal": True, "regime": "20%", "qualification_pause": False},
+    ]
+    memberships = [
+        {"symbol": "600888.SH", "source": "concept", "sector_id": "minor_1", "sector_name": "边缘概念1"},
+        {"symbol": "300888.SZ", "source": "concept", "sector_id": "minor_2", "sector_name": "边缘概念2"},
+    ]
+    inputs = EveningInputs(
+        trade_date=days[-1],
+        next_trade_date="2026-07-13",
+        calendar=days,
+        prices=pl.DataFrame(prices),
+        metadata=pl.DataFrame(meta),
+        memberships=pl.DataFrame(memberships),
+        market={"phase": "ice", "state": "weak"},
+    )
+    report = build_report(inputs)
+    assert report["regime_route"]["no_open"] is True
+    assert report["selected"] == []
+    assert report["records"] == []
+    assert report["statistics"]["selected_count"] == 0
+    assert all(count == 0 for count in report["statistics"]["pool_counts"].values())
+
+    watch = report["consolidation_watch"]
+    assert watch["rule_version"] == "consolidation-v1"
+    assert watch["summary"] == {
+        "total_count": 2,
+        "watch_count": 1,
+        "breakout_count": 1,
+        "new_count": 0,
+        "overlap_count": 0,
+    }
+    assert [it["symbol"] for it in watch["items"]] == ["300888.SZ", "600888.SH"]
+    breakout, watching = watch["items"]
+    assert breakout["state"] == "breakout" and breakout["grade"] is None
+    assert breakout["breakout_volume_ratio"] >= 1.20
+    assert breakout["selected_pool"] is None and breakout["primary_branch"] is None
+    assert watching["state"] == "watch" and watching["grade"] == "strong" and watching["held_ma5"] is True
+    assert watching["selected_pool"] is None and watching["primary_branch"] is None
+    assert all("next_day_plan" not in it for it in watch["items"])
+
+    rules = desired_rules(report)
+    rule_symbols = {s for r in rules for s in r.get("symbols", [])}
+    assert "600888.SH" not in rule_symbols and "300888.SZ" not in rule_symbols
+
+
+def _consistent_bars(
+    days: list[str],
+    symbol: str,
+    overrides: dict[int, dict],
+    *,
+    base_close: float = 10.0,
+    base_vol: float = 1_000_000.0,
+    base_amt: float = 4.0e8,
+) -> list[dict]:
+    """按真实价格序列计算 EMA10 多空线与 MA5，并严格按涨停涨幅标注连板，保证全部字段物理自洽。"""
+    rows: list[dict] = []
+    closes: list[float] = []
+    ema_bbl: float | None = None
+    alpha = 2.0 / 11.0
+    consec = 0
+    for i, d in enumerate(days):
+        spec = overrides.get(i, {})
+        c = float(spec.get("close", base_close))
+        o = float(spec.get("open", c * 0.995))
+        h = float(spec.get("high", max(c, o) * 1.005))
+        lo = float(spec.get("low", min(c, o) * 0.995))
+        vol = float(spec.get("volume", base_vol))
+        amt = float(spec.get("amount", base_amt))
+        prev_c = closes[-1] if closes else base_close
+        is_lu = (c / prev_c - 1.0) >= 0.099
+        consec = (consec + 1) if is_lu else 0
+        closes.append(c)
+        typical = (h + lo + c) / 3.0
+        ema_bbl = typical if ema_bbl is None else (alpha * typical + (1.0 - alpha) * ema_bbl)
+        ma5 = sum(closes[-5:]) / min(len(closes), 5)
+        ma10 = sum(closes[-10:]) / min(len(closes), 10)
+        ma20 = sum(closes[-20:]) / min(len(closes), 20)
+        rows.append({
+            "symbol": symbol, "date": d, "close": c, "open": o, "high": h, "low": lo,
+            "raw_close": c, "raw_open": o, "raw_high": h, "raw_low": lo,
+            "ma5": ma5, "ma10": ma10, "ma20": ma20, "bull_bear_line": ema_bbl,
+            "atr_14": c * 0.02, "high_60d": max(closes[-60:]), "amount": amt, "volume": vol,
+            "formal": True, "signal_limit_up": is_lu, "signal_limit_down": False,
+            "consecutive_limit_ups": consec,
+        })
+    return rows
+
+
+def test_consolidation_watch_overlap_with_mainline_c_pool_and_five_pools_unchanged():
+    base_inputs = _build_fixture({"phase": "rally", "state": "strong"})
+    baseline = build_report(base_inputs)
+    days = base_inputs.calendar
+
+    # 1) 新增一只跨题材 P 池股票，五池 selected / records / statistics 逐项不变（仅 scope_count/eligible_count 因新增证券+1）
+    extra_prices = _consolidation_rows(days, "600888.SH", board="main", anchor_offset=5, anchor_return=0.08)
+    extra_meta = pl.DataFrame([{
+        "symbol": "600888.SH", "name": "跨题材整理", "board": "main", "in_scope": True,
+        "trading_normal": True, "regime": "10%", "qualification_pause": False,
+    }])
+    extra_mem = pl.DataFrame([{
+        "symbol": "600888.SH", "source": "concept", "sector_id": "edge_p", "sector_name": "独立题材",
+    }])
+    with_p = EveningInputs(
+        trade_date=base_inputs.trade_date,
+        next_trade_date=base_inputs.next_trade_date,
+        calendar=days,
+        prices=pl.concat([base_inputs.prices, pl.DataFrame(extra_prices, schema=base_inputs.prices.schema)]),
+        metadata=pl.concat([base_inputs.metadata, extra_meta]),
+        memberships=pl.concat([base_inputs.memberships, extra_mem]),
+        market=base_inputs.market,
+    )
+    report_with_p = build_report(with_p)
+    assert report_with_p["selected"] == baseline["selected"]
+    assert report_with_p["records"] == baseline["records"]
+    for key in ("branch_count", "liquidity_passed", "selected_count", "quota_excluded",
+                "niche_counts", "pool_counts", "track_counts", "zero_selection_reasons"):
+        assert report_with_p["statistics"][key] == baseline["statistics"][key]
+    assert [it["symbol"] for it in report_with_p["consolidation_watch"]["items"]] == ["600888.SH"]
+    assert report_with_p["consolidation_watch"]["summary"]["overlap_count"] == 0
+
+    # 2) 物理自洽重合：002173.SZ 在 D-6 真实 +10% 涨停启动、D-5..D-1 缩量横盘 2.28% 守多空线、
+    #    D 日真实 +10.04% 放量突破涨停，既以持续主线补涨入主线 C 池，又命中 P 池放量突破；全程零伪造涨停标记
+    n = len(days)
+    main_prices = [
+        *_consistent_bars(days, "002173.SZ", {
+            n - 7: {"open": 10.10, "close": 11.00, "high": 11.00, "low": 10.05, "volume": 3_000_000.0, "amount": 6.0e8},
+            n - 6: {"open": 11.05, "close": 11.20, "high": 11.30, "low": 10.95, "volume": 1_800_000.0, "amount": 4.5e8},
+            n - 5: {"open": 11.15, "close": 10.95, "high": 11.20, "low": 10.85, "volume": 1_500_000.0, "amount": 4.2e8},
+            n - 4: {"open": 10.95, "close": 11.10, "high": 11.20, "low": 10.90, "volume": 1_600_000.0, "amount": 4.5e8},
+            n - 3: {"open": 11.10, "close": 11.05, "high": 11.18, "low": 10.95, "volume": 1_400_000.0, "amount": 4.0e8},
+            n - 2: {"open": 11.02, "close": 11.15, "high": 11.22, "low": 10.98, "volume": 1_500_000.0, "amount": 4.2e8},
+            n - 1: {"open": 11.30, "close": 12.27, "high": 12.27, "low": 11.25, "volume": 3_600_000.0, "amount": 8.0e8},
+        }),
+        *_consistent_bars(days, "002174.SZ", {
+            n - 3: {"open": 10.20, "close": 11.00, "high": 11.00, "low": 10.10, "volume": 2_000_000.0, "amount": 5.0e8},
+            n - 2: {"open": 11.20, "close": 12.10, "high": 12.10, "low": 11.10, "volume": 2_400_000.0, "amount": 6.0e8},
+            n - 1: {"open": 12.30, "close": 13.31, "high": 13.31, "low": 12.20, "volume": 2_800_000.0, "amount": 7.0e8},
+        }),
+        *_consistent_bars(days, "002175.SZ", {}),
+        *_consistent_bars(days, "002176.SZ", {}),
+    ]
+    main_meta = [
+        {"symbol": sym, "name": f"主线股{sym[:6]}", "board": "main", "in_scope": True,
+         "trading_normal": True, "regime": "10%", "qualification_pause": False}
+        for sym in ("002173.SZ", "002174.SZ", "002175.SZ", "002176.SZ")
+    ]
+    main_mem = [
+        {"symbol": sym, "source": "concept", "sector_id": "main_theme", "sector_name": "核心主线"}
+        for sym in ("002173.SZ", "002174.SZ", "002175.SZ", "002176.SZ")
+    ]
+    main_only = EveningInputs(
+        trade_date=days[-1],
+        next_trade_date=base_inputs.next_trade_date,
+        calendar=days,
+        prices=pl.DataFrame(main_prices),
+        metadata=pl.DataFrame(main_meta),
+        memberships=pl.DataFrame(main_mem),
+        market={"phase": "rally", "state": "strong"},
+    )
+    main_plus_p = EveningInputs(
+        trade_date=days[-1],
+        next_trade_date=base_inputs.next_trade_date,
+        calendar=days,
+        prices=pl.concat([main_only.prices, pl.DataFrame(extra_prices, schema=main_only.prices.schema)]),
+        metadata=pl.concat([main_only.metadata, extra_meta]),
+        memberships=pl.concat([main_only.memberships, extra_mem]),
+        market={"phase": "rally", "state": "strong"},
+    )
+    rep_main = build_report(main_only)
+    rep_ov = build_report(main_plus_p)
+    assert rep_ov["selected"] == rep_main["selected"]
+    assert rep_ov["records"] == rep_main["records"]
+    for key in ("branch_count", "liquidity_passed", "selected_count", "quota_excluded",
+                "niche_counts", "pool_counts", "track_counts", "zero_selection_reasons"):
+        assert rep_ov["statistics"][key] == rep_main["statistics"][key]
+
+    rec_by_sym = {r["symbol"]: r for r in rep_ov["records"] if r["selected"]}
+    assert rec_by_sym["002173.SZ"]["observation"]["pool"]["id"] == "C"
+    assert rec_by_sym["002173.SZ"]["observation"]["niche"]["id"] == "catch_up"
+
+    watch_by_sym = {it["symbol"]: it for it in rep_ov["consolidation_watch"]["items"]}
+    assert set(watch_by_sym) == {"002173.SZ", "600888.SH"}
+    assert watch_by_sym["002173.SZ"]["state"] == "breakout"
+    assert watch_by_sym["002173.SZ"]["selected_pool"] == "C"
+    assert watch_by_sym["002173.SZ"]["primary_branch"]["id"] == "main_theme"
+    assert watch_by_sym["600888.SH"]["state"] == "watch"
+    assert watch_by_sym["600888.SH"]["selected_pool"] is None
+    assert watch_by_sym["600888.SH"]["primary_branch"] is None
+    assert rep_ov["consolidation_watch"]["summary"]["total_count"] == 2
+    assert rep_ov["consolidation_watch"]["summary"]["overlap_count"] == 1
+
+
+def test_consolidation_watch_financial_risk_screen_and_missing_ma5_and_dump_seats():
+    days = [(date(2026, 6, 1) + timedelta(days=i)).isoformat() for i in range(40)]
+    prices = [
+        *_consolidation_rows(days, "600801.SH", board="main", anchor_offset=5, anchor_return=0.08),
+        *_consolidation_rows(days, "600802.SH", board="main", anchor_offset=5, anchor_return=0.08, missing_ma5_today=True),
+        *_consolidation_rows(days, "600803.SH", board="main", anchor_offset=5, anchor_return=0.08),
+    ]
+    meta = [
+        {"symbol": sym, "name": f"标的{sym[:6]}", "board": "main", "in_scope": True,
+         "trading_normal": True, "regime": "10%", "qualification_pause": False}
+        for sym in ("600801.SH", "600802.SH", "600803.SH")
+    ]
+    memberships = [
+        {"symbol": sym, "source": "concept", "sector_id": "non_main", "sector_name": "非主线"}
+        for sym in ("600801.SH", "600802.SH", "600803.SH")
+    ]
+    financial_risks = {
+        "600801.SH": {
+            "status": "excluded", "excluded": True,
+            "reason": "最新可用财报每股净资产为负", "risk_note": "最新可用财报每股净资产为负",
+        },
+        "600802.SH": {
+            "status": "unverified", "excluded": False,
+            "reason": None, "risk_note": "财务待核验",
+        },
+        "600803.SH": {
+            "status": "passed", "excluded": False,
+            "reason": None, "risk_note": None,
+        },
+    }
+    inputs = EveningInputs(
+        trade_date=days[-1],
+        next_trade_date="2026-07-13",
+        calendar=days,
+        prices=pl.DataFrame(prices, infer_schema_length=None),
+        metadata=pl.DataFrame(meta),
+        memberships=pl.DataFrame(memberships),
+        market={"phase": "rally", "state": "strong"},
+        financial_risks=financial_risks,
+        high_dump_seats_today={"600802.SH": ["某拉萨席位"]},
+    )
+    report = build_report(inputs)
+    watch = report["consolidation_watch"]
+    by_sym = {it["symbol"]: it for it in watch["items"]}
+    # 已确认财务硬风险剔除
+    assert "600801.SH" not in by_sym
+    assert set(by_sym) == {"600802.SH", "600803.SH"}
+    assert watch["summary"]["total_count"] == 2
+    assert watch["summary"]["watch_count"] == 2
+
+    # 600803 强势横盘排在缺失 MA5 待核验的 600802 前面
+    assert [it["symbol"] for it in watch["items"]] == ["600803.SH", "600802.SH"]
+    assert by_sym["600803.SH"]["grade"] == "strong"
+    assert by_sym["600803.SH"]["financial_risk"]["status"] == "passed"
+    assert by_sym["600803.SH"]["risks"] == []
+
+    unverified = by_sym["600802.SH"]
+    assert unverified["grade"] is None
+    assert unverified["ma5"] is None
+    assert unverified["financial_risk"]["status"] == "unverified"
+    assert "财务待核验" in unverified["risks"]
+    assert "缺失MA5，形态强度待核验" in unverified["risks"]
+    assert any("某拉萨席位" in r for r in unverified["risks"])
+
+
+def test_abnormal_risk_notes_include_severe_and_bool_guard():
+    """验证 abnormal_risk_notes 的 include_severe 开关与 bool 排除与主线/P 池行为等价。"""
+    from app.services.abnormal_moves import abnormal_risk_notes
+
+    severe_move = {
+        "status": "severe_triggered",
+        "key_monitoring": {"active": True},
+        "windows": {"10d": {"closeness": 0.85}},
+        "next_day_headroom": {"status": "known", "d1_limit_triggers_severe": False, "severe_headroom_pct": 0.03},
+    }
+    assert abnormal_risk_notes(severe_move, "main") == [
+        "严重异动", "重点监控期间", "严重异动接近", "严重异动空间受限",
+    ]
+    assert abnormal_risk_notes(severe_move, "main", include_severe=False) == [
+        "严重异动接近", "严重异动空间受限",
+    ]
+
+    # bool 不得作为 int 参与 severe_headroom_pct < half_limit 判断
+    bool_hd_move = {
+        "status": "ordinary_triggered",
+        "windows": {},
+        "next_day_headroom": {"status": "known", "d1_limit_triggers_severe": False, "severe_headroom_pct": False},
+    }
+    assert abnormal_risk_notes(bool_hd_move, "main", include_severe=False) == ["一般异动"]

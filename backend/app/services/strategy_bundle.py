@@ -169,8 +169,6 @@ def build_bundle(data_dir: Path, engine, strategy_id: str):
             if key in seen:
                 return
             definition = engine.get(sid)
-            if definition.meta.get("research_only"):
-                raise StrategyBundleError("研究草稿不可打包")
             visiting.add(key)
             private = _target(data_dir, f"strategies/composite/{identifier(sid)}.py")
             if (
@@ -345,10 +343,7 @@ def _analyze(data: bytes, data_dir: Path, engine):
         def strategy(sid):
             if sid in definitions:
                 return definitions[sid]
-            result = engine.get(sid)
-            if result.meta.get("research_only"):
-                raise ValueError(f"依赖策略不可用: {sid}")
-            return result
+            return engine.get(sid)
 
         for sid in set(manifest["references"]) | {manifest["strategy_id"]}:
             try:

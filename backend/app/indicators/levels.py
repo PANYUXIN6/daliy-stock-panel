@@ -23,25 +23,6 @@ from app.indicators.price_gaps import compute_price_gaps
 logger = logging.getLogger(__name__)
 
 
-# ================================================================
-# 输出结构
-# ================================================================
-
-class PriceLevel:
-    """单个价位点的数据结构(用 dict 表达,这里只作文档说明)。
-
-    {
-      "value": 12.34,          # 价格
-      "label": "压力位 R1",     # 显示标签
-      "type": "pivot",         # 类型分组(同类型用一个开关按钮控制显隐)
-      "side": "resistance",    # 方向:resistance(压力) / support(支撑) / neutral
-      "strength": "medium",    # 强度:strong / medium / weak(可选,影响线型)
-      "rank": 1,               # 档位(仅 pivot 有):0=P,1=R1/S1,2=R2/S2,3=R3/S3
-                               #   前端按"显示到第几档"过滤,非 pivot 点位无此字段
-    }
-    """
-
-
 # 价位分组 → 开关 key。前端按这个 type 显隐。
 LEVEL_TYPES = {
     "sr": "压力支撑",        # 成交密集区(价量:Volume Profile POC + 高成交密集区)

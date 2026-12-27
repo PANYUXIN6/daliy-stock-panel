@@ -332,9 +332,6 @@ root = pathlib.Path(mounts[0]["Source"]).resolve(strict=True)
 
 groups = [
     ("job_store/*.json", {"succeeded", "failed"}, {"pending", "running"}),
-    ("users/*/research/mining/runs/*/manifest.json", {
-        "succeeded", "succeeded_with_budget_exhausted", "failed", "cancelled", "interrupted", "skipped_prerequisite"
-    }, {"pending", "running", "cancelling"}),
 ]
 
 

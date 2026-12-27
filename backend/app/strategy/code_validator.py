@@ -1,39 +1,11 @@
-"""策略源码静态校验与 META 解析。"""
+"""策略源码 AST 安全校验。"""
 from __future__ import annotations
 
 import ast
 import importlib
-import math
 import re
 import sys
 import types
-
-from app.indicators.pipeline import ENRICHED_COLUMNS
-from app.strategy.scoring import VIRTUAL_SCORING_DEPENDENCIES
-
-_META_NAMES = ("META", "STRATEGY_META", "meta")
-_FENCED_CODE_RE = re.compile(
-    r"```(?P<language>[^\n`]*)\r?\n(?P<code>.*?)```",
-    re.DOTALL,
-)
-_POLARS_ENTRYPOINT_ERROR = "找不到策略入口函数 filter() 或 filter_history()"
-_MATRIX_ENTRYPOINT_ERROR = "找不到 Matrix 策略入口 MATRIX_STRATEGY"
-
-_POLARS_SCORING_FIELDS = frozenset(
-    name
-    for name in ENRICHED_COLUMNS
-    if name not in {"symbol", "date", "name"} and not name.startswith("signal_")
-) | frozenset(VIRTUAL_SCORING_DEPENDENCIES)
-_MATRIX_SCORING_FIELDS = frozenset({
-    "open", "high", "low", "close", "volume", "amount", "turnover_rate",
-    "total_shares", "float_shares", "consecutive_limit_ups",
-    "consecutive_limit_downs", "prev_close", "change_pct", "change_amount",
-    "amplitude", "ma5", "ma10", "ma20", "ma30", "ma60", "boll_upper",
-    "boll_lower", "high_60d", "low_60d", "momentum_5d", "momentum_10d",
-    "momentum_20d", "momentum_30d", "momentum_60d", "annual_vol_20d",
-    "rsi_6", "rsi_14", "rsi_24", "vol_ratio_5d", "ma20_bias",
-})
-
 
 # ================================================================
 # 策略安全校验辅助 (GH #475: 静态黑名单可被别名/拼接/模块命名空间绕过)
@@ -150,192 +122,12 @@ def _dotted_name(node: ast.AST) -> str | None:
     return ".".join(reversed(parts))
 
 
-def _top_level_assignment(
-    tree: ast.Module,
-    name: str,
-) -> tuple[ast.Name, ast.expr | None] | None:
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            target = next(
-                (item for item in node.targets
-                 if isinstance(item, ast.Name) and item.id == name),
-                None,
-            )
-            if target is not None:
-                return target, node.value
-        elif isinstance(node, ast.AnnAssign) \
-                and isinstance(node.target, ast.Name) \
-                and node.target.id == name:
-            return node.target, node.value
-    return None
-
-
-def find_meta_assignment(code: str) -> tuple[ast.Name, ast.Dict] | None:
-    """Find a supported module-level META assignment without executing code."""
-    tree = ast.parse(code)
-    for name in _META_NAMES:
-        found = _top_level_assignment(tree, name)
-        if found is not None:
-            target, value = found
-            if not isinstance(value, ast.Dict):
-                raise ValueError(f"{name} 必须是字面量字典")
-            return target, value
-    return None
-
-
-def _strategy_execution_backend(tree: ast.Module, meta: dict | None = None) -> str:
-    found = _top_level_assignment(tree, "EXECUTION_BACKEND")
-    if found is not None:
-        try:
-            value = ast.literal_eval(found[1])
-        except (ValueError, SyntaxError):
-            value = None
-        if isinstance(value, str):
-            return value
-    if isinstance(meta, dict) and isinstance(meta.get("execution_backend"), str):
-        return meta["execution_backend"]
-    if any(
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name == "filter_history"
-        for node in tree.body
-    ):
-        return "python_history_legacy"
-    return "polars_expr"
-
-
-def _strategy_entrypoint_error(code: str, meta: dict | None = None) -> str | None:
-    tree = ast.parse(code)
-    if _strategy_execution_backend(tree, meta) == "matrix_native":
-        return None if _top_level_assignment(tree, "MATRIX_STRATEGY") else _MATRIX_ENTRYPOINT_ERROR
-    has_polars_entrypoint = any(
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name in {"filter", "filter_history"}
-        for node in tree.body
-    )
-    return None if has_polars_entrypoint else _POLARS_ENTRYPOINT_ERROR
-
-
-
-def validate_strategy_code(code: str) -> dict:
-    code = _extract_code_block(code)
-
-    # 验证
-    try:
-        validate_safety(code)
-    except SyntaxError as e:
-        return {
-            "code": code,
-            "meta": {},
-            "valid": False,
-            "error": f"Python 语法错误: {e.msg}",
-        }
-    except ValueError as e:
-        return {
-            "code": code,
-            "meta": {},
-            "valid": False,
-            "error": str(e),
-        }
-
-    # 试加载获取 META
-    try:
-        meta = extract_meta(code)
-    except (ValueError, SyntaxError) as e:
-        return {
-            "code": code,
-            "meta": {},
-            "valid": False,
-            "error": f"解析META失败: {e}",
-        }
-
-    entrypoint_error = _strategy_entrypoint_error(code, meta)
-    if entrypoint_error:
-        return {
-            "code": code,
-            "meta": meta,
-            "valid": False,
-            "error": entrypoint_error,
-        }
-
-    try:
-        validate_meta_semantics(code, meta)
-    except ValueError as e:
-        return {
-            "code": code,
-            "meta": meta,
-            "valid": False,
-            "error": str(e),
-        }
-
-    return {
-        "code": code,
-        "meta": meta,
-        "valid": True,
-        "error": None,
-    }
-
-
-def validate_meta_semantics(code: str, meta: dict) -> None:
-    params = meta.get("params", [])
-    if isinstance(params, (list, tuple)):
-        for index, item in enumerate(params):
-            if isinstance(item, dict) and not str(item.get("id") or "").strip():
-                raise ValueError(f"META.params[{index}] 缺少非空 id")
-
-    scoring = meta.get("scoring", {})
-    if not isinstance(scoring, dict):
-        raise ValueError("META.scoring 必须是字典")
-    if not scoring:
-        return
-
-    for name, weight in scoring.items():
-        if not isinstance(name, str) or not name:
-            raise ValueError("META.scoring 字段名必须是非空字符串")
-        if isinstance(weight, bool) or not isinstance(weight, (int, float)) \
-                or not math.isfinite(float(weight)) or weight < 0:
-            raise ValueError(f"META.scoring[{name!r}] 权重必须是非负有限数值")
-    total_weight = sum(float(weight) for weight in scoring.values())
-    if not math.isclose(total_weight, 1.0, rel_tol=0.0, abs_tol=1e-6):
-        raise ValueError("META.scoring 权重总和必须为 1.0")
-
-    backend = _strategy_execution_backend(ast.parse(code), meta)
-    if backend == "python_history_legacy":
-        return
-    allowed = _MATRIX_SCORING_FIELDS if backend == "matrix_native" else _POLARS_SCORING_FIELDS
-    unknown = sorted(set(scoring) - set(allowed))
-    if unknown:
-        raise ValueError(
-            f"META.scoring 引用了不可用字段: {unknown}; "
-            "请使用真实数值字段或受控虚拟字段 ma20_bias"
-        )
-
-
-def _extract_code_block(content: str) -> str:
-    blocks = list(_FENCED_CODE_RE.finditer(content))
-    for match in blocks:
-        candidate = match.group("code").strip()
-        try:
-            found = find_meta_assignment(candidate)
-            if found is not None:
-                meta = ast.literal_eval(found[1])
-                if isinstance(meta, dict) and _strategy_entrypoint_error(candidate, meta) is None:
-                    return candidate
-        except (SyntaxError, ValueError):
-            continue
-    for match in blocks:
-        if match.group("language").strip().lower() in {"python", "py"}:
-            return match.group("code").strip()
-    if blocks:
-        return blocks[0].group("code").strip()
-    return content.strip()
-
 # import 白名单: Polars 与矩阵策略只开放执行协议所需模块。
 # 白名单而非黑名单 — 黑名单挡不住 ctypes/importlib/builtins/pickle 等未列出的危险模块。
 _ALLOWED_IMPORT_MODULES = frozenset({
     "polars",
     "numpy",
     "app.strategy.matrix",
-    "app.strategy.builtin.factor_rank_research",
     "app.strategy.market_data",   # 新增: 策略可读取指数/ETF 日K
     "datetime",
     "__future__",
@@ -459,22 +251,3 @@ def validate_safety(
             folded = _fold_string(node.slice)
             if folded is not None:
                 _reject_dunder_text(folded, "下标访问")
-
-
-def extract_meta(code: str) -> dict:
-    """从代码字符串中提取 META 字典（不执行代码, 仅接受字面量）
-
-    兼容两种声明: META = {...} (Assign) 和 META: dict = {...} (AnnAssign)。
-    与 api.strategy._find_meta_dict 保持同一套匹配逻辑。
-    """
-    found = find_meta_assignment(code)
-    if found is None:
-        raise ValueError("找不到 META 字典")
-    _, value = found
-    try:
-        meta = ast.literal_eval(value)
-    except (ValueError, SyntaxError) as e:
-        raise ValueError(f"META 必须是纯字面量字典: {e}") from e
-    if not isinstance(meta, dict):
-        raise ValueError("META 必须是纯字面量字典")
-    return meta

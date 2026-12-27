@@ -46,7 +46,6 @@ def test_local_financial_table_reads_without_provider(local_financials, table, p
     status = client.get("/api/financials/status").json()
     assert status["available"] is True
     assert status["tables"][table] == {"rows": 2, "symbols": 2}
-    assert client.post(f"/api/financials/sync/{table}").status_code == 403
 
 
 def test_empty_financials_remain_empty_without_provider(local_financials):

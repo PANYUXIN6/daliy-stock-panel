@@ -1,4 +1,4 @@
-"""当前账号 AI 配置门控状态；点数限额已下线，只检查当前账号可用密钥。"""
+"""根据账号权限和密钥配置返回各 AI 功能的可用状态。"""
 from __future__ import annotations
 
 from fastapi import APIRouter
@@ -13,12 +13,12 @@ router = APIRouter(prefix="/api/ai/credits", tags=["ai-credits"])
 @router.get("")
 def credits():
     owner = current_user()
-    is_personal = owner.role != "admin"
     status = get_credit_store(owner.data_dir).status(owner)
     reason = credit_configuration_reason()
     status["key_configured"] = reason is None
-    status["requires_personal_key"] = is_personal
+    status["requires_personal_key"] = status["using_personal_key"]
     if reason:
         for feature in status["features"].values():
-            feature.update(available=False, reason=reason)
+            if feature["available"]:
+                feature.update(available=False, reason=reason)
     return status

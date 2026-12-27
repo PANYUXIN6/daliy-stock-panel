@@ -1,4 +1,4 @@
-"""strategy_run_queue 单测 — 耗时排序、耗时落盘、handle 状态、单飞管理器。"""
+"""strategy_run_queue 单测 — handle 状态、单飞管理器。"""
 from __future__ import annotations
 
 import threading
@@ -9,29 +9,6 @@ import pytest
 from app.services import strategy_run_queue as q
 
 pytestmark = pytest.mark.usefixtures("private_owner")
-
-
-
-def test_order_strategy_ids_fast_first_unknown_last():
-    ids = ["slow_a", "mid_b", "fast_c", "new_d", "new_e"]
-    timings = {"slow_a": 5000.0, "fast_c": 100.0, "mid_b": 1000.0}
-    assert q.order_strategy_ids(ids, timings) == ["fast_c", "mid_b", "slow_a", "new_d", "new_e"]
-
-
-def test_run_timings_record_merge_and_load(tmp_path):
-    assert q.load_run_timings(tmp_path) == {}
-    q.record_run_timings(tmp_path, {"a": 100.0})
-    q.record_run_timings(tmp_path, {"b": 200.0, "a": 50.0})
-    assert q.load_run_timings(tmp_path) == {"a": 50.0, "b": 200.0}
-
-
-def test_run_timings_survives_corrupt_file(tmp_path):
-    path = q._timings_path(tmp_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("not json", encoding="utf-8")
-    assert q.load_run_timings(tmp_path) == {}
-    q.record_run_timings(tmp_path, {"a": 1.0})
-    assert q.load_run_timings(tmp_path) == {"a": 1.0}
 
 
 def test_handle_snapshot_lifecycle():
@@ -138,7 +115,7 @@ def test_sync_job_can_cold_load_repository_with_exclusive_reservation():
     from app.services.heavy_job_limiter import shared_heavy_job_limiter
 
     def cold_load():
-        with shared_heavy_job_limiter.slot('exclusive'):
+        with shared_heavy_job_limiter.slot():
             return {'rows': [{'symbol': 'A'}]}
     manager = q.StrategyRunManager()
     assert manager.run_sync(('cold',), cold_load) == {'rows': [{'symbol': 'A'}]}

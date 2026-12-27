@@ -99,7 +99,7 @@ def _minute_files(root, day: date, asset: str) -> list[list]:
 
 def submit(repo, engine, sid: str, asset: str, through: date | None = None) -> dict:
     definition = engine.get(sid)
-    if definition.meta.get('research_only') or asset not in definition.meta.get('asset_types', ['stock']):
+    if asset not in definition.meta.get('asset_types', ['stock']):
         raise ValueError('该策略不支持当前资产类型')
     timeframe = '1m' if '1m' in definition.meta.get('timeframes', ['1d']) else '1d'
     root = repo.store.data_dir

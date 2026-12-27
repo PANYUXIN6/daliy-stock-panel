@@ -594,8 +594,7 @@ def test_multi_account_isolation(tmp_path, monkeypatch):
 
     # 账户列表与遍历
     assert paper.list_account_ids(tmp_path) == ["default", "acc_a"]
-    infos = {a["id"]: a for a in paper.list_accounts(tmp_path)}
-    assert set(infos) == {"default", "acc_a"} and infos["acc_a"]["name"] == "策略A"
+    assert paper.get_account(tmp_path, "acc_a")["name"] == "策略A"
 
     # settings 只影响目标账户
     paper.update_settings(tmp_path, "acc_a", queue_limit_orders=True)

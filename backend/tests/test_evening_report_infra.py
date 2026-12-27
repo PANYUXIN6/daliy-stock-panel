@@ -617,9 +617,9 @@ def test_published_archive_survives_event_failure_and_retry_only_republishes_upd
 def test_capacity_queued_evening_can_cancel_without_computing(task_runtime, monkeypatch):
     from app.services import heavy_job_limiter
     state, registry = task_runtime
-    limiter = heavy_job_limiter.HeavyJobLimiter(2, cancel_poll_interval=.005)
+    limiter = heavy_job_limiter.HeavyJobLimiter(cancel_poll_interval=.005)
     monkeypatch.setattr(heavy_job_limiter, 'shared_heavy_job_limiter', limiter)
-    assert limiter.acquire('normal', timeout=0)
+    assert limiter.acquire(timeout=0)
     async def run():
         result = await jobs.trigger(state.repo, day=state.day, automatic=True)
         for _ in range(200):
@@ -633,7 +633,7 @@ def test_capacity_queued_evening_can_cancel_without_computing(task_runtime, monk
     try:
         result = asyncio.run(run())
     finally:
-        limiter.release('normal')
+        limiter.release()
     assert registry.get(result['job_id'])['outcome'] == 'cancelled'
     assert jobs.status(state.root, str(state.day))['status'] == 'cancelled'
     assert not EveningReportStore(state.root).has_original(str(state.day))

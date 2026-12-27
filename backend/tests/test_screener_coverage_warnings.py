@@ -14,7 +14,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.api import screener as screener_api
 from app.jobs import daily_pipeline
 from app.services.screener import (
     MIN_INDICATOR_WARMUP_DAYS,
@@ -82,79 +81,6 @@ def test_coverage_warnings_silent_when_sufficient(tmp_path):
     assert _svc(tmp_path).coverage_warnings(date(2026, 10, 12)) == []
 
 
-class _CoverageSvc:
-    """run_preset 接线测试用: 只实现 coverage_warnings/latest_date/build_strategy_context。"""
-
-    def __init__(self, warnings):
-        self._warnings = warnings
-
-    def latest_date(self):
-        return date(2026, 9, 10)
-
-    def coverage_warnings(self, as_of, *, required_bars=None):
-        return self._warnings
-
-    def build_strategy_context(self, engine, as_of, strategy_ids, **kwargs):
-        return SimpleNamespace(as_of=as_of)
-
-
-class _MinimalEngine:
-    def __init__(self):
-        self.run_called = False
-
-    def has(self, strategy_id):
-        return strategy_id == "s1"
-
-    def get(self, strategy_id):
-        return SimpleNamespace(meta={"id": strategy_id})
-
-    def run(self, strategy_id, context, **kwargs):
-        self.run_called = True
-        from app.services.screener import ScreenerResult
-        return ScreenerResult(as_of=context.as_of, strategy=strategy_id)
-
-
-def test_run_preset_response_carries_warnings(monkeypatch, tmp_path):
-    svc = _CoverageSvc(["数据不足提示"])
-    engine = _MinimalEngine()
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
-        repo=SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path)),
-        user_runtimes=SimpleNamespace(get=lambda owner: SimpleNamespace(strategy_engine=engine)),
-    )))
-    monkeypatch.setattr(screener_api, "ScreenerService", lambda *a, **k: svc)
-    monkeypatch.setattr(screener_api, "_load_ext_value_maps", lambda *a, **k: {})
-    monkeypatch.setattr(screener_api, "_update_cache_strategy", lambda *a, **k: None)
-    monkeypatch.setattr(screener_api.strategy_config, "load_override", lambda *a: {})
-
-    resp = screener_api.run_preset(
-        screener_api.PresetRequest(strategy_id="s1", as_of=date(2026, 9, 10)),
-        request,
-    )
-
-    assert engine.run_called
-    assert resp["warnings"] == ["数据不足提示"]
-
-
-def test_run_preset_no_warnings_key_when_sufficient(monkeypatch, tmp_path):
-    svc = _CoverageSvc([])
-    engine = _MinimalEngine()
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
-        repo=SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path)),
-        user_runtimes=SimpleNamespace(get=lambda owner: SimpleNamespace(strategy_engine=engine)),
-    )))
-    monkeypatch.setattr(screener_api, "ScreenerService", lambda *a, **k: svc)
-    monkeypatch.setattr(screener_api, "_load_ext_value_maps", lambda *a, **k: {})
-    monkeypatch.setattr(screener_api, "_update_cache_strategy", lambda *a, **k: None)
-    monkeypatch.setattr(screener_api.strategy_config, "load_override", lambda *a: {})
-
-    resp = screener_api.run_preset(
-        screener_api.PresetRequest(strategy_id="s1", as_of=date(2026, 9, 10)),
-        request,
-    )
-
-    assert "warnings" not in resp
-
-
 def test_pipeline_warns_when_enriched_too_thin(tmp_path, caplog):
     caplog.set_level(logging.WARNING, logger="app.jobs.daily_pipeline")
     _make_partitions(tmp_path, "kline_daily_enriched", ["2026-09-01", "2026-09-02"])
@@ -176,26 +102,3 @@ def test_pipeline_silent_when_coverage_sufficient(tmp_path, caplog):
 
     assert days >= MIN_INDICATOR_WARMUP_DAYS
     assert not any("指标暖机不足" in r.message for r in caplog.records)
-
-
-def test_update_cache_strategy_keeps_warnings(tmp_path):
-    """单跑刷新缓存不得丢掉数据不足提示 (#303 复审回归)。
-
-    _update_cache_strategy 重建缓存条目时曾只保留 total/as_of/rows 白名单,
-    run_preset 单跑会把 run_all 写入的 warnings 冲掉。
-    """
-    from app.services import strategy_cache
-
-    strategy_cache.write_cache(
-        tmp_path, "2026-09-10",
-        {"other": {"total": 1, "as_of": "2026-09-10", "rows": []}},
-    )
-
-    screener_api._update_cache_strategy(
-        tmp_path, "2026-09-10", "s1",
-        {"total": 0, "as_of": "2026-09-10", "rows": [], "warnings": ["数据不足"]},
-    )
-
-    cached = strategy_cache.read_cache(tmp_path)
-    assert cached["results"]["s1"]["warnings"] == ["数据不足"]
-    assert cached["results"]["other"]["total"] == 1  # 同日其余策略不受影响

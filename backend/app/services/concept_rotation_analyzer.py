@@ -4,7 +4,7 @@
   - rps_rotation.build_rps_rotation: 概念涨幅排名矩阵 (N 日 × ~387 概念)
   - market_overview_builder.build_market_overview: 大盘背景 (指数/情绪/涨停)
 
-架构 (复刻 market_recap):
+架构:
   预计算轮动信号 → 拼装 prompt → stream_ai_text 流式调用 → NDJSON 协议输出
   协议事件: meta(摘要) / delta(文本片段) / error / done
 """
@@ -216,8 +216,7 @@ def _fmt_index_pct(v) -> str:
     """指数涨跌幅: 百分数口径 (CONTRIBUTING §3.1), 直接展示, 不能再乘一次 100。
 
     build_market_overview 的 indices[].change_pct 在数据边界已转成百分数
-    (quote_service._build_index_quotes 与 _index_quotes 的 DB 兜底都已乘过 100),
-    与 market_recap._build_indices_block 的展示口径一致。
+    (quote_service._build_index_quotes 与 _index_quotes 的 DB 兜底都已乘过 100)。
     """
     if v is None:
         return "—"

@@ -300,7 +300,7 @@ def test_minute_filter_backend_validation(tmp_path):
     )
     (tmp_path / "bad_tf.py").write_text(_minute_code("m_bad2", timeframes='["1d", "1m"]'))
     engine = StrategyEngine(strategy_dirs=[tmp_path])
-    ids = {m["id"] for m in engine.list_strategies(include_research=True)}
+    ids = {m["id"] for m in engine.list_strategies()}
     assert "m_ok" in ids
     assert "m_bad1" not in ids
     assert "m_bad2" not in ids

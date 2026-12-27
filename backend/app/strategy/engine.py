@@ -675,18 +675,16 @@ class StrategyEngine:
     # 查询
     # ================================================================
 
-    def list_strategies(self, *, include_research: bool = False) -> list[dict]:
-        """Return public strategy metadata unless research templates are requested."""
-        result = []
-        for s in self._strategies.values():
-            if s.meta.get("research_only") and not include_research:
-                continue
-            result.append({
+    def list_strategies(self) -> list[dict]:
+        """Return loaded strategy metadata."""
+        return [
+            {
                 **s.meta,
                 "source": s.source,
                 "execution_backend": s.execution_backend,
-            })
-        return result
+            }
+            for s in self._strategies.values()
+        ]
 
     def strategy_definitions(self) -> tuple[StrategyDef, ...]:
         """Return the immutable registry snapshot for framework dependency planning."""

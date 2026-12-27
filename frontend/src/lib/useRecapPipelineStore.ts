@@ -7,7 +7,6 @@ import { useSyncExternalStore } from 'react'
 import {
   getRecapPipelineState,
   subscribeRecapPipeline,
-  type RecapPipelineRunState,
   type RecapPipelineStoreState,
 } from '@/lib/recapPipelineStore'
 
@@ -17,9 +16,4 @@ export function useRecapPipelineStore(): RecapPipelineStoreState {
     getRecapPipelineState,
     getRecapPipelineState,
   )
-}
-
-export function useRecapPipelineRun(asOf: string): RecapPipelineRunState | null {
-  const store = useRecapPipelineStore()
-  return store.runsByDate[asOf] ?? null
 }

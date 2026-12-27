@@ -84,3 +84,47 @@ def test_effective_scoring_keeps_legacy_merge_and_supports_full_replace():
         "scoring": {},
         "scoring_replace": True,
     }) == {}
+
+
+def test_polars_scoring_drops_missing_and_infinite_inputs_before_ranking():
+    frame = pl.DataFrame({"symbol": ["a", "b", "c", "d"], "roe_latest": [None, 10.0, 20.0, float("inf")]})
+    scored = StrategyEngine._apply_scoring(frame, {"roe_latest": 1.0})
+    assert scored["symbol"].to_list() == ["b", "c"]
+    assert scored["score"].to_list() == [0.0, 100.0]
+    assert StrategyEngine._apply_scoring(frame, {"roe_latest": 1.0, "pb_latest": 1.0}).is_empty()
+
+
+def test_missing_matrix_score_is_nan_and_cannot_distort_other_candidates():
+    from dataclasses import replace
+    from types import MappingProxyType
+
+    import numpy as np
+
+    from app.strategy.matrix import build_market_data_matrix, build_matrix_score
+
+    rows = []
+    for day in (date(2024, 1, 2), date(2024, 1, 3)):
+        for idx, sym in enumerate(("A.SH", "B.SH", "C.SH", "D.SH"), start=1):
+            rows.append({
+                "symbol": sym,
+                "date": day,
+                "open": 10.0,
+                "high": 10.0,
+                "low": 10.0,
+                "close": 10.0,
+                "volume": 100.0,
+                "amount": 1000.0 * idx,
+            })
+    market = build_market_data_matrix(pl.DataFrame(rows), field_columns=("amount",))
+    roe = np.array([[np.nan, 10.0, 20.0, 30.0]] * 2, dtype=np.float32)
+    market = replace(market, fields=MappingProxyType({**market.fields, "roe_latest": roe}))
+    score = build_matrix_score(
+        market,
+        np.ones(market.shape, dtype=bool),
+        {"roe_latest": 1.0, "amount": 1.0},
+        "score",
+        True,
+        fallback=np.zeros(market.shape, dtype=np.float32),
+    )
+    assert np.isnan(score[:, 0]).all()
+    np.testing.assert_allclose(score[0, 1:], [0.0, 50.0, 100.0])

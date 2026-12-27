@@ -7,11 +7,11 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import polars as pl
 
-from app.services.kline_sync import _write_minute_partition
+from app.services.kline_sync import _write_minute_partition, replace_minute_partition_pairs
 
 
 def _bars(spec: dict[str, list[tuple[str, float]]]) -> pl.DataFrame:
@@ -106,3 +106,55 @@ def test_existing_null_datetime_rows_are_dropped_on_merge(tmp_path):
     stored = _read(out)
     assert stored["datetime"].null_count() == 0
     assert stored.height == 2
+
+
+def test_replace_minute_partition_pairs_replaces_239_start_with_241_end_without_merging(tmp_path):
+    """239 根起点旧数据 + 241 根终点新数据必须整组替换，绝不合并变 242 根，且保留同分区其余标的。"""
+    minute_dir = tmp_path / "kline_index_minute"
+    base = datetime(2026, 12, 24)
+    # 旧数据: 000001.SH 缺 14:59 的 239 根起点标签 + 同分区 399001.SZ 与 000002.SH
+    old_start_slots = [*range(570, 690), *range(780, 899)]  # 239 bars (missing 14:59)
+    assert len(old_start_slots) == 239
+    old_rows = [
+        {"symbol": "000001.SH", "datetime": base + timedelta(minutes=m), "close": 3500.0}
+        for m in old_start_slots
+    ] + [
+        {"symbol": "399001.SZ", "datetime": base + timedelta(minutes=m), "close": 11000.0}
+        for m in (571, 690, 900)
+    ] + [
+        {"symbol": "000002.SH", "datetime": base + timedelta(minutes=571), "close": 3700.0},
+    ]
+    _write_minute_partition(pl.DataFrame(old_rows), minute_dir)
+
+    # 新数据: 000001.SH 合法 241 根终点标签 (含 09:30, 09:31..11:30, 13:01..15:00)
+    new_end_slots = [570, *range(571, 691), *range(781, 901)]
+    assert len(new_end_slots) == 241
+    new_df = pl.DataFrame([
+        {"symbol": "000001.SH", "datetime": base + timedelta(minutes=m), "close": 3510.0}
+        for m in new_end_slots
+    ])
+
+    replaced = replace_minute_partition_pairs(new_df, minute_dir, [("000001.SH", "2026-12-24")])
+    assert replaced == 1
+
+    stored = _read(minute_dir / "date=2026-12-24" / "part.parquet")
+    sh = stored.filter(pl.col("symbol") == "000001.SH")
+    # 严格为 241 根，不含旧的 13:00 起点标签（如果走 merge 会多出 13:00 变成 242 根）
+    assert sh.height == 241
+    assert sh["close"].unique().to_list() == [3510.0]
+    assert datetime(2026, 12, 24, 13, 0) not in sh["datetime"].to_list()
+    assert datetime(2026, 12, 24, 15, 0) in sh["datetime"].to_list()
+    # 同分区其余标的完好保留
+    assert stored.filter(pl.col("symbol") == "399001.SZ").height == 3
+    assert stored.filter(pl.col("symbol") == "000002.SH")["close"].to_list() == [3700.0]
+    assert stored.equals(stored.sort("symbol", "datetime"))
+
+
+def test_replace_minute_partition_pairs_never_wipes_symbol_when_new_rows_empty(tmp_path):
+    minute_dir = tmp_path / "kline_index_minute"
+    _write_minute_partition(_bars({"000001.SH": [("2026-12-24 09:31:00", 3500.0)]}), minute_dir)
+    other_df = _bars({"399001.SZ": [("2026-12-24 09:31:00", 11000.0)]})
+    replaced = replace_minute_partition_pairs(other_df, minute_dir, [("000001.SH", "2026-12-24")])
+    assert replaced == 0
+    stored = _read(minute_dir / "date=2026-12-24" / "part.parquet")
+    assert stored.filter(pl.col("symbol") == "000001.SH").height == 1

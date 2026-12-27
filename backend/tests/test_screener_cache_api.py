@@ -71,7 +71,7 @@ def test_cached_summary_omits_rows_and_counts_realtime_expirations(monkeypatch, 
     import json
     path.write_text(json.dumps(cached))
 
-    payload = screener_api.get_cached_summary(_request(tmp_path, realtime))
+    payload = screener_api.strategy_cache.read_summary(tmp_path, realtime)
 
     assert payload["results"] == {
         "strategy_a": {"total": 2, "as_of": "2026-07-20", "computed_at": None}
@@ -132,7 +132,7 @@ def test_single_run_on_other_date_preserves_current_cache(tmp_path, run_day):
     cache.write_cache(tmp_path, '2026-07-20', {'a': {'as_of': '2026-07-20', 'total': 0, 'rows': []}})
     before = cache._cache_path(tmp_path).read_bytes()
 
-    screener_api._update_cache_strategy(tmp_path, run_day, 'a', {'total': 1, 'rows': [{'symbol': 'H'}]})
+    cache.write_cache(tmp_path, run_day, {'a': {'total': 1, 'as_of': run_day, 'rows': [{'symbol': 'H'}]}}, same_date_only=True)
 
     assert cache._cache_path(tmp_path).read_bytes() == before
     assert cache.read_summary(tmp_path)['today_ever_counts'] == {'a': 1, 'b': 1}
@@ -140,7 +140,9 @@ def test_single_run_on_other_date_preserves_current_cache(tmp_path, run_day):
 
 
 def test_single_run_without_existing_cache_does_not_create_one(tmp_path):
-    screener_api._update_cache_strategy(tmp_path, '2026-07-17', 'a', {'total': 0, 'rows': []})
+    screener_api.strategy_cache.write_cache(
+        tmp_path, '2026-07-17', {'a': {'total': 0, 'as_of': '2026-07-17', 'rows': []}}, same_date_only=True,
+    )
     assert screener_api.strategy_cache.read_cache(tmp_path) is None
 
 
@@ -150,9 +152,9 @@ def test_same_date_single_run_preserves_other_strategies_and_ever_rows(tmp_path)
         'a': {'as_of': '2026-07-20', 'rows': [{'symbol': 'A'}]},
         'b': {'as_of': '2026-07-20', 'rows': [{'symbol': 'B'}]},
     })
-    screener_api._update_cache_strategy(tmp_path, '2026-07-20', 'a', {
-        'total': 1, 'rows': [{'symbol': 'C'}], 'warnings': ['历史数据不足'],
-    })
+    cache.write_cache(tmp_path, '2026-07-20', {
+        'a': {'total': 1, 'as_of': '2026-07-20', 'rows': [{'symbol': 'C'}], 'warnings': ['历史数据不足']},
+    }, same_date_only=True)
     cached = cache.read_cache(tmp_path)
     assert set(cached['results']) == {'a', 'b'}
     assert cached['results']['a']['rows'] == [{'symbol': 'C'}]

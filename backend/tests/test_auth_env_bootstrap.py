@@ -93,7 +93,7 @@ def test_legacy_password_and_sessions_cannot_initialize_or_authenticate(tmp_path
     with pytest.raises(auth.AuthError) as exc:
         auth.get_store().login("pyxadmin", "old-shared-secret", "ip", "")
     assert exc.value.status == 401
-    assert not auth.is_valid_session("oldtoken")
+    assert auth.get_store().session("oldtoken") is None
     assert old.read_text() == '{"password_hash":"legacy","sessions":{"oldtoken":9999999999}}'
 
 

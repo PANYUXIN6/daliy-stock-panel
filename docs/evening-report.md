@@ -3,12 +3,12 @@
 本文是每日晚报的**唯一基线规格**，统一约定选股与分池规则、波次与异动推演、次日预案与 D+1 托管监控、定稿存储、页面与个人记录、回测工作台及验收与审查边界。盘后就绪与发布顺序见[盘后流程](postmarket-pipeline.md#每日晚报的就绪定稿与回看)，共同的单位与复权约定见[维护约定](../CONTRIBUTING.md)。
 
 > [!IMPORTANT]
-> 晚报只有一套现行口径：`selection_policy_version = mainline-track-v4`、`storage_version = evening-storage-v5`、`rule_version = evening-v4`、`attack-rule-v4`、`market-eye-v2`、`gem-washout-v1`、`dip-rule-v6`、`wave-rule-v2`。页面、个人记录、推荐后跟踪、回测工作台、竞价看板与 AI 助手只读取现行口径的定稿；其他规则的定稿按“该日无晚报”处理，文件不由代码删除，也不做格式兼容。
+> 晚报只有一套现行口径：`selection_policy_version = mainline-track-v4`、`storage_version = evening-storage-v5`、`rule_version = evening-v4`、`attack-rule-v4`、`market-eye-v2`、`gem-washout-v1`、`dip-rule-v6`、`wave-rule-v2`、`consolidation-v1`（独立 P 池）。页面、个人记录、推荐后跟踪、回测工作台、竞价看板与 AI 助手只读取现行口径的定稿；其他规则的定稿按“该日无晚报”处理，文件不由代码删除，也不做格式兼容。
 
 ## 现行口径与原则
 
 - **先盘眼、再心法、后选股**：L1 统一盘眼快照 `MarketEyeSnapshot`（[market_eye.py](../backend/app/services/market_eye.py)，`market-eye-v2`）只保存客观事实（双指数浪态、指数 MA5/MA20 与深 V 上下文 `index_context`、全 A 广度、情绪与尾部亏钱效应、风格切片 `style_spread`、异动生态 `abnormal_ecology` 与含中位健康度的主线分支），不输出仓位建议；L2 纯函数心法网关 `MindsetDecision`（[evening_report_mindset.py](../backend/app/services/evening_report_mindset.py)）据此派生 6 档周期路由、`pre_ok` 开仓闸门、`position_cap` 仓位上限、深 V 确认态 `rebound_status`、辅助标记 `flags` 与三条战术轨开放状态。
-- **共享总闸、分立战术轨**：主线三池（A 进攻 / B 低吸 / C 观察，合计 ≤15 只）与两条横向战术轨——**W 创业板首板次日洗盘轨（≤3 只，维持 `gem-washout-v1` 不变）**、**S 趋势慢爬轨（≤5 只，仅 T0 生成低吸预案）**——共享顶层心法总闸但独立配额、独立定价、独立回测，不污染主线生态位不变量。
+- **共享总闸、分立战术轨与独立观察区**：主线三池（A 进攻 / B 低吸 / C 观察，合计 ≤15 只）与两条横向战术轨——**W 创业板首板次日洗盘轨（≤3 只，维持 `gem-washout-v1` 不变）**、**S 趋势慢爬轨（≤5 只，仅 T0 生成低吸预案）**——共享顶层心法总闸但独立配额、独立定价、独立回测，不污染主线生态位不变量；另设独立观察区 **P 强势整理观察池（`consolidation_watch`，`consolidation-v1`）**，在基础池上跨题材识别大阳线后缩量横盘守多空线形态，仅做形态观察与五池重合标注，不生成次日预案、托管监控或模拟盘订单，不参与五池配额与正式跟踪，详规见[强势整理观察池设计](strong-consolidation-design.md)。
 - **时点隔离与 D 日因果**：D 日收盘定稿只用截至 D 收盘的本地正式数据，不联网、不读取上一份定稿状态；`09:25` 盘前网关与 `14:30` 尾盘先手槽各自独立落盘至 `evening_report/intraday_slots/` 与 `market_eye/slot=<slot>/`，与 `reports/` 正式定稿严格物理隔离。
 
 ```text
@@ -19,8 +19,8 @@
   → 第二步 分支四维强度（融合近 10 日逆势率、龙虎榜净买、涨停微观分歧与分支中位健康度） → Top 5
   → 唯一主题材归属 + 前置基础流动性 + 点时财报硬排雷 + 席位高砸盘风险标注
   → 第三步 五大生态位（广义辨识度 + 总龙相对超额化 / 容量中军 / 接力 / 补涨 / 20cm 情绪）与配额（≤15）
-  → 第四步 位置分流：主线 A（attack-rule-v4，含多波容忍生态下总龙 A2 豁免） / B / C（含中位塌陷硬降 branch_mid_collapse、前瞻绕异动拦截与 C 池总龙关注） + 横向轨 W（gem-washout-v1，≤3） + S（≤5） + 只读预期差标签
-  → 第五步 次日预案、D+1 托管监控（含 09:25 熔断联动）、14:30 尾盘先手槽、模拟盘 evening_plan 跟单与 D+1/3/5 跟踪
+  → 第四步 位置分流：主线 A（attack-rule-v4，含多波容忍生态下总龙 A2 豁免） / B / C（含中位塌陷硬降 branch_mid_collapse、前瞻绕异动拦截与 C 池总龙关注） + 横向轨 W（gem-washout-v1，≤3） + S（≤5） + 只读预期差标签；独立观察区 P（consolidation-v1，不占五池配额）关联五池重合、点时财报硬排雷与异动风险
+  → 第五步 次日预案、D+1 托管监控（含 09:25 熔断联动）、14:30 尾盘先手槽、模拟盘 evening_plan 跟单与 D+1/3/5 跟踪（仅五池，不含 P）
 ```
 
 ## 输入边界、基础池与数据口径
@@ -276,7 +276,7 @@ C 池与 S 池 `T1/T2` 不生成 `next_day_plan`（C 池符合条件的总龙另
 | 对象 | 保存与读取 |
 | --- | --- |
 | 盘后就绪 | D 一份原子 JSON（`evening_report/ready/`），含本轮就绪状态、股票指标代次与生成必需的当日输入；成功重验直接替换 |
-| 正式晚报 | 每交易日一份，长期只读（`evening-storage-v5`，新增字段均可选向后兼容）。报告头保存 `trade_date`、复权基准 `as_of`、各规则标识、`regime_route`、`mindset_decision`、`market_eye_ref`、`abnormal_ecology` 与 `branches`（`evening_report_archive._REPORT_FIELDS` 与 `evening_report_store.report_view()` 均透出 `abnormal_ecology`）；正文共享顶层 `records` 数组保存入选股（主线 A/B/C 与横向 W/S 五池统一字段 `observation.track`、`pool`、生态位、配额决定、三件套、低吸、波次、异动及 `next_day_headroom`、财报排雷 `financial_risk`、席位风险、C 池总龙 `dragon_watch`、只读预期差标签与次日预案）、配额落选候选（同载 `abnormal_move`）及 D 新成立的第二段启动 |
+| 正式晚报 | 每交易日一份，长期只读（`evening-storage-v5`，新增字段均可选向后兼容）。报告头保存 `trade_date`、复权基准 `as_of`、各规则标识、`regime_route`、`mindset_decision`、`market_eye_ref`、`abnormal_ecology`、`branches` 与可选顶层 `consolidation_watch`（含 `rule_version`、5 字段 `summary`：`total_count / watch_count / breakout_count / new_count / overlap_count` 与 `items`；`evening_report_archive._REPORT_FIELDS` 与 `evening_report_store.report_view()` 均透出 `abnormal_ecology` 与 `consolidation_watch`）；正文共享顶层 `records` 数组保存入选股（主线 A/B/C 与横向 W/S 五池统一字段 `observation.track`、`pool`、生态位、配额决定、三件套、低吸、波次、异动及 `next_day_headroom`、财报排雷 `financial_risk`、席位风险、C 池总龙 `dragon_watch`、只读预期差标签与次日预案）、配额落选候选（同载 `abnormal_move`）及 D 新成立的第二段启动 |
 | 盘眼与盘中槽 | L1 客观快照保存于 `market_eye/slot=<0925|1430|close>/date=YYYY-MM-DD.json`；盘中槽产物保存于 `evening_report/intraday_slots/YYYY-MM-DD_<0925|1430>.json.gz`，与 `reports/` 正式定稿物理隔离 |
 | 涨停微观与席位画像 | 盘后步骤 8 提取触板股分钟特征至 `limit_up_micro/date=YYYY-MM-DD.parquet`；龙虎榜提交后增量更新滚动 60 日 `dragon_tiger/seat_profiles.parquet` |
 | 跨日状态 | 不保存；总龙“近 5 日”与持续主线均由当日输入回算，上一交易日缺报不影响 D |
@@ -291,7 +291,7 @@ C 池与 S 池 `T1/T2` 不生成 `next_day_plan`（C 池符合条件的总龙另
 
 `/evening-report` 默认定位北京时间最近交易日；当日晚报未发布前自动展示上一份已发布定稿并在顶部提示当日状态（管理员仍可直接提交当日生成），当日发布后自动切换至最新定稿。手动指定日期无现行口径定稿时区分等待数据、可生成、生成中、已取消、生成失败、未发布、归档暂不可读、定稿为空和筛选结果为空。历史行只显示报告日数据，打开共用股票弹窗查看当前行情。报告切换、刷新和后端 `evening_report` 更新均按交易日及归档标识刷新，不能串用其他日期的行。
 
-- **顶部与多轨分区**：顶部展示截至报告日近 90 日的上证/创业板双指数波浪图（折线锚定已确认极值日高低点，悬停提示确认日，标题区展示当日浪态）、心法决策横幅（档位、`pre_ok` 闸门、`position_cap` 仓位上限与开放轨道）与入围分支摘要（摘要列出五池计数与具体熔断原因）。正文依次展示主线三池（A 进攻池、B 低吸池、C 观察池）与横向两轨（W 创业板首板洗盘、S 趋势慢爬 T0/T1/T2）；A/B/W/S(`T0`) 行展示次日预案，C 行展示观察原因（符合条件的总龙另精简展示 1 行 `dragon_watch`）。
+- **顶部与多轨分区**：顶部展示截至报告日近 90 日的上证/创业板双指数波浪图（折线锚定已确认极值日高低点，悬停提示确认日，标题区展示当日浪态）、心法决策横幅（档位、`pre_ok` 闸门、`position_cap` 仓位上限与开放轨道）与入围分支摘要（摘要列出五池计数与具体熔断原因）。正文依次展示主线三池（A 进攻池、B 低吸池、C 观察池）、横向两轨（W 创业板首板洗盘、S 趋势慢爬 T0/T1/T2）与独立观察区 P 池（强势整理观察池，由 `ConsolidationWatchSection.tsx` 渲染，顶部汇总 `total_count / watch_count / breakout_count / new_count / overlap_count`；即使五池零入选也正常渲染，与五池重合的标的仅在原池附形态标签、独立区不重复展示）。A/B/W/S(`T0`) 行展示次日预案，C 行展示观察原因（符合条件的总龙另精简展示 1 行 `dragon_watch`），P 行展示形态依据与风险提示、无次日预案。
 - **表格与详情**：列含名称／代码、分支与生态位（或横向轨标识）、报告日收盘、当日／5 日／20 日涨幅、成交额、入池依据与次日预案（内部评分、配额槽位与横向轨回归参数收进“查看详情”弹窗）、异动状态与剩余空间、风险与待核验（数值排序可恢复原序）。桌面和窄屏均可从左侧固定股票列打开“查看详情”，筛选支持分支、生态位、池子（A/B/C/W/S）、交易板块与低吸档位。
 - **观察历史、跟踪库自动迁移与 `v3 → v4` 安全切流窗口**：A、B、C、W、S 五池入选均登记跟踪过程（横向轨 `niche` 可空），连续 5 份相邻交易日有效晚报均未入选时结束过程。共享跟踪库只登记现行口径定稿；从 `mainline-track-v3` 切至 `mainline-track-v4` 后，`evening_report_store.py` 严格按 `SELECTION_POLICY_VERSION` 过滤定稿（旧 `v3` 定稿在晚报/竞价/模拟盘中不再返回但保留在磁盘），[evening_report_tracking.py](../backend/app/services/evening_report_tracking.py) 在首次刷新写入时自动将现行 `tracking.sqlite3` 改名保留为 `tracking.mainline-track-v3.sqlite3` 并重建 `v4` 空库（只读接口不触发迁移）。**上线发布约束**：严禁在交易日 `T` 盘前或盘中发版 `v4`（否则当日 `T` 依赖前日 `v3` 晚报的 09:25 竞价看板、09:25 盘前网关、模拟盘跟单与 14:30 尾盘槽立即失效）；若在 `T` 日已发布 `v3` 晚报后再发版 `v4` 且未重建，次日 `T+1` 09:25 将读不到昨日晚报。须在**交易日 15:30 后、当日晚报生成前**发版，或在盘后发版后立即由管理员触发 `force=True` 生成当日 `v4` 晚报，核实新定稿与 `tracking.mainline-track-v3.sqlite3` 归档均正常。
 
@@ -299,7 +299,7 @@ C 池与 S 池 `T1/T2` 不生成 `next_day_plan`（C 池符合条件的总龙另
 
 - **集合竞价看板**：“昨日晚报”观察池读取上一交易日现行定稿，默认展示全部可交易池（A、B、W 及 S 池 `T0`），可切换包含 C 观察池；`auction_snapshot_925` 落盘后自动触发 09:25 盘前网关、托管监控熔断与模拟盘 `evening_plan` 跟单。
 - **AI 助手**：晚报工具与技能说明按本口径返回盘眼与心法决策、分支、五池明细与次日预案。
-- **后端调用链**：`evening_report_engine.build_report` 按报告日裁剪日历和行情；`market_eye` 与 `evening_report_mindset` 生成 L1 盘眼与 L2 心法网关；`evening_report_observation` 串联个股变量、分支排名、生态位配额、点时财报排雷（`evening_report_risk_screen`）、席位风险（`dragon_tiger_seats`）及双横向轨（`evening_report_gem_washout`、`evening_report_slow_climb`）；最终名单计算缺口、异动与前瞻剩余空间（`abnormal_rules.project_next_day_headroom`）及波次；`evening_report_tracks` 产出主线分池、次日预案与 C 池 `dragon_watch`；定稿后 `evening_report_monitor` 同步管理员托管监控；盘中 `09:25 / 14:30` 由 `evening_report_intraday` 独立生成与只读提供。
+- **后端调用链**：`evening_report_engine.build_report` 按报告日裁剪日历和行情；`market_eye` 与 `evening_report_mindset` 生成 L1 盘眼与 L2 心法网关；`evening_report_observation` 串联个股变量、分支排名、生态位配额、点时财报排雷（`evening_report_risk_screen`）、席位风险（`dragon_tiger_seats`）、双横向轨（`evening_report_gem_washout`、`evening_report_slow_climb`）及独立观察区 P 池（`evening_report_consolidation.select_consolidation_watch` / `finalize_consolidation_watch`）；最终名单与 P 池命中股计算缺口、异动与前瞻剩余空间（`abnormal_rules.project_next_day_headroom`，异动风险文案共用 `abnormal_moves.abnormal_risk_notes`）及波次；`evening_report_tracks` 产出主线分池、次日预案与 C 池 `dragon_watch`；定稿读取时 `evening_report_store.refresh_report_moves` 统一补算 `records` 与 `consolidation_watch.items` 的历史异动；定稿后 `evening_report_monitor` 同步管理员托管监控；盘中 `09:25 / 14:30` 由 `evening_report_intraday` 独立生成与只读提供。
 
 ## 晚报回测工作台
 
@@ -309,19 +309,6 @@ C 池与 S 池 `T1/T2` 不生成 `next_day_plan`（C 池符合条件的总龙另
 - **双指数周期**：上证、创业板正式日 K 从连续第 14 根起，以 14 日 ATR×2 为反转确认门槛，在波段级别检查推动浪铁律、回撤、收敛及已确认箱体；实时浪号每日收盘给出，事后视图归位至实际极值日期，管理员可保存或撤销事后归因。
 - **分组、买入基准与止损对照**：支持按指数浪态、`track` 战术轨道、多波趋势回踩档位、池子（`A/B/C/W/S`）、生态位、情绪周期、出现次数与波次阶段分组，支持 `track` 过滤与 `GET /api/evening-report/backtest` 新增参数 `stop_exit: bool = False`、`a_entry: Literal["next_open", "intraday_5m_confirm"] = "next_open"`、`track: Literal["all", "mainline", "gem_washout", "slow_climb"] = "all"`。默认按池自动买入（`basis="auto"`）：`A` 池按次日开盘（默认开盘涨跌幅 −4%～+2%，或手选 `intraday_5m_confirm` 复用 `intraday_features` 按 5m 弱转强首次触发价成交）；`B / W / S(T0)` 统一按 `support_touch` 模拟，并在买入前校验 `open >= adj_stop` 且非一字跌停（低开直接核穿止损价拒绝买入）；`C / S(T1,T2)` 仅按 D 日收盘作观察对照，不计入模拟成交分组。开启 `stop_exit=True` 时遵守 A 股 T+1（D+1 当日不可卖），自 D+2 起盘中 `low < adj_stop` 按 `min(open, adj_stop)` 止损离场并锁定后续窗口净收益。
 - **收益指标**：每个 `T+n` 对应 `D+n+1`。收盘净收益为 `收盘价 × (1−0.0005) / [买入价 × (1+0.0005)] − 1`；给肉率统计自 T+1 至目标日最高价相对买入价涨幅 ≥5% 的比例（缺失期间已知触及计入命中，其余未知单列）；大面为收盘净收益 ≤−5%；结构破位需已确认 L1；赔率为正收益中位数与负收益绝对值中位数之比；各指标单列可评价分母，不顺延。实现见 [index_elliott_wave.py](../backend/app/indicators/index_elliott_wave.py)、[evening_report_backtest.py](../backend/app/services/evening_report_backtest.py) 和 [evening_report_sandbox.py](../backend/app/services/evening_report_sandbox.py)。
-
-### 离线启动评价（T5）
-
-离线入口 [evaluate_evening_wave_starts.py](../backend/scripts/evaluate_evening_wave_starts.py) 从已发布晚报取第二段启动，按 `(security_id, start_id, rule_version)` 去重（同键取最早定稿 K 与冻结锚点），用评估时本地正式日 K 与累计因子 `F` 将后续收盘折算至 K 基准（`原始价 × F(t)/F(K)`，不可代入单次除权因子）。K 收盘已严格超过 `target_high` 单列为“启动时已突破”不计入前瞻；其余按本地标准交易日历逐日比较 `K+1…K+10` 收盘，按首次命中定态：
-
-| 价格事实 | 评价 |
-| --- | --- |
-| 收盘严格低于 `failure_low`，或突破目标前严格低于 K 日低点 | 失败 |
-| 收盘严格高于 `target_high` | 窗口内突破成功 |
-| 窗口内未命中上述条件，且 K+10 收盘相对 K 收盘涨幅 ≥8% | 期末收益达标 |
-| 完整走到 K+10 仍未达标 | 到期未达标 |
-
-盘中触线、中途涨 8% 及收盘恰等于高低锚点均不触发；观察期未满标 `not_due`，已过观察日缺价、缺因子或停牌致首次命中顺序不明标不可评价，不顺延。前瞻比例分母仅取观察期已满、起点未突破且路径可评价样本（零分母为 `null`），可与同分支同生态位对照；不能用事后分类补造当时名单，缺历史分类披露限制（T6），实际策略效果须另用前向样本验证。
 
 ## 验收与审查边界
 

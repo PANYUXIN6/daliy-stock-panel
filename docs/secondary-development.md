@@ -11,7 +11,7 @@
 | 扩展数据、声明式分析页 | [功能手册](features.md)的数据与扩展章节 |
 | 自定义前端页面、导航或局部内容 | `frontend/src/custom/<namespace>/extension.tsx` |
 | 自定义后端路由、启动处理或通知文案 | `backend/app/custom/` 下的模块或包 |
-| 策略叠加条件 | 策略设置、回测基础过滤面板；实现见 `backend/app/strategy/overlay.py` |
+| 策略叠加条件 | 策略设置的基础过滤面板；实现见 `backend/app/strategy/overlay.py` |
 
 候选过滤、评分、仓位、风控、回测成本和配置迁移没有通用注册接口。因子条件信号和回测因子归因已有实现；因子库的策略模板按钮仅提示维护者部署，不在网页生成 Python 策略。
 
@@ -87,7 +87,7 @@ def setup(registrar):
 
 ## 策略叠加条件
 
-`strategy/overlay.py` 是选股、回测和监控的共享求值入口。设置最多 8 条 AND 条件，支持自定义信号字段、比较运算符和 0–60 个标的交易日偏移；缺省或空列表表示不叠加。非法配置、缺列明确失败，空值和非有限数不入选。
+`strategy/overlay.py` 是选股与监控的共享求值入口。设置最多 8 条 AND 条件，支持自定义信号字段、比较运算符和 0–60 个标的交易日偏移；缺省或空列表表示不叠加。非法配置、缺列明确失败，空值和非有限数不入选。
 
 条件在完整窗口上求值，再于评分归一化和数量截断前过滤候选；行情行与退出信号保留。矩阵依赖和历史暖机包含条件引用的字段与偏移。日线普通、矩阵策略支持；组合策略在日线子策略配置，顶层及分钟策略不支持，矩阵策略暂不支持字符串条件。
 
@@ -97,7 +97,7 @@ def setup(registrar):
 
 接线实现位于前端 `src/extensions/`、后端 `app/extensions/`；后端测试入口为 `backend/tests/test_extensions.py`。数据源字段、单位和失败语义分别见上述两份数据源文档。
 
-修改注册或插槽时验证版本、ID／路由冲突、默认行为与失败隔离；修改业务规则时断言实际结果。策略叠加条件已有 `test_strategy_overlay.py`、`backtest/test_strategy_backtest_correctness.py`、`test_ext_factors.py`、`ConditionEditor.test.tsx` 和 `StrategySettingsDialog.overlay.test.tsx` 可供定位。
+修改注册或插槽时验证版本、ID／路由冲突、默认行为与失败隔离；修改业务规则时断言实际结果。策略叠加条件已有 `test_strategy_overlay.py`、`test_ext_factors.py`、`ConditionEditor.test.tsx` 和 `StrategySettingsDialog.overlay.test.tsx` 可供定位。
 
 ### 晚报与行情预览快捷提问
 

@@ -103,26 +103,3 @@ async def test_market_level_pull_skips_symbol_check(monkeypatch: pytest.MonkeyPa
     )
     with pytest.raises(ValueError, match="symbol"):
         await ext_pull.fetch_rows_for_date(cfg2, date(2026, 9, 24))
-
-
-def test_values_endpoint_counts_and_400(client: TestClient):
-    r = client.post("/api/ext-data", json={
-        "id": "tags", "label": "标签", "mode": "timeseries",
-        "fields": [{"name": "state", "dtype": "string"}],
-    })
-    assert r.status_code == 200
-    client.post("/api/ext-data/tags/ingest", json={
-        "date": "2026-09-24",
-        "rows": [
-            {"symbol": "000001.SZ", "state": "bull"},
-            {"symbol": "600519.SH", "state": "bull"},
-            {"symbol": "300750.SZ", "state": "bear"},
-        ],
-    })
-    r = client.get("/api/ext-data/tags/values", params={"field": "state"})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["distinct"] == 2
-    assert body["values"] == [{"value": "bull", "count": 2}, {"value": "bear", "count": 1}]
-    # 未知字段 → 400
-    assert client.get("/api/ext-data/tags/values", params={"field": "nope"}).status_code == 400

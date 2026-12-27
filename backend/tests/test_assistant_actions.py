@@ -81,7 +81,6 @@ async def _run_chat(
     on_confirm,
 ) -> list[dict[str, Any]]:
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
-    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda provider=None: False)
     script = [{"tool_calls": tool_calls}, {"text_pieces": ["完成"]}]
     monkeypatch.setattr(chat_service, "stream_openai_round", _script_round(script))
     monkeypatch.setattr(assistant_tools, "execute_assistant_tool", fake_execute)
@@ -412,7 +411,6 @@ async def _run_rounds_chat(
 ) -> list[dict[str, Any]]:
     """每轮都请求一个查询工具, 第 n_rounds+1 轮产出纯文本收尾。"""
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
-    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda provider=None: False)
     monkeypatch.setattr(chat_service, "_round_checkpoint", lambda: checkpoint)
     script = [
         {"tool_calls": [{"id": f"c{i}", "name": "get_indices", "arguments": "{}"}]}

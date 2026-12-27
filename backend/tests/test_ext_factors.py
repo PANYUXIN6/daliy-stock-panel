@@ -326,7 +326,7 @@ def test_config_field_change_invalidates_sync(data_dir):
 def test_compute_signals_attaches_ext_columns(data_dir):
     from app.indicators import pipeline
 
-    pipeline.invalidate_custom_signals()
+    custom_signals.invalidate_intraday_cache()
     _mk_config(data_dir, mode="timeseries")
     write_ext_parquet(
         pl.DataFrame({"symbol": ["600000.SH"], "hot": [0.9]}),
@@ -346,7 +346,7 @@ def test_compute_signals_attaches_ext_columns(data_dir):
         assert "csg_ext_hot" not in shared.columns
         out = custom_signals.apply_user_signals(shared)
     finally:
-        pipeline.invalidate_custom_signals()
+        custom_signals.invalidate_intraday_cache()
     assert COL in out.columns
     assert "ext_snap1_hot" not in out.columns  # 历史帧快照门控
     assert out["csg_ext_hot"].to_list() == [True]

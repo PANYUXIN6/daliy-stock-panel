@@ -14,7 +14,7 @@ vi.mock('@/lib/api', () => ({
 
 function mkStrategy(p: Partial<StrategyDetail> & Pick<StrategyDetail, 'id' | 'name' | 'source'>): StrategyDetail {
   return {
-    description: '', tags: [], research_only: false,
+    description: '', tags: [],
     execution_backend: 'polars_expr', asset_types: ['stock'], timeframes: ['1d'],
     version: '1', basic_filter: {}, params: [], params_defaults: {},
     scoring: {}, scoring_directions: {}, entry_signals: [], exit_signals: [],
@@ -26,7 +26,6 @@ function mkStrategy(p: Partial<StrategyDetail> & Pick<StrategyDetail, 'id' | 'na
   }
 }
 
-const builtinResearch = mkStrategy({ id: 'factor_rank_research', name: '因子排名研究', source: 'builtin', research_only: true })
 const builtinPublic = mkStrategy({ id: 'trend_follow', name: '趋势跟随', source: 'builtin' })
 
 let root: Root | null = null
@@ -45,19 +44,16 @@ async function render() {
 
 beforeEach(() => {
   mockStrategyList.mockReset()
-  mockStrategyList.mockResolvedValue({ strategies: [builtinResearch, builtinPublic] })
+  mockStrategyList.mockResolvedValue({ strategies: [builtinPublic] })
 })
 afterEach(() => {
   if (root) { act(() => { root!.unmount() }); root = null }
   container.innerHTML = ''
 })
 
-it('builtin research template is not offered for publish anywhere in the pool', async () => {
+it('lists available strategies without exposing file upload in the pool dialog', async () => {
   await render()
 
-  // 默认「全部」分组: research_only 项不进待选, 模板应完全不出现
-  expect(container.textContent).not.toContain('因子排名研究')
   expect(container.textContent).toContain('趋势跟随')
-
   expect(container.querySelector('input[type="file"]')).toBeNull()
 })

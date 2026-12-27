@@ -21,6 +21,7 @@ from app.services import (
     dragon_tiger,
     ext_presets,
     market_mainline,
+    ordinary_minute,
     pipeline_jobs,
     postmarket,
     preferences,
@@ -39,6 +40,7 @@ from app.tickflow.repository import DataStore, KlineRepository
 DAY = date(2026, 10, 16)
 SYMBOLS = ["600000.SH", "000001.SZ"]
 SYNC_BOARDS = daily_pipeline._sync_recap_boards
+ENSURE_CORE_INDEX_MINUTES = ordinary_minute.ensure_core_index_minutes
 
 
 def bars(symbols=SYMBOLS, day=DAY):
@@ -72,7 +74,7 @@ def closing(tmp_path, monkeypatch):
     monkeypatch.setattr(daily_pipeline, "cn_now", lambda: datetime(2026, 10, 16, 16, tzinfo=CN_TZ))
     monkeypatch.setattr(preferences, "load", lambda: {
         "pipeline_pull_a_share": False, "pipeline_pull_index": False,
-        "pipeline_regime_enabled": False, "minute_sync_enabled": True,
+        "minute_sync_enabled": True,
     })
     monkeypatch.setattr(daily_pipeline, "_invalidate", lambda *_: None)
     monkeypatch.setattr(daily_pipeline, "_refresh_single_view", lambda *_: None)
@@ -181,6 +183,24 @@ def closing(tmp_path, monkeypatch):
     monkeypatch.setattr(regime_builder, "compute_regime_incremental", environment)
     monkeypatch.setattr(market_mainline, "compute_mainline_incremental", mainline)
     monkeypatch.setattr(user_runtime, "settle_user_accounts", lambda *_: steps.append("paper") or {})
+    monkeypatch.setattr(
+        ordinary_minute,
+        "ensure_core_index_minutes",
+        lambda repo, capset, as_of, **kw: (
+            steps.append("index_minute")
+            or {
+                "status": "complete",
+                "as_of": as_of.isoformat() if hasattr(as_of, "isoformat") else str(as_of),
+                "days": [DAY.isoformat()],
+                "expected_pairs": 4,
+                "initially_complete": 4,
+                "repaired_pairs": 0,
+                "still_missing": 0,
+                "timed_out": False,
+                "gaps": [],
+            }
+        ),
+    )
     monkeypatch.setattr(daily_pipeline.kline_sync, "sync_and_persist_minute", lambda *_, **__: steps.append("minute") or 0)
     monkeypatch.setattr(daily_pipeline, "_push_phase_change_alert", lambda *_: None)
     monkeypatch.setattr(daily_pipeline, "_sync_recap_boards", lambda *_, **__: steps.append("boards"))
@@ -200,7 +220,7 @@ def test_automatic_order_forces_core_inputs_and_environment_but_keeps_manual_pre
     repo, caps, steps, _ = closing
     result = daily_pipeline.run_now(repo, caps, postmarket=True)
     ordered = ["instruments", "daily", "adj", "enriched", "indices", "classifications",
-               "regime", "concept", "industry", "paper", "minute", "depth", "boards", "publication"]
+               "regime", "concept", "industry", "paper", "index_minute", "minute", "depth", "boards", "publication"]
     assert [step for step in steps if step != "cache"] == ordered
     assert steps.index("cache") < steps.index("regime")
     assert steps.count("cache") == 1  # 最终刷新由 API 任务边界负责，此处不重复加载股票缓存。
@@ -208,7 +228,8 @@ def test_automatic_order_forces_core_inputs_and_environment_but_keeps_manual_pre
     assert result["readiness"]["daily"]["active"] == 2
     assert result["readiness"]["indices"]["active"] == 4
     assert result["readiness"]["enriched"]["symbols"] == 2
-    assert preferences.get_pipeline_regime_enabled() is False
+    assert result["index_minute"]["status"] == "complete"
+    assert result["index_minute"]["expected_pairs"] == 4
 
 
 def test_manual_evening_preparation_reuses_acceptance_and_stops_after_required_inputs(closing, monkeypatch):
@@ -264,7 +285,6 @@ def test_user_workflows_complete_analysis_and_leave_minutes_independent(closing,
     assert result["analysis"]["as_of"] == DAY.isoformat()
     assert result["analysis"]["radar_ready"] is False
     assert result["analysis"]["radar_history_min"] == 0
-    assert preferences.get_pipeline_regime_enabled() is False
     assert preferences.get_minute_sync_enabled() is True
 
 
@@ -772,3 +792,218 @@ async def test_evening_after_job_triggers_admin_recap_pipeline_idempotently(tmp_
     await evening_report_jobs.shutdown_background_recap_tasks()
     assert t.cancelled()
     assert not evening_report_jobs._BACKGROUND_RECAP_TASKS
+
+
+def test_sync_index_minute_runs_when_stock_minute_disabled_and_skips_evening_or_manual(closing, monkeypatch):
+    repo, caps, steps, _ = closing
+    monkeypatch.setattr(preferences, "load", lambda: {
+        "pipeline_pull_a_share": False, "pipeline_pull_index": False,
+        "minute_sync_enabled": False,
+    })
+    res_post = daily_pipeline.run_now(repo, caps, postmarket=True)
+    assert "index_minute" in steps
+    assert "minute" not in steps
+    assert "sync_minute" in res_post["skipped_stages"]
+    assert "sync_index_minute" not in res_post["skipped_stages"]
+    assert res_post["index_minute"]["status"] == "complete"
+
+    steps.clear()
+    res_evening = daily_pipeline.run_now(repo, caps, postmarket=True, evening_only=True)
+    assert "index_minute" not in steps
+    assert "index_minute" not in res_evening
+
+    steps.clear()
+    res_manual = daily_pipeline.run_now(repo, caps, with_analysis=True)
+    assert "index_minute" not in steps
+    assert "index_minute" not in res_manual
+
+
+def test_sync_index_minute_skips_when_minute_capability_unavailable(closing, monkeypatch):
+    repo, _, steps, _ = closing
+    no_min_caps = CapabilitySet({cap: CapabilityLimits() for cap in (Cap.KLINE_DAILY_BATCH, Cap.ADJ_FACTOR, Cap.QUOTE_POOL)})
+    monkeypatch.setattr(ordinary_minute, "minute_allowed", lambda _c: False)
+    result = daily_pipeline.run_now(repo, no_min_caps, postmarket=True)
+    assert "index_minute" not in steps
+    assert "sync_index_minute" in result["skipped_stages"]
+    assert result["index_minute"]["status"] == "skipped"
+    assert result["index_minute"]["expected_pairs"] == 0
+    assert "publication" in steps
+
+
+@pytest.mark.parametrize("mode", ["timeout_gaps", "exception"])
+def test_sync_index_minute_failures_and_timeouts_never_block_pipeline_or_publication(closing, monkeypatch, mode):
+    repo, caps, steps, _ = closing
+    if mode == "timeout_gaps":
+        monkeypatch.setattr(
+            ordinary_minute,
+            "ensure_core_index_minutes",
+            lambda *_a, **_kw: {
+                "status": "partial",
+                "as_of": DAY.isoformat(),
+                "days": [DAY.isoformat()],
+                "expected_pairs": 4,
+                "initially_complete": 1,
+                "repaired_pairs": 1,
+                "still_missing": 2,
+                "timed_out": True,
+                "gaps": [
+                    {"symbol": "399006.SZ", "date": DAY.isoformat(), "reason": "分钟不完整"},
+                    {"symbol": "000680.SH", "date": DAY.isoformat(), "reason": "分钟不完整"},
+                ],
+            },
+        )
+    else:
+        monkeypatch.setattr(
+            ordinary_minute,
+            "ensure_core_index_minutes",
+            Mock(side_effect=RuntimeError("指数分钟网络故障")),
+        )
+    result = daily_pipeline.run_now(repo, caps, postmarket=True)
+    assert result["stage_errors"] == []
+    assert "publication" in steps
+    if mode == "timeout_gaps":
+        assert result["index_minute"]["timed_out"] is True
+        assert result["index_minute"]["repaired_pairs"] == 1
+        assert result["index_minute"]["still_missing"] == 2
+    else:
+        assert result["index_minute"]["status"] == "error"
+        assert "指数分钟网络故障" in result["index_minute"]["reason"]
+
+
+def test_sync_index_minute_cancellation_propagates_without_swallowing(closing, monkeypatch):
+    repo, caps, steps, _ = closing
+    monkeypatch.setattr(
+        ordinary_minute,
+        "ensure_core_index_minutes",
+        Mock(side_effect=pipeline_jobs.JobCancelledError("job-cancel-index-min")),
+    )
+    with pytest.raises(pipeline_jobs.JobCancelledError):
+        daily_pipeline.run_now(repo, caps, postmarket=True)
+    assert "publication" not in steps
+
+
+@pytest.mark.parametrize("repaired_pairs,expect_minute", [(2, True), (0, False)])
+def test_trigger_pipeline_job_publishes_minute_when_index_minute_repaired(
+    tmp_path, monkeypatch, repaired_pairs, expect_minute
+):
+    from app.services import shared_runtime
+
+    store = JobStore(store_dir=tmp_path / "jobs")
+    monkeypatch.setattr(pipeline_jobs, "job_store", store)
+    monkeypatch.setattr(pipeline, "job_store", store)
+    monkeypatch.setattr(pipeline_jobs, "_run_slot_owner", None)
+    monkeypatch.setattr(pipeline_jobs, "_CANCEL_FLAGS", {})
+    monkeypatch.setattr(preferences, "load", lambda: {"minute_sync_enabled": False})
+    published: list[list[str]] = []
+    monkeypatch.setattr(
+        daily_pipeline,
+        "run_now",
+        lambda *_a, **_kw: {
+            "daily_days": 1,
+            "index_minute": {
+                "status": "complete",
+                "as_of": DAY.isoformat(),
+                "days": [DAY.isoformat()],
+                "expected_pairs": 4,
+                "initially_complete": 4 - repaired_pairs,
+                "repaired_pairs": repaired_pairs,
+                "still_missing": 0,
+                "timed_out": False,
+                "gaps": [],
+            },
+        },
+    )
+    monkeypatch.setattr(shared_runtime, "publish_data_update", lambda _root, ds: published.append(list(ds)))
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), refresh_cache=lambda **_kw: None)
+
+    async def run():
+        await pipeline.trigger_pipeline_job(repo, object(), postmarket=True)
+        await asyncio.gather(*pipeline._tasks)
+
+    asyncio.run(run())
+    assert len(published) == 1
+    assert ("minute" in published[0]) is expect_minute
+
+
+def test_real_postmarket_pipeline_preserves_partial_repaired_pairs_and_publishes_minute_on_d_minus_1_oserror(
+    closing, monkeypatch
+):
+    from app import market_time
+    from app.services import job_runner, kline_sync, shared_runtime
+    from app.services.evening_report_store import atomic_json
+
+    repo, caps, steps, _ = closing
+    monkeypatch.setattr(market_time, "cn_today", lambda: DAY)
+    prev_day = date(2026, 10, 15)
+    atomic_json(
+        repo.store.data_dir / "calendar" / "trading_days.json",
+        {"days": [str(prev_day), str(DAY)], "start": str(prev_day), "end": str(DAY)},
+    )
+    prev_path = repo.store.data_dir / "kline_index_daily" / f"date={prev_day}" / "part.parquet"
+    prev_path.parent.mkdir(parents=True, exist_ok=True)
+    bars(list(CORE_INDEX_SYMBOLS), prev_day).write_parquet(prev_path)
+
+    monkeypatch.setattr(preferences, "load", lambda: {
+        "pipeline_pull_a_share": False, "pipeline_pull_index": False,
+        "minute_sync_enabled": False,
+    })
+    monkeypatch.setattr(ordinary_minute, "ensure_core_index_minutes", ENSURE_CORE_INDEX_MINUTES)
+
+    def _valid_day_df(symbols, *, start_time, **_kwargs):
+        base = datetime.combine(start_time.date(), datetime.min.time())
+        slots = [*range(571, 691), *range(781, 901)]
+        rows = [
+            {
+                "symbol": sym,
+                "datetime": base + timedelta(minutes=m),
+                "open": 10.5,
+                "high": 10.5,
+                "low": 10.5,
+                "close": 10.5,
+                "volume": 100.0,
+                "amount": 1000.0,
+            }
+            for sym in symbols
+            for m in slots
+        ]
+        return pl.DataFrame(rows)
+
+    monkeypatch.setattr(kline_sync, "sync_minute_batch", _valid_day_df)
+    real_replace = kline_sync.replace_minute_partition_pairs
+
+    def flaky_replace(df, minute_dir, pairs, on_persist=None):
+        pairs = list(pairs)
+        if pairs[0][1] == prev_day:
+            raise OSError("disk full on D-1")
+        return real_replace(df, minute_dir, pairs, on_persist=on_persist)
+
+    monkeypatch.setattr(kline_sync, "replace_minute_partition_pairs", flaky_replace)
+
+    published: list[list[str]] = []
+    monkeypatch.setattr(shared_runtime, "publish_data_update", lambda _root, ds: published.append(list(ds)))
+    store = JobStore(store_dir=repo.store.data_dir / "jobs")
+    monkeypatch.setattr(pipeline_jobs, "job_store", store)
+    monkeypatch.setattr(pipeline, "job_store", store)
+    monkeypatch.setattr(pipeline_jobs, "_run_slot_owner", None)
+    monkeypatch.setattr(pipeline_jobs, "_CANCEL_FLAGS", {})
+    monkeypatch.setattr(job_runner, "_tasks", set())
+
+    async def _run():
+        submitted = await job_runner.trigger_pipeline_job(repo, caps, postmarket=True)
+        await asyncio.gather(*job_runner._tasks)
+        return store.get(submitted["job_id"])
+
+    job = asyncio.run(_run())
+    assert job["status"] == "succeeded"
+    assert job["result"]["stage_errors"] == []
+    im = job["result"]["index_minute"]
+    assert im["status"] == "partial"
+    assert im["expected_pairs"] == 8
+    assert im["initially_complete"] == 0
+    assert im["repaired_pairs"] == 4
+    assert im["still_missing"] == 4
+    assert "disk full on D-1" in im["reason"]
+    assert "publication" in steps
+    finalize_events = [ds for ds in published if "daily" in ds]
+    assert len(finalize_events) == 1
+    assert "minute" in finalize_events[0]

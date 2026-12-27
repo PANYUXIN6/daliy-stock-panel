@@ -74,9 +74,10 @@ it('兼容没有子任务的历史记录并展示阶段耗时', async () => {
 })
 
 it('新增管道阶段均有中文名称', () => {
-  for (const stage of ['sync_index', 'verify_postmarket', 'sync_classifications', 'compute_regime', 'compute_mainline', 'paper_settle', 'depth_finalize', 'sync_boards', 'publish_review']) {
+  for (const stage of ['sync_index', 'verify_postmarket', 'sync_classifications', 'compute_regime', 'compute_mainline', 'paper_settle', 'sync_index_minute', 'depth_finalize', 'sync_boards', 'publish_review']) {
     expect(STAGE_LABELS[stage]).toMatch(/[\u4e00-\u9fff]/)
   }
+  expect(STAGE_LABELS.sync_index_minute).toBe('核验并补采核心指数分钟 K')
 })
 
 it.each([
@@ -99,4 +100,100 @@ it('历史记录以取消文案和中性图标展示用户取消', async () => {
   expect(host.textContent).toContain('已取消：用户手动取消')
   expect(host.querySelector('svg')?.getAttribute('class')).toContain('text-muted')
   expect(host.textContent).not.toContain('数据同步失败')
+})
+
+it('按组数展示核心指数分钟核验补采摘要、超时提示与缺口明细，不展示混淆行数', async () => {
+  await render(job({
+    status: 'succeeded',
+    result: {
+      index_minute: {
+        status: 'partial',
+        as_of: '2026-10-21',
+        days: ['2026-10-14', '2026-10-15', '2026-10-16', '2026-10-19', '2026-10-20', '2026-10-21'],
+        expected_pairs: 24,
+        initially_complete: 21,
+        repaired_pairs: 2,
+        still_missing: 1,
+        timed_out: true,
+        gaps: [{ symbol: '000001.SH', date: '2026-10-14', reason: '分钟不完整' }],
+      },
+    },
+  }))
+  expect(host.textContent).toContain('核心指数分钟数据：应核验 24 组，原有完整 21 组，补齐 2 组，仍缺 1 组')
+  expect(host.textContent).toContain('时间预算耗尽')
+  expect(host.textContent).not.toContain('部分补采出现异常')
+  expect(host.textContent).toContain('000001.SH · 2026-10-14 · 分钟不完整')
+  expect(host.textContent).not.toMatch(/\d+\s*行/)
+})
+
+it('核心指数分钟阶段跳过或异常降级时给出明确提示', async () => {
+  await render(job({
+    status: 'succeeded',
+    result: {
+      index_minute: {
+        status: 'skipped',
+        expected_pairs: 0,
+        initially_complete: 0,
+        repaired_pairs: 0,
+        still_missing: 0,
+        timed_out: false,
+        gaps: [],
+        reason: '当前数据源不支持分钟数据',
+      },
+    },
+  }))
+  expect(host.textContent).toContain('核心指数分钟数据：已跳过（当前数据源不支持分钟数据）')
+  expect(host.textContent).not.toContain('应核验 0 组')
+  expect(host.textContent).not.toContain('部分补采出现异常')
+
+  await render(job({
+    status: 'succeeded',
+    result: {
+      index_minute: {
+        status: 'error',
+        expected_pairs: 0,
+        initially_complete: 0,
+        repaired_pairs: 0,
+        still_missing: 0,
+        timed_out: false,
+        gaps: [],
+        reason: '本地交易日历暂不可用',
+      },
+    },
+  }))
+  expect(host.textContent).toContain('核心指数分钟数据：核验异常已降级放行（本地交易日历暂不可用）')
+  expect(host.textContent).not.toContain('应核验 0 组')
+  expect(host.textContent).not.toContain('部分补采出现异常')
+})
+
+it('部分补采成功但后续写盘异常时同时保留组数摘要、缺口明细与异常原因', async () => {
+  await render(job({
+    status: 'succeeded',
+    result: {
+      index_minute: {
+        status: 'partial',
+        as_of: '2026-10-21',
+        days: ['2026-10-20', '2026-10-21'],
+        expected_pairs: 8,
+        initially_complete: 0,
+        repaired_pairs: 4,
+        still_missing: 4,
+        timed_out: false,
+        gaps: [
+          { symbol: '000001.SH', date: '2026-10-20', reason: '分钟不完整' },
+          { symbol: '399001.SZ', date: '2026-10-20', reason: '分钟不完整' },
+          { symbol: '399006.SZ', date: '2026-10-20', reason: '分钟不完整' },
+          { symbol: '000688.SH', date: '2026-10-20', reason: '分钟不完整' },
+        ],
+        reason: '2026-10-20 写盘失败：disk full',
+      },
+    },
+  }))
+  expect(host.textContent).toContain('核心指数分钟数据：应核验 8 组，原有完整 0 组，补齐 4 组，仍缺 4 组')
+  expect(host.textContent).toContain('部分补采出现异常，已保留已补齐数据并放行后续流程：2026-10-20 写盘失败：disk full')
+  expect(host.textContent).toContain('查看剩余缺口明细（4 组）')
+  expect(host.textContent).toContain('000001.SH · 2026-10-20 · 分钟不完整')
+  expect(host.textContent).not.toContain('时间预算耗尽')
+  expect(host.textContent).not.toContain('核验异常已降级放行')
+  expect(host.textContent).not.toMatch(/\d+\s*行/)
 })

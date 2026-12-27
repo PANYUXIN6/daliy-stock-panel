@@ -16,6 +16,7 @@ _REPORT_FIELDS = (
     'selected', 'limitations', 'late_generation', 'recovery_note',
     'wave_rule', 'dip_rule_version', 'wave_starts', 'regime_route', 'mindset_decision', 'market_eye_ref',
     'abnormal_ecology', 'branches', 'attack_rule_version', 'variable_definitions', 'industry_status',
+    'consolidation_watch',
 )
 _RECORD_FIELDS = ('symbol', 'name', 'purpose', 'regime', 'risk', 'position', 'qualification',
                   'limitations', 'selected', 'wait_conditions', 'observation')

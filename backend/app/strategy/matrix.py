@@ -1164,17 +1164,6 @@ def valid_ewm_adjust_false(
     )
 
 
-def safe_divide(numerator: np.ndarray, denominator: np.ndarray) -> np.ndarray:
-    out = np.full(np.broadcast_shapes(numerator.shape, denominator.shape), np.nan, dtype=np.float32)
-    np.divide(
-        numerator,
-        denominator,
-        out=out,
-        where=np.isfinite(denominator) & (denominator != 0),
-    )
-    return out
-
-
 def _rolling_reduce(
     values: np.ndarray,
     window: int,

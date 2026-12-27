@@ -254,7 +254,7 @@ def test_assistant_evening_report_exposes_v3_fields_and_refreshes_once(tmp_path,
     refresh_calls: list[tuple[str, int]] = []
     monkeypatch.setattr(
         abnormal_moves, "refresh_report_moves",
-        lambda _root, d, recs: refresh_calls.append((d, len(recs))),
+        lambda _root, d, recs, **_kw: refresh_calls.append((d, len(recs))),
     )
     monkeypatch.setattr(er_tool, "cn_today", lambda: date(2026, 10, 15))
     monkeypatch.setattr(evening_report_jobs, "status", lambda _root, _d: {"status": "published"})
@@ -269,50 +269,6 @@ def test_assistant_evening_report_exposes_v3_fields_and_refreshes_once(tmp_path,
     assert by_sym["300100.SZ"]["abnormal_move"]["status"] == "normal"
     assert by_sym["600200.SH"]["slow_climb"]["grade"] == "T0"
     assert by_sym["000001.SZ"]["dragon_watch"]["tag"] == "控异动总龙"
-
-
-@pytest.mark.asyncio
-async def test_market_recap_passes_as_of_to_dragon_tiger_and_auction_benchmark(tmp_path, monkeypatch):
-    """历史日复盘必须将 as_of 透传至龙虎榜与盘前风向标，严禁误读 cn_today() 未来数据。"""
-    from app.services import auction_benchmark, dragon_tiger, market_recap
-
-    monkeypatch.setattr(market_recap, "build_market_overview", lambda *a, **k: {"as_of": "2026-08-27"})
-    monkeypatch.setattr(dragon_tiger, "cn_today", lambda: date(2026, 8, 28))
-    monkeypatch.setattr(auction_benchmark, "cn_today", lambda: date(2026, 8, 28))
-    (tmp_path / "dragon_tiger").mkdir(parents=True, exist_ok=True)
-    (tmp_path / "dragon_tiger" / "date=2026-08-27.json").write_text(json.dumps({
-        "state": "ok", "trade_date": "2026-08-27",
-        "all": {"stock_items": [{"thscode": "600001.SH", "name": "历史龙头", "net_value": 2e8, "change": 0.1}]},
-        "org": {"stock_items": []}, "hot_money": {"hot_money_items": []},
-    }, ensure_ascii=False), encoding="utf-8")
-    (tmp_path / "dragon_tiger" / "date=2026-08-28.json").write_text(json.dumps({
-        "state": "ok", "trade_date": "2026-08-28",
-        "all": {"stock_items": [{"thscode": "600999.SH", "name": "未来泄露股", "net_value": 9e8, "change": 0.1}]},
-        "org": {"stock_items": []}, "hot_money": {"hot_money_items": []},
-    }, ensure_ascii=False), encoding="utf-8")
-    (tmp_path / "auction_benchmark").mkdir(parents=True, exist_ok=True)
-    (tmp_path / "auction_benchmark" / "date=2026-08-27.json").write_text(json.dumps({
-        "state": "ok", "trade_date": "2026-08-27", "count": 1,
-        "raw_items": [{"thscode": "600001.SH", "name": "历史风向标", "auction_pct": 2.0, "tags": ["主线"]}],
-    }, ensure_ascii=False), encoding="utf-8")
-    (tmp_path / "auction_benchmark" / "date=2026-08-28.json").write_text(json.dumps({
-        "state": "ok", "trade_date": "2026-08-28", "count": 1,
-        "raw_items": [{"thscode": "600999.SH", "name": "未来风向标", "auction_pct": 5.0, "tags": ["泄露"]}],
-    }, ensure_ascii=False), encoding="utf-8")
-
-    captured: list[str] = []
-
-    async def fake_stream(messages, **_kwargs):
-        captured.append(messages[1]["content"])
-        yield "ok"
-
-    monkeypatch.setattr("app.services.ai_provider.stream_ai_text", fake_stream)
-    monkeypatch.setattr("app.services.recap_prompt.snapshot", lambda: {"text": "sys", "source": "default", "sha256": "x"})
-    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
-    _ = [e async for e in market_recap.recap_market_stream(repo, as_of=date(2026, 8, 27))]
-    prompt = captured[0]
-    assert "历史龙头" in prompt and "历史风向标" in prompt
-    assert "未来泄露股" not in prompt and "未来风向标" not in prompt
 
 
 def test_auction_benchmark_enrich_uses_qfq_and_filters_intraday_and_halted(tmp_path):

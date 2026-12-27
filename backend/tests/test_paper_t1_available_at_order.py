@@ -103,7 +103,7 @@ def test_api_sell_next_day_returns_200(tmp_path, monkeypatch):
         resolve_asset_type=lambda s: "stock",
     )
     client = TestClient(app)
-    holdings = client.get("/api/paper/positions").json()["holdings"]
+    holdings = client.get("/api/paper/overview").json()["holdings"]
     assert holdings[0]["available_qty"] == 100
     r = client.post("/api/paper/orders", json={"symbol": SYM, "side": "sell", "qty": 100})
     assert r.status_code == 200, r.text

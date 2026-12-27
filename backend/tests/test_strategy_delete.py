@@ -7,7 +7,6 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.strategy import delete_strategy
-from app.services import preferences
 from app.services.user_context import user_data_dir
 from app.strategy import monitor_rules
 from app.strategy.engine import StrategyEngine
@@ -76,13 +75,6 @@ def test_delete_strategy_is_not_blocked_by_another_broken_file(monkeypatch, tmp_
     })
     monitor_rules.save_one(tmp_path, rule)
 
-    preference_updates: list[dict] = []
-    monkeypatch.setattr(preferences, "get_strategy_monitor_ids", lambda: ["target", "other"])
-    monkeypatch.setattr(
-        preferences,
-        "set_realtime_monitor_config",
-        lambda config: preference_updates.append(config) or config,
-    )
     monitor = _MonitorEngine()
 
     result = delete_strategy("target", _request(tmp_path, engine, monitor))
@@ -93,7 +85,6 @@ def test_delete_strategy_is_not_blocked_by_another_broken_file(monkeypatch, tmp_
     assert not engine.has("target")
     assert not override_path.exists()
     assert not cache_path.exists()
-    assert preference_updates == [{"strategy_monitor_ids": ["other"]}]
     saved_rule = monitor_rules.load_one(tmp_path, "mr_target")
     assert saved_rule is not None and saved_rule["enabled"] is False
     assert monitor.invalidations == [None]

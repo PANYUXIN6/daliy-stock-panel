@@ -228,18 +228,12 @@ export const settingsEndpoints = {
     ),
   updateRealtimeMonitorConfig: (cfg: {
     sse_refresh_pages?: Record<string, boolean>
-    strategy_monitor_enabled?: boolean
-    strategy_monitor_ids?: string[]
-    screener_auto_run?: boolean
     minute_intraday_refresh?: boolean
     minute_intraday_refresh_interval?: number
     monitor_ext_fields?: { concept: MonitorExtFieldItem | null; industry: MonitorExtFieldItem | null }
   }) =>
     request<{
       sse_refresh_pages: Record<string, boolean>
-      strategy_monitor_enabled: boolean
-      strategy_monitor_ids: string[]
-      screener_auto_run: boolean
       minute_intraday_refresh: boolean
       minute_intraday_refresh_interval: number
       monitor_ext_fields: { concept: MonitorExtFieldItem | null; industry: MonitorExtFieldItem | null }
@@ -292,15 +286,10 @@ export const settingsEndpoints = {
       method: 'PUT',
       body: JSON.stringify({ channels }),
     }),
-  updateReviewSchedule: (enabled: boolean, hour: number, minute: number) =>
-    request<{ enabled: boolean; hour: number; minute: number }>('/api/settings/preferences/review-schedule', {
+  updateReviewPush: (channels: string[]) =>
+    request<{ review_push_channels: string[] }>('/api/settings/preferences/review-push', {
       method: 'PUT',
-      body: JSON.stringify({ enabled, hour, minute }),
-    }),
-  updateReviewPush: (channels: string[], mode?: 'auto' | 'manual') =>
-    request<{ review_push_channels: string[]; review_push_mode: 'auto' | 'manual' }>('/api/settings/preferences/review-push', {
-      method: 'PUT',
-      body: JSON.stringify({ channels, mode: mode ?? null }),
+      body: JSON.stringify({ channels }),
     }),
   updateRecapPipelineAutoRun: (enabled: boolean) =>
     request<RecapPipelineAutoRunConfig>('/api/settings/preferences/recap-pipeline-auto-run', {

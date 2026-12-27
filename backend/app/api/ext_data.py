@@ -454,46 +454,6 @@ def list_rows(
     }
 
 
-@router.get("/{config_id}/values")
-def field_values(
-    request: Request,
-    config_id: str,
-    field: str = Query(..., min_length=1, description="要枚举去重的字段名"),
-    snapshot_date: str | None = Query(None, alias="date"),
-    start_date: str | None = Query(None),
-    end_date: str | None = Query(None),
-    limit: int = Query(200, ge=1, le=1000),
-):
-    """字段取值枚举 (去重 + 计数, 按出现次数降序)。
-
-    `/rows?filter=` 的配套端点: 二开方先取某字段的候选值做筛选下拉,
-    再带 filter 查明细。日期语义与 /rows 相同 (date 单日 / 范围 / 默认最新)。
-    """
-    config = _store(request).get(config_id)
-    if not config:
-        raise HTTPException(404, f"配置 '{config_id}' 不存在")
-
-    data_dir = _data_dir(request)
-    df, active_date = _read_ext_dataframe(config, data_dir, snapshot_date, start_date, end_date)
-    if field not in df.columns:
-        raise HTTPException(400, f"字段不存在: {field} (可用: {df.columns})")
-    counted = (
-        df.group_by(field).len().sort(["len", field], descending=[True, False]).head(limit)
-    )
-    values = [
-        {"value": _safe_json_value(row[field]), "count": row["len"]}
-        for row in counted.to_dicts()
-    ]
-    return {
-        "id": config.id,
-        "field": field,
-        "date": active_date,
-        "total": df.height,
-        "distinct": df[field].n_unique(),
-        "values": values,
-    }
-
-
 @router.get("/{config_id}/dimension-members")
 def dimension_members(
     request: Request,

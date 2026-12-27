@@ -7,7 +7,7 @@ import { loadFrontendExtensions, finalizeFrontendExtensions } from '@/extensions
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { EveningReport } from './EveningReport'
 import { EveningReportContent } from '@/components/evening-report/EveningReportContent'
-import { type EveningReport as Report, type EveningObservation, type EveningPerformance, type EveningPersonalRecord, type User } from '@/lib/api'
+import { type ConsolidationWatchItem, type EveningReport as Report, type EveningObservation, type EveningPerformance, type EveningPersonalRecord, type User } from '@/lib/api'
 import { AuthContext } from '@/lib/auth'
 import { QK } from '@/lib/queryKeys'
 const mocks = vi.hoisted(() => ({ get: vi.fn(), status: vi.fn(), add: vi.fn(), rebuild: vi.fn(), personal: vi.fn(), indexWaves: vi.fn(), recapSummary: vi.fn(), watched: [] as {symbol: string}[] }))
@@ -721,4 +721,244 @@ it('当日存在旧口径或不可读归档时允许管理员触发 force=true �
   await click('重新生成')
   await click('确认')
   expect(mocks.rebuild).toHaveBeenCalledWith('2026-11-03', true)
+})
+
+function consolidationItem(overrides: Partial<ConsolidationWatchItem> = {}): ConsolidationWatchItem {
+  return {
+    symbol: '300508.SZ',
+    name: '维宏股份',
+    board: 'chinext',
+    anchor_date: '2026-12-16',
+    first_signal_date: '2026-12-21',
+    sessions_since_anchor: 5,
+    is_new: false,
+    state: 'watch',
+    grade: 'strong',
+    held_ma5: true,
+    anchor_return: 0.2,
+    close: 57.01,
+    raw_close: 57.01,
+    change_pct: 0.0119,
+    ma5: 55.96,
+    bull_bear_line: 52.6434,
+    prior_upper_close: 57.1,
+    distance_to_upper_close: 57.01 / 57.1 - 1,
+    range_pct: 0.047706,
+    volume_vs_anchor: 0.6791,
+    breakout_volume_ratio: null,
+    anchor_body_mid: 50.98,
+    primary_branch: null,
+    selected_pool: null,
+    financial_risk: null,
+    abnormal_move: null,
+    risks: [],
+    ...overrides,
+  }
+}
+
+it('五池为空时仍独立展示强势整理观察区，含突破单列、观察依据文案与无交易预案', async () => {
+  const report = fixture()
+  report.date = report.trade_date = '2026-12-23'
+  report.selected = []
+  report.statistics.selected_count = 0
+  report.statistics.zero_selection_reasons = ['当日无五池入选股']
+  report.consolidation_watch = {
+    rule_version: 'consolidation-v1',
+    summary: {
+      total_count: 3,
+      watch_count: 2,
+      breakout_count: 1,
+      new_count: 1,
+      overlap_count: 0,
+    },
+    items: [
+      consolidationItem({
+        symbol: '300750.SZ',
+        name: '突破样例',
+        state: 'breakout',
+        grade: null,
+        sessions_since_anchor: 6,
+        close: 64.0,
+        raw_close: 64.0,
+        prior_upper_close: 57.1,
+        distance_to_upper_close: 64.0 / 57.1 - 1,
+        volume_vs_anchor: 0.87,
+        breakout_volume_ratio: 1.32,
+        primary_branch: { id: 'b1', name: '智能制造', rank: 1, score: 88, is_persistent: true },
+      }),
+      consolidationItem(),
+      consolidationItem({
+        symbol: '600519.SH',
+        name: '待核验样例',
+        board: 'main',
+        first_signal_date: '2026-12-23',
+        is_new: true,
+        sessions_since_anchor: 3,
+        grade: null,
+        held_ma5: null,
+        ma5: null,
+        anchor_return: 0.085,
+        risks: ['财务风险待核验', 'MA5 缺失，强度待核验'],
+      }),
+    ],
+  }
+  mocks.get.mockResolvedValue(report)
+  await render()
+
+  expect(host.textContent).toContain('本期观察 0 只')
+  expect(host.textContent).toContain('暂无符合条件的观察股票')
+  const section = host.querySelector('[data-consolidation-watch]')!
+  expect(section).toBeTruthy()
+  expect(section.textContent).toContain('强势整理观察（P 池）')
+  expect(section.textContent).toContain('仅观察形态，不生成交易预案')
+  expect(section.textContent).toContain('共 3 只')
+  expect(section.textContent).toContain('突破 1')
+  expect(section.textContent).toContain('观察 2')
+  expect(section.textContent).toContain('新增 1')
+  // 突破单列分组置顶，观察分组在后
+  const breakoutGroup = section.querySelector('[aria-label="放量突破"]')!
+  const watchGroup = section.querySelector('[aria-label="强势整理观察列表"]')!
+  expect(breakoutGroup.querySelectorAll('[data-consolidation-stock]')).toHaveLength(1)
+  expect(breakoutGroup.textContent).toContain('突破样例 · 启动后第 6 天 · 放量突破 · 突破量比 1.32倍 · 前收盘上沿 57.10（+12.08%）')
+  expect(breakoutGroup.textContent).toContain('主线：智能制造')
+  expect(watchGroup.querySelectorAll('[data-consolidation-stock]')).toHaveLength(2)
+  expect(watchGroup.textContent).toContain(
+    '维宏股份 · 强势横盘第 5 天 · 启动日 +20.00% · 收盘区间宽 4.77% · 成交量为启动日 68% · 连续守住 MA5 · 距前收盘上沿 0.16%',
+  )
+  expect(watchGroup.textContent).toContain('横盘待核验第 3 天')
+  expect(watchGroup.textContent).toContain('财务风险待核验')
+  // 严禁出现次日预案或交易执行入口
+  for (const forbidden of ['参考买点', '止损', '次日预案', '竞价', '模拟盘', '托管']) {
+    expect(section.textContent).not.toContain(forbidden)
+  }
+  // 点击 P 池股票名可打开行情预览弹窗
+  const stockBtn = section.querySelector<HTMLButtonElement>('[data-consolidation-stock="300508.SZ"] button')!
+  await act(async () => stockBtn.click())
+  await settle()
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('当前行情 300508.SZ')
+})
+
+it('同股已入 W 池时只在 W 池行附形态标签，独立区不重复展示并标注重合数', async () => {
+  const report = newFixture(1)
+  report.records[0].symbol = '300508.SZ'
+  report.records[0].name = '维宏股份'
+  report.records[0].observation.pool = { id: 'W', reason: '创业板首板洗盘', reason_code: 'gem_washout' }
+  report.selected = ['300508.SZ']
+  report.consolidation_watch = {
+    rule_version: 'consolidation-v1',
+    summary: {
+      total_count: 2,
+      watch_count: 2,
+      breakout_count: 0,
+      new_count: 1,
+      overlap_count: 1,
+    },
+    items: [
+      consolidationItem({ symbol: '300508.SZ', name: '维宏股份', selected_pool: 'W' }),
+      consolidationItem({
+        symbol: '600036.SH',
+        name: '独立观察股',
+        board: 'main',
+        grade: 'normal',
+        held_ma5: false,
+        selected_pool: null,
+        abnormal_move: {
+          status: 'edge',
+          rule_version: 'abnormal-rule-v1',
+          benchmark: '000002.SH',
+          as_of: report.trade_date,
+          is_intraday_estimate: false,
+          max_closeness: 0.92,
+          windows: { '3d': { value: 0.185, threshold: 0.2, closeness: 0.92, span: 3 } },
+          turnover_status: 'available',
+          key_monitoring: null,
+          recent_events: [],
+        },
+      }),
+    ],
+  }
+  mocks.get.mockResolvedValue(report)
+  await render()
+
+  // W 池原行显示重合形态标签
+  const wSection = host.querySelector('[aria-label="W 创业板洗盘"]')!
+  expect(wSection.querySelector('[data-consolidation-overlap="300508.SZ"]')?.textContent).toBe('强势横盘第 5 天')
+  // 独立 P 池观察区不重复展示 300508.SZ，仅展示独立项且显示重合数
+  const pSection = host.querySelector('[data-consolidation-watch]')!
+  expect(pSection.querySelector('[data-consolidation-stock="300508.SZ"]')).toBeNull()
+  expect(pSection.querySelector('[data-consolidation-stock="600036.SH"]')).not.toBeNull()
+  expect(pSection.textContent).toContain('另 1 只已入五池并在上表标注')
+  expect(pSection.textContent).toContain('正常横盘第 5 天')
+  expect(pSection.textContent).toContain('异动边缘')
+})
+
+it('禁止开仓时仍展示 P 池观察区且不展示交易预案', async () => {
+  const report = fixture()
+  report.selected = []
+  report.regime_route = {
+    tier: 'freeze',
+    reason: '冰点防线禁止开仓',
+    no_open: true,
+    phase: 'decline',
+    state: 'weak',
+    sentiment_state: 'cold',
+    pools: { A: [], B: [], C: true },
+    a_min_grade: 'A1',
+  }
+  report.consolidation_watch = {
+    rule_version: 'consolidation-v1',
+    summary: { total_count: 1, watch_count: 1, breakout_count: 0, new_count: 0, overlap_count: 0 },
+    items: [consolidationItem()],
+  }
+  mocks.get.mockResolvedValue(report)
+  await render()
+
+  expect(host.textContent).toContain('冰点防线禁止开仓')
+  const pSection = host.querySelector('[data-consolidation-watch]')!
+  expect(pSection).toBeTruthy()
+  expect(pSection.querySelector('[data-consolidation-stock="300508.SZ"]')).not.toBeNull()
+  expect(pSection.textContent).toContain('仅观察形态，不生成交易预案')
+  for (const forbidden of ['参考买点', '止损', '次日预案', '竞价', '模拟盘', '托管']) {
+    expect(pSection.textContent).not.toContain(forbidden)
+  }
+})
+
+it('历史旧报告缺 consolidation_watch 时正常渲染，items 为空时展示当日无命中，切日不沿用上日数据', async () => {
+  const dayWithWatch = fixture('v1')
+  dayWithWatch.date = dayWithWatch.trade_date = '2026-12-23'
+  dayWithWatch.consolidation_watch = {
+    rule_version: 'consolidation-v1',
+    summary: { total_count: 1, watch_count: 1, breakout_count: 0, new_count: 0, overlap_count: 0 },
+    items: [consolidationItem()],
+  }
+  const dayEmptyWatch = fixture('v1')
+  dayEmptyWatch.date = dayEmptyWatch.trade_date = '2026-12-22'
+  dayEmptyWatch.consolidation_watch = {
+    rule_version: 'consolidation-v1',
+    summary: { total_count: 0, watch_count: 0, breakout_count: 0, new_count: 0, overlap_count: 0 },
+    items: [],
+  }
+  const legacyDay = fixture('v1')
+  legacyDay.date = legacyDay.trade_date = '2026-12-21'
+  // 历史旧报告不带 consolidation_watch 字段
+
+  mocks.status.mockImplementation(async (date: string) => ({ date: date || '2026-12-23', status: 'published' }))
+  mocks.get.mockImplementation(async (date: string) => {
+    if (date === '2026-12-22') return dayEmptyWatch
+    if (date === '2026-12-21') return legacyDay
+    return dayWithWatch
+  })
+
+  await render()
+  expect(host.querySelector('[data-consolidation-stock="300508.SZ"]')).not.toBeNull()
+
+  // 切到空命中日：不沿用上日的维宏股份，明确展示当日无命中
+  await change('报告日期', '2026-12-22')
+  expect(host.querySelector('[data-consolidation-stock="300508.SZ"]')).toBeNull()
+  expect(host.querySelector('[data-consolidation-watch]')?.textContent).toContain('当日无命中强势整理形态股票')
+
+  // 切到历史旧报告：不渲染 P 池区域且无异常
+  await change('报告日期', '2026-12-21')
+  expect(host.querySelector('[data-consolidation-watch]')).toBeNull()
+  expect(host.textContent).toContain('样例股份')
 })

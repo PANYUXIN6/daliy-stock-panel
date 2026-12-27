@@ -1,4 +1,4 @@
-"""短线风向标服务 (fuyao 专有) — 复盘页卡片 + AI 复盘上下文。
+"""短线风向标服务 (fuyao 专有) — 榜单采集与历史查询。
 
 非路由数据集: tickflow 无对应能力, 直接经 custom_sources 调 fuyao provider;
 fuyao 未配置时返回 source_unavailable 状态, 前端降级提示。
@@ -301,34 +301,3 @@ def _respond(
         "count": base.get("count") or 0,
         "items": _enrich(data_dir, trade_date, base.get("raw_items") or []),
     }
-
-
-def build_recap_context(data_dir: Path, as_of: date_cls | str | None = None) -> str:
-    """AI 复盘的盘前风向标摘要段 (纯文本, 失败返回空串不影响复盘)。"""
-    try:
-        target = date_cls.fromisoformat(as_of) if isinstance(as_of, str) else as_of
-        payload = get_auction_benchmark(data_dir, target)
-        if payload.get("state") != "ok":
-            return ""
-        items = payload.get("items") or []
-        if not items:
-            return ""
-        trade_date = payload.get("trade_date") or ""
-        lines = [f"(数据日期: {trade_date})"]
-        segs = []
-        for i in items:
-            seg = (f"{i.get('name')}({i.get('thscode')}) 竞价{(i.get('auction_pct') or 0):+.2f}%"
-                   f"[{'·'.join(i.get('tags') or [])}]")
-            if i.get("day0_oc") is not None:
-                seg += f" → 当日开盘买{i['day0_oc']*100:+.2f}%"
-            if i.get("d1_pct") is not None:
-                seg += f", 次日{i['d1_pct']*100:+.2f}%"
-            segs.append(seg)
-        lines.append("盘前风向标名单: " + "; ".join(segs))
-        ocs = [i["day0_oc"] for i in items if i.get("day0_oc") is not None]
-        if ocs:
-            lines.append(f"名单当日(开盘买→收盘卖)均值 {sum(ocs)/len(ocs)*100:+.2f}%")
-        return "\n".join(lines)
-    except Exception as e:  # noqa: BLE001 — 摘要失败不影响复盘主流程
-        logger.debug("盘前风向标复盘摘要构建失败: %s", e)
-        return ""

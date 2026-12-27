@@ -8,10 +8,7 @@ from app.indicators import pipeline
 
 
 @pytest.fixture
-def history(monkeypatch):
-    monkeypatch.setattr(pipeline, "_custom_signal_exprs", {
-        "signal_test_previous": (pl.col("close") > pl.col("close").shift(1).over("symbol")),
-    })
+def history():
     symbols = ["600000.SH", "300001.SZ", "688001.SH", "000001.SZ", "920001.BJ"]
     rows = []
     for i, symbol in enumerate(symbols):

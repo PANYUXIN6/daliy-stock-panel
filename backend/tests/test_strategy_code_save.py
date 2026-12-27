@@ -42,23 +42,33 @@ def test_validate_safety_rejects_forbidden_import():
         code_validator.validate_safety('''import os\nMETA = {"id": "custom_bad"}\n''')
 
 
-def test_validate_meta_semantics_rejects_unknown_scoring_field():
-    code = _code("custom_bad_score").replace(
-        '"scoring": {},',
-        '"scoring": {"volume_surge": 1.0},',
-    )
-    meta = code_validator.extract_meta(code)
-    with pytest.raises(ValueError, match="volume_surge"):
-        code_validator.validate_meta_semantics(code, meta)
+def test_assistant_upgrade_retires_generation_but_keeps_manual_signals_and_connection_test():
+    from fastapi import FastAPI
+
+    from app.api import signals, strategy
+
+    app = FastAPI()
+    app.include_router(strategy.router)
+    app.include_router(signals.router)
+    paths = app.openapi()["paths"]
+    for suffix in ("build", "build/stream", "ai/generate", "ai/iterate", "ai/save", "ai/status",
+                   "{strategy_id}/publish"):
+        assert f"/api/strategies/{suffix}" not in paths
+    assert "/api/custom-signals/ai/generate" not in paths
+    assert "post" in paths["/api/strategies/ai/test"]
+    assert "get" in paths["/api/custom-signals/options"]
 
 
 @pytest.fixture(params=['admin', 'guest'])
-def code_client(request, tmp_path):
+def code_client(request, tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
     from app.api.auth import COOKIE_NAME
+    from app.config import settings
     from app.main import create_app
     from app.services.auth import AuthStore
+
+    monkeypatch.setattr(settings, 'static_dir', tmp_path / 'no-static')
 
     store = AuthStore(tmp_path)
     store.bootstrap('admin', 'initial-secret')
@@ -95,8 +105,7 @@ def test_web_code_save_rejected_for_every_role(code_client, tmp_path, source, mo
         'strategy_id': 'custom_saved', 'target_source': source, 'mode': mode,
         'code': _code('custom_saved', '网页替换'),
     })
-    assert response.status_code == 403
-    assert 'Python' in response.json()['detail']
+    assert response.status_code == 404
     assert target.read_text() == original
     assert not (tmp_path / 'users').exists()
 
@@ -104,8 +113,7 @@ def test_web_code_save_rejected_for_every_role(code_client, tmp_path, source, mo
 @pytest.mark.parametrize('path', ['/api/strategies/code/validate', '/api/strategies/code/save'])
 def test_other_web_python_entrypoints_rejected(code_client, path):
     response = code_client.post(path, json={'strategy_id': 'custom_test', 'code': _code('custom_test')})
-    assert response.status_code == 403
-    assert 'Python' in response.json()['detail']
+    assert response.status_code == 404
 
 
 def test_server_maintained_template_remains_loadable(tmp_path):

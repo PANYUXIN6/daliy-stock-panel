@@ -1,4 +1,4 @@
-"""Weighted process-local limiter for memory-heavy jobs."""
+"""Process-local exclusive reentrant limiter for memory-heavy jobs."""
 
 from __future__ import annotations
 
@@ -8,9 +8,6 @@ import time
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import ClassVar, Literal
-
-HeavyJobKind = Literal["normal", "exclusive"]
 
 
 def _minimum_available_bytes() -> int:
@@ -32,7 +29,7 @@ def _memory_admission_ok() -> bool:
 
 
 class HeavyJobLimitTimeoutError(TimeoutError):
-    """Raised when a heavy-job slot cannot be acquired before its deadline."""
+    """Raised when the heavy-job slot cannot be acquired before its deadline."""
 
 
 class HeavyJobCancelledError(RuntimeError):
@@ -40,19 +37,13 @@ class HeavyJobCancelledError(RuntimeError):
 
 
 class HeavyJobLimiter:
-    """FIFO weighted capacity; exclusive jobs reserve the entire process budget."""
+    """FIFO single-slot exclusive limiter with same-thread reentrant ``slot()``."""
 
-    _WEIGHTS: ClassVar[dict[HeavyJobKind, int]] = {"normal": 1}
-
-    def __init__(self, capacity: int = 2, *, cancel_poll_interval: float = 0.05) -> None:
-        if capacity <= 0:
-            raise ValueError("capacity must be positive")
+    def __init__(self, *, cancel_poll_interval: float = 0.05) -> None:
         if cancel_poll_interval <= 0:
             raise ValueError("cancel_poll_interval must be positive")
-        self.capacity = capacity
         self._cancel_poll_interval = cancel_poll_interval
-        self._used = 0
-        self._acquired = {"normal": 0, "exclusive": 0}
+        self._busy = False
         self._condition = threading.Condition()
         self._waiters: deque[object] = deque()
         self._local = threading.local()
@@ -60,24 +51,20 @@ class HeavyJobLimiter:
     @property
     def in_use(self) -> int:
         with self._condition:
-            return self._used
+            return 1 if self._busy else 0
 
     @property
     def available(self) -> int:
         with self._condition:
-            return self.capacity - self._used
+            return 0 if self._busy else 1
 
     def acquire(
         self,
-        kind: HeavyJobKind = "normal",
         *,
         timeout: float | None = None,
         cancel_event: threading.Event | None = None,
     ) -> bool:
-        """Wait for capacity and return ``False`` on cancellation or timeout."""
-        weight = self._weight(kind)
-        if weight > self.capacity:
-            raise ValueError(f"{kind} requires {weight} slots, capacity is {self.capacity}")
+        """Wait for the exclusive slot and return ``False`` on cancellation or timeout."""
         if timeout is not None and timeout < 0:
             raise ValueError("timeout must be non-negative")
 
@@ -92,7 +79,7 @@ class HeavyJobLimiter:
                         return False
                     can_check_mem = (
                         self._waiters[0] is ticket
-                        and self._used + weight <= self.capacity
+                        and not self._busy
                         and time.monotonic() >= next_mem_check
                     )
                     if can_check_mem:
@@ -106,9 +93,8 @@ class HeavyJobLimiter:
                         if cancel_event is not None and cancel_event.is_set():
                             return False
                         if mem_ok:
-                            if self._waiters[0] is ticket and self._used + weight <= self.capacity:
-                                self._used += weight
-                                self._acquired[kind] += 1
+                            if self._waiters[0] is ticket and not self._busy:
+                                self._busy = True
                                 return True
                             continue
                         next_mem_check = time.monotonic() + _MEMORY_POLL_S
@@ -121,7 +107,7 @@ class HeavyJobLimiter:
                         wait_for = self._cancel_poll_interval
                         if remaining is not None:
                             wait_for = min(wait_for, remaining)
-                    if self._waiters[0] is ticket and self._used + weight <= self.capacity:
+                    if self._waiters[0] is ticket and not self._busy:
                         mem_wait = max(0.0, next_mem_check - time.monotonic())
                         wait_for = mem_wait if wait_for is None else min(wait_for, mem_wait)
                     elif wait_for is None or wait_for > _MEMORY_POLL_S:
@@ -131,55 +117,38 @@ class HeavyJobLimiter:
                 self._waiters.remove(ticket)
                 self._condition.notify_all()
 
-    def release(self, kind: HeavyJobKind = "normal") -> None:
-        """Return capacity previously acquired for ``kind``."""
-        weight = self._weight(kind)
+    def release(self) -> None:
+        """Release the exclusive slot previously acquired."""
         with self._condition:
-            if self._acquired[kind] == 0:
-                raise RuntimeError(f"cannot release unacquired {kind} capacity")
-            self._acquired[kind] -= 1
-            self._used -= weight
+            if not self._busy:
+                raise RuntimeError("cannot release unacquired heavy-job slot")
+            self._busy = False
             self._condition.notify_all()
 
     @contextmanager
     def slot(
         self,
-        kind: HeavyJobKind = "normal",
         *,
         timeout: float | None = None,
         cancel_event: threading.Event | None = None,
     ) -> Iterator[HeavyJobLimiter]:
-        """Reserve capacity in the executing thread, reusing an outer reservation."""
-        weight = self._weight(kind)
-        held = getattr(self._local, "weight", 0)
-        if held:
-            if weight > held:
-                raise RuntimeError("cannot upgrade a held heavy-job reservation")
+        """Reserve the exclusive slot in the executing thread, reusing an outer reservation."""
+        if getattr(self._local, "held", False):
             if cancel_event is not None and cancel_event.is_set():
-                raise HeavyJobCancelledError(f"{kind} job was cancelled")
+                raise HeavyJobCancelledError("heavy job was cancelled")
             yield self
             return
-        acquired = self.acquire(kind, timeout=timeout, cancel_event=cancel_event)
+        acquired = self.acquire(timeout=timeout, cancel_event=cancel_event)
         if not acquired:
             if cancel_event is not None and cancel_event.is_set():
-                raise HeavyJobCancelledError(f"{kind} job was cancelled while waiting")
-            raise HeavyJobLimitTimeoutError(f"timed out waiting for {kind} job capacity")
+                raise HeavyJobCancelledError("heavy job was cancelled while waiting")
+            raise HeavyJobLimitTimeoutError("timed out waiting for heavy job capacity")
         try:
-            self._local.weight = weight
+            self._local.held = True
             yield self
         finally:
-            self._local.weight = 0
-            self.release(kind)
-
-    def _weight(self, kind: HeavyJobKind) -> int:
-        if kind == "exclusive":
-            return self.capacity
-        try:
-            return self._WEIGHTS[kind]
-        except KeyError as exc:
-            raise ValueError(f"unsupported heavy job kind: {kind!r}") from exc
+            self._local.held = False
+            self.release()
 
 
-shared_heavy_job_limiter = HeavyJobLimiter(capacity=2)
-# Short alias for entry points that prefer the existing module-singleton naming style.
-heavy_job_limiter = shared_heavy_job_limiter
+shared_heavy_job_limiter = HeavyJobLimiter()

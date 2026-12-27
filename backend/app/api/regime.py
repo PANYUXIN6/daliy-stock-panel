@@ -114,20 +114,6 @@ def pl_col_date(df, op: str, value: date):
     return col >= value if op == ">=" else col <= value
 
 
-@router.get("/latest")
-def regime_latest(request: Request):
-    """最新一日环境(轻量)。"""
-    df = regime_builder.load_regime_history(_data_dir(request))
-    if df.is_empty():
-        return {"row": None}
-    latest = df.sort("date", descending=True).head(1)
-    rows = _df_to_records(latest)
-    if rows:
-        _mark_method_current(rows)
-        rows[0]["sentiment"] = load_observation(_data_dir(request), rows[0]["date"])
-    return {"row": rows[0] if rows else None}
-
-
 @router.get("/observations")
 def regime_observations(request: Request, date: Annotated[date | None, Query()] = None):
     """指定交易日的完整观察；窗口始终取该日之前的历史。"""

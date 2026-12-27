@@ -12,7 +12,6 @@ from app.services import preferences
 @pytest.fixture
 def sample(tmp_path, monkeypatch):
     monkeypatch.setattr(preferences, "get_enriched_batch_size", lambda: 2)
-    monkeypatch.setattr(pipeline, "_custom_signal_exprs", {})
     monkeypatch.setattr(pipeline, "_adaptive_sym_batch", lambda default, rows: 2)
     symbols = [f"{600000 + i}.SH" for i in range(5)]
     rows = []

@@ -11,7 +11,7 @@ import pytest
 
 from app.factors.fundamentals import (
     FUNDAMENTAL_FACTOR_NAMES,
-    attach_matrix_fundamental_fields,
+    attach_fundamental_factors,
 )
 from app.factors.registry import factor_columns_view
 from app.factors.trial import compute_missing_factors
@@ -110,11 +110,14 @@ def test_research_factor_catalog_matches_matrix_features():
             for name in fundamental_names
             if name not in expected.columns
         ])
+    panel = attach_fundamental_factors(panel, None, fundamental_names)
     market = build_market_data_matrix(
         panel,
-        field_columns={"raw_close", "amount", "turnover_rate", "consecutive_limit_ups"},
+        field_columns={
+            "raw_close", "amount", "turnover_rate", "consecutive_limit_ups",
+            *fundamental_names,
+        },
     )
-    market = attach_matrix_fundamental_fields(market, None, fundamental_names)
 
     for name in sorted(factor_names):
         expected_values = expected.sort(["date", "symbol"])[name].to_numpy().reshape(market.shape)

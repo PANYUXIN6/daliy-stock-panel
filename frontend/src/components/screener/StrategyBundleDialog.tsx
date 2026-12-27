@@ -5,12 +5,11 @@ import { QK } from '@/lib/queryKeys'
 import { Modal } from '@/components/Modal'
 
 export function StrategyBundleDialog({ strategies, onClose, onImported }: {
-  strategies: { id: string; name: string; research_only?: boolean }[]
+  strategies: { id: string; name: string }[]
   onClose: () => void
   onImported: (strategyId: string) => void
 }) {
-  const available = strategies.filter(strategy => !strategy.research_only)
-  const [selected, setSelected] = useState(available[0]?.id ?? '')
+  const [selected, setSelected] = useState(strategies[0]?.id ?? '')
   const [file, setFile] = useState<File | null>(null)
   const [preview, setPreview] = useState<StrategyBundlePreview | null>(null)
   const [busy, setBusy] = useState(false)
@@ -51,7 +50,7 @@ export function StrategyBundleDialog({ strategies, onClose, onImported }: {
     <div className="space-y-4 p-5">
       <div className="flex justify-between gap-3"><h2 id="strategy-bundle-title" className="text-sm font-semibold">策略包导入 / 导出</h2><button onClick={onClose} aria-label="关闭策略包">关闭</button></div>
       <p className="text-xs text-muted">包含当前账号的声明式叠加策略、依赖与调参。内置和服务器策略保留ID引用；不接受Python源码包，也不覆盖已有内容。</p>
-      <div className="flex flex-wrap gap-2"><select aria-label="导出策略" value={selected} onChange={event => setSelected(event.target.value)} className="min-w-0 flex-1 rounded border border-border bg-surface p-2 text-xs">{available.map(strategy => <option key={strategy.id} value={strategy.id}>{strategy.name}</option>)}</select><button disabled={busy || !selected} onClick={() => void download()} className="rounded border border-border px-3 py-2 text-xs disabled:opacity-40">导出策略包</button></div>
+      <div className="flex flex-wrap gap-2"><select aria-label="导出策略" value={selected} onChange={event => setSelected(event.target.value)} className="min-w-0 flex-1 rounded border border-border bg-surface p-2 text-xs">{strategies.map(strategy => <option key={strategy.id} value={strategy.id}>{strategy.name}</option>)}</select><button disabled={busy || !selected} onClick={() => void download()} className="rounded border border-border px-3 py-2 text-xs disabled:opacity-40">导出策略包</button></div>
       <label className="block space-y-2 border-t border-border pt-4 text-xs">选择策略包ZIP<input aria-label="选择策略包" type="file" accept=".zip,application/zip" disabled={busy} onChange={event => void inspect(event.target.files?.[0] ?? null)} className="block w-full text-xs" /></label>
       {busy && <p role="status" className="text-xs text-muted">正在处理策略包…</p>}
       {error && <p role="alert" className="text-xs text-danger">{error}</p>}

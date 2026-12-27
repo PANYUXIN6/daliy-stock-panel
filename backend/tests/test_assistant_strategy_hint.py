@@ -20,7 +20,7 @@ class _StubEngine:
     def has(self, strategy_id: str) -> bool:
         return strategy_id in {"boll_breakout", "limit_up_momentum"}
 
-    def list_strategies(self, *, include_research: bool = False) -> list[dict]:
+    def list_strategies(self) -> list[dict]:
         return [
             {"id": "boll_breakout", "name": "布林突破"},
             {"id": "limit_up_momentum", "name": "连板接力"},

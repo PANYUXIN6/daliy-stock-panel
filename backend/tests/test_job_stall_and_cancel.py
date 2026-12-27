@@ -268,9 +268,9 @@ def test_run_with_capacity_fails_readably_when_slot_hogged(monkeypatch, tmp_path
     store = JobStore(store_dir=tmp_path / "jobs")
     monkeypatch.setattr(pipeline_jobs, "job_store", store)
 
-    hog = HeavyJobLimiter(capacity=2)
+    hog = HeavyJobLimiter()
     monkeypatch.setattr(hjl, "shared_heavy_job_limiter", hog)
-    assert hog.acquire("exclusive") is True  # 模拟占住全部预算的持有者
+    assert hog.acquire() is True  # 模拟占住全部预算的持有者
 
     jid, _ = store.create(timeout_s=1)
     ran: list[int] = []
@@ -291,7 +291,7 @@ def test_run_with_capacity_runs_when_slot_free(monkeypatch, tmp_path):
     monkeypatch.setattr(preferences, "load", lambda: {})
     store = JobStore(store_dir=tmp_path / "jobs")
     monkeypatch.setattr(pipeline_jobs, "job_store", store)
-    monkeypatch.setattr(hjl, "shared_heavy_job_limiter", HeavyJobLimiter(capacity=2))
+    monkeypatch.setattr(hjl, "shared_heavy_job_limiter", HeavyJobLimiter())
 
     jid, _ = store.create(timeout_s=60)
     assert pipeline_jobs.run_with_capacity(jid, lambda: "ok") == "ok"

@@ -2,7 +2,7 @@
 import polars as pl
 import pytest
 
-from app.services.instrument_sync import _flatten_instruments, enrich_names_from_quotes
+from app.services.instrument_sync import _flatten_instruments
 
 
 def instrument(symbol, **kwargs):
@@ -36,22 +36,6 @@ def test_scope_metadata_requires_coherent_source(item, expected):
     assert row["metadata_basis"]
 
 
-def test_quote_name_fills_unknown_without_overwriting_explicit_metadata(tmp_path):
-    path = tmp_path / "instruments" / "instruments.parquet"
-    path.parent.mkdir()
-    pl.DataFrame({"symbol": ["000001.SZ", "600000.SH", "600001.SH"], "name": ["", "来源股份", ""],
-                  "is_st": [None, False, False], "is_st_source": ["unknown", "provider_explicit", "provider_explicit"],
-                  "as_of": ["2026-10-30"] * 3}).write_parquet(path)
-    enrich_names_from_quotes(tmp_path, [{"symbol": symbol, "ext": {"name": "*ST补充"}}
-                                      for symbol in ["000001.SZ", "600000.SH", "600001.SH"]])
-    result = pl.read_parquet(path)
-    assert result["name"].to_list() == ["*ST补充", "来源股份", "*ST补充"]
-    assert result["is_st"].to_list() == [True, False, False]
-    assert result["as_of"].to_list() == ["2026-10-30"] * 3
-    assert result["is_st_source"].to_list() == ["quote_name", "provider_explicit", "provider_explicit"]
-    assert result["name_observed_at"].null_count() == 1
-
-
 def test_refresh_preserves_previous_display_name_and_repairs_partial_ladder_cache(tmp_path, monkeypatch):
     from datetime import date
 
@@ -76,8 +60,5 @@ def test_refresh_preserves_previous_display_name_and_repairs_partial_ladder_cach
         }))
         frame = ScreenerService(repo)._load_enriched_for_date(day)
         assert dict(frame.select("symbol", "name").iter_rows()) == {"600000.SH": "浦发银行", "000001.SZ": "行情名"}
-        enrich_names_from_quotes(tmp_path, [{"symbol": "600000.SH", "name": "*ST新名"}])
-        updated = pl.read_parquet(tmp_path / "instruments" / "instruments.parquet").filter(pl.col("symbol") == "600000.SH")
-        assert updated.select("name", "is_st", "name_carried_forward").row(0) == ("*ST新名", True, False)
     finally:
         repo.db.close()

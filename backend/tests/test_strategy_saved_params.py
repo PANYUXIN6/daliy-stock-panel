@@ -6,7 +6,6 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from app.api import screener as screener_api
 from app.api import strategy as strategy_api
 from app.services import shared_runtime, strategy_cache
 from app.services.collector_proxy import proxy_middleware
@@ -142,7 +141,7 @@ def test_strategy_config_invalidates_only_its_results_and_monitor_state(tmp_path
     cached = strategy_cache.read_cache(tmp_path)
     assert set(cached["results"]) == {other}
     assert set(cached["today_ever_rows"]) == set(cached["today_ever_matched"]) == {other}
-    assert set(screener_api.get_cached_summary(request)["results"]) == {other}
+    assert set(strategy_cache.read_summary(tmp_path, monitor.latest_strategy_results())["results"]) == {other}
     assert set(monitor.latest_strategy_results()) == set(monitor._building_strategy_results) == {other}
     assert monitor._latest_strategy_result_ids == {other}
     assert set(monitor._strategy_pools) == {("rule-b", other, "stock")}

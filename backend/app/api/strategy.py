@@ -41,12 +41,9 @@ def _get_engine(request: Request) -> StrategyEngine:
 
 def _get_public_strategy(engine: StrategyEngine, strategy_id: str) -> StrategyDef:
     try:
-        strategy = engine.get(strategy_id)
+        return engine.get(strategy_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    if strategy.meta.get("research_only"):
-        raise HTTPException(status_code=404, detail=f"unknown strategy: {strategy_id}")
-    return strategy
 
 
 def _data_dir(request: Request) -> Path:
@@ -76,7 +73,6 @@ def _invalidate_strategy_runtime(request: Request, strategy_id: str | None = Non
 
 def _cleanup_deleted_strategy(request: Request, strategy_id: str) -> list[str]:
     """尽力清理删除后的派生状态, 清理失败不应把已成功的源文件删除变成 500。"""
-    from app.services import preferences
     from app.strategy import monitor_rules
 
     data_dir = _data_dir(request)
@@ -91,15 +87,6 @@ def _cleanup_deleted_strategy(request: Request, strategy_id: str) -> list[str]:
         _invalidate_strategy_runtime(request)
     except Exception as e:  # noqa: BLE001 -- 清理各步独立执行，失败逐项返回warnings
         warnings.append(f"运行缓存清理失败: {e}")
-
-    try:
-        monitored_ids = preferences.get_strategy_monitor_ids()
-        if strategy_id in monitored_ids:
-            preferences.set_realtime_monitor_config({
-                "strategy_monitor_ids": [sid for sid in monitored_ids if sid != strategy_id],
-            })
-    except Exception as e:  # noqa: BLE001 -- 清理各步独立执行，失败逐项返回warnings
-        warnings.append(f"监控偏好清理失败: {e}")
 
     try:
         rules_changed = False
@@ -164,7 +151,6 @@ def _strategy_detail(
         "description": description or s.meta.get("description", ""),
         "tags": s.meta.get("tags", []),
         "source": s.source,
-        "research_only": s.meta.get("research_only", False),
         "realtime_supported": s.meta.get("realtime_supported", True),
         "execution_backend": s.execution_backend,
         "asset_types": s.meta.get("asset_types", ["stock"]),
@@ -232,10 +218,6 @@ class StrategyCompositeSaveRequest(BaseModel):
     mode: Literal["create", "update"] = "create"
 
 
-class MonitorStartRequest(BaseModel):
-    strategy_id: str
-
-
 # ── 列表 / 详情 ─────────────────────────────────────────────────────
 
 
@@ -244,18 +226,13 @@ def list_strategies(
     request: Request,
     asset_type: str | None = None,
     timeframe: str | None = None,
-    include_research: bool = False,
 ):
     engine = _get_engine(request)
     data_dir = _data_dir(request)
     all_overrides = strategy_config.list_overrides(data_dir)
 
     result = []
-    # include_research=True 时返回 research_only 草稿(供前端「草稿」分区展示/发布)。
-    # 默认 False 保持既有行为: 草稿不进公开列表。
-    for meta in engine.list_strategies(include_research=include_research):
-        if meta.get("research_only") and not include_research:
-            continue
+    for meta in engine.list_strategies():
         if asset_type and asset_type not in meta.get("asset_types", ["stock"]):
             continue
         if timeframe and timeframe not in meta.get("timeframes", ["1d"]):
@@ -432,21 +409,6 @@ def _restore_strategy_file(path: Path, previous_code: str | None) -> None:
         path.unlink(missing_ok=True)
     else:
         path.write_text(previous_code, encoding="utf-8")
-
-
-@router.get("/{strategy_id}/source")
-def get_strategy_source(strategy_id: str, request: Request):
-    """获取策略源文件内容（用于 AI 修改）"""
-
-    # 先查 StrategyEngine 获取文件路径
-    engine = _get_engine(request)
-    s = _get_public_strategy(engine, strategy_id)
-
-    path = s.file_path
-    if not path or not path.exists():
-        raise HTTPException(status_code=404, detail="策略源文件不存在")
-
-    return {"code": path.read_text(encoding="utf-8"), "source": s.source}
 
 
 # 包只承载个人声明/配置，任意Python源码包由服务层明确拒绝。

@@ -18,7 +18,7 @@ import polars as pl
 from app.market_time import cn_today
 from app.parquet import scan_daily_parquet, scan_enriched_parquet
 from app.polars_guard import guarded_collect
-from app.services import market_eye, regulatory_stance
+from app.services import market_eye, recap_index, recap_minutes, regulatory_stance
 from app.services.evening_report_store import EveningReportStore
 from app.services.ext_data import ExtConfigStore
 from app.services.market_mainline import load_mainline_history, load_risk_warning_symbols
@@ -38,10 +38,6 @@ DEFENSIVE_INDUSTRIES: tuple[str, ...] = (
     "交通运输",
 )
 _HY_SEMI_SPLIT = re.compile(r"[;；]+")
-_RAW_HALT_EXPR = (
-    ((pl.col("open") == 0) & (pl.col("high") == 0))
-    | ((pl.col("volume") == 0) & (pl.col("amount") == 0))
-)
 
 
 class SliceDataUnavailableError(ValueError):
@@ -67,12 +63,14 @@ def _round_opt(value: float | None, digits: int = 6) -> float | None:
     return round(value, digits) if value is not None else None
 
 
-def _resolve_calendar(data_dir: Path, as_of: str) -> list[str]:
+def _resolve_calendar(data_dir: Path, as_of: str, *, require_confirmed_day: bool = False) -> list[str]:
     days = [
         str(d)[:10]
         for d in (calendar_status(data_dir).get("days") or [])
         if str(d)[:10] <= as_of
     ]
+    if require_confirmed_day and (not days or days[-1] != as_of):
+        return [as_of]
     if days:
         if days[-1] != as_of:
             days = sorted({*days, as_of})
@@ -227,39 +225,6 @@ def _load_ext_industry_l1_map(data_dir: Path) -> dict[str, set[str]]:
     return mapping
 
 
-def _load_total_amounts(data_dir: Path, days: list[str]) -> dict[str, float]:
-    """按交易日计算两市正式日线总成交额（quote_ts.is_null() 且剔除停牌）。"""
-    if not days:
-        return {}
-    start_d, end_d = date.fromisoformat(days[0]), date.fromisoformat(days[-1])
-    files = SectorReviewReader(data_dir).files("kline_daily", start_d, end_d)
-    if not files:
-        return {}
-    try:
-        df = guarded_collect(
-            scan_daily_parquet(files, hive_partitioning=True)
-            .filter(
-                pl.col("date").is_between(start_d, end_d)
-                & pl.col("quote_ts").is_null()
-                & ~_RAW_HALT_EXPR.fill_null(False)
-                & pl.col("amount").is_finite()
-                & (pl.col("amount") > 0)
-            )
-            .select("symbol", "date", "amount")
-            .unique(["symbol", "date"], keep="last")
-            .group_by("date")
-            .agg(pl.col("amount").sum().alias("total_amount"))
-        )
-    except (OSError, pl.exceptions.PolarsError):
-        logger.warning("读取两市总成交额失败", exc_info=True)
-        return {}
-    return {
-        str(row["date"])[:10]: float(row["total_amount"])
-        for row in df.to_dicts()
-        if _finite(row.get("total_amount")) is not None
-    }
-
-
 def _compute_defensive_sectors(
     data_dir: Path,
     day: str,
@@ -281,7 +246,7 @@ def _compute_defensive_sectors(
             .filter(
                 pl.col("date").is_between(start_d, cur_d)
                 & pl.col("quote_ts").is_null()
-                & ~_RAW_HALT_EXPR.fill_null(False)
+                & ~recap_index.HALTED.fill_null(False)
                 & pl.col("close").is_finite()
                 & (pl.col("close") > 0)
             )
@@ -408,25 +373,68 @@ def _derive_index_distortion(
     return bool(sh_above is True and int(cyb_days) <= 2 and float(large_ret) < 0.0)
 
 
+def _previous_view(data_dir: Path, day: str | None) -> dict | None:
+    from app.services.recap_pipeline import get_archive
+
+    if not day:
+        return None
+    archive = get_archive(data_dir, day) or {}
+    stages = archive.get("stages")
+    entry = stages.get("index_style") if isinstance(stages, dict) else None
+    if not isinstance(entry, dict) or entry.get("status") != "done":
+        return None
+    output = entry.get("output")
+    if not isinstance(output, dict):
+        return None
+    return {
+        "date": day,
+        "verdict_tag": output.get("verdict_tag"),
+        "summary": output.get("summary_80c"),
+        "invalidation": output.get("invalidation"),
+    }
+
+
 def _build_index_style_slice(
     data_dir: Path,
     as_of: str,
     calendar: list[str],
     evening_report: dict[str, Any] | None,
     market_eye_snap: dict[str, Any] | None,
+    mainline: pl.DataFrame,
 ) -> dict[str, Any]:
     prev_day = calendar[-2] if len(calendar) >= 2 else None
-    amount_days = [d for d in (prev_day, as_of) if d]
-    total_amounts = _load_total_amounts(data_dir, amount_days)
-    # 盘眼或晚报里若已有当日成交额，作为兜底
-    if as_of not in total_amounts:
-        snap_amt = _finite(((market_eye_snap or {}).get("breadth") or {}).get("total_amount"))
-        if snap_amt is None and evening_report:
-            snap_amt = _finite((evening_report.get("market") or {}).get("total_amount"))
-        if snap_amt is not None:
-            total_amounts[as_of] = snap_amt
+    days = calendar[-260:]
+    total_amounts = recap_index.daily_history(data_dir, days, indices=False)
+    bars = recap_index.daily_history(data_dir, days, indices=True)
+    regimes = recap_index.regime_rows(data_dir, days)
+    market = (evening_report or {}).get("market") or {}
+    snap = market_eye_snap or {}
+    current = regimes.get(as_of) or market
+    breadth = dict(snap.get("breadth") or {})
+    breadth.pop("total_amount", None)
+    breadth.setdefault("state", current.get("state"))
+    for key in ("up_pct", "above_ma20_pct"):
+        if current.get(key) is not None or key not in breadth:
+            breadth[key] = current.get(key)
+    breadth["up_pct"] = recap_index.breadth_row(breadth)["up_pct"]
+    breadth["above_ma20_pct"] = _finite(breadth["above_ma20_pct"])
+
+    def concepts(day):
+        if not day or "date" not in mainline.columns:
+            return pl.DataFrame()
+        return mainline.filter(pl.col("date").cast(pl.String).str.slice(0, 10) == day)
+
+    branches = (evening_report or {}).get("branches") or _fallback_top5_branches(snap, concepts(as_of))
+    previous = _fallback_top5_branches(None, concepts(prev_day))
+    top = recap_index.top_concepts(mainline, days[-2:])
+    members = {
+        d: _load_concept_memberships(data_dir, d, allow_current_fallback=False)[0]
+        for d in days[-2:]
+    }
 
     index_ctx: dict[str, Any] = dict((market_eye_snap or {}).get("index_context") or {})
+    # 旧归档的深 V 确认可能使用不同范围的成交额，不跨口径回填。
+    index_ctx.pop("rebound_status", None)
     compute_fn = getattr(market_eye, "compute_index_context", None)
     if callable(compute_fn):
         try:
@@ -444,17 +452,9 @@ def _build_index_style_slice(
     )
     index_distortion = _derive_index_distortion(index_ctx, style_spread, evening_report)
     rebound_status = index_ctx.get("rebound_status")
-    if rebound_status is None and evening_report:
-        rebound_status = (evening_report.get("mindset_decision") or {}).get("rebound_status")
-
-    amt_today = total_amounts.get(as_of)
-    amt_prev = total_amounts.get(prev_day) if prev_day else None
-    amt_delta = (amt_today - amt_prev) if (amt_today is not None and amt_prev is not None) else None
-    amt_delta_pct = (amt_today / amt_prev - 1.0) if (amt_today is not None and amt_prev and amt_prev > 0) else None
 
     defensive = _compute_defensive_sectors(data_dir, as_of, prev_day)
-    breadth = (market_eye_snap or {}).get("breadth") or {}
-    sentiment = (market_eye_snap or {}).get("sentiment") or {}
+    sentiment = snap.get("sentiment") or market_eye.build_close_snapshot(as_of, market=current)["sentiment"]
     index_waves = (
         (market_eye_snap or {}).get("index_waves")
         or ((evening_report or {}).get("market") or {}).get("index_waves")
@@ -474,12 +474,17 @@ def _build_index_style_slice(
             "rebound_status": rebound_status,
         },
         "index_waves": index_waves,
-        "market_amount": {
-            "today": round(amt_today, 2) if amt_today is not None else None,
-            "prev": round(amt_prev, 2) if amt_prev is not None else None,
-            "delta": round(amt_delta, 2) if amt_delta is not None else None,
-            "delta_pct": _round_opt(amt_delta_pct, 6),
-        },
+        "version": "index-style-v2",
+        "units": "金额元，指数点，比例小数(0.01=1%)。广度按环境样本，成交额按沪深股票。分位为窗口内不高于当日的比例。缺失表示未知。",
+        "daily_columns": ["date", "open", "high", "low", "close", "change", "close_position",
+                          "amplitude", "upper_shadow_points", "lower_shadow_points"],
+        "market_amount": recap_index.amount_facts(days, total_amounts, bars),
+        "indices": {code: recap_index.index_facts(code, days, bars, total_amounts, regimes)
+                    for code in recap_index.CORE_INDEX_NAMES},
+        "breadth_history": recap_index.breadth_facts(days, regimes),
+        "intraday": recap_minutes.minute_facts(days, recap_minutes.minute_history(data_dir, days[-6:]), bars),
+        "previous_view": _previous_view(data_dir, prev_day),
+        "attack": recap_index.attack_facts(data_dir, days, branches[:5], previous, members, top),
         "breadth": breadth,
         "sentiment": sentiment,
         "style_spread": style_spread,
@@ -1326,14 +1331,14 @@ def build_stage_slice(
     root = Path(data_dir)
     src = _load_sources(root, as_of)
     iso = src["as_of"]
-    calendar = _resolve_calendar(root, iso)
+    calendar = _resolve_calendar(root, iso, require_confirmed_day=stage == "index_style")
     meta = {
         "evening_report_available": src["evening_report_available"],
         "degraded_without_evening_report": src["degraded_without_evening_report"],
     }
     if stage == "index_style":
         data_slice = _build_index_style_slice(
-            root, iso, calendar, src["evening_report"], src["market_eye_snap"],
+            root, iso, calendar, src["evening_report"], src["market_eye_snap"], src["mainline_df"],
         )
     elif stage == "abnormal_ecology":
         data_slice = _build_abnormal_ecology_slice(

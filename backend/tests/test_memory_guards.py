@@ -41,28 +41,28 @@ def test_health_reports_memory_snapshot():
 def test_memory_admission_blocks_and_recovers(monkeypatch):
     monkeypatch.setattr(hjl, "_HEAVY_MIN_AVAILABLE_BYTES", 1024**3)
     monkeypatch.setattr(psutil, "virtual_memory", lambda: _VM(512 * 1024**2))
-    limiter = hjl.HeavyJobLimiter(capacity=2)
+    limiter = hjl.HeavyJobLimiter()
     # 内存不足: 有空位也不放行, 超时返回 False
-    assert limiter.acquire("normal", timeout=0.2) is False
+    assert limiter.acquire(timeout=0.2) is False
     # 内存恢复 (轮询重查, 无需 notify): 正常获准
     monkeypatch.setattr(psutil, "virtual_memory", lambda: _VM(4 * 1024**3))
-    assert limiter.acquire("normal", timeout=5.0) is True
-    limiter.release("normal")
+    assert limiter.acquire(timeout=5.0) is True
+    limiter.release()
 
 
 def test_memory_admission_disabled(monkeypatch):
     monkeypatch.setattr(hjl, "_HEAVY_MIN_AVAILABLE_BYTES", 0)
-    limiter = hjl.HeavyJobLimiter(capacity=1)
-    assert limiter.acquire("exclusive", timeout=0.1) is True
-    limiter.release("exclusive")
+    limiter = hjl.HeavyJobLimiter()
+    assert limiter.acquire(timeout=0.1) is True
+    limiter.release()
 
 
 def test_memory_gate_keeps_cancel_semantics(monkeypatch):
     monkeypatch.setattr(hjl, "_HEAVY_MIN_AVAILABLE_BYTES", 1024**3)
     monkeypatch.setattr(psutil, "virtual_memory", lambda: _VM(0))
-    limiter = hjl.HeavyJobLimiter(capacity=1)
+    limiter = hjl.HeavyJobLimiter()
     cancel = threading.Event()
     t = threading.Timer(0.1, cancel.set)
     t.start()
-    assert limiter.acquire("normal", timeout=5.0, cancel_event=cancel) is False
+    assert limiter.acquire(timeout=5.0, cancel_event=cancel) is False
     t.join()

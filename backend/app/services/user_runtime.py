@@ -128,12 +128,6 @@ class UserRuntimeRegistry:
                     rule_engine.set_history_loader(ScreenerService(self.state.repo)._load_enriched_history)
                     rule_engine.set_history_loader_etf(ScreenerService(self.state.repo, asset_type='etf')._load_enriched_history)
                 monitor.set_sector_monitor_service(sector)
-                from app.services import preferences
-                monitor_rules.migrate_strategy_monitors(
-                    root,
-                    preferences.get_strategy_monitor_ids() if preferences.get_strategy_monitor_enabled() else [],
-                    {item['id']: item['name'] for item in engine.list_strategies()},
-                )
                 monitor.set_rules(monitor_rules.load_all(root))
                 runtime.strategy_engine = engine
                 runtime.monitor_engine = monitor
@@ -193,7 +187,7 @@ class UserRuntimeRegistry:
         使用轻量文件 stat 签名 + 短 TTL + 全局失效版本缓存活跃列表, 避免实时行情每轮重复
         查询 SQLite、加 user_scope 文件锁与全目录 JSON 解析。
         """
-        from app.services import auth, preferences
+        from app.services import auth
         from app.services.auth import AuthError
         from app.strategy import monitor_rules, paper
 
@@ -201,8 +195,6 @@ class UserRuntimeRegistry:
         hooks = (
             auth.get_store,
             monitor_rules.load_all,
-            preferences.get_strategy_monitor_enabled,
-            preferences.get_strategy_monitor_ids,
         )
         now = time.monotonic()
         with _BG_ACTIVE_EPOCH_LOCK:
@@ -234,10 +226,10 @@ class UserRuntimeRegistry:
                     runtime = self.get(user)  # Reconcile role changes before evaluating rules.
                     if any(rule.get('enabled', True) for rule in runtime.monitor_engine.rules.values()) or has_paper:
                         result.append(runtime)
-                elif has_paper or (user.role == 'admin' and (
-                    any(rule.get('enabled', True) for rule in monitor_rules.load_all(root))
-                    or (preferences.get_strategy_monitor_enabled() and preferences.get_strategy_monitor_ids())
-                )):
+                elif has_paper or (
+                    user.role == 'admin'
+                    and any(rule.get('enabled', True) for rule in monitor_rules.load_all(root))
+                ):
                     result.append(self.get(user))
         sig = self._background_active_sig(root, user_ids, hooks)
         with self._lock:

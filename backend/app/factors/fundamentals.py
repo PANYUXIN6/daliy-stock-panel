@@ -11,10 +11,8 @@ import math
 import threading
 from itertools import groupby
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any
 
-import numpy as np
 import polars as pl
 
 from app.services.financial_versions import read_versions, version_path
@@ -50,11 +48,6 @@ def _versions_signature(data_dir: Path) -> tuple:
         except OSError:
             parts.append((table, None, None))
     return (str(root), tuple(parts))
-
-
-def clear_fundamental_snapshot_cache() -> None:
-    with _SNAPSHOT_LOCK:
-        _SNAPSHOT_CACHE.clear()
 
 
 def load_fundamental_snapshot(data_dir: Path | None) -> pl.DataFrame | None:
@@ -246,89 +239,3 @@ def attach_fundamental_factors(
         )
     drop_cols = ["_fund_tmp_effective", "_fund_tmp_announce", *(f"_fund_tmp_{c}" for c in columns)]
     return joined.with_columns(expressions).drop(drop_cols)
-
-
-def build_fundamental_matrices(
-    market: Any,
-    snapshot: pl.DataFrame | None,
-    names: Any,
-) -> dict[str, np.ndarray]:
-    """为 MarketDataMatrix 构建财务因子 TxN float32 字段。
-
-    与 attach_fundamental_factors 同一口径: 公告日次一交易日起前向填充,
-    无数据为 NaN。PB 使用 raw_close / 财报 BPS。
-    """
-    requested = [str(name) for name in names if str(name) in FUNDAMENTAL_FACTOR_NAMES]
-    if not requested:
-        return {}
-
-    shape = market.shape
-    result: dict[str, np.ndarray] = {}
-    if snapshot is None:
-        for name in requested:
-            result[name] = np.full(shape, np.nan, dtype=np.float32)
-        return result
-
-    snapshot = _report_events(snapshot)
-
-    asset_index = {symbol: index for index, symbol in enumerate(market.symbols)}
-    labels = market.timestamp_labels
-    label_dates = np.array([label[:10] for label in labels], dtype="datetime64[D]")
-
-    raw_columns = {
-        FUNDAMENTAL_FACTORS[name]["column"]: np.full(shape, np.nan, dtype=np.float32)
-        for name in requested
-    }
-    announce_list = snapshot["announce_date"].str.slice(0, 10).to_list()
-    column_lists = {column: snapshot[column].to_list() for column in raw_columns}
-    for row_index, symbol in enumerate(snapshot["symbol"].to_list()):
-        column_index = asset_index.get(symbol)
-        if column_index is None:
-            continue
-        announce = announce_list[row_index]
-        if announce is None:
-            continue
-        # 公告日之后 (严格大于) 的首个时间行索引
-        start = int(np.searchsorted(label_dates, np.datetime64(announce, "D"), side="right"))
-        if start >= shape[0]:
-            continue
-        for column, target in raw_columns.items():
-            value = column_lists[column][row_index]
-            numeric = float("nan") if value is None else float(value)
-            # 新一期该指标为空时必须覆盖旧值为 NaN: 跳过写入会让同一行混用两期
-            # 报告 (bps 取新期、roe 停在上一期), 与 polars 侧 join_asof 只认
-            # 最新一期整行的口径不一致。
-            target[start:, column_index] = numeric if np.isfinite(numeric) else np.nan
-
-    for name in requested:
-        spec = FUNDAMENTAL_FACTORS[name]
-        source = raw_columns[spec["column"]]
-        if spec["price_ratio"]:
-            with np.errstate(divide="ignore", invalid="ignore"):
-                price = market.fields.get("raw_close")
-                matrix = (price / source).astype(np.float32) if price is not None else np.full(shape, np.nan, dtype=np.float32)
-            matrix[~(source > 0)] = np.nan
-            matrix[np.isinf(matrix)] = np.nan
-        else:
-            matrix = source
-        result[name] = matrix
-    return result
-
-
-def attach_matrix_fundamental_fields(market: Any, data_dir: Path | None, names: Any, *, evidence=None) -> Any:
-    """把财务因子作为 matrix fields 附加到 (frozen) MarketDataMatrix 副本。"""
-    import dataclasses
-
-    requested = [str(name) for name in names if str(name) in FUNDAMENTAL_FACTOR_NAMES]
-    if not requested:
-        return market
-    snapshot = load_fundamental_snapshot(data_dir)
-    if evidence is not None and snapshot is not None:
-        evidence.record_frame("financial_announcements", snapshot)
-    extra = build_fundamental_matrices(market, snapshot, requested)
-    if not extra:
-        return market
-    merged = {**dict(market.fields), **extra}
-    for array in extra.values():
-        array.flags.writeable = False
-    return dataclasses.replace(market, fields=MappingProxyType(merged))

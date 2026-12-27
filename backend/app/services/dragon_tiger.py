@@ -1,4 +1,4 @@
-"""龙虎榜数据服务 (fuyao 专有) — 复盘页卡片 + AI 复盘上下文。
+"""龙虎榜数据服务 (fuyao 专有) — 榜单采集与历史查询。
 
 非路由数据集: tickflow 无对应能力, 直接经 custom_sources 调 fuyao provider;
 fuyao 未配置时返回 source_unavailable 状态, 前端降级提示。
@@ -194,48 +194,3 @@ def commit_dragon_tiger(prepared: dict, data_dir: Path) -> dict:
 def sync_dragon_tiger(data_dir: Path, target: date_cls | None = None) -> dict:
     """collector 显式更新三榜，包含当日结果。"""
     return commit_dragon_tiger(prepare_dragon_tiger(data_dir, target), data_dir)
-
-
-def build_recap_context(data_dir: Path, as_of: date_cls | str | None = None) -> str:
-    """AI 复盘的龙虎榜摘要段 (纯文本, 失败返回空串不影响复盘)。"""
-    try:
-        target = date_cls.fromisoformat(as_of) if isinstance(as_of, str) else as_of
-        payload = get_dragon_tiger(data_dir, target)
-        if payload.get("state") != "ok":
-            return ""
-        items = payload.get("all", {}).get("stock_items") or []
-        org_items = payload.get("org", {}).get("stock_items") or []
-        hm_items = payload.get("hot_money", {}).get("hot_money_items") or []
-        trade_date = payload.get("trade_date") or ""
-        lines = [f"(数据日期: {trade_date})"]
-
-        top_buy = sorted(
-            [i for i in items if (i.get("net_value") or 0) > 0],
-            key=lambda x: x.get("net_value") or 0, reverse=True,
-        )[:5]
-        if top_buy:
-            lines.append("净买入居前: " + "; ".join(
-                f"{i.get('name')}({i.get('thscode')}) 净买{float(i.get('net_value') or 0)/1e8:.2f}亿"
-                f" 涨跌{(i.get('change') or 0)*100:.1f}%"
-                + (" [3日榜]" if i.get("range_days") == 3 else "")
-                for i in top_buy))
-        top_sell = sorted(
-            [i for i in items if (i.get("net_value") or 0) < 0],
-            key=lambda x: x.get("net_value") or 0,
-        )[:5]
-        if top_sell:
-            lines.append("净卖出居前: " + "; ".join(
-                f"{i.get('name')} 净卖{abs(float(i.get('net_value') or 0))/1e8:.2f}亿"
-                for i in top_sell))
-        if org_items:
-            lines.append("机构净买居前: " + "; ".join(
-                f"{i.get('name')} 机构净买{float(i.get('org_net_value') or 0)/1e8:.2f}亿"
-                for i in sorted(org_items, key=lambda x: x.get("org_net_value") or 0, reverse=True)[:5]))
-        if hm_items:
-            lines.append("活跃游资: " + "; ".join(
-                f"{h.get('name')} 净买{float(h.get('buying') or 0)/1e8:.2f}亿"
-                for h in sorted(hm_items, key=lambda x: x.get('buying') or 0, reverse=True)[:5]))
-        return "\n".join(lines)
-    except Exception as e:  # noqa: BLE001 — 摘要失败不影响复盘主流程
-        logger.debug("龙虎榜复盘摘要构建失败: %s", e)
-        return ""

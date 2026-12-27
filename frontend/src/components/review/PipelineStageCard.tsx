@@ -9,7 +9,7 @@ import {
   RefreshCw,
   RotateCcw,
 } from 'lucide-react'
-import type { MemoryCard, StageId, UpstreamTag } from '@/lib/api'
+import type { InjectedMemorySnapshot, SkippedMemory, StageId, UpstreamTag } from '@/lib/api'
 import { cn } from '@/lib/cn'
 import { STAGE_META, type PipelineStageRuntime } from '@/lib/recapPipelineStore'
 
@@ -142,10 +142,12 @@ function DataSliceTable({ slice }: { slice: Record<string, unknown> | null }) {
 function UpstreamAndMemoriesPanel({
   upstreamTags,
   memories,
+  skippedMemories,
   citedIds,
 }: {
   upstreamTags: UpstreamTag[]
-  memories: MemoryCard[]
+  memories: InjectedMemorySnapshot[]
+  skippedMemories: SkippedMemory[]
   citedIds: Set<string>
 }) {
   return (
@@ -182,10 +184,12 @@ function UpstreamAndMemoriesPanel({
       <div>
         <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-foreground">
           <BookMarked className="h-3.5 w-3.5 text-accent" />
-          <span>当次冻结记忆卡快照</span>
-          <span className="font-mono text-[10px] text-muted">({memories.length})</span>
+          <span>当次记忆卡使用情况</span>
+          <span className="font-mono text-[10px] text-muted">
+            ({memories.length}{skippedMemories.length > 0 ? ` 参与 / ${skippedMemories.length} 跳过` : ''})
+          </span>
         </div>
-        {memories.length === 0 ? (
+        {memories.length === 0 && skippedMemories.length === 0 ? (
           <p className="rounded-btn border border-border/50 bg-base/40 px-2.5 py-2 text-[11px] text-muted">
             本环节未注入已启用的长期记忆卡
           </p>
@@ -193,31 +197,102 @@ function UpstreamAndMemoriesPanel({
           <div className="space-y-1.5">
             {memories.map(card => {
               const cited = citedIds.has(card.id)
+              const isDegraded = card.injection_status === 'degraded'
+              const revision = card.revision ?? 1
+              const missingData = card.missing_data ?? []
+              const runtimeConstraint = card.runtime_constraint?.trim() ?? ''
+              const invalidation = card.invalidation_condition?.trim() ?? ''
               return (
                 <div
                   key={card.id}
                   className={cn(
                     'rounded-btn border px-2.5 py-2 text-[11px]',
-                    cited
-                      ? 'border-accent/40 bg-accent/10'
-                      : 'border-border/60 bg-base/40',
+                    isDegraded
+                      ? 'border-warning/40 bg-warning/5'
+                      : cited
+                        ? 'border-accent/40 bg-accent/10'
+                        : 'border-border/60 bg-base/40',
                   )}
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-mono text-[10px] font-semibold text-accent">#{card.id}</span>
                     <span className="font-medium text-foreground">{card.title}</span>
-                    {cited && (
-                      <span className="ml-auto rounded-full border border-accent/40 bg-accent/15 px-1.5 py-0.5 text-[9px] font-medium text-accent">
-                        已命中
+                    {revision > 1 && (
+                      <span className="rounded border border-border bg-elevated px-1 py-0.5 font-mono text-[9px] text-secondary">
+                        v{revision}
                       </span>
                     )}
+                    <div className="ml-auto flex flex-wrap items-center gap-1">
+                      {isDegraded ? (
+                        <span className="rounded-full border border-warning/40 bg-warning/15 px-1.5 py-0.5 text-[9px] font-medium text-warning">
+                          部分数据缺失
+                        </span>
+                      ) : (
+                        <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-medium text-emerald-400">
+                          完整参与
+                        </span>
+                      )}
+                      {cited && (
+                        <span className="rounded-full border border-accent/40 bg-accent/15 px-1.5 py-0.5 text-[9px] font-medium text-accent">
+                          已被 AI 引用
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <p className="mt-1 text-[10px] leading-relaxed text-muted">
-                    <span className="text-secondary">前提：</span>{card.condition}
+                    <span className="text-secondary">适用场景：</span>{card.condition}
                   </p>
                   <p className="mt-0.5 text-[10px] leading-relaxed text-secondary">
-                    <span className="text-muted">准则：</span>{card.principle}
+                    <span className="text-muted">复盘思路：</span>{card.principle}
                   </p>
+                  {invalidation && (
+                    <p className="mt-0.5 text-[10px] leading-relaxed text-secondary">
+                      <span className="text-muted">反证条件：</span>{invalidation}
+                    </p>
+                  )}
+                  {isDegraded && (missingData.length > 0 || runtimeConstraint) && (
+                    <div className="mt-1.5 space-y-0.5 rounded border border-warning/30 bg-warning/10 px-2 py-1.5 text-[10px] leading-relaxed text-warning">
+                      {missingData.length > 0 && (
+                        <div><span className="font-medium">缺失数据：</span>{missingData.join('、')}</div>
+                      )}
+                      {runtimeConstraint && (
+                        <div><span className="font-medium">结论限制：</span>{runtimeConstraint}</div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+            {skippedMemories.map(item => {
+              const revision = item.revision ?? 1
+              const missingData = item.missing_data ?? []
+              return (
+                <div
+                  key={item.id}
+                  className="rounded-btn border border-border/50 bg-base/25 px-2.5 py-2 text-[11px]"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono text-[10px] font-semibold text-muted">#{item.id}</span>
+                    <span className="font-medium text-secondary">{item.title}</span>
+                    {revision > 1 && (
+                      <span className="rounded border border-border bg-elevated px-1 py-0.5 font-mono text-[9px] text-muted">
+                        v{revision}
+                      </span>
+                    )}
+                    <span className="ml-auto rounded-full border border-border bg-elevated px-1.5 py-0.5 text-[9px] font-medium text-secondary">
+                      因数据不足跳过
+                    </span>
+                  </div>
+                  {missingData.length > 0 && (
+                    <p className="mt-1 text-[10px] leading-relaxed text-muted">
+                      <span className="text-secondary">缺失数据：</span>{missingData.join('、')}
+                    </p>
+                  )}
+                  {item.reason && (
+                    <p className="mt-0.5 text-[10px] leading-relaxed text-muted">
+                      <span className="text-secondary">跳过原因：</span>{item.reason}
+                    </p>
+                  )}
                 </div>
               )
             })}
@@ -253,11 +328,13 @@ export function PipelineStageCard({
   const meta = STAGE_META[stage]
   const output = data.output
   const citedIds = new Set(output?.cited_memory_ids ?? [])
+  const skippedMemories = data.skipped_memories ?? []
   const elapsed = fmtElapsed(data.elapsed_ms)
   const hasAuditContent = Boolean(
     (data.data_slice && Object.keys(data.data_slice).length > 0)
     || data.upstream_tags.length > 0
-    || data.injected_memories_snapshot.length > 0,
+    || data.injected_memories_snapshot.length > 0
+    || skippedMemories.length > 0,
   )
 
   const rerunDisabled = isRunningAny || !aiAvailable || !canRerun
@@ -447,7 +524,9 @@ export function PipelineStageCard({
             {isExpanded ? '收起白盒证据与输入' : '展开白盒证据与输入'}
             {hasAuditContent && (
               <span className="font-mono text-[10px] font-normal text-muted">
-                · 记忆快照 {data.injected_memories_snapshot.length} 张 · 上游 {data.upstream_tags.length} 项
+                · 记忆快照 {data.injected_memories_snapshot.length} 张
+                {skippedMemories.length > 0 ? ` · 跳过 ${skippedMemories.length} 张` : ''}
+                {' '}· 上游 {data.upstream_tags.length} 项
               </span>
             )}
           </span>
@@ -467,6 +546,7 @@ export function PipelineStageCard({
               <UpstreamAndMemoriesPanel
                 upstreamTags={data.upstream_tags}
                 memories={data.injected_memories_snapshot}
+                skippedMemories={skippedMemories}
                 citedIds={citedIds}
               />
             </div>

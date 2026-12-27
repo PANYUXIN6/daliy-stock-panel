@@ -27,6 +27,7 @@ export const STAGE_LABELS: Record<string, string> = {
   compute_regime: '计算市场环境与情绪周期',
   compute_mainline: '计算概念与行业主线',
   paper_settle: '模拟盘结算',
+  sync_index_minute: '核验并补采核心指数分钟 K',
   depth_finalize: '更新盘后盘口',
   sync_boards: '更新竞价与龙虎榜',
   publish_review: '发布市场复盘快照',
@@ -113,6 +114,8 @@ export function ActiveJobCard({ job, onDismiss }: { job: PipelineJob; onDismiss?
   const updated = job.last_progress_at ?? job.log?.at(-1)?.ts
   const updateAge = elapsedSeconds(updated, now)
   const history = job.result?.history_completion
+  const indexMinute = job.result?.index_minute
+  const indexMinuteReason = indexMinute?.reason?.trim() || null
 
   return (
     <div className={`rounded-card border ${meta.border} ${meta.bg} p-5`}>
@@ -174,6 +177,48 @@ export function ActiveJobCard({ job, onDismiss }: { job: PipelineJob; onDismiss?
             : job.result.analysis.radar_history_min >= 500
               ? '历史样本已齐，当前部分指标仍不可计算。请到看板查看各项缺失原因。'
             : `情绪雷达仍需补齐历史：各项有效 ${job.result.analysis.radar_history_min}–${job.result.analysis.radar_history_max} / 500 日。可继续使用“补齐历史”，核对历史范围与缺失日期。`}</p>
+      </div>}
+
+      {isDone && indexMinute && <div className="mb-3 rounded-btn border border-border bg-base/40 p-3 text-xs leading-5">
+        {indexMinute.status === 'skipped' ? (
+          <p className="text-secondary break-words">
+            核心指数分钟数据：已跳过{indexMinuteReason ? `（${indexMinuteReason}）` : ''}
+          </p>
+        ) : indexMinute.status === 'error' ? (
+          <p className="text-warning break-words">
+            核心指数分钟数据：核验异常已降级放行{indexMinuteReason ? `（${indexMinuteReason}）` : ''}
+          </p>
+        ) : (
+          <>
+            <p className="text-foreground">
+              核心指数分钟数据：应核验 {indexMinute.expected_pairs} 组，原有完整 {indexMinute.initially_complete} 组，补齐 {indexMinute.repaired_pairs} 组，仍缺 {indexMinute.still_missing} 组
+            </p>
+            {indexMinute.timed_out && (
+              <p className="text-warning">
+                时间预算耗尽，已保留已补齐数据并放行后续流程，剩余缺口将在复盘环节按降级处理。
+              </p>
+            )}
+            {indexMinuteReason && (
+              <p className="text-warning break-words">
+                部分补采出现异常，已保留已补齐数据并放行后续流程：{indexMinuteReason}
+              </p>
+            )}
+            {indexMinute.still_missing > 0 && (indexMinute.gaps?.length ?? 0) > 0 && (
+              <details className="mt-1 text-[11px] text-muted">
+                <summary className="cursor-pointer hover:text-secondary">
+                  查看剩余缺口明细（{indexMinute.gaps.length} 组）
+                </summary>
+                <ul className="mt-1 space-y-0.5 font-mono">
+                  {indexMinute.gaps.map((g, idx) => (
+                    <li key={`${g.symbol}-${g.date}-${idx}`}>
+                      {g.symbol} · {g.date} · {g.reason}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </>
+        )}
       </div>}
 
       {tasks.length > 0 && <ul aria-label="各项任务进度" className="mb-3 grid gap-2 sm:grid-cols-2">

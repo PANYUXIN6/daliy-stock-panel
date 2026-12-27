@@ -6,10 +6,8 @@ from __future__ import annotations
 
 import logging
 import time
-from contextlib import suppress
 from typing import Literal
 
-from apscheduler.jobstores.base import JobLookupError
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
@@ -42,10 +40,6 @@ def _refresh_data_source_runtime(request: Request) -> None:
             logger.warning("交易日历未更新: %s", result.get("reason"))
     except Exception:
         logger.exception("数据源更新后交易日历同步失败")
-
-
-class TickflowKeyIn(BaseModel):
-    api_key: str
 
 
 @router.get("")
@@ -146,18 +140,6 @@ def switch_endpoint(req: SwitchEndpointIn, request: Request) -> dict:
     }
 
 
-@router.post("/tickflow-key")
-def save_tickflow_key(req: TickflowKeyIn, request: Request) -> dict:
-    """旧客户端的密钥写入入口明确拒绝，避免改写后端凭据。"""
-    raise HTTPException(status_code=403, detail="TickFlow API Key 由后端配置，请修改后端 .env 后重启服务")
-
-
-@router.delete("/tickflow-key")
-def clear_tickflow_key(request: Request) -> dict:
-    """网页不能清除后端管理的密钥。"""
-    raise HTTPException(status_code=403, detail="TickFlow API Key 由后端配置，不能在网页清除")
-
-
 class AiSettingsIn(BaseModel):
     provider: str = "openai_compat"
     base_url: str = ""
@@ -239,12 +221,6 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
         "ai_context_window": current_ai_context_window(),
         "ai_round_checkpoint": current_ai_round_checkpoint(),
     }
-
-
-@router.delete("/ai")
-def clear_ai_settings() -> dict:
-    """保留旧路由并拒绝清除，防止网页破坏后端 AI 凭据。"""
-    raise HTTPException(status_code=403, detail="AI 密钥由后端配置，不能在网页清空；请修改后端配置")
 
 
 class PersonalAiSettingsIn(BaseModel):
@@ -498,14 +474,11 @@ def get_preferences() -> dict:
             "stock_info_bar_fields": raw_prefs.get("stock_info_bar_fields"),
             "screener_result_columns": preferences.get_screener_result_columns(),
             "sse_refresh_pages": preferences.get_sse_refresh_pages(),
-            "strategy_monitor_enabled": preferences.get_strategy_monitor_enabled(),
-            "strategy_monitor_ids": preferences.get_strategy_monitor_ids(),
             "webhook_default_channels": preferences.get_webhook_default_channels(),
             "monitor_ext_fields": preferences.get_monitor_ext_fields(),
             "nav_order": preferences.get_nav_order(),
             "nav_hidden": preferences.get_nav_hidden(),
             "dashboard_layout": preferences.get_dashboard_layout(),
-            "screener_auto_run": preferences.get_screener_auto_run(),
         }
         if not is_admin:
             return result
@@ -522,11 +495,9 @@ def get_preferences() -> dict:
             "data_source_long_job_timeout_s": preferences.get_data_source_long_job_timeout_s(),
             "minute_batch_compress": preferences.get_minute_batch_compress(),
             "daily_batch_compress": preferences.get_daily_batch_compress(),
-            **preferences.get_realtime_quote_scope(),
             "pipeline_pull_a_share": preferences.get_pipeline_pull_a_share(),
             "pipeline_pull_etf": preferences.get_pipeline_pull_etf(),
             "pipeline_pull_index": preferences.get_pipeline_pull_index(),
-            "pipeline_regime_enabled": preferences.get_pipeline_regime_enabled(),
             "regime_batch_days": preferences.get_regime_batch_days(),
             "regime_warmup_days": preferences.get_regime_warmup_days(),
             "pipeline_schedule": preferences.get_pipeline_schedule(),
@@ -549,9 +520,7 @@ def get_preferences() -> dict:
             "minute_intraday_refresh_interval": preferences.get_minute_intraday_refresh_interval(),
             "limit_ladder_monitor_enabled": preferences.get_limit_ladder_monitor_enabled(),
             "depth_polling_interval": preferences.get_depth_polling_interval(),
-            "review_schedule": preferences.get_review_schedule(),
             "review_push_channels": preferences.get_review_push_channels(),
-            "review_push_mode": preferences.get_review_push_mode(),
             "recap_pipeline_auto_run": preferences.get_recap_pipeline_auto_run(),
         })
         return result
@@ -993,11 +962,6 @@ class RealtimeQuotesPrefs(BaseModel):
     realtime_quotes_enabled: bool
 
 
-class RealtimeQuoteScopePrefs(BaseModel):
-    realtime_pull_stock: bool | None = None
-    realtime_pull_etf: bool | None = None
-
-
 @router.put("/preferences/realtime-quotes")
 def update_realtime_quotes(req: RealtimeQuotesPrefs, request: Request) -> dict:
     """保存全局实时行情开关。
@@ -1053,14 +1017,6 @@ def update_realtime_quotes(req: RealtimeQuotesPrefs, request: Request) -> dict:
     return {"realtime_quotes_enabled": req.realtime_quotes_enabled, "realtime_allowed": allowed}
 
 
-@router.put("/preferences/realtime-quote-scope")
-def update_realtime_quote_scope(req: RealtimeQuoteScopePrefs) -> dict:
-    """保存盘中实时行情范围；独立于盘后管道范围。"""
-    from app.services import preferences
-    cfg = req.model_dump(exclude_none=True)
-    return preferences.set_realtime_quote_scope(cfg)
-
-
 class WatchlistGroupsInNavPrefs(BaseModel):
     watchlist_groups_in_nav: bool
 
@@ -1075,9 +1031,6 @@ def update_watchlist_groups_in_nav(req: WatchlistGroupsInNavPrefs) -> dict:
 
 class RealtimeMonitorConfigIn(BaseModel):
     sse_refresh_pages: dict[str, bool] | None = None
-    strategy_monitor_enabled: bool | None = None
-    strategy_monitor_ids: list[str] | None = None
-    screener_auto_run: bool | None = None
     minute_intraday_refresh: bool | None = None
     minute_intraday_refresh_interval: int | None = None
     # 盘中分钟增量落盘 (Expert 专有) — 交易时段常驻服务, 归实时监控配置
@@ -1088,52 +1041,17 @@ class RealtimeMonitorConfigIn(BaseModel):
 
 @router.put("/preferences/realtime-monitor")
 def update_realtime_monitor_config(req: RealtimeMonitorConfigIn, request: Request) -> dict:
-    """更新实时监控配置。策略监控统一迁移为 MonitorRule,由监控引擎评估。"""
+    """更新实时监控配置。"""
     from app.services import preferences
 
     cfg = req.model_dump(exclude_none=True)
     from app.services.user_context import current_user
     user = current_user(required=False)
-    if (user is not None and user.role != 'admin'
-            and cfg.keys() & {'strategy_monitor_enabled', 'strategy_monitor_ids', 'monitor_ext_fields'}):
-        raise HTTPException(status_code=403, detail='监控设置仅限管理员修改')
+    if user is not None and user.role != "admin" and "monitor_ext_fields" in cfg:
+        raise HTTPException(status_code=403, detail="监控设置仅限管理员修改")
     if user is not None and user.role != "admin" and cfg.keys() - preferences.PERSONAL_KEYS:
         raise HTTPException(status_code=403, detail="采集设置仅限管理员修改")
-    result = preferences.set_realtime_monitor_config(cfg)
-
-    # 策略监控开关/池变化 → 同步迁移为 type=strategy 规则 + reload 引擎
-    if req.strategy_monitor_ids is not None or req.strategy_monitor_enabled is not None:
-        try:
-            from app.services.user_runtime import runtime_for
-            from app.strategy import monitor_rules as mr_store
-            runtime = runtime_for(request)
-            monitor_engine = runtime.monitor_engine
-            strategy_engine = runtime.strategy_engine
-            data_dir = request.app.state.repo.store.data_dir
-            previous_ids = {
-                rule["strategy_id"] for rule in monitor_engine.rules.values()
-                if rule.get("type") == "strategy"
-            }
-            if preferences.get_strategy_monitor_enabled():
-                ids = preferences.get_strategy_monitor_ids()
-                names = {s["id"]: s["name"] for s in strategy_engine.list_strategies()}
-                mr_store.migrate_strategy_monitors(data_dir, ids, names)
-            else:
-                # 关闭策略监控: 停用偏好监控池迁移的规则
-                mr_store.migrate_strategy_monitors(data_dir, [], {})
-            # reload 规则到引擎
-            monitor_engine.set_rules(mr_store.load_all(data_dir))
-            active_ids = {
-                rule["strategy_id"] for rule in monitor_engine.rules.values()
-                if rule.get("type") == "strategy"
-            }
-            for strategy_id in previous_ids - active_ids:
-                monitor_engine.invalidate_strategy_state(strategy_id)
-        except Exception:
-            logger.exception("strategy monitor reload failed")
-            raise HTTPException(status_code=503, detail="策略监控配置已保存，但运行状态同步失败，请重试") from None
-
-    return result
+    return preferences.set_realtime_monitor_config(cfg)
 
 
 class PipelinePullTypesIn(BaseModel):
@@ -1149,19 +1067,6 @@ def update_pipeline_pull_types(req: PipelinePullTypesIn) -> dict:
     from app.services import preferences
     cfg = req.model_dump(exclude_none=True)
     return preferences.set_pipeline_pull_types(cfg)
-
-
-class PipelineRegimeEnabledIn(BaseModel):
-    """盘后管道是否自动计算市场环境(regime)。"""
-    pipeline_regime_enabled: bool
-
-
-@router.put("/preferences/pipeline-regime-enabled")
-def update_pipeline_regime_enabled(req: PipelineRegimeEnabledIn) -> dict:
-    """更新盘后管道 regime 自动计算开关。"""
-    from app.services import preferences
-    preferences.save({"pipeline_regime_enabled": bool(req.pipeline_regime_enabled)})
-    return {"pipeline_regime_enabled": preferences.get_pipeline_regime_enabled()}
 
 
 class RegimeBatchParamsIn(BaseModel):
@@ -1848,71 +1753,16 @@ def update_depth_polling_interval(req: DepthPollingIntervalIn, request: Request)
     return {"depth_polling_interval": interval}
 
 
-class ReviewScheduleIn(BaseModel):
-    enabled: bool
-    hour: int
-    minute: int
-
-
-@router.put("/preferences/review-schedule")
-def update_review_schedule(req: ReviewScheduleIn, request: Request) -> dict:
-    """保存定时复盘调度并立即更新 APScheduler job。
-
-    - enabled=True: 注册/更新 job(工作日定时生成复盘报告)
-    - enabled=False: 移除 job(停止定时复盘)
-    - 校验: 开启时若 AI Key 未配置则拒绝(复盘依赖 AI), 提示用户先配置。
-    - 时间下限 15:00(A股收盘), 由 preferences 层强制。
-    """
-    from app.services import preferences
-
-    if req.enabled:
-        # 复盘必须有 AI Key, 否则每日报错刷日志
-        from app import secrets_store
-        if not secrets_store.get_ai_key():
-            raise HTTPException(
-                status_code=400,
-                detail="复盘依赖 AI,请先在「设置 → AI」配置 API Key 后再开启定时复盘",
-            )
-
-    sched = preferences.set_review_schedule(req.enabled, req.hour, req.minute)
-
-    # 动态操作 APScheduler job
-    from app.jobs.daily_pipeline import REVIEW_JOB_ID, _register_review_job
-    scheduler = getattr(request.app.state, "scheduler", None)
-    if scheduler:
-        if sched["enabled"]:
-            _register_review_job(scheduler, request.app.state.repo, sched["hour"], sched["minute"])
-            logger.info("scheduled_review enabled @%02d:%02d mon-fri", sched["hour"], sched["minute"])
-        else:
-            with suppress(JobLookupError):
-                scheduler.remove_job(REVIEW_JOB_ID)
-                logger.info("scheduled_review disabled (job removed)")
-
-    return sched
-
-
 class ReviewPushIn(BaseModel):
     channels: list[str]  # 多选: feishu / wecom / custom / email; 空数组=不推送
-    mode: str | None = None  # 可选: auto=归档即推 / manual=仅显式 push; 不传则不变
 
 
 @router.put("/preferences/review-push")
 def update_review_push(req: ReviewPushIn) -> dict:
-    """复盘推送设置(渠道多选 + 触发方式)。
-
-    纯偏好, 与定时复盘 / 实时行情完全独立, 常驻可单独设置。空数组=不推送。
-    实际推送由归档端点(POST /api/market-recap/reports)与定时任务(_run_scheduled_review)
-    在归档后读取渠道列表, 并按 review_push_mode 决定是否外发:
-      - manual: 定时复盘只归档不推送, 手动保存需显式 push=true
-      - auto: 归档即推(行为与旧逻辑一致)
-    白名单外的渠道会被过滤掉, 白名单外的 mode 值回退 manual。
-    """
+    """设置四步复盘简报与晚报盘中简报共用的通知渠道。"""
     from app.services import preferences
     saved = preferences.set_review_push_channels(req.channels)
-    mode = preferences.get_review_push_mode()
-    if req.mode is not None:
-        mode = preferences.set_review_push_mode(req.mode)
-    return {"review_push_channels": saved, "review_push_mode": mode}
+    return {"review_push_channels": saved}
 
 
 class RecapPipelineAutoRunIn(BaseModel):

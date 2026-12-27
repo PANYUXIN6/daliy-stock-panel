@@ -663,7 +663,7 @@ class KlineRepository:
         """
         from app.services.heavy_job_limiter import shared_heavy_job_limiter
 
-        with shared_heavy_job_limiter.slot("exclusive"):
+        with shared_heavy_job_limiter.slot():
             try:
                 self._refresh_enriched_impl()
             except EnrichedGenerationUnavailableError as e:

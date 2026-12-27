@@ -132,8 +132,9 @@ class PipelineStageError(RuntimeError):
     异常由任务边界记录为 failed，不能在复盘与收尾尚未完成时上报成功。
     """
 
-    def __init__(self, errors: list[str]) -> None:
+    def __init__(self, errors: list[str], *, index_minute_repaired: bool = False) -> None:
         self.errors = errors
+        self.index_minute_repaired = index_minute_repaired
         super().__init__("盘后管道部分阶段失败: " + "; ".join(errors))
 
 
@@ -930,15 +931,13 @@ def _run_now(
 
     # Step 2.6: 市场环境(regime) 增量计算 — enriched 已就绪后聚合环境指标。
     # 双检测(缺口+stale)，自动补算遗漏/被覆写的日。
-    # 用户更新与自动盘后固定计算；内部旧调用保留原偏好行为。
     regime_days = 0
-    from app.services import preferences as _prefs_regime
-    regime_enabled = postmarket or with_analysis or _prefs_regime.get_pipeline_regime_enabled()
+    regime_enabled = postmarket or with_analysis
     new_regime = pl.DataFrame()
     if not regime_enabled:
         skipped.append("regime")
-        emit.task("compute_regime", "计算市场环境", "skipped", message="手动同步未启用环境计算")
-        logger.info("compute_regime skipped: user disabled (pipeline_regime_enabled=False)")
+        emit.task("compute_regime", "计算市场环境", "skipped", message="本次同步未启用环境计算")
+        logger.info("compute_regime skipped: postmarket=False and with_analysis=False")
     else:
         try:
             emit("compute_regime", 90, "计算市场环境…")
@@ -1086,6 +1085,91 @@ def _run_now(
         stage_errors.append(f"paper_settle: {e}")
         emit.finish("failed", str(e))
 
+    # Step 2.85: 盘后四指数分钟自动核验与补采（仅自动盘后执行，不依赖全市场股票分钟开关，有界非阻塞）
+    index_minute_result: dict | None = None
+    if postmarket and not evening_only and not with_analysis:
+        from app.services import ordinary_minute
+
+        if not ordinary_minute.minute_allowed(capset):
+            skipped.append("sync_index_minute")
+            index_minute_result = {
+                "status": "skipped",
+                "as_of": today.isoformat(),
+                "days": [],
+                "expected_pairs": 0,
+                "initially_complete": 0,
+                "repaired_pairs": 0,
+                "still_missing": 0,
+                "timed_out": False,
+                "gaps": [],
+                "reason": "分钟能力不可用",
+            }
+            emit.task("sync_index_minute", "核验并补采核心指数分钟 K", "skipped", message="分钟能力不可用")
+            logger.info("sync_index_minute skipped: minute capability unavailable")
+        else:
+            last_progress = {"pct": 0, "msg": "核验最近 6 个交易日核心指数分钟 K…", "logged_final": False}
+
+            def _index_minute_progress(_stage: str, pct: int, msg: str) -> None:
+                last_progress["pct"] = pct
+                last_progress["msg"] = msg
+                if pct >= 100:
+                    last_progress["logged_final"] = True
+                emit("sync_index_minute", 94, msg, stage_pct=pct, skip_log=pct < 100)
+
+            def _check_index_minute_cancel() -> None:
+                emit(
+                    "sync_index_minute",
+                    94,
+                    last_progress["msg"],
+                    stage_pct=last_progress["pct"],
+                    skip_log=True,
+                )
+
+            try:
+                emit("sync_index_minute", 94, last_progress["msg"], stage_pct=0)
+                index_minute_result = ordinary_minute.ensure_core_index_minutes(
+                    repo,
+                    capset,
+                    today,
+                    on_progress=_index_minute_progress,
+                    check_cancel=_check_index_minute_cancel,
+                )
+                if index_minute_result.get("status") == "skipped":
+                    skipped.append("sync_index_minute")
+                    emit.finish("skipped")
+                    emit.task(
+                        "sync_index_minute",
+                        "核验并补采核心指数分钟 K",
+                        "skipped",
+                        message=index_minute_result.get("reason") or "已跳过",
+                    )
+                else:
+                    if (index_minute_result.get("repaired_pairs") or 0) > 0:
+                        _invalidate("minute")
+                    if not last_progress["logged_final"]:
+                        emit(
+                            "sync_index_minute",
+                            94,
+                            ordinary_minute.format_index_minute_summary(index_minute_result),
+                            stage_pct=100,
+                        )
+                    emit.finish()
+            except Exception as e:  # noqa: BLE001 -- 非阻塞阶段，失败只记告警与摘要，不计入 stage_errors；取消信号为 BaseException 继续向上传播
+                logger.warning("sync_index_minute failed (non-blocking): %s", e, exc_info=True)
+                index_minute_result = {
+                    "status": "error",
+                    "as_of": today.isoformat(),
+                    "days": [],
+                    "expected_pairs": 0,
+                    "initially_complete": 0,
+                    "repaired_pairs": 0,
+                    "still_missing": 0,
+                    "timed_out": False,
+                    "gaps": [],
+                    "reason": str(e),
+                }
+                emit.finish("failed", str(e))
+
     # Step 2.9: 分钟 K 同步(可选) — 未启用或无 capability 时静默跳过(不 emit)
     from app.services import preferences
     minute_on = preferences.get_minute_sync_enabled() and not with_analysis
@@ -1145,12 +1229,16 @@ def _run_now(
         "integrity_issues": len(integrity_issues),
         "skipped_stages": skipped,
         "stage_errors": stage_errors,
+        **({"index_minute": index_minute_result} if index_minute_result is not None else {}),
         **({"postmarket_date": today.isoformat(), "readiness": readiness} if postmarket else {}),
     }
 
     # 阶段失败时保留已写入数据，由任务边界刷新读取方并如实记录失败。
     if stage_errors:
-        raise PipelineStageError(stage_errors)
+        repaired_index_minute = bool(
+            isinstance(index_minute_result, dict) and (index_minute_result.get("repaired_pairs") or 0) > 0
+        )
+        raise PipelineStageError(stage_errors, index_minute_repaired=repaired_index_minute)
 
     if with_analysis:
         from app.services.sentiment_observations import analysis_readiness
@@ -1381,168 +1469,6 @@ def _run_tracked(fn, job_label: str) -> bool:
     return run_tracked_sync(fn, job_label)
 
 
-# ================================================================
-# 定时复盘 (AI 大盘复盘报告)
-# ================================================================
-
-REVIEW_JOB_ID = "scheduled_review"
-
-
-async def _run_scheduled_review(repo) -> None:
-    """Run the saved admin-owned schedule under its immutable account identity."""
-    from app.services.auth import get_store
-    from app.services.user_context import UserContext, user_scope
-    schedule = _prefs.get_review_schedule()
-    if not schedule["enabled"]:
-        return
-    store = get_store(repo.store.data_dir)
-    owner_id = schedule.get("owner_id")
-    if not owner_id:
-        owner_id = store.first_admin_id()
-        if not owner_id:
-            return
-        # Legacy schedules belong only to the persisted initial administrator.
-        _prefs.save({"review_schedule": {**schedule, "owner_id": owner_id}})
-    owner = store.get_user(owner_id)
-    if not owner or not owner["is_active"] or owner["role"] != "admin":
-        return
-    with user_scope(UserContext(owner["id"], owner["role"], repo.store.data_dir)):
-        await _run_scheduled_review_for_owner(repo)
-
-
-async def _run_scheduled_review_for_owner(repo) -> None:
-    """定时复盘 job: 流式生成复盘 → 实时推 SSE(开着页面可见) → 落盘归档 → 推飞书。
-
-    与手动「生成复盘」体验一致: 流式事件经 quote_service.push_review_event →
-    /api/intraday/stream 的 review_progress 事件 → 前端 reviewStore, 用户开着复盘页
-    即可看到报告边生成边显示, 切走再回来也能看到生成中/已生成。
-    LLM 偶发断流(peer closed connection)时自动重试最多 2 次。
-    任何异常都吞掉只记日志, 绝不影响调度器主循环。
-    """
-    from app.services.trading_day import is_trading_day
-    if is_trading_day() is not True:
-        return
-
-    import json
-
-    try:
-        from app import secrets_store as ss
-        from app.services import market_recap_reports
-
-        # AI Key 未配置时跳过(避免每日报错刷日志)
-        if not ss.get_ai_key():
-            logger.info("scheduled review skipped: AI key not configured")
-            return
-
-        app_state = _get_app_state()
-        quote_service = getattr(app_state, "quote_service", None) if app_state else None
-        depth_service = getattr(app_state, "depth_service", None) if app_state else None
-
-        content, meta = await _stream_review_with_retry(repo, quote_service, depth_service)
-        if not content:
-            logger.warning("scheduled review produced no content (meta=%s)", meta)
-            # 通知前端进入 error 态(若有页面在听)
-            if quote_service:
-                quote_service.push_review_event(json.dumps(
-                    {"type": "error", "message": "复盘生成失败,请稍后手动重试"},
-                    ensure_ascii=False))
-            return
-
-        # Recheck after model latency: a disabled/demoted owner cannot publish.
-        from app.services.auth import get_store
-        from app.services.user_context import current_user
-        owner = get_store(repo.store.data_dir).get_user(current_user().id)
-        if not owner or not owner["is_active"] or owner["role"] != "admin":
-            return
-        # 落盘: 与手动生成完全相同的归档格式
-        market_recap_reports.save_report({
-            "as_of": meta.get("as_of"),
-            "focus": "",
-            "content": content,
-            "summary": meta.get("summary", ""),
-            "emotion_score": meta.get("emotion_score"),
-            "emotion_label": meta.get("emotion_label", ""),
-            "system_prompt": meta.get("system_prompt"),
-        })
-        from app.services.shared_runtime import publish_data_update
-        publish_data_update(repo.store.data_dir, ["review"], private=True)
-        logger.info("scheduled review saved: as_of=%s", meta.get("as_of"))
-
-        # 通知前端: 生成完成且已归档(archived=true 让前端只刷新列表, 不重复归档)
-        if quote_service:
-            quote_service.push_review_event(json.dumps(
-                {"type": "done", "archived": True}, ensure_ascii=False))
-
-        # 推送门控: review_push_mode=manual 时定时复盘只归档不推送,
-        # 由用户对当日报告显式确认后才推; auto 时保持既有自动推送行为。
-        # 失败静默降级, 不影响已归档的报告。
-        if _prefs.get_review_push_mode() == "auto":
-            _maybe_push_review(content, meta)
-    except Exception as e:
-        logger.exception("scheduled review failed: %s", e)
-        # 兜底: 异常时通知前端停止「生成中」状态, 避免页面卡在 streaming
-        with suppress(Exception):
-            app_state = _get_app_state()
-            qs = getattr(app_state, "quote_service", None) if app_state else None
-            if qs:
-                import json as _json
-                qs.push_review_event(_json.dumps(
-                    {"type": "error", "message": "复盘生成异常,请稍后手动重试"},
-                    ensure_ascii=False))
-
-
-async def _stream_review_with_retry(repo, quote_service, depth_service) -> tuple[str, dict]:
-    """流式生成复盘, 每个事件推 SSE + 累积内容。LLM 断流时最多重试 2 次。
-
-    返回 (content, meta)。重试时推一个 retry 事件让前端清空已累积内容重新开始。
-    只有收到 done 才返回内容；耗尽重试抛错，残文不归档或推送。
-    """
-    import asyncio
-    import json
-
-    from app.services.market_recap import recap_market_stream
-
-    max_attempts = 3  # 初次 + 2 次重试
-    for attempt in range(1, max_attempts + 1):
-        content_parts = []  # 每次重试重新累积
-        last_meta: dict = {}
-        try:
-            async for evt_json in recap_market_stream(repo, quote_service, depth_service):
-                evt = json.loads(evt_json)
-                t = evt.get("type")
-
-                # 推给前端(让开着页面的用户实时看到, 与手动一致)
-                if quote_service:
-                    quote_service.push_review_event(evt_json)
-
-                if t == "meta":
-                    last_meta = evt
-                elif t == "delta" and evt.get("content"):
-                    content_parts.append(evt["content"])
-                elif t == "error":
-                    logger.warning("scheduled review stream error (attempt %d/%d): %s",
-                                   attempt, max_attempts, evt.get("message"))
-                    break  # 触发重试
-                elif t == "done":
-                    # 正常完成
-                    return "".join(content_parts), last_meta
-        except Exception as e:  # noqa: BLE001
-            # LLM 断流等异常(httpx.RemoteProtocolError)落到这里
-            logger.warning("scheduled review stream exception (attempt %d/%d): %s",
-                           attempt, max_attempts, e)
-
-        # 失败: 决定是否重试
-        if attempt < max_attempts:
-            logger.info("scheduled review retrying in 3s (attempt %d → %d)", attempt, attempt + 1)
-            # 通知前端: 即将重试, 清空已累积内容重新开始
-            if quote_service:
-                quote_service.push_review_event(json.dumps(
-                    {"type": "retry", "attempt": attempt + 1}, ensure_ascii=False))
-            await asyncio.sleep(3)
-
-    raise RuntimeError("复盘生成未正常完成，重试次数已耗尽")
-
-
 def push_review_channels(
     content: str,
     meta: dict | None = None,
@@ -1575,9 +1501,7 @@ def push_review_channels(
         return {"pushed": False, "channels": []}
 
     meta = dict(meta or {})
-    emotion = f"{meta.get('emotion_label') or ''}".strip()
-    as_of = meta.get("as_of") or ""
-    subtitle = meta.get("subtitle") or (as_of + (f" · 情绪 {emotion}" if emotion else ""))
+    subtitle = meta.get("subtitle") or meta.get("as_of") or ""
 
     results: list[dict[str, str]] = []
     for ch in channels:
@@ -1650,45 +1574,6 @@ def push_review_channels(
     }
 
 
-def _maybe_push_review(content: str, meta: dict) -> None:
-    """复盘报告归档后, 按 review_push_channels 选定的外部工具逐个推送完整报告。
-
-    定时生成与手动生成共用本函数 (手动归档端点 POST /api/market-recap/reports 也会调用)。
-    channels 为空则不推送; 复用监控中心的全局外部渠道配置。
-    推送失败静默降级 (Webhook 是辅助通道), 不影响已归档的报告。
-    """
-    from app.services.user_context import current_user
-
-    if current_user(required=False) is None:
-        return
-    try:
-        push_review_channels(content, meta)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("review push error: %s", e)
-
-
-def _register_review_job(scheduler, repo, hour: int, minute: int) -> None:
-    """注册/更新定时复盘 job(工作日 mon-fri, Asia/Shanghai)。
-
-    供 start_scheduler(启动时) 和 settings API(改时间时) 共用。
-    用 replace_existing=True, 重复注册只更新 trigger。
-
-    注意: _run_scheduled_review 是协程函数, 必须把函数对象本身(配合 args)传给
-    add_job, 而非用 lambda 包裹 —— 否则 APScheduler 会把 lambda 当同步函数在线程池
-    执行, 仅得到一个未 await 的协程对象, 复盘实际不会运行。
-    """
-    scheduler.add_job(
-        _run_scheduled_review,
-        args=[repo],
-        trigger=CronTrigger(day_of_week="mon-fri",
-                            hour=hour, minute=minute,
-                            timezone="Asia/Shanghai"),
-        id=REVIEW_JOB_ID,
-        misfire_grace_time=7200,  # 复盘非关键, 允许 2 小时内补跑
-        replace_existing=True,
-    )
-
-
 def _sync_recap_boards(repo, *, prefetch=None, target_date: _date | None = None) -> dict:
     from app.services import auction_benchmark, dragon_tiger, trading_day
     if trading_day.is_trading_day(data_dir=repo.store.data_dir) is not True:
@@ -1730,7 +1615,7 @@ def _sync_recap_boards(repo, *, prefetch=None, target_date: _date | None = None)
 
 
 def start_scheduler(repo: KlineRepository) -> AsyncIOScheduler:
-    """基础维护、交易日 16:00 盘后管道和用户启用的 AI 复盘。"""
+    """基础维护与交易日 16:00 盘后管道。"""
     from app.services import preferences
     inst_sched = preferences.get_instruments_schedule()
 
@@ -1837,16 +1722,6 @@ def start_scheduler(repo: KlineRepository) -> AsyncIOScheduler:
         misfire_grace_time=600,
         replace_existing=True,
     )
-
-    # 定时复盘 (AI 大盘复盘报告): 工作日到点自动生成并归档。
-    # 默认关闭 —— 仅当用户在复盘页开启时才注册 job。
-    # 复用 recap_market_once(非流式) + market_recap_reports.save_report(落盘)。
-    # quote_service / depth_service 通过 _get_app_state() 延迟取用。
-    review_sched = preferences.get_review_schedule()
-    if review_sched["enabled"]:
-        _register_review_job(scheduler, repo, review_sched["hour"], review_sched["minute"])
-        logger.info("scheduled_review enabled @%02d:%02d mon-fri",
-                    review_sched["hour"], review_sched["minute"])
 
     scheduler.start()
     logger.info("scheduler started; instruments@%02d:%02d; postmarket@%02d:%02d Asia/Shanghai",

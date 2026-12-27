@@ -15,7 +15,6 @@ import httpx
 import polars as pl
 import pytest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
 from app.enriched_generation import EnrichedPublication, get_enriched_generation
 from app.tickflow.repository import DataStore, KlineRepository, _partition_files_in_range
@@ -141,24 +140,94 @@ def test_enriched_publication_commit_releases_lease_under_lock_and_keeps_idempot
 # ── 2. Main / CORS / OpenAPI / Dual-process Snapshot / Data Clear ────────
 
 
-def test_openapi_tier_a_does_not_mutate_cached_schema():
-    from app.main import create_app
+def test_application_lifespan_shutdown_cancels_background_recap_tasks(tmp_path: Path, monkeypatch):
+    """collector lifespan 退出时应在 scheduler.shutdown 之后取消并回收在途四步复盘后台任务。"""
+    from app import main as main_mod
+    from app import watchdog as watchdog_mod
+    from app.config import settings
+    from app.jobs import daily_pipeline
+    from app.services import (
+        depth_service,
+        evening_report_jobs,
+        ext_presets,
+        ext_pull,
+        minute_refresh,
+        ordinary_minute,
+        quote_service,
+        shared_runtime,
+        trading_day,
+        wecom_bot_service,
+    )
+    from app.tickflow.capabilities import CapabilitySet
+    from app.tickflow.repository import KlineRepository
 
-    app = create_app("collector")
-    full_count_before = len(app.openapi()["paths"])
-    client = TestClient(app)
-    # 直接调 openapi_contract_view 路由，避免依赖登录态中间件
-    tier_a_route = next(r for r in app.routes if getattr(r, "path", None) == "/api/openapi.json")
-    resp_a = asyncio.run(tier_a_route.endpoint(tier="a"))
-    body_a = json.loads(resp_a.body)
-    assert body_a.get("x-tier") == "a"
-    assert len(body_a["paths"]) < full_count_before
-    # 全局 app.openapi() 缓存未被原地污染
-    assert len(app.openapi()["paths"]) == full_count_before
-    assert "x-tier" not in app.openapi()
-    resp_all = asyncio.run(tier_a_route.endpoint(tier="all"))
-    assert len(json.loads(resp_all.body)["paths"]) == full_count_before
-    client.close()
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(KlineRepository, "refresh_cache", lambda self, background=False: None)
+    monkeypatch.setattr(main_mod, "detect_capabilities", lambda: CapabilitySet())
+    monkeypatch.setattr(quote_service.QuoteService, "boot_check", lambda self: None)
+    monkeypatch.setattr(quote_service.QuoteService, "stop", lambda self: None)
+    monkeypatch.setattr(depth_service.DepthService, "boot_check", lambda self: None)
+    monkeypatch.setattr(depth_service.DepthService, "start_polling", lambda self: None)
+    monkeypatch.setattr(depth_service.DepthService, "stop_polling", lambda self: None)
+    monkeypatch.setattr(minute_refresh.MinuteRefreshService, "start", lambda self: None)
+    monkeypatch.setattr(minute_refresh.MinuteRefreshService, "stop", lambda self: None)
+    monkeypatch.setattr(wecom_bot_service.WecomBotService, "boot_check", lambda self: None)
+    monkeypatch.setattr(wecom_bot_service.WecomBotService, "stop", lambda self: None)
+    monkeypatch.setattr(ordinary_minute.OrdinaryMinuteService, "start", lambda self: None)
+    monkeypatch.setattr(ordinary_minute.OrdinaryMinuteService, "stop", lambda self: None)
+    monkeypatch.setattr(trading_day, "sync_calendar", lambda _d: {"updated": False})
+    monkeypatch.setattr(daily_pipeline, "run_scheduled_instruments_sync", lambda _r: None)
+    monkeypatch.setattr(shared_runtime, "publish_quotes", lambda _qs: None)
+    monkeypatch.setattr(main_mod, "start_backend_extensions", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ext_pull.pull_scheduler, "start", lambda _d: None)
+    monkeypatch.setattr(ext_pull.pull_scheduler, "refresh", lambda _d: None)
+    monkeypatch.setattr(ext_pull.pull_scheduler, "stop", lambda: None)
+
+    async def _noop_presets(_d):
+        return None
+
+    async def _noop_wd_stop():
+        return None
+
+    monkeypatch.setattr(ext_presets, "ensure_builtin_presets", _noop_presets)
+    monkeypatch.setattr(
+        watchdog_mod, "start_watchdog", lambda _s, _r: SimpleNamespace(stop=_noop_wd_stop),
+    )
+
+    events: list[str] = []
+
+    class _StubScheduler:
+        def shutdown(self, wait: bool = False) -> None:
+            events.append(f"scheduler_shutdown:{wait}")
+
+    monkeypatch.setattr(daily_pipeline, "start_scheduler", lambda _r: _StubScheduler())
+
+    async def _run():
+        app = main_mod.create_app("collector")
+        blocker = asyncio.Event()
+        cancelled_observed = False
+
+        async def _recap_worker():
+            nonlocal cancelled_observed
+            try:
+                await blocker.wait()
+            except asyncio.CancelledError:
+                cancelled_observed = True
+                events.append("recap_cancelled")
+                raise
+
+        async with main_mod._application_lifespan(app):
+            task = asyncio.create_task(_recap_worker(), name="recap-lifespan-test")
+            evening_report_jobs._BACKGROUND_RECAP_TASKS.add(task)
+            task.add_done_callback(evening_report_jobs._BACKGROUND_RECAP_TASKS.discard)
+            await asyncio.sleep(0)
+
+        assert cancelled_observed is True
+        assert task.cancelled()
+        assert not evening_report_jobs._BACKGROUND_RECAP_TASKS
+        assert events == ["scheduler_shutdown:False", "recap_cancelled"]
+
+    asyncio.run(_run())
 
 
 def test_cors_is_outermost_and_options_not_forwarded(tmp_path: Path):
@@ -535,7 +604,6 @@ def test_settings_schedule_route_fallback_and_secret_migration(tmp_path: Path, m
 def test_auth_wal_mode_pbkdf2_outside_write_lock_limiter_and_bg_cache(tmp_path: Path, monkeypatch):
     from app.services import auth as auth_mod
     from app.services import heavy_job_limiter as hjl
-    from app.services import preferences
     from app.services.auth import AuthStore
     from app.services.user_runtime import UserRuntimeRegistry, invalidate_background_active_cache
     from app.strategy import monitor_rules
@@ -571,7 +639,7 @@ def test_auth_wal_mode_pbkdf2_outside_write_lock_limiter_and_bg_cache(tmp_path: 
 
     # 2. HeavyJobLimiter 内存采样在锁外且按 _MEMORY_POLL_S 独立节流
     mem_calls = 0
-    limiter = hjl.HeavyJobLimiter(capacity=1, cancel_poll_interval=0.01)
+    limiter = hjl.HeavyJobLimiter(cancel_poll_interval=0.01)
     monkeypatch.setattr(hjl, "_MEMORY_POLL_S", 2.0)
 
     def fake_mem_ok() -> bool:
@@ -593,7 +661,7 @@ def test_auth_wal_mode_pbkdf2_outside_write_lock_limiter_and_bg_cache(tmp_path: 
     monkeypatch.setattr(hjl, "_memory_admission_ok", fake_mem_ok)
     cancel = threading.Event()
     threading.Timer(0.08, cancel.set).start()
-    assert limiter.acquire("normal", timeout=1.0, cancel_event=cancel) is False
+    assert limiter.acquire(timeout=1.0, cancel_event=cancel) is False
     # 80ms 内以 10ms 轮询 cancel_event，但内存采样受 2.0s 节流仅调用 1 次
     assert mem_calls == 1
 
@@ -606,7 +674,6 @@ def test_auth_wal_mode_pbkdf2_outside_write_lock_limiter_and_bg_cache(tmp_path: 
         return users
     monkeypatch.setattr(auth_mod, "get_store", lambda _r: SimpleNamespace(list_active_users=list_users))
     monkeypatch.setattr(monitor_rules, "load_all", lambda _r: [])
-    monkeypatch.setattr(preferences, "get_strategy_monitor_enabled", lambda: False)
     reg = UserRuntimeRegistry(SimpleNamespace(repo=SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))))
     assert reg.background_active() == []
     assert reg.background_active() == []
@@ -639,7 +706,6 @@ def test_daily_pipeline_orphan_enriched_and_optional_etf_laggard_isolation(tmp_p
         monkeypatch.setattr(preferences, "get_pipeline_pull_a_share", lambda: True)
         monkeypatch.setattr(preferences, "get_pipeline_pull_index", lambda: True)
         monkeypatch.setattr(preferences, "get_pipeline_pull_etf", lambda: True)
-        monkeypatch.setattr(preferences, "get_pipeline_regime_enabled", lambda: True)
         monkeypatch.setattr(preferences, "get_minute_sync_enabled", lambda: False)
         monkeypatch.setattr(preferences, "get_adj_factor_provider", lambda: "tickflow")
         monkeypatch.setattr("app.services.integrity_check.repair_known_data", lambda *a, **kw: None)

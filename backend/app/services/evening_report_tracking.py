@@ -14,8 +14,11 @@ import polars as pl
 
 from app.market_time import cn_now
 from app.services.evening_report_rules import SELECTION_POLICY_VERSION
-from app.services.evening_report_start_study import is_live_original
-from app.services.evening_report_store import EveningReportStore, discard_stale_abnormal_move
+from app.services.evening_report_store import (
+    EveningReportStore,
+    discard_stale_abnormal_move,
+    is_live_original,
+)
 from app.services.trading_day import calendar_status
 from app.services.user_context import current_user
 

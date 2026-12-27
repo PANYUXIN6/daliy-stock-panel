@@ -64,6 +64,11 @@ def read_json(path: Path) -> dict | None:
         return None
 
 
+def is_live_original(report: dict) -> bool:
+    # 盘后已提交的 D 日任务可在午夜后定稿。
+    return report.get('kind') == 'original' and report.get('mode', 'live') == 'live'
+
+
 def discard_stale_abnormal_move(observation: dict) -> None:
     """只在读取副本上淘汰过期的异动快照。"""
     move = observation.get('abnormal_move')
@@ -78,8 +83,26 @@ def report_view(report: dict) -> dict:
               'scope_version', 'selection_policy_version', 'disclaimer', 'summary', 'market', 'records', 'selected', 'limitations',
               'events', 'late_generation', 'recovery_note', 'storage_version', 'retention', 'as_of',
               'wave_rule', 'wave_starts', 'dip_rule_version', 'regime_route', 'mindset_decision', 'market_eye_ref',
-              'abnormal_ecology', 'branches', 'attack_rule_version', 'variable_definitions', 'industry_status')
+              'abnormal_ecology', 'branches', 'attack_rule_version', 'variable_definitions', 'industry_status',
+              'consolidation_watch')
     result = {key: report[key] for key in fields if key in report}
+    watch = result.get('consolidation_watch')
+    if isinstance(watch, dict):
+        copied_watch = dict(watch)
+        if isinstance(watch.get('summary'), dict):
+            copied_watch['summary'] = dict(watch['summary'])
+        if isinstance(watch.get('items'), list):
+            copied_items = []
+            for item in watch['items']:
+                if isinstance(item, dict):
+                    copied_item = dict(item)
+                    if isinstance(item.get('risks'), list):
+                        copied_item['risks'] = list(item['risks'])
+                    copied_items.append(copied_item)
+                else:
+                    copied_items.append(item)
+            copied_watch['items'] = copied_items
+        result['consolidation_watch'] = copied_watch
     result['records'] = [row for row in report.get('records', []) if row.get('selected')]
     result['statistics'] = dict(report.get('statistics', {}))
     provenance = report.get('provenance', {})
@@ -160,7 +183,16 @@ class EveningReportStore:
             return None
         if refresh_moves:
             from app.services.abnormal_moves import refresh_report_moves
-            refresh_report_moves(self.root.parent, day, result["records"])
+            watch = result.get('consolidation_watch')
+            consolidation_items = (
+                watch['items']
+                if isinstance(watch, dict) and isinstance(watch.get('items'), list) and watch['items']
+                else None
+            )
+            refresh_report_moves(
+                self.root.parent, day, result["records"],
+                consolidation_items=consolidation_items,
+            )
         return result
 
     def has_original(self, day: str) -> bool:

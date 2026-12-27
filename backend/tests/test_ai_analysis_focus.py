@@ -7,9 +7,6 @@ from app.services.concept_rotation_analyzer import (
 from app.services.financial_analyzer import (
     _build_user_prompt as build_financial_user_prompt,
 )
-from app.services.market_recap import (
-    _build_user_prompt as build_recap_user_prompt,
-)
 from app.services.stock_analyzer import (
     _build_user_prompt as build_stock_user_prompt,
 )
@@ -41,7 +38,6 @@ def test_all_focus_enabled_analyzers_share_the_priority_contract() -> None:
     prompts = [
         build_stock_user_prompt([], {}, {}, 10.0, "600000.SH", focus),
         build_financial_user_prompt({}, "600000.SH", focus),
-        build_recap_user_prompt({}, [], focus),
         build_rotation_user_prompt({}, {}, 12, [], focus),
     ]
 
@@ -55,7 +51,6 @@ def test_empty_focus_does_not_add_focus_section() -> None:
     prompts = [
         build_stock_user_prompt([], {}, {}, 10.0, "600000.SH", ""),
         build_financial_user_prompt({}, "600000.SH", ""),
-        build_recap_user_prompt({}, [], ""),
         build_rotation_user_prompt({}, {}, 12, [], ""),
     ]
 

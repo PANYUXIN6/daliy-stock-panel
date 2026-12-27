@@ -71,13 +71,6 @@ class Settings(BaseSettings):
     # 299.6s 慢于串行 — 默认 1 (串行)。保留开关供配合 POLARS_MAX_THREADS 调优实验。
     strategy_run_all_workers: int = 1
 
-    # 未指定 background 的 run_all 渐进式返回: HTTP 同步等待时限 (秒)。
-    # 页面日线请求使用 background=true，立即返回任务编号，不使用此时限。
-    # 策略按历史耗时升序执行,
-    # 到点后已算完的随响应返回, 未算完的转后台继续算并逐个写入策略缓存,
-    # 前端轮询 cached-summary 点亮卡片。0 = 关闭 (整段阻塞, 旧行为)。
-    strategy_run_all_first_return_s: float = 15.0
-
     # Optional complete override for the built-in administrator on an empty database.
     # Legacy AUTH_PASSWORD has no authority.
     auth_admin_username: str = ""
@@ -114,8 +107,6 @@ class Settings(BaseSettings):
             raise ValueError("watchdog_failure_threshold must be >= 1")
         if self.strategy_run_all_workers < 1:
             raise ValueError("strategy_run_all_workers must be >= 1")
-        if self.strategy_run_all_first_return_s < 0:
-            raise ValueError("strategy_run_all_first_return_s must be >= 0")
         return self
 
     @property

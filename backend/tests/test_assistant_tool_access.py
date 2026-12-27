@@ -103,7 +103,6 @@ async def test_queued_local_tool_rechecks_latest_permissions(actors, monkeypatch
 def _model_script(monkeypatch, tool_name: str, captures: list[dict[str, Any]]) -> None:
     """只有模型流是模拟的；权限、会话、确认与自选持久化均走真实实现。"""
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
-    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda provider=None: False)
 
     async def fake_round(messages, tool_schemas, **kwargs):
         captures.append({
@@ -242,7 +241,6 @@ async def test_all_tools_can_be_disabled_without_sending_an_empty_tools_paramete
     # 本用例只验证权限清单与空 tools 协议，成本边界由独立计费测试覆盖。
     monkeypatch.setattr(ai_provider, "prepare_metered_call", lambda **kwargs: None)
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
-    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda provider=None: False)
 
     with user_scope(owners["guest"]):
         assert assistant_tools.build_tool_schemas() == []

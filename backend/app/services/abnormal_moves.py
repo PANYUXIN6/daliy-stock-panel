@@ -25,6 +25,7 @@ from app.indicators.abnormal_rules import (
     benchmark_key,
     positive,
     project_headroom,
+    project_next_day_headroom,
     replay,
 )
 from app.indicators.pipeline import current_benchmark_returns
@@ -276,8 +277,86 @@ def _metadata(root):
     return {r["symbol"]: r for r in pl.read_parquet(path).iter_rows(named=True)} if path.is_file() else {}
 
 
-def refresh_report_moves(root, day, records):
-    targets = []
+ABNORMAL_RISK_LABELS = frozenset({
+    "严重异动",
+    "一般异动",
+    "重点监控期间",
+    "严重异动接近",
+    "次日涨停触及严重异动",
+    "严重异动空间受限",
+})
+
+
+def abnormal_risk_notes(
+    move: dict | None,
+    board: str | None = None,
+    *,
+    include_severe: bool = True,
+) -> list[str]:
+    """根据异动推演结果生成统一风险提示文案（供晚报主线观察、P 池生成与历史视图补数共用）。"""
+    if not move:
+        return []
+    risks: list[str] = []
+    status = move.get("status")
+    if include_severe and status == "severe_triggered":
+        risks.append("严重异动")
+    elif status == "ordinary_triggered":
+        risks.append("一般异动")
+    if include_severe and (move.get("key_monitoring") or {}).get("active"):
+        risks.append("重点监控期间")
+    windows = move.get("windows") or {}
+    if any(0.7 <= (windows.get(k) or {}).get("closeness", 0) < 1 for k in ("10d", "30d", "same_dir_10d")):
+        risks.append("严重异动接近")
+    headroom = move.get("next_day_headroom") or {}
+    if headroom.get("status") == "known":
+        half_limit = 0.10 if board == "chinext" else 0.05
+        severe_hd = headroom.get("severe_headroom_pct")
+        if headroom.get("d1_limit_triggers_severe"):
+            risks.append("次日涨停触及严重异动")
+        elif (
+            isinstance(severe_hd, (int, float))
+            and not isinstance(severe_hd, bool)
+            and isfinite(severe_hd)
+            and severe_hd < half_limit
+        ):
+            risks.append("严重异动空间受限")
+    return risks
+
+
+def sync_abnormal_risks(
+    risks: Sequence[str] | None,
+    move: dict | None,
+    board: str | None = None,
+) -> list[str]:
+    """用最新异动结果替换风险列表中的异动提示，保留财务/高砸盘/MA5 等非异动提示。"""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for text in risks or ():
+        if text and text not in ABNORMAL_RISK_LABELS and text not in seen:
+            seen.add(text)
+            merged.append(text)
+    for text in abnormal_risk_notes(move, board):
+        if text not in seen:
+            seen.add(text)
+            merged.append(text)
+    return merged
+
+
+def _should_replace_move(old_move: dict | None, new_move: dict) -> bool:
+    move = old_move or {}
+    # 缺逐日完整性标记的定稿，须有完整回放或原有缺口证据才替换展示值。
+    return bool(
+        not move
+        or new_move.get("history_complete")
+        or move.get("history_complete") is False
+        or move.get("status") in ("pending_benchmark", "data_gap")
+        or move.get("price_gap")
+        or move.get("turnover_status") == "data_gap"
+    )
+
+
+def refresh_report_moves(root, day, records, *, consolidation_items: list[dict] | None = None):
+    record_targets = []
     for row in records:
         obs = row.get("observation")
         if not obs:
@@ -285,28 +364,63 @@ def refresh_report_moves(root, day, records):
         discard_stale_abnormal_move(obs)
         move = obs.get("abnormal_move")
         if (not move or not move.get("history_complete")) and benchmark_key(row["symbol"], row.get("name")):
-            targets.append(row)
-    if not targets:
+            record_targets.append(row)
+    p_targets = []
+    for item in consolidation_items or ():
+        if not isinstance(item, dict) or not item.get("symbol"):
+            continue
+        had_move = item.get("abnormal_move") is not None
+        discard_stale_abnormal_move(item)
+        if had_move and "abnormal_move" not in item:
+            item["abnormal_move"] = None
+            item["risks"] = sync_abnormal_risks(item.get("risks"), None, item.get("board"))
+        move = item.get("abnormal_move")
+        if (not move or not move.get("history_complete")) and benchmark_key(item["symbol"], item.get("name")):
+            p_targets.append(item)
+    if not record_targets and not p_targets:
         return
     try:
-        days = [d for d in calendar_status(root).get("days", []) if d <= day]
+        all_days = calendar_status(root).get("days", [])
+        days = [d for d in all_days if d <= day]
         if not days or days[-1] != day:
             return
+        next_trade_date = next((d for d in all_days if d > day), None)
         meta = _metadata(root)
-        results = daily_states(root, days, [(r["symbol"], str(meta.get(r["symbol"], {}).get("listing_date") or ""))
-                                           for r in targets])
+        unique_syms = sorted({r["symbol"] for r in record_targets} | {it["symbol"] for it in p_targets})
+        results = daily_states(
+            root,
+            days,
+            [(sym, str(meta.get(sym, {}).get("listing_date") or "")) for sym in unique_syms],
+        )
     except (OSError, ValueError, pl.exceptions.PolarsError) as exc:
         logger.warning("晚报 %s 异动补算输入不可用: %s", day, exc)
         return
-    for row in targets:
+    for row in record_targets:
         pair = results.get(row["symbol"])
-        if pair and pair[1]:
-            move = row["observation"].get("abnormal_move") or {}
-            # 缺逐日完整性标记的定稿，须有完整回放或原有缺口证据才替换展示值。
-            if (not move or pair[1]["history_complete"] or move.get("history_complete") is False
-                    or move["status"] in ("pending_benchmark", "data_gap")
-                    or move.get("price_gap") or move.get("turnover_status") == "data_gap"):
-                row["observation"]["abnormal_move"] = pair[1]
+        if pair and pair[1] and _should_replace_move(row["observation"].get("abnormal_move"), pair[1]):
+            row["observation"]["abnormal_move"] = pair[1]
+    for item in p_targets:
+        sym = item["symbol"]
+        pair = results.get(sym)
+        if pair and pair[1] and _should_replace_move(item.get("abnormal_move"), pair[1]):
+            state, new_move = pair
+            refreshed = dict(new_move)
+            has_day_qfq = (
+                new_move.get("as_of") == day
+                and bool(state.bases)
+                and positive(state.prev_stock)
+            )
+            qfq_close = state.prev_stock if has_day_qfq else None
+            raw_close = item.get("raw_close") if positive(item.get("raw_close")) else None
+            refreshed["next_day_headroom"] = project_next_day_headroom(
+                state,
+                next_trade_date,
+                qfq_close,
+                raw_close,
+                symbol=sym,
+            )
+            item["abnormal_move"] = refreshed
+            item["risks"] = sync_abnormal_risks(item.get("risks"), refreshed, item.get("board"))
 
 
 def build_overview(repo, quote_service=None, *, min_closeness=.5, limit=200, background=False,

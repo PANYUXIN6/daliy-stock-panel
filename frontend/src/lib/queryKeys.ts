@@ -144,10 +144,8 @@ export const QK = {
   alertsTotal:          ['alerts-total'] as const,
 
   // AI 大盘复盘
-  reviewPrompt:         (userId: string) => ['review-prompt', userId] as const,
   reviewPublication:    (date?: string) => ['review-publication', date ?? 'today'] as const,
   dragonTiger:          (date?: string) => ['dragon-tiger', date ?? 'latest'] as const,
-  reviewReports:        ['review-reports'] as const,
   recapPipelineSummary: (date?: string) => ['recap-pipeline-summary', date ?? 'latest'] as const,
   recapPipelineArchive: (date?: string) => ['recap-pipeline-archive', date ?? 'latest'] as const,
   recapPipelineDates:   ['recap-pipeline-dates'] as const,
@@ -222,7 +220,7 @@ export const DATASET_QUERY_PREFIXES: Record<string, readonly string[]> = {
   regime: ['overview-market', 'regime-history', 'regime-observations', 'regime-latest', 'regime-states', 'regime-coverage', 'regime-phases', 'regime-mainline'],
   mainline: ['regime-mainline', 'regime-phases'],
   ext_data: ['ext-series', 'sector-review', 'ext-data', 'ext-data-rows', 'ext-data-schema-all', 'dimension-members', 'dimension-intraday', 'market-snapshot', 'watchlist-enriched', 'kline', 'kline-latest', 'kline-batch', 'screener-kline-batch', 'screener-cached', 'rps-rotation', 'sector-rotation'],
-  review: ['review-publication', 'review-reports', 'recap-pipeline-summary', 'recap-pipeline-archive', 'recap-pipeline-dates', 'recap-memories'],
+  review: ['review-publication', 'recap-pipeline-summary', 'recap-pipeline-archive', 'recap-pipeline-dates', 'recap-memories'],
   dragon_tiger: ['dragon-tiger'],
   auction_snapshot: ['auction-board'],
   auction_benchmark: ['auction-benchmark', 'auction-board'],

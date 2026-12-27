@@ -634,14 +634,6 @@ def extras_caps() -> list[str]:
     return list(_read_cache_json().get("extras_caps", []))
 
 
-def is_invalid_key() -> bool:
-    """最近一次探测是否判定 key 无效(连单只日K都拿不到)。
-
-    settings 层据此清除已存的 key,避免乱填的 key 被持久化。
-    """
-    return bool(_read_cache_json().get("invalid_key", False))
-
-
 def base_tier_name() -> str:
     """当前档位的基础名(小写): none / free / starter / pro / expert。
 

@@ -1,0 +1,96 @@
+{
+  "cards": [
+    {
+      "stage": "index_style",
+      "title": "极致缩量与下跌效率衰减",
+      "condition": "上证日低点距含当日20日最低不超过2%，沪深成交额较昨日下降且处于60日最低20%。核对成交额覆盖，年内地量须有全年至今完整样本。",
+      "principle": "比较前一日。低点下移不超过1%、收盘在当日振幅中的位置抬升、同口径下跌占比下降时，记录卖压可能减弱。结合强跌占比、跌停和昨日涨停股大亏率交叉验证，并在日内时段完整时补充观察缩量节奏。单凭缩量不得确认见底。",
+      "invalidation_condition": "上证低点继续明显下移（超过1%）、同口径下跌占比未降反升，或强跌占比、跌停家数、昨日涨停股大亏率扩大时，保留需求不足解释，不认定卖压衰竭。",
+      "verification_status": "pending",
+      "revision": 1,
+      "enabled": false,
+      "source_note": "复盘研究 2026-12-24 / index-style-v2 / 01",
+      "data_requirements": {
+        "all_of": [
+          "sh_position_20d",
+          "market_amount_60d",
+          "breadth_2d"
+        ],
+        "any_of": [],
+        "optional": [
+          "market_amount_ytd",
+          "breadth_loss_metrics",
+          "intraday_session_amount"
+        ]
+      }
+    },
+    {
+      "stage": "index_style",
+      "title": "反弹后的调整结构与二次探底",
+      "condition": "截至复盘日已有确认的低点和随后高点，进入反弹后调整阶段；若今日低点与高点后至昨日的最低点相差不超过1%，则构成二次探底观察结构。核对拐点发生日和确认日。",
+      "principle": "列出上涨与调整的交易日数、回撤率和中点；构成二次探底且实际两次探底日数据齐全时，比较两次低点的成交额、收盘相对位置与同口径下跌占比，仅在量缩、收盘位置抬高且下跌占比下降时记为承接改善候选。回撤一半或浪型命名无法保证还有下一段上涨。",
+      "invalidation_condition": "收盘有效跌破前低、二次探底时放量走弱或同口径下跌占比扩大，则承接改善判断失效，需重估调整级别。",
+      "verification_status": "pending",
+      "revision": 1,
+      "enabled": false,
+      "source_note": "复盘研究 2026-12-24 / index-style-v2 / 02",
+      "data_requirements": {
+        "all_of": [
+          "sh_structure_ready"
+        ],
+        "any_of": [],
+        "optional": [
+          "sh_low_tests_comparable"
+        ]
+      }
+    },
+    {
+      "stage": "index_style",
+      "title": "多维度转折窗口识别",
+      "condition": "日线或当日完整60分钟线触发低九，并结合上证日低点距含当日20日最低是否不超过2%核对位置条件。时间信号与位置条件分开记录，仅在日线与小时线同日触发时描述为双周期共振。",
+      "principle": "核对小时触发时刻、收盘后的日线状态、20日支撑距离、60日成交额分位、收盘相对位置和下跌占比。序列按收盘价与四根前比较，连续第九根触发一次。缺失周期注明未知不补猜，多周期价格信号来自同一价格序列不重复计票。",
+      "invalidation_condition": "虽出现日线或小时线低九但距20日低点超过2%、或缺乏缩量/收盘位置抬升与下跌占比改善配合，仅记录为时间观察窗口，不确认转折有效；后续放量破位即失效。",
+      "verification_status": "pending",
+      "revision": 1,
+      "enabled": false,
+      "source_note": "复盘研究 2026-12-24 / index-style-v2 / 03",
+      "data_requirements": {
+        "all_of": [],
+        "any_of": [
+          "sh_daily_nine",
+          "sh_intraday_5d"
+        ],
+        "optional": [
+          "sh_position_20d",
+          "market_amount_60d",
+          "breadth_2d"
+        ]
+      }
+    },
+    {
+      "stage": "index_style",
+      "title": "止跌、启动与行情升级分级确认",
+      "condition": "评估上证止跌、启动或行情升级阶段时适用。先回检前一交易日观点及其失效条件；确认启动须满足前五日至少一天低点距含今日20日最低不超过2%且今日收涨。",
+      "principle": "按数据完备度四级递进：仅具上证今昨线最高止跌观察；叠创业板与广度但缺20日基准最高短期反弹/共振观察；再叠20日位置且低点抬高、收盘越过昨高、创业板收涨、下跌占比下降列为启动确认；再叠站上MA20、超20日均额、连续两日前五概念涨停扩散及昨日标杆全样本正反馈方可确认行情升级，补看容量股和均线压力。",
+      "invalidation_condition": "上证失守关键低点、创业板走弱或下跌占比反弹时启动观察失效；放量突破、主线涨停扩散或昨日标杆正反馈任一落空则不得升级，并须写明哪项前日判断失效。",
+      "verification_status": "pending",
+      "revision": 1,
+      "enabled": false,
+      "source_note": "复盘研究 2026-12-24 / index-style-v2 / 04",
+      "data_requirements": {
+        "all_of": [
+          "sh_daily_2d"
+        ],
+        "any_of": [],
+        "optional": [
+          "sh_position_20d",
+          "cyb_daily_2d",
+          "breadth_2d",
+          "market_amount_20d",
+          "attack_mainline_2d",
+          "previous_view"
+        ]
+      }
+    }
+  ]
+}

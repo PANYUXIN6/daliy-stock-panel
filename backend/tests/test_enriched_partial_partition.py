@@ -76,8 +76,7 @@ def test_enriched_date_without_daily_is_left_alone(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("legacy_halt", [False, True])
-def test_computed_partition_with_halt_is_preserved_on_repeated_checks(tmp_path, monkeypatch, legacy_halt):
-    monkeypatch.setattr(pipeline, "_custom_signal_exprs", {})
+def test_computed_partition_with_halt_is_preserved_on_repeated_checks(tmp_path, legacy_halt):
     daily = tmp_path / "kline_daily"
     enriched = tmp_path / "kline_daily_enriched"
     day = "2026-09-07"
@@ -190,7 +189,7 @@ def test_pruned_interior_date_is_rebuilt_without_new_daily_or_factors(tmp_path, 
 
     monkeypatch.setattr(daily_pipeline.settings, "data_dir", tmp_path)
     monkeypatch.setattr(preferences, "load", lambda: {
-        "pipeline_pull_a_share": False, "pipeline_regime_enabled": False,
+        "pipeline_pull_a_share": False,
         "minute_sync_enabled": False, "adj_factor_provider": "tickflow",
     })
     monkeypatch.setattr(daily_pipeline.instrument_sync, "sync_instruments", lambda *_: 0)

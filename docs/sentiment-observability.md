@@ -35,7 +35,7 @@ ST 过滤使用当前风险警示名单，回看历史存在身份偏差；停�
 
 ## API 与缓存
 
-`GET /api/regime/history` 仅在返回窗口末日附带 `sentiment`，避免每条历史记录重复传输全部观测；`GET /api/regime/latest` 返回最新日观测。按日期查看使用 `GET /api/regime/observations?date=YYYY-MM-DD`，返回 `{sentiment: ...}`，省略日期取最新日；指定日期不存在时返回 `{sentiment: null}`，不回退成其他日期。分位与连续天数先基于完整日聚合历史计算，再选择目标日。
+`GET /api/regime/history` 仅在返回窗口末日附带 `sentiment`，避免每条历史记录重复传输全部观测。按日期查看使用 `GET /api/regime/observations?date=YYYY-MM-DD`，返回 `{sentiment: ...}`，省略日期取最新日；指定日期不存在时返回 `{sentiment: null}`，不回退成其他日期。分位与连续天数先基于完整日聚合历史计算，再选择目标日。
 
 单日读取共享小型日聚合结果缓存，不扫描全市场行情或复制全部历史观测。缓存依赖持久化文件签名、方法版本、ST 设置、北京时间日期与收盘状态，避免跨配置、跨日或盘中/收盘切换复用错误结果。旧方法记录保留原有环境字段，但观测明确不可用，需走既有重算流程更新。
 
@@ -59,7 +59,7 @@ ST 过滤使用当前风险警示名单，回看历史存在身份偏差；停�
 | 任务 | 实现/验收入口 | 验收要求 |
 | --- | --- | --- |
 | 分项原值、覆盖与空值 | sentiment_observations 服务及对应测试 | 零触板、缺均线、缺指数、未接外部项保持不可用 |
-| 历史分位 | observations_series | 前 500 个历史样本不足不出正式分位，追加未来不改变过去 |
+| 历史分位 | sentiment_observations（`_build_observations`） | 前 500 个历史样本不足不出正式分位，追加未来不改变过去 |
 | 同口径对齐 | regime_builder 与市场总览服务 | 两页同日同 ST 设置输出一致；旧版本不冒充当前版本 |
 | 阶段因果性 | test_market_phase.py | 前缀不变、乱序正确对齐、缺失重置、首候选两日确认 |
 | 修复语义 | test_market_phase.py | 平稳/未命中不是修复；完整 5 日比较窗口有双项改善才可确认 |

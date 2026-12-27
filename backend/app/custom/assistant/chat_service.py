@@ -31,7 +31,6 @@ from app.services.ai_provider import (
     current_ai_context_window,
     current_ai_max_output_tokens,
     current_reasoning_context_key,
-    is_codex_cli_provider,
 )
 
 logger = logging.getLogger(__name__)
@@ -163,15 +162,6 @@ async def chat_stream(
             else "AI 未配置: 请先在后端 .env 配置 AI_API_KEY。"
         )
         yield _line(_error_event("no_key", msg, _SETTINGS_HINT))
-        yield _line({"type": "done"})
-        return
-
-    if is_codex_cli_provider():
-        yield _line(_error_event(
-            "provider",
-            "当前 AI 供应商(Codex CLI)不支持工具调用, AI 助手需要 OpenAI 兼容模型。",
-            _SETTINGS_HINT,
-        ))
         yield _line({"type": "done"})
         return
 

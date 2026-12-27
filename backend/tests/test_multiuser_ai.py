@@ -1,6 +1,5 @@
 import asyncio
 import subprocess
-from types import SimpleNamespace
 
 import pytest
 
@@ -24,9 +23,9 @@ def actors(tmp_path, monkeypatch):
 
 
 async def test_reports_isolate_threads_and_all_roles(actors):
-    from app.services import ai_reports, market_recap_reports, stock_reports
+    from app.services import ai_reports, stock_reports
     _store, first, second = actors
-    for module in (ai_reports, stock_reports, market_recap_reports):
+    for module in (ai_reports, stock_reports):
         with user_scope(first):
             report = await asyncio.to_thread(module.save_report, {'content': 'admin private'})
         with user_scope(second):
@@ -69,59 +68,28 @@ async def test_legacy_cli_configuration_cannot_launch_process(monkeypatch):
     monkeypatch.setattr(ai_provider, 'current_ai_provider', lambda: 'codex_cli')
     monkeypatch.setattr(subprocess, 'run', lambda *args, **kwargs: pytest.fail('CLI launched'))
     assert not ai_provider.ai_configured()
-    assert not ai_provider.codex_cli_available()
     with pytest.raises(RuntimeError, match='停用'):
         await ai_provider.generate_ai_text([{'role': 'user', 'content': 'test'}])
     with pytest.raises(RuntimeError, match='停用'):
         _ = [part async for part in ai_provider.stream_ai_text([{'role': 'user', 'content': 'test'}])]
 
 
-async def test_scheduled_review_is_owned_and_disabled_owner_cannot_run(actors, monkeypatch):
-    from app.jobs import daily_pipeline
-    from app.services import market_recap_reports, preferences, shared_runtime
-    from app.services.user_context import current_user
-    store, first, second = actors
-    monkeypatch.setattr('app.services.trading_day.is_trading_day', lambda: True)
-    monkeypatch.setattr('app.secrets_store.get_ai_key', lambda: 'test-only')
-    captured = []
-    async def generate(*args):
-        captured.append(current_user().id)
-        return 'private review', {'as_of': '2026-10-13'}
-    monkeypatch.setattr(daily_pipeline, '_stream_review_with_retry', generate)
-    monkeypatch.setattr(daily_pipeline, '_get_app_state', lambda: None)
-    monkeypatch.setattr(shared_runtime, 'publish_data_update', lambda *args, **kwargs: None)
-    with user_scope(first):
-        preferences.set_review_schedule(True, 15, 40)
-    repo = SimpleNamespace(store=SimpleNamespace(data_dir=first.data_dir))
-    await daily_pipeline._run_scheduled_review(repo)
-    assert captured == [first.id]
-    with user_scope(first):
-        assert market_recap_reports.list_reports()[0]['content'] == 'private review'
-    with user_scope(second):
-        assert market_recap_reports.list_reports() == []
-    # Simulate an externally disabled owner; account management protects admin.
-    with store._connection(True) as db:
-        db.execute('UPDATE users SET is_active=0 WHERE id=?', (first.id,))
-    await daily_pipeline._run_scheduled_review(repo)
-    assert captured == [first.id]
-
-
 def test_report_http_crud_is_private_even_for_admin(actors):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    from app.api import financials, market_recap, stock_analysis
+    from app.api import financials, stock_analysis
     from app.services.auth_access import install_auth_middleware
     store, first, second = actors
     app = FastAPI()
     app.state.auth_store = store
-    for router in (financials.router, stock_analysis.router, market_recap.router):
+    for router in (financials.router, stock_analysis.router):
         app.include_router(router)
     install_auth_middleware(app)
     with TestClient(app) as admin, TestClient(app) as guest:
         admin.cookies.set('tf_session', first.session_token)
         guest.cookies.set('tf_session', second.session_token)
-        for base in ('/api/financials', '/api/stock-analysis', '/api/market-recap'):
+        for base in ('/api/financials', '/api/stock-analysis'):
             created = guest.post(base + '/reports', json={'symbol': '000001.SZ', 'as_of': '2026-10-13', 'content': 'guest-private'}).json()['report']
             assert admin.get(base + '/reports').json() == {'reports': []}
             assert admin.delete(base + '/reports/' + created['id']).json() == {'ok': False}
@@ -158,7 +126,7 @@ async def test_stream_revocation_prevents_archive_and_private_publication(actors
 
 
 def test_review_external_delivery_requires_current_active_admin(actors, monkeypatch):
-    from app.jobs.daily_pipeline import _maybe_push_review
+    from app.jobs.daily_pipeline import push_review_channels
     from app.services import preferences, webhook_adapter
     store, first, second = actors
     sent = []
@@ -167,12 +135,12 @@ def test_review_external_delivery_requires_current_active_admin(actors, monkeypa
     monkeypatch.setattr(preferences, 'get_feishu_webhook_secret', lambda: '')
     monkeypatch.setattr(webhook_adapter, 'send_feishu_card', lambda *args: sent.append(args) or True)
     with user_scope(second):
-        _maybe_push_review('private guest report', {})
+        push_review_channels('private guest report', {})
     assert not sent
     with user_scope(first):
-        _maybe_push_review('private admin report', {})
+        push_review_channels('private admin report', {})
     assert len(sent) == 1 and sent[0][3] == 'private admin report'
     store.revoke_session(first.session_token)
     with user_scope(first):
-        _maybe_push_review('stale admin report', {})
+        push_review_channels('stale admin report', {})
     assert len(sent) == 1

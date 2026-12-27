@@ -45,11 +45,8 @@ def test_settings_exposes_status_without_key_fragments(client):
 @pytest.mark.parametrize(
     ("method", "path", "payload"),
     [
-        ("POST", "/api/settings/tickflow-key", {"api_key": "replacement-secret"}),
-        ("DELETE", "/api/settings/tickflow-key", None),
         ("POST", "/api/settings/ai", {"api_key": "replacement-secret", "model": "replacement-model"}),
         ("POST", "/api/settings/ai", {"api_key": "", "provider": "codex_cli"}),
-        ("DELETE", "/api/settings/ai", None),
     ],
 )
 def test_browser_cannot_replace_or_clear_keys(client, method, path, payload):

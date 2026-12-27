@@ -1,13 +1,6 @@
 """AI 报告类 JSON 存储的共享底座。
 
-财务分析 / 个股分析 / 大盘复盘三类报告的持久化机制此前是近乎逐字的三份拷贝
-(_path / list_reports / _save_all / save_report / delete_report / _now_iso 完全一致,
-只差文件名、上限、id 前缀)。这里抽出唯一实现, 三个模块各自实例化并委托, 对外仍保持
-原有函数签名不变。
-
-差异通过构造参数固化: filename(存储文件名) / max_reports(保留上限) / id_prefix(id 前缀) /
-id_with_symbol(id 是否带 symbol 后缀 —— 大盘复盘无 symbol)。
-
+财务分析与个股分析按账号和报告类型分别存储。
 存储文件: data/user_data/{filename} (数组, 按 created_at 降序), 保留最近 max_reports 条,
 超出自动裁剪最旧的。写入走临时文件 + os.replace 原子替换, 避免进程中断留下半截 JSON。
 读写同时可能来自请求线程与调度线程, 故加实例锁串行化写路径。
@@ -35,12 +28,10 @@ class JsonReportStore:
         filename: str,
         max_reports: int,
         id_prefix: str,
-        id_with_symbol: bool = True,
     ) -> None:
         self.filename = filename
         self.max_reports = max_reports
         self.id_prefix = id_prefix
-        self.id_with_symbol = id_with_symbol
         # 请求线程 + 调度线程可能并发写, 用实例锁串行化读-改-写
         self._lock = threading.Lock()
 
@@ -79,9 +70,7 @@ class JsonReportStore:
 
     def _make_id(self, report: dict) -> str:
         base = f"{self.id_prefix}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:12]}"
-        if self.id_with_symbol:
-            return f"{base}_{report.get('symbol', 'x')}"
-        return base
+        return f"{base}_{report.get('symbol', 'x')}"
 
     def save_report(self, report: dict) -> dict:
         """新增一条报告并持久化。返回保存后的报告(含 id / created_at)。

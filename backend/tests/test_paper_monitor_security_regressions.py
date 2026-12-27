@@ -125,8 +125,7 @@ def test_paper_create_account_validation_and_auto_rules_safety(tmp_path):
     assert created == []
 
 
-def test_monitor_rules_api_seed_options_and_ladder_neutral_gating(tmp_path, monkeypatch):
-    # 1. seed_demo_rules 不再因 7/8 元组解包报 ValueError 500
+def test_monitor_rules_api_options_and_ladder_neutral_gating(tmp_path, monkeypatch):
     custom_signals.save_one(tmp_path, {
         "id": "sig_intra", "name": "盘中自定义", "timeframe": "intraday",
         "logic": "and", "conditions": [{"field": "close", "op": ">", "value": 10.0}],
@@ -144,10 +143,7 @@ def test_monitor_rules_api_seed_options_and_ladder_neutral_gating(tmp_path, monk
     )
     req = SimpleNamespace(app=SimpleNamespace(state=state))
 
-    seeded = monitor_rules_api.seed_demo_rules(req)
-    assert seeded["ok"] is True and seeded["generated"] == 10
-
-    # 2. get_options 按 timeframe 生成 csgi_ / csg_
+    # 1. get_options 按 timeframe 生成 csgi_ / csg_
     opts = monitor_rules_api.get_options(req)
     keys = {item["key"] for item in opts["custom_signals"]}
     assert "csgi_sig_intra" in keys

@@ -23,7 +23,6 @@ async def test_page_context_and_once_per_turn_skill(monkeypatch):
         yield {"type": "round_end", "tool_calls": calls}
 
     monkeypatch.setattr(chat_service, "ai_configured", lambda: True)
-    monkeypatch.setattr(chat_service, "is_codex_cli_provider", lambda: False)
     monkeypatch.setattr(chat_service, "stream_openai_round", stream)
 
     async def execute(*args):

@@ -140,7 +140,7 @@ def test_broken_cohort_excludes_closed_limit_and_incomplete_sources_are_not_vali
 def test_incremental_persistence_and_api_share_one_classification(tmp_path, monkeypatch):
     import json
 
-    from app.api.regime import regime_latest, regime_observations
+    from app.api.regime import regime_history, regime_observations
     from app.services import preferences
 
     previous, current, rows = cohort_rows()
@@ -164,7 +164,7 @@ def test_incremental_persistence_and_api_share_one_classification(tmp_path, monk
     regime_builder.upsert_regime_history(tmp_path, result)
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)))
     stored = sentiment_observations.load_observation(tmp_path, str(current))
-    assert stored["classification"] == regime_latest(request)["row"]["sentiment"]["classification"]
+    assert stored["classification"] == regime_history(request, limit=120)["rows"][-1]["sentiment"]["classification"]
     assert stored == regime_observations(request, current)["sentiment"]
 
 

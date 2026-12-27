@@ -111,11 +111,11 @@ def test_stage1_index_style_with_defensive_sectors_and_index_context(tmp_path):
         _write_parquet(
             tmp_path / "kline_daily" / f"date={ds}" / "part.parquet",
             pl.DataFrame({
-                "symbol": ["600000.SH", "600001.SH", "601088.SH", "000002.SZ"],
-                "date": [d] * 4,
-                "open": closes, "high": closes, "low": closes, "close": closes,
-                "volume": [1e6] * 4, "amount": amts,
-                "quote_ts": [None, None, None, None],
+                "symbol": ["600000.SH", "600001.SH", "601088.SH", "000002.SZ", "920001.BJ"],
+                "date": [d] * 5,
+                **{key: [*closes, 12.0] for key in ("open", "high", "low", "close")},
+                "volume": [1e6] * 5, "amount": [*amts, 1e9],
+                "quote_ts": [None] * 5,
             }, schema={
                 "symbol": pl.String, "date": pl.Date,
                 "open": pl.Float64, "high": pl.Float64, "low": pl.Float64, "close": pl.Float64,
@@ -147,8 +147,14 @@ def test_stage1_index_style_with_defensive_sectors_and_index_context(tmp_path):
     assert data_slice["index_context"]["sh_above_ma5"] is True
     assert data_slice["index_context"]["cyb_above_ma5_days_10d"] == 0
     assert data_slice["index_context"]["index_distortion"] is True
-    assert data_slice["market_amount"]["today"] is not None
-    assert data_slice["market_amount"]["delta"] is not None
+    assert data_slice["market_amount"]["today"] == 785_000_000
+    assert data_slice["market_amount"]["delta"] == -35_000_000
+    assert data_slice["breadth"]["up_pct"] == pytest.approx(0.0032)
+    assert "total_amount" not in data_slice["breadth"]
+    assert data_slice["market_amount"]["percentile"]["60"] is None
+    assert data_slice["indices"]["000001.SH"]["ma"]["20"] == 3107.5
+    assert data_slice["indices"]["000001.SH"]["ma"]["55"] is None
+    assert data_slice["attack"]["branches"][0]["name"] == "算力"
 
     by_ind = {row["industry"]: row for row in data_slice["defensive_sectors"]}
     assert set(by_ind) == {"银行", "煤炭"}

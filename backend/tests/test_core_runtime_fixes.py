@@ -226,6 +226,7 @@ def test_application_lifespan_shutdown_cancels_background_recap_tasks(tmp_path: 
         assert task.cancelled()
         assert not evening_report_jobs._BACKGROUND_RECAP_TASKS
         assert events == ["scheduler_shutdown:False", "recap_cancelled"]
+        assert daily_pipeline._get_app_state() is None
 
     asyncio.run(_run())
 

@@ -83,7 +83,8 @@ function ShadowBadge({ badge, date, fallbackStage }: {
   const title = badge.stale_upstream
     ? `${badge.reason}（上游已更新，结论可能过期 · 点击查看白盒依据）`
     : `${badge.reason}（点击查看白盒依据）`
-  const cls = `inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-tight transition-colors ${shadowToneClasses[badge.tone] ?? shadowToneClasses.neutral}`
+  const resolvedTone = badge.tone ?? (badge.polarity === 'positive_karwei' ? 'positive' : badge.polarity === 'negative_warning' ? 'danger' : 'neutral')
+  const cls = `inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-tight transition-colors ${shadowToneClasses[resolvedTone] ?? shadowToneClasses.neutral}`
   const onClick = (e: MouseEvent) => { e.stopPropagation() }
   const content = (
     <>
@@ -209,7 +210,7 @@ export function EveningReportContent({ report, recapSummary, waveBadges, renderA
     {classification ? <SentimentClassification data={classification} /> : <p className="text-xs text-muted">情绪分类资料暂不可用。</p>}
     <EveningFilters value={filters} onChange={setFilters} themes={themes} />
     <ol className="flex flex-wrap gap-2" aria-label="入围分支">{branches.map(b => {
-      const branchBadge = activeRecapSummary?.branch_badges?.[b.id]
+      const branchBadge = activeRecapSummary?.branch_badges?.[b.id] ?? activeRecapSummary?.branch_badges?.[b.name]
       return <li key={b.id} className="inline-flex flex-wrap items-center gap-1.5 rounded border border-border px-3 py-1.5 text-xs">
         <span><strong>{b.rank} · {b.name}</strong> · {b.is_persistent ? '持续主线' : '新晋分支'} · {b.selected_count === 0 ? '已入围，0只入选' : `入选 ${b.selected_count} 只`}</span>
         {branchBadge && <ShadowBadge badge={branchBadge} date={summaryDate} fallbackStage="branch_verdict" />}

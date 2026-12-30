@@ -194,3 +194,70 @@ it('逐笔池子按最终分池展示，同为 A2 的降级股保留 B 或 C', a
   const rows = host.querySelectorAll('details tbody tr')
   expect([...rows].map(row => row.children[2].textContent)).toEqual(['A2', 'B', 'C'])
 })
+
+it('工作台传递 dip_entry、stop_slippage_bps、pit_only 并披露点时覆盖与跌停锁死未开板笔数', async () => {
+  mocks.backtest.mockResolvedValue({
+    pool: 'sandbox',
+    notice: '沙盒',
+    as_of: '2026-12-20',
+    reports: 5,
+    sessions: 5,
+    concept_coverage: { exact_pit_days: 3, lagged_pit_days: 1, fallback_days: 1, first_pit_date: '2026-12-10' },
+    diagnostics: [],
+    groups: [{
+      group: '上升 · 3浪',
+      count: 2,
+      touch: null,
+      touch_count: 0,
+      windows: [
+        { n: 1, evaluated: 2, hit_count: 2, defense_count: 2, win: 0.5, hit: 0.5, loss: 0.5, broken: 0.5, median: -0.02, odds: 0.8, locked_limit_down_count: 1 },
+      ],
+    }],
+    samples: [{
+      day: '2026-12-15',
+      symbol: '300001.SZ',
+      name: '测试洗盘',
+      group: '上升 · 3浪',
+      track: 'W',
+      entry_basis: 'tail_1430',
+      entry: 10.5,
+      entry_date: '2026-12-15',
+      gap: null,
+      access: '可买',
+      status: '已成交',
+      windows: [{ n: 1, date: '2026-12-16', status: '跌停锁死未开板', net: -0.2, hit: false, broken: true }],
+    }],
+  })
+  await render('overview')
+
+  // 默认参数包含 dip_entry / stop_slippage_bps / pit_only
+  expect(mocks.backtest.mock.calls.at(-1)?.[0]).toMatchObject({
+    dip_entry: 'intraday_dip_5m',
+    stop_slippage_bps: '25',
+    pit_only: 'false',
+  })
+
+  // 概念点时覆盖与跌停锁死未开板披露
+  expect(host.querySelector('[data-concept-coverage]')?.textContent).toContain('当日精确 3 日')
+  expect(host.querySelector('[data-concept-coverage]')?.textContent).toContain('历史滞后 1 日')
+  expect(host.querySelector('[data-concept-coverage]')?.textContent).toContain('当前快照回退 1 日')
+  expect(host.querySelector('[data-concept-coverage]')?.textContent).toContain('首个点时日 2026-12-10')
+  expect(host.querySelector('[data-locked-limit-down]')?.textContent).toContain('跌停锁死未开板 1 笔')
+  expect(host.textContent).toContain('14:30尾盘先手')
+
+  // 切换低吸入场口径、修改滑点并勾选仅点时样本
+  const dipSelect = [...host.querySelectorAll('label')].find(el => el.textContent?.startsWith('低吸池入场'))!.querySelector('select')!
+  await act(async () => { dipSelect.value = 'tail_1430'; dipSelect.dispatchEvent(new Event('change', { bubbles: true })) })
+  const slipInput = [...host.querySelectorAll('label')].find(el => el.textContent?.startsWith('止损滑点'))!.querySelector('input')!
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+  await act(async () => { setter.call(slipInput, '50'); slipInput.dispatchEvent(new Event('input', { bubbles: true })) })
+  const pitCheckbox = [...host.querySelectorAll('label')].find(el => el.textContent?.includes('仅点时样本'))!.querySelector('input')!
+  await act(async () => { pitCheckbox.click() })
+  await settle()
+
+  expect(mocks.backtest.mock.calls.at(-1)?.[0]).toMatchObject({
+    dip_entry: 'tail_1430',
+    stop_slippage_bps: '50',
+    pit_only: 'true',
+  })
+})

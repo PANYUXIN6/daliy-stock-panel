@@ -302,4 +302,52 @@ describe('MemoryPlaybookDrawer', () => {
     expect(host.querySelector('[role="dialog"][aria-label="长期记忆卡库"]')).toBeTruthy()
     expect(onClose).not.toHaveBeenCalled()
   })
+
+  it('renders Strategy A memory_stats badges (promote, low-win warning without auto-disable, neutral)', async () => {
+    mocks.list.mockResolvedValueOnce({
+      seeded: true,
+      cards: [
+        {
+          ...sampleCards[1],
+          id: 'M_PROMOTE',
+          title: '高胜率待验证卡',
+          verification_status: 'pending',
+          enabled: true,
+          memory_stats: { card_id: 'M_PROMOTE', revision: 2, evaluated_days: 14, decided_days: 12, hits: 8, misses: 4, neutrals: 2, hit_rate: 8 / 12 },
+        },
+        {
+          ...sampleCards[2],
+          id: 'M_LOW',
+          title: '低胜率警示卡',
+          verification_status: 'verified',
+          enabled: true,
+          memory_stats: { card_id: 'M_LOW', revision: 2, evaluated_days: 12, decided_days: 10, hits: 4, misses: 6, neutrals: 2, hit_rate: 0.4 },
+        },
+        {
+          ...sampleCards[0],
+          id: 'M_NEU',
+          title: '小样本统计卡',
+          verification_status: 'pending',
+          enabled: true,
+          memory_stats: { card_id: 'M_NEU', revision: 1, evaluated_days: 5, decided_days: 3, hits: 2, misses: 1, neutrals: 2, hit_rate: 2 / 3 },
+        },
+      ],
+    })
+    await act(async () => root.render(
+      <MemoryRouter>
+        <QueryClientProvider client={qc}>
+          <MemoryPlaybookDrawer open isAdmin onClose={vi.fn()} />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    ))
+    await settle()
+
+    expect(host.querySelector('[data-memory-stats="promote"]')?.textContent).toContain('实证胜率 67%（12 次）· 建议标记已验证')
+    expect(host.querySelector('[data-memory-stats="warning"]')?.textContent).toContain('实证胜率偏低 40%（10 次）· 建议修订或停用')
+    expect(host.querySelector('[data-memory-stats="neutral"]')?.textContent).toContain('近 5 日已评 · 决胜 3 次')
+    // 策略 A：低胜率卡片不自动停用，开关仍保持启用
+    const lowSwitch = host.querySelector('button[role="switch"][aria-label*="低胜率警示卡"]') as HTMLButtonElement
+    expect(lowSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(mocks.update).not.toHaveBeenCalled()
+  })
 })

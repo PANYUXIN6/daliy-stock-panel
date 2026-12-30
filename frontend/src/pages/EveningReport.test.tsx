@@ -647,9 +647,45 @@ it('挂载四步白盒只读影子裁决徽章并正确链接到对应复盘环�
   expect(branchLink.textContent).toContain('过期')
   expect(stockLink.getAttribute('href')).toBe('/review?date=2026-11-02&stage=core_expectation')
   expect(stockLink.textContent).toContain('AI 绕异动次日滞涨')
+
+  // 支持按 sector_name 回退匹配分支徽章，且正向卡位 stock_badge 渲染正向色
+  mocks.recapSummary.mockResolvedValue({
+    status: 'ok',
+    date: '2026-11-02',
+    mindset_badge: null,
+    branch_badges: {
+      [report.branches![0].name]: {
+        tag: '真主线扩张',
+        reason: '中位承接强',
+        tone: 'positive',
+        sector_id: branchId,
+        sector_name: report.branches![0].name,
+        stage: 'branch_verdict',
+        stale_upstream: false,
+      },
+    },
+    stock_badges: {
+      [symbol]: {
+        tag: '弱转强卡位',
+        reason: '主动卡位封板',
+        tone: 'positive',
+        polarity: 'positive_karwei',
+        stage: 'core_expectation',
+        stale_upstream: false,
+      },
+    },
+  })
+  await act(async () => root.render(null))
+  client.clear()
+  await render()
+  const posBranch = host.querySelector<HTMLAnchorElement>('[data-shadow-badge="branch_verdict"]')!
+  const posStock = host.querySelector<HTMLAnchorElement>('[data-shadow-badge="core_expectation"]')!
+  expect(posBranch.textContent).toContain('AI 真主线扩张')
+  expect(posStock.textContent).toContain('AI 弱转强卡位')
+  expect(posStock.className).toContain('emerald')
 })
 
-it('观察详情正确展示 v4 分钟均价站稳率与新增预期差变量（并兼容旧阳额占比）', async () => {
+it('观察详情正确展示分钟均价站稳率与新增预期差变量（并兼容旧阳额占比）', async () => {
   const report = newFixture(2)
   report.records[0].observation.attack = {
     grade: 'A1',

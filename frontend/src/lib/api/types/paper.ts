@@ -56,18 +56,22 @@ export interface PaperRound {
   holding_days: number
 }
 
+export type PaperAutoMatchKind = 'strategy' | 'rule' | 'evening_plan'
+export type PaperAutoSizeMode = 'fixed_amount' | 'pct_equity' | 'evening_cap'
+
 /** 对比批量创建的单个来源 (POST /api/paper/arena/batch_create) */
 export interface PaperArenaSource {
   name?: string
-  match_kind: 'strategy' | 'rule'
+  match_kind: PaperAutoMatchKind
   match_id: string
   side?: 'buy' | 'sell' | 'auto'
-  size_mode?: 'fixed_amount' | 'pct_equity'
+  size_mode?: PaperAutoSizeMode
   size_value?: number
   order_type?: 'market' | 'next_open' | 'close'
   cooldown_days?: number
   /** 最大同时持仓标的数 (0 = 不限); 对齐回测 max_positions 口径 */
   max_positions?: number
+  respect_recap_warnings?: boolean
 }
 
 export interface PaperHolding {
@@ -80,6 +84,7 @@ export interface PaperHolding {
   pnl: number
   pnl_pct: number
   available_qty: number
+  evening_stop_price?: number | null
 }
 
 export interface PaperOverview {
@@ -119,16 +124,18 @@ export interface PaperOrder {
 export interface PaperAutoRule {
   id: string
   name: string
-  match_kind: 'strategy' | 'rule'
+  match_kind: PaperAutoMatchKind
   match_id: string
-  /** auto = 跟随策略信号方向 (入场/进池买入, 出场/移出全平); 仅 match_kind=strategy 支持 */
+  /** auto = 跟随策略/晚报信号方向 (入场买入, 出场/破位止损全平); 支持 strategy / evening_plan */
   side: 'buy' | 'sell' | 'auto'
-  size_mode: 'fixed_amount' | 'pct_equity'
+  size_mode: PaperAutoSizeMode
   size_value: number
   order_type: 'market' | 'next_open' | 'close'
   cooldown_days: number
   /** 最大同时持仓标的数 (仅约束买入开新仓, 0 = 不限); 对齐回测 max_positions 口径 */
   max_positions?: number
+  /** evening_plan 专属：是否过滤前日复盘证伪分支与负向预警股（保留正向卡位股） */
+  respect_recap_warnings?: boolean
   enabled: boolean
   created_at: string
 }

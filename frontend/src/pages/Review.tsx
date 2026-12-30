@@ -255,6 +255,9 @@ export function Review() {
   const pipelineArchive = viewDate && pipelineArchiveQuery.data?.status === 'ok'
     ? pipelineArchiveQuery.data.archive
     : null
+  const pipelineScorecard = viewDate && pipelineArchiveQuery.data?.status === 'ok'
+    ? (pipelineArchiveQuery.data.scorecard ?? null)
+    : null
   const isPipelineRunning = livePipelineRun?.phase === 'running'
   const archiveQuery = viewDate
     ? qc.getQueryCache().find({ queryKey: QK.recapPipelineArchive(viewDate), exact: true })
@@ -832,6 +835,7 @@ export function Review() {
                       key={stage}
                       stage={stage}
                       data={displayedStages[stage]}
+                      scorecard={!isPipelineRunning && (!livePipelineRun || archiveRefreshedAfterRun) ? pipelineScorecard : null}
                       isAdmin={isAdmin}
                       aiAvailable={quota.available}
                       aiDisabledReason={quota.reason}

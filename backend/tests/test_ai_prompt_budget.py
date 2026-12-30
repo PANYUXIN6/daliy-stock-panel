@@ -140,7 +140,7 @@ def test_empty_tables_remain_explicit_in_both_report_prompts():
     assert "暂无财务数据" in stock
 
 
-def test_full_90_row_stock_prompt_preserves_data_and_stays_compact(ledger):
+def test_stock_prompt_truncates_kline_to_30_rows_and_stays_compact(ledger):
     frame, kline = full_kline()
     assert frame.width == 35
     financials = {name: rows for name, rows in full_financials().items() if name in {"metrics", "income"}}
@@ -150,7 +150,8 @@ def test_full_90_row_stock_prompt_preserves_data_and_stays_compact(ledger):
     )
     encoded_kline, encoded_financials = json_blocks(prompt)
     assert encoded_kline["columns"] == stock_analyzer._KLINE_KEEP_COLS
-    assert decode_table(encoded_kline) == kline
+    assert len(encoded_kline["rows"]) == stock_analyzer._KLINE_PROMPT_ROWS == 30
+    assert decode_table(encoded_kline) == kline[-30:]
     assert {name: decode_table(table) for name, table in encoded_financials.items()} == financials
     assert "金额单位为元" in prompt
     assert_prompt_cost_sample(ledger, "stock_analysis", stock_analyzer._SYSTEM_PROMPT, prompt)

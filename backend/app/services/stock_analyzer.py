@@ -14,11 +14,14 @@
 """
 from __future__ import annotations
 
+import datetime
 import json
 import logging
+import math
 from collections.abc import AsyncIterator
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 
@@ -29,10 +32,46 @@ from app.services.financial_sync import get_financial_df
 
 logger = logging.getLogger(__name__)
 
-# 注入最近多少根日 K(技术面分析样本)
-_KLINE_WINDOW = 90
+# 底层历史加载窗口 (供波次/箱体/缺口/价位完整计算, 至少 250 个交易日)
+_KLINE_WINDOW = 250
+# 序列化给 LLM 的 K 线明细表行数 (结构与指标已基于完整历史算好)
+_KLINE_PROMPT_ROWS = 30
 # 注入财务表的最近期数
 _MAX_PERIODS = 4
+
+
+def _round_opt(value: Any, digits: int = 4) -> float | None:
+    """将有限浮点数四舍五入, 非法/空值返回 None。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return round(val, digits) if math.isfinite(val) else None
+
+
+def _to_date(value: Any) -> date | None:
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str) and len(value) >= 10:
+        try:
+            return date.fromisoformat(value[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def _load_instrument_meta(data_dir: Path, symbol: str) -> dict[str, Any]:
+    """只读读取单只标的的证券维表元信息 (名称/ST/上市日期)。"""
+    path = Path(data_dir) / "instruments" / "instruments.parquet"
+    if not path.is_file():
+        return {}
+    try:
+        frame = pl.scan_parquet(path).filter(pl.col("symbol") == symbol).collect()
+        return frame.to_dicts()[0] if not frame.is_empty() else {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取证券维表失败(%s): %s", symbol, exc)
+        return {}
 
 
 # ================================================================
@@ -112,6 +151,328 @@ def _load_financials(data_dir: Path, symbol: str) -> dict[str, list[dict]]:
 
 
 # ================================================================
+# 五大确定性结构计算 (Polars / 服务层预计算, 单模块异常局部隔离)
+# ================================================================
+
+def _struct_box_oscillation(repo, symbol: str, start_day: date, end_day: date) -> dict[str, Any]:
+    """经服务层提取当前活跃或最近已确认日线箱体。"""
+    from app.services.box_oscillation import get_box_oscillation
+
+    report = get_box_oscillation(repo, symbol, start_day, end_day, period="daily")
+    boxes = report.get("boxes") or []
+    active_ids = list(report.get("active_box_ids") or [])
+    active_set = set(active_ids)
+
+    chosen = None
+    for bid in active_ids:
+        chosen = next((b for b in boxes if b.get("id") == bid), None)
+        if chosen is not None:
+            break
+    if chosen is None:
+        confirmed = [
+            b for b in boxes
+            if b.get("status") == "confirmed" or b.get("confirmed_date")
+        ]
+        if confirmed:
+            confirmed.sort(
+                key=lambda b: (str(b.get("end_date") or ""), str(b.get("confirmed_date") or "")),
+                reverse=True,
+            )
+            chosen = confirmed[0]
+
+    if chosen is None:
+        return {
+            "lower": None,
+            "upper": None,
+            "status": report.get("status") or "no_box",
+            "activity": {"state": None},
+            "breakout": None,
+            "is_active": False,
+        }
+    return {
+        "lower": _round_opt(chosen.get("lower")),
+        "upper": _round_opt(chosen.get("upper")),
+        "status": chosen.get("status"),
+        "activity": {"state": (chosen.get("activity") or {}).get("state")},
+        "breakout": chosen.get("breakout"),
+        "is_active": chosen.get("id") in active_set,
+        "start_date": chosen.get("start_date"),
+        "end_date": chosen.get("end_date"),
+    }
+
+
+def _struct_price_gaps(df: pl.DataFrame) -> list[dict[str, Any]]:
+    """截至当日最近 3 个未回补向上/向下价格缺口剩余区间。"""
+    from app.indicators.price_gaps import compute_price_gaps
+
+    work = df
+    if "date" in work.columns and work.schema["date"] == pl.String:
+        work = work.with_columns(pl.col("date").str.slice(0, 10).str.to_date(strict=False))
+    _, gaps = compute_price_gaps(work)
+    return [
+        {
+            "date": g["date"],
+            "direction": g["direction"],
+            "lower": _round_opt(g.get("lower")),
+            "upper": _round_opt(g.get("upper")),
+        }
+        for g in gaps[-3:]
+    ]
+
+
+def _struct_earnings_breakout(repo, symbol: str, start_day: date, end_day: date) -> dict[str, Any]:
+    """经服务层提取最近一次业绩断层锚点、缺口状态及 9/42 回踩触发记录。"""
+    from app.services.earnings_breakout import get_earnings_breakout
+
+    res = get_earnings_breakout(repo, symbol, start_day, end_day, include_latest=True)
+    latest = res.get("latest_event")
+    if not isinstance(latest, dict):
+        return {
+            "status": res.get("status", "none"),
+            "anchor_date": None,
+            "gap_lower": None,
+            "gap_upper": None,
+            "gap_breached": None,
+            "breached_date": None,
+            "pullback_triggers": [],
+        }
+    return {
+        "status": res.get("status", "ready"),
+        "anchor_date": latest.get("date"),
+        "gap_lower": _round_opt(latest.get("gap_lower")),
+        "gap_upper": _round_opt(latest.get("gap_upper")),
+        "gap_breached": bool(latest.get("gap_breached")),
+        "breached_date": latest.get("breached_date"),
+        "pullback_triggers": [
+            {"date": m.get("date"), "icon": m.get("icon")}
+            for m in (latest.get("markers") or [])
+        ],
+    }
+
+
+def _compact_wave_pivot(pivot: dict | None) -> dict[str, Any] | None:
+    if not isinstance(pivot, dict):
+        return None
+    return {
+        "date": pivot.get("extreme_date"),
+        "price": _round_opt(pivot.get("price")),
+        "confirmed_at": pivot.get("confirmed_at"),
+    }
+
+
+def _struct_wave(
+    data_dir: Path,
+    symbol: str,
+    df: pl.DataFrame,
+    meta: dict[str, Any],
+) -> dict[str, Any] | None:
+    """构造 250 交易日正式行情字典 + 停牌集调用 compute_wave 提取波次与 L0/H1/L1。"""
+    from app.price_limits import parse_listing_date
+    from app.services.evening_report_wave import compute_wave
+    from app.services.postmarket import read_suspensions
+    from app.services.trading_day import calendar_status
+
+    work = df.sort("date") if "date" in df.columns else df
+    if "quote_ts" in work.columns:
+        work = work.filter(pl.col("quote_ts").is_null())
+    if work.is_empty():
+        return None
+
+    rows_by_date: dict[str, dict[str, Any]] = {}
+    halted: set[str] = set()
+    for row in work.iter_rows(named=True):
+        d = _to_date(row.get("date"))
+        if d is None:
+            continue
+        d_iso = d.isoformat()
+        op, hi = row.get("open"), row.get("high")
+        vol, amt = row.get("volume"), row.get("amount")
+        is_halt = (op == 0 and hi == 0) or (vol == 0 and (amt == 0 or amt is None))
+        if is_halt:
+            halted.add(d_iso)
+            continue
+        rows_by_date[d_iso] = {**row, "date": d_iso, "formal": True}
+
+    if not rows_by_date:
+        return None
+    sorted_days = sorted(rows_by_date)
+    last_formal_iso = sorted_days[-1]
+
+    all_cal = calendar_status(data_dir).get("days", [])
+    cal = [d for d in all_cal if d <= last_formal_iso]
+    if not cal or cal[-1] != last_formal_iso:
+        cal = sorted_days
+    else:
+        for item in read_suspensions(data_dir, cal[-_KLINE_WINDOW:]):
+            if str(item.get("symbol", "")).upper() == symbol.upper():
+                d_str = str(item.get("date", ""))[:10]
+                if d_str and d_str not in rows_by_date:
+                    halted.add(d_str)
+
+    listing = parse_listing_date(meta.get("listing_date"))
+    wave, _ = compute_wave(
+        symbol,
+        rows_by_date,
+        cal,
+        halted,
+        listing_date=listing.isoformat() if listing else None,
+    )
+    return {
+        "data_status": wave.get("data_status"),
+        "as_of": wave.get("as_of"),
+        "current_wave_index": wave.get("current_wave_index"),
+        "completed_wave_count": wave.get("completed_wave_count"),
+        "pullback_phase": wave.get("pullback_phase_at_time"),
+        "first_pullback_active": wave.get("first_pullback_active"),
+        "second_wave_started": wave.get("second_wave_started"),
+        "first_impulse_return": _round_opt(wave.get("first_impulse_return")),
+        "retrace_pct": _round_opt(wave.get("retrace_pct")),
+        "L0": _compact_wave_pivot(wave.get("first_wave_start")),
+        "H1": _compact_wave_pivot(wave.get("first_wave_high")),
+        "L1": _compact_wave_pivot(wave.get("first_pullback_low")),
+    }
+
+
+def _struct_abnormal_rules(
+    data_dir: Path,
+    symbol: str,
+    df: pl.DataFrame,
+    meta: dict[str, Any],
+) -> dict[str, Any] | None:
+    """调用异动状态回放与次日涨停剩余空间推演 (科创/北交/ST 自动跳过)。"""
+    from app.indicators import abnormal_rules
+    from app.services import abnormal_moves
+    from app.services.trading_day import calendar_status
+
+    name = meta.get("name") or (df.tail(1)["name"][0] if "name" in df.columns and not df.is_empty() else None)
+    if meta.get("is_st") or abnormal_rules.benchmark_key(symbol, name) is None:
+        return None
+
+    work = df.sort("date") if "date" in df.columns else df
+    if "quote_ts" in work.columns:
+        work = work.filter(pl.col("quote_ts").is_null())
+    if work.is_empty():
+        return None
+    last_row = work.tail(1).to_dicts()[0]
+    last_day = _to_date(last_row.get("date"))
+    if last_day is None:
+        return None
+    last_iso = last_day.isoformat()
+
+    all_cal = calendar_status(data_dir).get("days", [])
+    days = [d for d in all_cal if d <= last_iso]
+    if not days:
+        return None
+    next_trade_date = next((d for d in all_cal if d > days[-1]), None)
+
+    listing_str = str(meta.get("listing_date") or "")
+    results = abnormal_moves.daily_states(Path(data_dir), days, [(symbol, listing_str)])
+    pair = results.get(symbol) if isinstance(results, dict) else None
+    if not pair or len(pair) != 2 or not pair[1]:
+        return None
+    state, move = pair
+
+    has_day_qfq = (
+        move.get("as_of") == days[-1]
+        and bool(state.bases)
+        and abnormal_rules.positive(state.prev_stock)
+    )
+    latest_close = last_row.get("close")
+    latest_raw_close = last_row.get("raw_close")
+    qfq_close = state.prev_stock if has_day_qfq else (float(latest_close) if abnormal_rules.positive(latest_close) else None)
+    raw_close = float(latest_raw_close) if abnormal_rules.positive(latest_raw_close) else None
+    headroom = abnormal_rules.project_next_day_headroom(
+        state,
+        next_trade_date,
+        qfq_close,
+        raw_close,
+        symbol=symbol,
+    )
+
+    windows = move.get("windows") or {}
+    deviations = {
+        k: {
+            "value": _round_opt(w.get("value")),
+            "threshold": _round_opt(w.get("threshold")),
+            "closeness": _round_opt(w.get("closeness")),
+        }
+        for k, w in windows.items()
+        if isinstance(w, dict)
+    }
+    km = move.get("key_monitoring") or {}
+    return {
+        "status": move.get("status"),
+        "as_of": move.get("as_of"),
+        "deviations": deviations,
+        "key_monitoring": {
+            "active": bool(km.get("active")),
+            "remaining_sessions": km.get("remaining_sessions"),
+            "triggered_on": km.get("triggered_on"),
+        },
+        "next_day_headroom": {
+            "status": headroom.get("status"),
+            "severe_headroom_pct": _round_opt(headroom.get("severe_headroom_pct")),
+            "d1_limit_triggers_severe": headroom.get("d1_limit_triggers_severe"),
+            "severe_trigger_price": _round_opt(headroom.get("severe_trigger_price")),
+            "binding_window": headroom.get("binding_window"),
+        },
+    }
+
+
+def _build_deterministic_structures(
+    repo,
+    data_dir: Path,
+    symbol: str,
+    df: pl.DataFrame,
+) -> dict[str, Any]:
+    """构建五大确定性结构摘要 (普通股票五项, ETF/指数仅箱体与缺口, 单模块异常局部跳过)。"""
+    if df.is_empty() or "date" not in df.columns:
+        return {}
+    dates = [d for d in (_to_date(v) for v in df["date"].to_list()) if d is not None]
+    if not dates:
+        return {}
+    start_day, end_day = min(dates), max(dates)
+    asset_type = repo.resolve_asset_type(symbol) if hasattr(repo, "resolve_asset_type") else "stock"
+
+    structures: dict[str, Any] = {}
+    try:
+        structures["box_oscillation"] = _struct_box_oscillation(repo, symbol, start_day, end_day)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("计算箱体结构失败(%s, 已局部跳过): %s", symbol, exc)
+
+    try:
+        structures["price_gaps"] = _struct_price_gaps(df)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("计算缺口结构失败(%s, 已局部跳过): %s", symbol, exc)
+
+    if asset_type in {"etf", "index"}:
+        return structures
+
+    meta = _load_instrument_meta(data_dir, symbol)
+
+    try:
+        structures["earnings_breakout"] = _struct_earnings_breakout(repo, symbol, start_day, end_day)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("计算业绩断层结构失败(%s, 已局部跳过): %s", symbol, exc)
+
+    try:
+        wave = _struct_wave(data_dir, symbol, df, meta)
+        if wave is not None:
+            structures["evening_report_wave"] = wave
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("计算波次结构失败(%s, 已局部跳过): %s", symbol, exc)
+
+    try:
+        abn = _struct_abnormal_rules(data_dir, symbol, df, meta)
+        if abn is not None:
+            structures["abnormal_rules"] = abn
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("计算异动结构失败(%s, 已局部跳过): %s", symbol, exc)
+
+    return structures
+
+
+# ================================================================
 # 系统提示词 —— 客观技术分析四维框架(与财务分析明确区分)
 # 重要原则:只描述"指标/价位处于什么客观状态",不输出"应该怎么操作"。
 # 本报告定位为客观行情分析,不提供任何买卖建议、仓位建议或交易指令。
@@ -135,11 +496,11 @@ _SYSTEM_PROMPT = """你是一位拥有 15 年 A 股一线研究经验的技术�
 
 ### 2. 📈 技术面分析(核心维度)
 这是你的主战场,务必深入,只陈述客观事实:
+- **确定性结构直引(最高优先级)**:用户消息已提供由系统基于 250 日完整历史预计算的五大确定性结构(箱体震荡 `box_oscillation`、未回补缺口 `price_gaps`、业绩断层 `earnings_breakout`、波次阶段与 `L0/H1/L1` `evening_report_wave`、异动偏离与次日空间 `abnormal_rules`,ETF/指数仅含箱体与缺口)。**必须直接引用这些已算出的结构数值与状态,禁止仅凭 30 日 K 线明细肉眼臆测箱体边界、背离或波次**
 - **趋势判断**:均线多头/空头排列、20/60 日均线方向、价格在均线之上/下
-- **形态结构**:近期是否出现突破/破位/双底/双顶/旗形等关键形态
-- **指标信号**:MACD 金叉/死叉/背离、KDJ 超买超卖、RSI 强弱、布林通道位置
-- **量价配合**:放量上涨/缩量回调/量价背离/换手率异动
-每条结论必须引用具体数值(如"MACD 在 6/12 出现金叉,DIF 0.32 上穿 DEA 0.18"),客观陈述,不下买卖定性。
+- **指标信号**:MACD、KDJ、RSI、布林通道客观数值与状态
+- **量价配合**:放量上涨/缩量回调/换手率变化
+每条结论必须引用具体数值,客观陈述,不下买卖定性。
 
 ### 3. 💰 关键价位(客观价位结构)
 基于提供的关键价位数据,客观列出价位结构:
@@ -196,32 +557,129 @@ _SYSTEM_PROMPT = """你是一位拥有 15 年 A 股一线研究经验的技术�
 # 用户消息构建
 # ================================================================
 
-def _paper_position_part(positions: list[dict], close: float | None, raw_close: float | None) -> str:
-    """虚拟持仓上下文 (V3): 模拟盘持有该标的时注入提示词, 让 AI 结合仓位给建议。
+def _nearest_qfq_support(
+    levels: dict[str, list[dict]] | None,
+    structures: dict[str, Any] | None,
+    close: float | None,
+) -> float | None:
+    """提取不高于当前前复权收盘价的最近下方前复权支撑/箱体下沿。"""
+    if close is None or not math.isfinite(close) or close <= 0:
+        return None
+    candidates: list[float] = []
+    box = (structures or {}).get("box_oscillation")
+    if isinstance(box, dict):
+        lower = box.get("lower")
+        if isinstance(lower, (int, float)) and not isinstance(lower, bool) and math.isfinite(lower) and 0 < lower <= close:
+            candidates.append(float(lower))
 
-    positions 为多账户列表 [{account_id, qty, avg_cost}, ...] (V2 账户隔离),
-    只收 qty>0 的账户, 逐账户一行; 全空则返回空串 (不注入"空仓"之类误导性表述)。
-    浮盈用 raw 口径: 持仓 avg_cost 是不复权 raw 成本, 与前复权 close 混算会在
-    除权后产生虚假盈亏, 故优先用 raw_close (缺列时退化用 close 并接受口径误差)。
-    """
-    lines: list[str] = []
+    priority_groups = ("sr", "gap", "extreme", "pivot", "boll")
+    for group in priority_groups:
+        for pt in (levels or {}).get(group, ()) or ():
+            val = pt.get("value")
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
+                and 0 < val <= close
+                and pt.get("side") in {"support", "neutral"}
+            ):
+                candidates.append(float(val))
+    if not candidates:
+        for pts in (levels or {}).values():
+            for pt in pts or ():
+                val = pt.get("value")
+                if (
+                    isinstance(val, (int, float))
+                    and not isinstance(val, bool)
+                    and math.isfinite(val)
+                    and 0 < val <= close
+                    and pt.get("side") == "support"
+                ):
+                    candidates.append(float(val))
+    return max(candidates) if candidates else None
+
+
+def _build_paper_position_records(
+    positions: list[dict],
+    close: float | None,
+    raw_close: float | None,
+    *,
+    support_price: float | None = None,
+) -> list[dict[str, Any]]:
+    """构造纯客观模拟盘持仓字段, 严格隔离不复权盈亏与前复权支撑空间口径。"""
+    records: list[dict[str, Any]] = []
     for item in positions or []:
         qty = item.get("qty") or 0
         avg_cost = item.get("avg_cost") or 0
         if qty <= 0 or avg_cost <= 0:
             continue
-        line = f"账户 {item.get('account_id') or 'default'}: 持仓 {qty} 股, 平均成本 {avg_cost:.3f} 元 (不复权)"
-        ref = raw_close if (raw_close is not None and raw_close > 0) else close
-        if ref is not None and ref > 0:
-            line += f", 现价 {ref:.2f} 元, 浮动盈亏 {(ref / avg_cost - 1) * 100:+.2f}%"
-        lines.append(line)
-    if not lines:
+        sellable_raw = item.get("sellable_qty")
+        sellable_qty = int(sellable_raw) if sellable_raw is not None else None
+        pnl_pct = (
+            round((raw_close / avg_cost - 1.0) * 100.0, 2)
+            if (raw_close is not None and math.isfinite(raw_close) and raw_close > 0)
+            else None
+        )
+        dist_pct = (
+            round((close - support_price) / close * 100.0, 2)
+            if (
+                close is not None
+                and math.isfinite(close)
+                and close > 0
+                and support_price is not None
+                and math.isfinite(support_price)
+                and 0 < support_price <= close
+            )
+            else None
+        )
+        records.append({
+            "account": item.get("account_id") or item.get("account") or "default",
+            "qty": int(qty),
+            "sellable_qty": sellable_qty,
+            "raw_cost": round(float(avg_cost), 3),
+            "unrealized_pnl_pct": pnl_pct,
+            "distance_to_support_pct": dist_pct,
+        })
+    return records
+
+
+def _paper_position_part(
+    positions: list[dict],
+    close: float | None,
+    raw_close: float | None,
+    *,
+    support_price: float | None = None,
+) -> str:
+    """虚拟持仓客观上下文: 只陈述账户客观事实, 不附带任何操作指引。
+
+    浮盈亏严格使用不复权口径 (raw_close vs raw_cost);
+    距支撑/箱体下沿空间严格使用前复权口径 (qfq close vs qfq support_price)。
+    """
+    records = _build_paper_position_records(
+        positions, close, raw_close, support_price=support_price,
+    )
+    if not records:
         return ""
+    lines: list[str] = []
+    for rec in records:
+        sellable_str = f"{rec['sellable_qty']} 股" if rec["sellable_qty"] is not None else "未知"
+        pnl_str = f"{rec['unrealized_pnl_pct']:+.2f}%" if rec["unrealized_pnl_pct"] is not None else "未知"
+        dist_str = (
+            f"{rec['distance_to_support_pct']:.2f}%"
+            if rec["distance_to_support_pct"] is not None
+            else "未知"
+        )
+        lines.append(
+            f"- 账户 {rec['account']}: 持仓 {rec['qty']} 股, "
+            f"T+1当前可卖 {sellable_str}, "
+            f"不复权成本 {rec['raw_cost']:.3f} 元, "
+            f"现价浮盈亏 {pnl_str} (不复权口径), "
+            f"距最近下方支撑/箱体下沿空间 {dist_str} (前复权口径)"
+        )
     return (
-        "\n以下是该标的在模拟盘 (虚拟账户) 的当前持仓:\n"
+        "\n以下是该标的在模拟盘 (虚拟账户) 的客观持仓状态(仅陈述账户客观事实, 不构成操作指令):\n"
         + "\n".join(lines)
-        + "\n请在结论中结合该虚拟持仓状态给出持有/减仓/加仓的可执行参考,"
-        "并明确这是基于模拟盘虚拟持仓的建议。\n"
+        + "\n"
     )
 
 
@@ -235,22 +693,37 @@ def _build_user_prompt(
     asset_type: str = "stock",
     paper_positions: list[dict] | None = None,
     raw_close: float | None = None,
+    structures: dict[str, Any] | None = None,
 ) -> str:
-    """构建用户消息:标的 + 价位摘要 + 技术指标 JSON + 财务摘要 + 关注点 (+ 虚拟持仓)。
+    """构建用户消息:标的 + 价位摘要 + 确定性结构 + 30日K线明细 + 财务摘要 + 关注点 (+ 客观持仓)。
 
     asset_type 用于区分无财务数据时的文案:指数/ETF 无财务是常态,不走 Free 文案。
     """
+    trimmed_kline = kline_tail[-_KLINE_PROMPT_ROWS:] if kline_tail else []
     parts: list[str] = [
         f"标的标准代码: {symbol}",
         f"关键价位概览: {summarize_levels(levels, close)}",
+    ]
+
+    if structures:
+        parts.extend([
+            "",
+            "以下是系统基于 250 日完整历史预计算的确定性结构(JSON, 请直接引用其中数值与状态, "
+            "禁止仅凭下方 30 日 K 线明细肉眼臆测箱体边界、背离或波次):",
+            "```json",
+            json.dumps(structures, ensure_ascii=False, separators=(",", ":")),
+            "```",
+        ])
+
+    parts.extend([
         "",
-        "以下是该标的最近日 K 数据(JSON,含 OHLCV 与已计算的技术指标。"
-        f"最近 {_KLINE_WINDOW} 个交易日,升序):",
+        "以下是该标的最近日 K 明细(JSON,含 OHLCV 与已基于完整历史计算好的技术指标。"
+        f"仅展示最近 {_KLINE_PROMPT_ROWS} 个交易日,升序):",
         TABLE_FORMAT_HINT,
         "```json",
-        json.dumps(tabular_records(kline_tail), ensure_ascii=False, separators=(",", ":")),
+        json.dumps(tabular_records(trimmed_kline), ensure_ascii=False, separators=(",", ":")),
         "```",
-    ]
+    ])
 
     has_fin = any(fins.values())
     if has_fin:
@@ -288,7 +761,13 @@ def _build_user_prompt(
     focus_instruction = build_focus_instruction(focus, report_name="个股分析报告")
     if focus_instruction:
         parts.extend(["", focus_instruction])
-    paper_part = _paper_position_part(paper_positions or [], close, raw_close)
+    support_price = _nearest_qfq_support(levels, structures, close)
+    paper_part = _paper_position_part(
+        paper_positions or [],
+        close,
+        raw_close,
+        support_price=support_price,
+    )
     if paper_part:
         parts.extend(["", paper_part])
     return "\n".join(parts)
@@ -362,24 +841,42 @@ async def analyze_stock_stream(
     try:
         from app.services.ai_provider import stream_ai_text
 
-        # 虚拟持仓上下文 (V3): 逐账户 (V2 多账户) 收集持有该标的的持仓注入
-        # (任何异常静默跳过, 不影响分析)。
+        # 五大确定性结构 (普通股五项, ETF/指数仅箱体与缺口; 单模块异常局部隔离)
+        structures = _build_deterministic_structures(repo, data_dir, symbol, df)
+
+        # 虚拟持仓客观上下文: 逐账户现算 T+1 可卖股数 (经 paper.sell_capacity, 不读静态 positions.json)
         paper_positions: list[dict] = []
         try:
             from app.strategy import paper as paper_trading
             for acc_id in paper_trading.list_account_ids(data_dir):
                 pos = paper_trading.load_positions(data_dir, account_id=acc_id).get(symbol)
                 if pos and (pos.get("qty") or 0) > 0:
-                    paper_positions.append({"account_id": acc_id, **pos})
+                    cap = paper_trading.sell_capacity(data_dir, symbol, account_id=acc_id)
+                    sellable_qty = max(0, cap[0] - cap[1]) if cap is not None else 0
+                    paper_positions.append({
+                        "account_id": acc_id,
+                        "qty": int(pos["qty"]),
+                        "sellable_qty": sellable_qty,
+                        "avg_cost": pos.get("avg_cost"),
+                    })
         except Exception as e:  # noqa: BLE001
             logger.warning("读取模拟盘持仓失败 (跳过注入): %s", e)
         # 浮盈口径用 raw: 持仓成本不复权, 与前复权 close 混算会在除权后失真
         raw_close = float(df.tail(1)["raw_close"][0]) if "raw_close" in df.columns else None
 
-        kline_tail = _clean_rows(df, _KLINE_KEEP_COLS)
-        user_prompt = _build_user_prompt(kline_tail, fins, levels, close, symbol, focus,
-                                         asset_type=asset_type, paper_positions=paper_positions,
-                                         raw_close=raw_close)
+        kline_tail = _clean_rows(df.tail(_KLINE_PROMPT_ROWS), _KLINE_KEEP_COLS)
+        user_prompt = _build_user_prompt(
+            kline_tail,
+            fins,
+            levels,
+            close,
+            symbol,
+            focus,
+            asset_type=asset_type,
+            paper_positions=paper_positions,
+            raw_close=raw_close,
+            structures=structures,
+        )
         got_content = False
         async for delta in stream_ai_text(
             [

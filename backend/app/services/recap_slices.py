@@ -16,9 +16,17 @@ from typing import Any
 import polars as pl
 
 from app.market_time import cn_today
-from app.parquet import scan_daily_parquet, scan_enriched_parquet
+from app.parquet import scan_daily_parquet, scan_enriched_parquet, scan_parquet_compat
 from app.polars_guard import guarded_collect
-from app.services import market_eye, recap_index, recap_minutes, regulatory_stance
+from app.services import (
+    limit_up_micro,
+    market_eye,
+    recap_catalysts,
+    recap_index,
+    recap_minutes,
+    recap_scorecard,
+    regulatory_stance,
+)
 from app.services.evening_report_store import EveningReportStore
 from app.services.ext_data import ExtConfigStore
 from app.services.market_mainline import load_mainline_history, load_risk_warning_symbols
@@ -937,6 +945,88 @@ def _fallback_top5_branches(
     return out
 
 
+def _load_instrument_names(data_dir: Path) -> dict[str, str]:
+    inst_dir = Path(data_dir) / "instruments"
+    files = sorted(inst_dir.glob("*.parquet")) if inst_dir.is_dir() else []
+    if not files:
+        return {}
+    try:
+        df = pl.read_parquet(files)
+    except (OSError, pl.exceptions.PolarsError):
+        return {}
+    if df.is_empty() or "symbol" not in df.columns or "name" not in df.columns:
+        return {}
+    out: dict[str, str] = {}
+    for row in df.select("symbol", "name").to_dicts():
+        sym = _normalize_symbol(row.get("symbol"))
+        name = str(row.get("name") or "").strip()
+        if sym and name:
+            out[sym] = name
+    return out
+
+
+def _build_branch_seal_sequences(
+    data_dir: Path,
+    day: str | None,
+    branches: list[dict[str, Any]],
+    by_branch: dict[str, set[str]],
+    symbol_names: dict[str, str],
+) -> dict[str, list[dict[str, Any]] | None]:
+    """提取指定交易日各分支盘中首封先后序（按 first_seal_time 升序最多 6 只；无分区置 None，无封板置 []）。"""
+    if not day or not branches:
+        return {str(b.get("id") or b.get("sector_id") or ""): None for b in branches}
+    path = limit_up_micro.micro_path(Path(data_dir), day)
+    if not path.is_file():
+        return {str(b.get("id") or b.get("sector_id") or ""): None for b in branches}
+
+    micro_map = limit_up_micro.load_limit_up_micro(Path(data_dir), [day])
+    broken_map: dict[str, bool] = {}
+    day_d = date.fromisoformat(day)
+    enr_files = SectorReviewReader(data_dir).files("kline_daily_enriched", day_d, day_d)
+    if enr_files:
+        try:
+            lf = scan_parquet_compat(enr_files, hive_partitioning=True)
+            avail = set(lf.collect_schema().names())
+            sel = [c for c in ("symbol", "date", "signal_broken_limit_up", "consecutive_limit_ups", "quote_ts") if c in avail]
+            if {"symbol", "date"} <= set(sel):
+                q = lf.select(sel).filter(pl.col("date").cast(pl.Date) == day_d)
+                if "quote_ts" in sel:
+                    q = q.filter(pl.col("quote_ts").is_null())
+                for row in guarded_collect(q).unique("symbol", keep="last").to_dicts():
+                    sym = _normalize_symbol(row.get("symbol"))
+                    if not sym:
+                        continue
+                    if "signal_broken_limit_up" in row and row["signal_broken_limit_up"] is not None:
+                        broken_map[sym] = bool(row["signal_broken_limit_up"])
+                    elif "consecutive_limit_ups" in row and row["consecutive_limit_ups"] is not None:
+                        broken_map[sym] = int(row["consecutive_limit_ups"]) == 0
+        except (OSError, pl.exceptions.PolarsError):
+            logger.warning("读取 %s 炸板标志失败", day, exc_info=True)
+
+    out: dict[str, list[dict[str, Any]] | None] = {}
+    for br in branches:
+        bid = str(br.get("id") or br.get("sector_id") or "")
+        bname = str(br.get("name") or br.get("sector_name") or "")
+        members = by_branch.get(bid) or by_branch.get(bname) or set()
+        entries: list[dict[str, Any]] = []
+        for sym in members:
+            rec = micro_map.get((sym, day))
+            if not rec or not rec.get("first_seal_time"):
+                continue
+            obc = rec.get("open_board_count")
+            is_broken = broken_map.get(sym, False)
+            entries.append({
+                "symbol": sym,
+                "name": symbol_names.get(sym, sym),
+                "first_seal_time": str(rec["first_seal_time"]),
+                "open_board_count": int(obc) if obc is not None else None,
+                "is_broken": bool(is_broken),
+            })
+        entries.sort(key=lambda x: (x["first_seal_time"], x["symbol"]))
+        out[bid or bname] = entries[:6]
+    return out
+
+
 def _build_branch_verdict_slice(
     data_dir: Path,
     as_of: str,
@@ -956,6 +1046,21 @@ def _build_branch_verdict_slice(
     prev_day = calendar[-2] if len(calendar) >= 2 else None
     promo_map = _compute_branch_promotion_rates(data_dir, as_of, prev_day, raw_branches, by_branch)
     avg_streak, current_streaks = _compute_top5_streak_stats(mainline_df, calendar, as_of)
+    symbol_names = _load_instrument_names(data_dir)
+    if evening_report is not None:
+        for row in evening_report.get("records") or []:
+            sym = _normalize_symbol(row.get("symbol"))
+            if sym and row.get("name") and sym not in symbol_names:
+                symbol_names[sym] = str(row["name"])
+    seal_today = _build_branch_seal_sequences(data_dir, as_of, raw_branches, by_branch, symbol_names)
+    prev_by_branch = (
+        _load_concept_memberships(data_dir, prev_day, allow_current_fallback=False)[0]
+        if prev_day
+        else {}
+    )
+    seal_prev = _build_branch_seal_sequences(
+        data_dir, prev_day, raw_branches, prev_by_branch or by_branch, symbol_names,
+    )
 
     collapse_stocks: list[dict[str, Any]] = []
     if evening_report is not None:
@@ -991,7 +1096,18 @@ def _build_branch_verdict_slice(
             "prev_lu_count": promo.get("prev_lu_count"),
             "promoted_count": promo.get("promoted_count"),
             "current_top5_streak": current_streaks.get(bname, current_streaks.get(bid)),
+            "seal_sequence": seal_today.get(bid or bname),
+            "prev_seal_sequence": seal_prev.get(bid or bname),
         })
+
+    news_catalyst = recap_catalysts.build_branch_news_catalyst(
+        data_dir,
+        as_of,
+        branches_out,
+        by_branch=by_branch,
+        evening_report=evening_report,
+        symbol_names=symbol_names,
+    )
 
     return {
         "as_of": as_of,
@@ -1000,7 +1116,7 @@ def _build_branch_verdict_slice(
         "top_branches": branches_out,
         "branch_mid_collapse": collapse_stocks,
         "avg_top5_consecutive_days_20d": avg_streak,
-        "news_catalyst": None,
+        "news_catalyst": news_catalyst,
     }
 
 
@@ -1038,9 +1154,92 @@ def _extract_prev_dodged(abnormal_move: dict[str, Any] | None, values: dict[str,
     return None
 
 
+def _build_recent_5d_map(
+    data_dir: Path,
+    as_of: str,
+    calendar: list[str],
+    symbols: list[str],
+) -> dict[str, list[list[Any]]]:
+    """为核心股构建近 5 个交易日逐日轨迹 [[date, change_pct, amount, close_position, boards]]。"""
+    if not symbols:
+        return {}
+    win_5d = calendar[-5:] if calendar else [as_of]
+    query_days = calendar[-6:] if len(calendar) >= 6 else win_5d
+    start_d = date.fromisoformat(query_days[0])
+    end_d = date.fromisoformat(win_5d[-1])
+    files = SectorReviewReader(data_dir).files("kline_daily_enriched", start_d, end_d)
+    if not files:
+        return {}
+    try:
+        lf = scan_parquet_compat(files, hive_partitioning=True)
+        avail = set(lf.collect_schema().names())
+        cols = [
+            c for c in (
+                "symbol", "date", "open", "high", "low", "close", "volume", "amount",
+                "change_pct", "consecutive_limit_ups", "quote_ts",
+            )
+            if c in avail
+        ]
+        if not ({"symbol", "date", "close"} <= set(cols)):
+            return {}
+        q = lf.select(cols).filter(
+            pl.col("date").cast(pl.Date).is_between(start_d, end_d)
+            & pl.col("symbol").is_in(symbols)
+        )
+        if "quote_ts" in cols:
+            q = q.filter(pl.col("quote_ts").is_null())
+        df = guarded_collect(q).unique(["symbol", "date"], keep="last")
+    except (OSError, pl.exceptions.PolarsError):
+        logger.warning("读取核心股近 5 日轨迹失败(%s)", as_of, exc_info=True)
+        return {}
+
+    by_sym_day: dict[str, dict[str, dict[str, Any]]] = {}
+    for row in df.to_dicts():
+        sym = _normalize_symbol(row.get("symbol"))
+        ds = str(row.get("date") or "")[:10]
+        if sym and ds and not _is_enriched_bar_halted(row):
+            by_sym_day.setdefault(sym, {})[ds] = row
+
+    win_set = set(win_5d)
+    out: dict[str, list[list[Any]]] = {}
+    for sym in symbols:
+        sym_days = by_sym_day.get(sym, {})
+        seq: list[list[Any]] = []
+        prev_close: float | None = None
+        for ds in query_days:
+            row = sym_days.get(ds)
+            if row is None:
+                continue
+            cl = _finite(row.get("close"))
+            if ds in win_set:
+                chg = _finite(row.get("change_pct"))
+                if chg is None and cl is not None and prev_close and prev_close > 0:
+                    chg = cl / prev_close - 1.0
+                amt = _finite(row.get("amount"))
+                hi, lo = _finite(row.get("high")), _finite(row.get("low"))
+                cpos = (
+                    round((cl - lo) / (hi - lo), 6)
+                    if (cl is not None and hi is not None and lo is not None and hi > lo)
+                    else None
+                )
+                boards = int(row.get("consecutive_limit_ups") or 0)
+                seq.append([
+                    ds,
+                    _round_opt(chg, 6),
+                    round(amt, 2) if amt is not None else None,
+                    cpos,
+                    boards,
+                ])
+            if cl is not None and cl > 0:
+                prev_close = cl
+        out[sym] = seq
+    return out
+
+
 def _build_core_expectation_slice(
     data_dir: Path,
     as_of: str,
+    calendar: list[str],
     evening_report: dict[str, Any] | None,
     market_eye_snap: dict[str, Any] | None,
     mainline_today: pl.DataFrame,
@@ -1183,6 +1382,9 @@ def _build_core_expectation_slice(
                     "asymmetric_weakness": vals.get("asymmetric_weakness"),
                 }
                 order.append(sym)
+        recent_5d = _build_recent_5d_map(data_dir, as_of, calendar, order)
+        for s in order:
+            deduped[s]["recent_5d"] = recent_5d.get(s, [])
         return {
             "as_of": as_of,
             "evening_report_available": True,
@@ -1190,10 +1392,9 @@ def _build_core_expectation_slice(
             "stocks": [deduped[s] for s in order],
         }
 
-    # 无 v4 晚报降级路径：基于盘眼/主线 Top 5 + 概念成分 + 当日正式日线构造基础表，个股预期差字段置 null
+    # 无晚报降级路径：基于盘眼/主线 Top 5 + 概念成分 + 当日正式日线构造基础表，个股预期差字段置 null
     top_branches = _fallback_top5_branches(market_eye_snap, mainline_today)
     as_of_d = date.fromisoformat(as_of)
-    calendar = _resolve_calendar(data_dir, as_of)
     prev_day = calendar[-2] if len(calendar) >= 2 else None
     start_d = date.fromisoformat(prev_day) if prev_day else as_of_d
     enr_files = SectorReviewReader(data_dir).files("kline_daily_enriched", start_d, as_of_d)
@@ -1278,6 +1479,9 @@ def _build_core_expectation_slice(
                 "asymmetric_weakness": None,
             }
             order_deg.append(sym)
+    recent_5d_deg = _build_recent_5d_map(data_dir, as_of, calendar, order_deg)
+    for s in order_deg:
+        deduped_deg[s]["recent_5d"] = recent_5d_deg.get(s, [])
     return {
         "as_of": as_of,
         "evening_report_available": False,
@@ -1300,7 +1504,7 @@ def _load_sources(data_dir: Path, as_of: str) -> dict[str, Any]:
         mainline_today = pl.DataFrame()
     if evening_report is None and market_eye_snap is None and mainline_today.is_empty():
         raise SliceDataUnavailableError(
-            f"{iso} 缺少 v4 晚报、盘眼快照与主线历史数据，无法装配复盘切片"
+            f"{iso} 缺少晚报、盘眼快照与主线历史数据，无法装配复盘切片"
         )
     return {
         "as_of": iso,
@@ -1351,8 +1555,9 @@ def build_stage_slice(
         )
     elif stage == "core_expectation":
         data_slice = _build_core_expectation_slice(
-            root, iso, src["evening_report"], src["market_eye_snap"], src["mainline_today"],
+            root, iso, calendar, src["evening_report"], src["market_eye_snap"], src["mainline_today"],
         )
     else:
         raise ValueError(f"未知复盘环节: {stage}")
+    data_slice["previous_scorecard"] = recap_scorecard.get_previous_scorecard(root, iso, limit=3)
     return data_slice, meta

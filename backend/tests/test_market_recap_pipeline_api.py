@@ -23,22 +23,60 @@ from app.services.recap_memories import STAGE_IDS
 
 
 def _stage_json(stage: str, *, suffix: str = "") -> str:
-    payload = {
+    payload: dict = {
         "stage": stage,
         "verdict_tag": f"{stage[:6]}结论{suffix}"[:24],
         "summary_80c": f"{stage} 摘要{suffix}"[:80],
         "key_points": ["要点 1"],
         "cited_memory_ids": ["M01", "M04", "M05", "M06"],
     }
-    if stage == "branch_verdict":
+    if stage == "index_style":
+        payload["direction_bias"] = "bullish"
+    elif stage == "abnormal_ecology":
+        payload["regime_preference"] = "multi_wave"
+        payload["benchmark_symbols"] = ["000001.SZ"]
+    elif stage == "branch_verdict":
         payload["branch_verdicts"] = [
             {"sector_id": "S1", "sector_name": "算力", "tag": "真主线扩张", "reason": "强势扩张"}
         ]
     elif stage == "core_expectation":
         payload["stock_warnings"] = [
-            {"symbol": "000001.SZ", "name": "算力龙", "tag": "卡位强势", "reason": "主动走强"}
+            {"symbol": "000001.SZ", "name": "算力龙", "polarity": "positive_karwei", "tag": "卡位强势", "reason": "主动走强"}
         ]
     return json.dumps(payload, ensure_ascii=False)
+
+
+def _api_mock_slice(day: str, stage: str) -> dict:
+    if stage == "index_style":
+        return {
+            "as_of": day,
+            "stage": stage,
+            "market_amount": {"today": None, "prev": None, "percentile": {"60": None}},
+            "indices": {
+                "000001.SH": {
+                    "continuous_days": 5,
+                    "daily": [["2026-10-19", 3000.0, 3010.0, 2990.0, 3005.0, 0.002], [day, 3005.0, 3020.0, 3000.0, 3015.0, 0.003]],
+                },
+                "399006.SZ": {
+                    "continuous_days": 5,
+                    "daily": [["2026-10-19", 2000.0, 2010.0, 1990.0, 2005.0, 0.002], [day, 2005.0, 2020.0, 2000.0, 2015.0, 0.005]],
+                },
+            },
+        }
+    if stage == "abnormal_ecology":
+        return {"as_of": day, "stage": stage, "samples": [{"symbol": "000001.SZ", "name": "算力龙"}]}
+    if stage == "branch_verdict":
+        return {
+            "as_of": day,
+            "stage": stage,
+            "top_branches": [{"sector_id": "S1", "sector_name": "算力", "mid_health": {"mid_big_loss_rate": 0.1}, "seal_sequence": []}],
+        }
+    return {
+        "as_of": day,
+        "stage": stage,
+        "evening_report_available": True,
+        "stocks": [{"symbol": "000001.SZ", "name": "算力龙", "remaining_abnormal_headroom": {"status": "known"}, "beta_pos": 1.2, "beta_neg": 0.8}],
+    }
 
 
 def _count_credit_tasks(tmp_path) -> int:
@@ -160,7 +198,7 @@ def test_admin_pipeline_run_rerun_push_and_guest_shared_read(pipeline_api_client
         recap_slices,
         "build_stage_slice",
         lambda _dir, day, stage: (
-            {"as_of": day, "stage": stage},
+            _api_mock_slice(day, stage),
             {"evening_report_available": True, "degraded_without_evening_report": False},
         ),
     )
@@ -367,7 +405,7 @@ async def test_asgi_abc_lock_handoff_prevents_concurrent_entry(tmp_path, monkeyp
         recap_slices,
         "build_stage_slice",
         lambda _dir, day, stage: (
-            {"as_of": day, "stage": stage},
+            _api_mock_slice(day, stage),
             {"evening_report_available": True, "degraded_without_evening_report": False},
         ),
     )
@@ -613,7 +651,7 @@ def test_memory_lifecycle_validation_and_pipeline_skipped_http_contracts(pipelin
         recap_slices,
         "build_stage_slice",
         lambda _dir, day, stage: (
-            {"as_of": day, "stage": stage, "market_amount": {"today": None, "prev": None, "percentile": {"60": None}}},
+            _api_mock_slice(day, stage),
             {"evening_report_available": True, "degraded_without_evening_report": False},
         ),
     )
@@ -720,3 +758,91 @@ def test_reordering_data_requirements_preserves_verified_status_and_revision(pip
     assert noop_empty.json()["revision"] == 1
     assert noop_empty.json()["verification_status"] == "verified"
     assert noop_empty.json()["enabled"] is True
+
+
+def test_memories_attach_current_revision_stats_and_archive_exposes_scorecard(pipeline_api_client):
+    from app.services import recap_scorecard
+
+    client, tmp_path, admin_token, guest_token = pipeline_api_client
+    atomic_json(
+        recap_pipeline.archive_path(tmp_path, "2026-10-20"),
+        {
+            "version": recap_pipeline.PIPELINE_VERSION,
+            "as_of": "2026-10-20",
+            "status": "completed",
+            "updated_at": "2026-10-20T16:10:00+08:00",
+            "evening_report_available": True,
+            "degraded_without_evening_report": False,
+            "stages": {},
+        },
+    )
+    day_verdict = {
+        "d1_due_date": "2026-10-21",
+        "d3_due_date": "2026-10-23",
+        "cited_memories": {"index_style": [{"card_id": "M01", "revision": 1}]},
+        "stages": {
+            "index_style": {"verdict": "bullish", "verdict_tag": "偏多", "d1": "hit", "d3": "hit"},
+            "abnormal_ecology": None,
+            "branch_verdict": [],
+            "core_expectation": [],
+        },
+    }
+    atomic_json(
+        recap_scorecard.scorecard_path(tmp_path),
+        {
+            "version": recap_scorecard.SCORECARD_VERSION,
+            "updated_at": "2026-10-23T16:15:00+08:00",
+            "days": {"2026-10-20": day_verdict},
+            "memory_stats": {
+                "M01@r1": {
+                    "card_id": "M01",
+                    "revision": 1,
+                    "evaluated_days": 12,
+                    "decided_days": 10,
+                    "hits": 7,
+                    "misses": 3,
+                    "neutrals": 2,
+                    "hit_rate": 0.7,
+                },
+                "M01@r2": {
+                    "card_id": "M01",
+                    "revision": 2,
+                    "evaluated_days": 1,
+                    "decided_days": 1,
+                    "hits": 0,
+                    "misses": 1,
+                    "neutrals": 0,
+                    "hit_rate": 0.0,
+                },
+            },
+        },
+    )
+
+    client.cookies.set("tf_session", guest_token)
+    mems = client.get("/api/market-recap/memories").json()["cards"]
+    m01 = next(c for c in mems if c["id"] == "M01")
+    m02 = next(c for c in mems if c["id"] == "M02")
+    assert m01["memory_stats"]["revision"] == 1
+    assert m01["memory_stats"]["hit_rate"] == 0.7
+    assert m01["memory_stats"]["decided_days"] == 10
+    assert m02["memory_stats"] is None
+
+    arch_resp = client.get("/api/market-recap/pipeline/archive", params={"date": "2026-10-20"}).json()
+    assert arch_resp["status"] == "ok"
+    assert arch_resp["scorecard"] == day_verdict
+
+    sc_day = client.get("/api/market-recap/pipeline/scorecard", params={"date": "2026-10-20"}).json()
+    assert sc_day == {"status": "ok", "date": "2026-10-20", "scorecard": day_verdict}
+
+    sc_full = client.get("/api/market-recap/pipeline/scorecard").json()
+    assert sc_full["version"] == recap_scorecard.SCORECARD_VERSION
+    assert "M01@r1" in sc_full["memory_stats"]
+
+    # 改版 M01 至 revision=2 后，GET /memories 仅附带 revision=2 的统计
+    client.cookies.set("tf_session", admin_token)
+    client.put("/api/market-recap/memories/M01", json={"principle": "改版后原则"})
+    mems_v2 = client.get("/api/market-recap/memories").json()["cards"]
+    m01_v2 = next(c for c in mems_v2 if c["id"] == "M01")
+    assert m01_v2["revision"] == 2
+    assert m01_v2["memory_stats"]["revision"] == 2
+    assert m01_v2["memory_stats"]["hit_rate"] == 0.0

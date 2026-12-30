@@ -398,52 +398,88 @@ def test_recap_pipeline_auto_run_preference_persistence(tmp_path, monkeypatch):
 
 
 def test_legacy_json_and_seed_cards_default_to_unassessed_preserving_enabled(tmp_path):
-    # 内置 6 张种子卡必须为 unassessed、revision=1、invalidation_condition=""、data_requirements=None，绝不伪标 verified
+    # 内置 6 张种子卡必须为 unassessed、revision=1、具备明确中文反证与数据依赖，绝不伪标 verified
     seeds = recap_memories.list_memories(tmp_path)["cards"]
     assert len(seeds) == 6
     assert all(
         c["verification_status"] == "unassessed"
         and c["revision"] == 1
-        and c["invalidation_condition"] == ""
-        and c["data_requirements"] is None
+        and bool(c["invalidation_condition"].strip())
+        and c["data_requirements"] is not None
         and c["enabled"] is True
         for c in seeds
     )
 
-    # 历史旧 JSON 缺新字段时，分别保留 enabled=True 与 enabled=False，且均按 unassessed / revision=1 兼容
+    # 历史旧 JSON 中 M01-M06 (revision==1, data_requirements=None) 在读接口仅内存补齐不写盘，
+    # ensure_seeded() 原位幂等写盘且保留原 enabled 开关、不递增 revision；已改版 (revision>1) 卡片不被覆盖
     path = recap_memories.memories_path(tmp_path)
-    path.write_text(
-        json.dumps(
+    legacy_payload = {
+        "seeded": True,
+        "cards": [
             {
-                "seeded": True,
-                "cards": [
-                    {
-                        "id": "M_legacy_on",
-                        "stage": "index_style",
-                        "title": "旧启用卡",
-                        "condition": "条件",
-                        "principle": "准则",
-                        "enabled": True,
-                        "source_note": "旧数据",
-                        "updated_at": "2026-06-01T15:30:00+08:00",
-                    },
-                    {
-                        "id": "M_legacy_off",
-                        "stage": "branch_verdict",
-                        "title": "旧停用卡",
-                        "condition": "条件2",
-                        "principle": "准则2",
-                        "enabled": False,
-                        "source_note": "",
-                        "updated_at": "2026-06-01T15:30:00+08:00",
-                    },
-                ],
+                "id": "M01",
+                "stage": "index_style",
+                "title": "旧M01",
+                "condition": "条件",
+                "principle": "准则",
+                "invalidation_condition": "",
+                "verification_status": "unassessed",
+                "revision": 1,
+                "enabled": False,
+                "source_note": "内置初始记忆卡",
+                "data_requirements": None,
+                "updated_at": "2026-06-01T15:30:00+08:00",
             },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+            {
+                "id": "M02",
+                "stage": "index_style",
+                "title": "用户已改版M02",
+                "condition": "自定义条件",
+                "principle": "自定义准则",
+                "invalidation_condition": "",
+                "verification_status": "pending",
+                "revision": 2,
+                "enabled": True,
+                "source_note": "用户修改",
+                "data_requirements": None,
+                "updated_at": "2026-06-02T15:30:00+08:00",
+            },
+            {
+                "id": "M_legacy_on",
+                "stage": "index_style",
+                "title": "旧启用卡",
+                "condition": "条件",
+                "principle": "准则",
+                "enabled": True,
+                "source_note": "旧数据",
+                "updated_at": "2026-06-01T15:30:00+08:00",
+            },
+            {
+                "id": "M_legacy_off",
+                "stage": "branch_verdict",
+                "title": "旧停用卡",
+                "condition": "条件2",
+                "principle": "准则2",
+                "enabled": False,
+                "source_note": "",
+                "updated_at": "2026-06-01T15:30:00+08:00",
+            },
+        ],
+    }
+    raw_before = json.dumps(legacy_payload, ensure_ascii=False)
+    path.write_text(raw_before, encoding="utf-8")
+
     loaded = {c["id"]: c for c in recap_memories.list_memories(tmp_path)["cards"]}
+    # 读接口仅内存补齐 M01，绝不写盘
+    assert path.read_text(encoding="utf-8") == raw_before
+    assert loaded["M01"]["enabled"] is False
+    assert loaded["M01"]["revision"] == 1
+    assert bool(loaded["M01"]["invalidation_condition"].strip())
+    assert loaded["M01"]["data_requirements"] is not None
+    # revision > 1 的 M02 保持用户自定义不被覆盖
+    assert loaded["M02"]["revision"] == 2
+    assert loaded["M02"]["data_requirements"] is None
+    assert loaded["M02"]["invalidation_condition"] == ""
     assert loaded["M_legacy_on"]["enabled"] is True
     assert loaded["M_legacy_on"]["verification_status"] == "unassessed"
     assert loaded["M_legacy_on"]["revision"] == 1
@@ -452,6 +488,17 @@ def test_legacy_json_and_seed_cards_default_to_unassessed_preserving_enabled(tmp
     assert loaded["M_legacy_off"]["enabled"] is False
     assert loaded["M_legacy_off"]["verification_status"] == "unassessed"
     assert loaded["M_legacy_off"]["revision"] == 1
+
+    # ensure_seeded() 原位落盘补齐，保留 M01 enabled=False 与 revision=1，再次调用幂等返回 False
+    assert recap_memories.ensure_seeded(tmp_path) is True
+    persisted = {c["id"]: c for c in json.loads(path.read_text(encoding="utf-8"))["cards"]}
+    assert persisted["M01"]["enabled"] is False
+    assert persisted["M01"]["revision"] == 1
+    assert persisted["M01"]["data_requirements"] is not None
+    assert bool(persisted["M01"]["invalidation_condition"].strip())
+    assert persisted["M02"]["revision"] == 2
+    assert persisted["M02"]["data_requirements"] is None
+    assert recap_memories.ensure_seeded(tmp_path) is False
 
 
 def test_verification_status_revision_deprecated_and_stage_revalidation(tmp_path, monkeypatch):
@@ -639,7 +686,7 @@ def _full_index_style_slice() -> dict:
 def test_registry_matches_real_recap_index_and_minutes_output(tmp_path):
     from datetime import date, timedelta
 
-    assert len(DATA_FACT_REGISTRY) == 16
+    assert len(DATA_FACT_REGISTRY) == 22
     days = [(date(2025, 12, 31) + timedelta(days=i)).isoformat() for i in range(62)]
     bars = {
         (code, d): {"date": date.fromisoformat(d), "open": 3000.0 + i, "high": 3010.0 + i, "low": 2990.0 + i, "close": 3005.0 + i}
@@ -691,7 +738,59 @@ def test_registry_matches_real_recap_index_and_minutes_output(tmp_path):
         "previous_view": {"date": days[-2], "verdict_tag": "观察", "summary": "ok", "invalidation": None},
     }
     for fid, spec in DATA_FACT_REGISTRY.items():
-        assert spec.check(real_slice) is True, f"Real slice should satisfy {fid}"
+        if "index_style" in spec.stages:
+            assert spec.check(real_slice) is True, f"Real slice should satisfy {fid}"
+
+    # Stage 2-4 新增 DataFactId 精确核验
+    assert DATA_FACT_REGISTRY["ecology_samples_ready"].check({"samples": [{"symbol": "000001.SZ"}]}) is True
+    assert DATA_FACT_REGISTRY["ecology_samples_ready"].check({"samples": []}) is False
+    assert DATA_FACT_REGISTRY["branch_mid_health_ready"].check(
+        {"top_branches": [{"sector_id": "S1", "mid_health": {"mid_big_loss_rate": 0.1}}]}
+    ) is True
+    assert DATA_FACT_REGISTRY["branch_mid_health_ready"].check(
+        {"top_branches": [{"sector_id": "S1", "mid_health": None}]}
+    ) is False
+    assert DATA_FACT_REGISTRY["branch_seal_order_ready"].check(
+        {"top_branches": [{"sector_id": "S1", "seal_sequence": []}]}
+    ) is True
+    assert DATA_FACT_REGISTRY["branch_seal_order_ready"].check(
+        {"top_branches": [{"sector_id": "S1", "seal_sequence": None}]}
+    ) is False
+    assert DATA_FACT_REGISTRY["branch_catalysts_ready"].check({
+        "top_branches": [{"sector_id": "S1"}, {"sector_id": "S2"}],
+        "news_catalyst": {
+            "branches": {
+                "S1": {"status": "has_items", "covered_leaders": 3, "total_leaders": 3},
+                "S2": {"status": "no_recent_material_announcement", "covered_leaders": 2, "total_leaders": 2},
+            }
+        },
+    }) is True
+    assert DATA_FACT_REGISTRY["branch_catalysts_ready"].check({
+        "top_branches": [{"sector_id": "S1"}],
+        "news_catalyst": {
+            "branches": {"S1": {"status": "has_items", "covered_leaders": 2, "total_leaders": 3}}
+        },
+    }) is False
+    assert DATA_FACT_REGISTRY["branch_catalysts_ready"].check({
+        "top_branches": [{"sector_id": "S1"}],
+        "news_catalyst": {
+            "branches": {"S1": {"status": "fetch_unavailable", "covered_leaders": 0, "total_leaders": 3}}
+        },
+    }) is False
+    assert DATA_FACT_REGISTRY["core_expectation_metrics_ready"].check({
+        "evening_report_available": True,
+        "stocks": [{"symbol": "000001.SZ", "remaining_abnormal_headroom": {"status": "known"}, "beta_pos": 1.2, "beta_neg": 0.8}],
+    }) is True
+    assert DATA_FACT_REGISTRY["core_expectation_metrics_ready"].check({
+        "evening_report_available": False,
+        "stocks": [{"symbol": "000001.SZ", "remaining_abnormal_headroom": {"status": "known"}, "beta_pos": 1.2, "beta_neg": 0.8}],
+    }) is False
+    assert DATA_FACT_REGISTRY["core_5d_trajectory_ready"].check({
+        "stocks": [{"symbol": "000001.SZ", "recent_5d": [["2026-10-20", 0.05, 1e8, 0.8, 1]]}],
+    }) is True
+    assert DATA_FACT_REGISTRY["core_5d_trajectory_ready"].check({
+        "stocks": [{"symbol": "000001.SZ", "recent_5d": []}],
+    }) is False
 
     # evening_report applies to all 4 stages
     assert set(DATA_FACT_REGISTRY["evening_report"].stages) == set(STAGE_IDS)
@@ -879,11 +978,13 @@ def test_candidate_card04_four_tier_ceilings_and_seed_cards_full(tmp_path):
     assert inj_np[0]["missing_data"] == ["上一交易日复盘观点"]
     assert "禁止确认行情升级" not in inj_np[0]["runtime_constraint"]
 
-    # 内置种子卡 M01-M06 无数据依赖门槛，即使空切片也完整参与
+    # 内置种子卡 M01-M06 均已配置 Stage 1-4 数据依赖门槛：空切片下按必备数据不足跳过，全齐切片下完整参与
     for stage in STAGE_IDS:
         inj_seed, skp_seed = recap_memories.select_stage_memories(stage, {}, data_dir=tmp_path)
-        assert skp_seed == [] and inj_seed
-        assert all(c["injection_status"] == "full" and c["verification_status"] == "unassessed" for c in inj_seed)
+        assert inj_seed == [] and skp_seed
+    inj_s1, skp_s1 = recap_memories.select_stage_memories("index_style", _full_index_style_slice(), data_dir=tmp_path)
+    assert skp_s1 == [] and [c["id"] for c in inj_s1] == ["M01", "M02", "M03"]
+    assert all(c["injection_status"] == "full" and c["verification_status"] == "unassessed" for c in inj_s1)
 
 
 def test_custom_card_low_tests_comparable_without_structure_does_not_claim_double_bottom(tmp_path, monkeypatch):

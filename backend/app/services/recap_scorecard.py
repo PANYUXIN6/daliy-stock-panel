@@ -19,11 +19,13 @@ from typing import Any, Literal
 
 import polars as pl
 
+from app.indicators.abnormal_rules import is_positive_key_monitoring, positive_severe_reasons
 from app.market_time import cn_now
 from app.parquet import scan_daily_parquet, scan_parquet_compat
 from app.polars_guard import guarded_collect
 from app.services import recap_index
 from app.services.evening_report_store import EveningReportStore
+from app.services.evening_report_tracks import headroom_tight
 from app.services.fs_utils import atomic_write_text
 from app.services.market_mainline import load_risk_warning_symbols
 from app.services.path_locks import path_lock
@@ -374,7 +376,8 @@ def _down_pct_for_day(
     if isinstance(reg, dict):
         dp = _finite(reg.get("down_pct"))
         if dp is not None:
-            return dp / 100.0 if dp > 1.0 else dp
+            # regime_builder 持久化 down_pct 恒为百分数口径 (0..100)，无条件除以 100
+            return dp / 100.0
     b_prev = mdata["bars"].get(prev_day) or {}
     b_cur = mdata["bars"].get(day) or {}
     total = 0
@@ -510,6 +513,25 @@ def _market_promo_rate(
     return promoted / len(prev_lu)
 
 
+def _is_positive_severe_abnormal(am: dict[str, Any]) -> bool:
+    """判定真实 abnormal_move 载荷是否处于正向(上涨方向)严重异动或正向重点监控期。"""
+    if not isinstance(am, dict) or not am:
+        return False
+    if is_positive_key_monitoring(am):
+        return True
+    if positive_severe_reasons(am):
+        return True
+    status = str(am.get("status") or "")
+    if status not in ("severe_triggered", "severe"):
+        return False
+    if am.get("direction") == "down" or am.get("key_monitoring_direction") == "down":
+        return False
+    for ev in reversed(am.get("recent_events") or am.get("events") or ()):
+        if isinstance(ev, dict) and ev.get("level") == "severe":
+            return ev.get("direction") != "down"
+    return True
+
+
 def _resolve_ecology_groups(
     data_dir: Path,
     day_d: str,
@@ -536,15 +558,18 @@ def _resolve_ecology_groups(
                 continue
             obs = rec.get("observation") or {}
             am = obs.get("abnormal_move") or {}
-            status = str(am.get("status") or "")
-            is_pos_severe = status == "severe" and str(am.get("direction") or "up") == "up"
-            if is_pos_severe:
+            if _is_positive_severe_abnormal(am):
                 severe_group.add(sym)
                 continue
-            badges = am.get("badges") or am.get("today_badges") or []
-            badge_codes = {str(b.get("code") if isinstance(b, dict) else b) for b in badges}
+            raw_badges: list[Any] = []
+            for key in ("badges", "today_badges", "prev_day_badges", "prev_badges"):
+                val = am.get(key)
+                if isinstance(val, list):
+                    raw_badges.extend(val)
+            badge_codes = {str(b.get("code") if isinstance(b, dict) else b) for b in raw_badges}
             nh = am.get("next_day_headroom") or {}
-            if any(c.startswith("dodge_") for c in badge_codes) or nh.get("headroom_tight") is True:
+            is_tight = headroom_tight(am, obs.get("board")) or nh.get("headroom_tight") is True
+            if any(c.startswith("dodge_") for c in badge_codes) or is_tight:
                 vals = obs.get("values") or {}
                 eff = _finite(vals.get("effective_identity_score")) or _finite(vals.get("identity_score")) or 0.0
                 amt = _finite(vals.get("amount")) or _finite(bars_d[sym].get("amount")) or 0.0

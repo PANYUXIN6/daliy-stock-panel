@@ -449,3 +449,137 @@ def test_stage1_range_structural_and_stage2_contracting_rules(tmp_path):
     assert sc["days"][d0]["stages"]["index_style"]["d3"] == "miss"
     assert sc["days"][d0]["stages"]["abnormal_ecology"]["d1"] == "hit"
     assert sc["days"][d0]["stages"]["abnormal_ecology"]["d3"] == "hit"
+
+
+def test_down_pct_percent_unit_no_heuristic_conversion(tmp_path, monkeypatch):
+    """回归：regime_history 的 down_pct 恒为百分数 (0..100)，0.8 表示 0.8% 下跌绝不能被启发式当成 80%。"""
+    days = ["2026-10-19", "2026-10-20"]
+    d0, d1 = days
+    _setup_cal(tmp_path, days)
+    # D1 指数微涨 +0.2%（不触发 defensive_bearish miss >=+0.8%，也不触发 idx_ret<=-0.3%）
+    _write_index_day(tmp_path, d0, 3000.0, 2990.0, 2000.0)
+    _write_index_day(tmp_path, d1, 3006.0, 3000.0, 2004.0)
+    _write_enriched_day(tmp_path, d0, [{"symbol": "000001.SZ", "close": 10.0}])
+    _write_enriched_day(tmp_path, d1, [{"symbol": "000001.SZ", "close": 10.1}])
+
+    # 普涨日仅 0.8% 股票下跌（百分数 0.8），若错误不做 /100 会被当成 0.80 >= 0.55 误判 defensive_bearish 为 hit
+    monkeypatch.setattr(
+        recap_scorecard.recap_index,
+        "regime_rows",
+        lambda _root, _days: {
+            d1: {"date": d1, "is_complete_day": True, "down_pct": 0.8},
+        },
+    )
+    _write_archive(tmp_path, d0, {
+        "index_style": {
+            "status": "done",
+            "output": {
+                "stage": "index_style", "direction_bias": "defensive_bearish",
+                "verdict_tag": "偏空防御", "summary_80c": "防御", "cited_memory_ids": [],
+            },
+        },
+    })
+    sc = recap_scorecard.sync_scorecard(tmp_path, d1)
+    assert sc["days"][d0]["stages"]["index_style"]["d1"] == "neutral"
+
+
+def test_resolve_ecology_groups_matches_real_evening_report_abnormal_move_schema(tmp_path):
+    """回归：严格适配真实晚报 abnormal_move 结构（severe_triggered / 正向监控 / headroom_tight / prev_day_badges）。"""
+    from app.services.evening_report_rules import SELECTION_POLICY_VERSION
+
+    days = ["2026-10-19", "2026-10-20"]
+    d0, d1 = days
+    _setup_cal(tmp_path, days)
+    _write_index_day(tmp_path, d0, 3000.0, 2990.0, 2000.0)
+    _write_index_day(tmp_path, d1, 3000.0, 2990.0, 2000.0)
+
+    def _rec(sym: str, board: str, abnormal_move: dict, score: float) -> dict:
+        return {
+            "symbol": sym,
+            "name": f"股{sym[:6]}",
+            "selected": False,
+            "observation": {
+                "board": board,
+                "primary_branch": {"id": "S1", "name": "算力"},
+                "pool": {"id": "C", "reason_code": None},
+                "niche": {"id": "relay"},
+                "decision": {"comparison_eligible": True, "comparison_group": "S1:relay", "rank_within_niche": 1, "steps": []},
+                "eligibility": {"inputs": {}},
+                "data_completeness": {"missing_fields": []},
+                "values": {"effective_identity_score": score, "amount": 5e8},
+                "abnormal_move": abnormal_move,
+            },
+        }
+
+    EveningReportStore(tmp_path).save(d0, {
+        "trade_date": d0,
+        "selection_policy_version": SELECTION_POLICY_VERSION,
+        "branches": [{"id": "S1", "name": "算力", "rank": 1, "score": 90.0}],
+        "selected": [],
+        "records": [
+            # 000001.SZ: 真实 severe_triggered 正向严重异动（非 3 板仍须入 severe_group）
+            _rec("000001.SZ", "main", {
+                "status": "severe_triggered",
+                "windows": {"10d": {"value": 1.05, "threshold": 1.0, "closeness": 1.05, "span": 10}},
+                "recent_events": [{"date": d0, "level": "severe", "direction": "up"}],
+            }, 95.0),
+            # 000002.SZ: 负向(下跌)严重异动 -> 不得混入正向进异动组
+            _rec("000002.SZ", "main", {
+                "status": "severe_triggered",
+                "windows": {"10d": {"value": -0.55, "threshold": 0.5, "closeness": 1.1, "span": 10}},
+                "recent_events": [{"date": d0, "level": "severe", "direction": "down"}],
+            }, 50.0),
+            # 000003.SZ: 真实 next_day_headroom（无 headroom_tight 布尔键，severe_headroom_pct=0.03 < 0.05）-> 入 bypass_group
+            _rec("000003.SZ", "main", {
+                "status": "edge",
+                "next_day_headroom": {"status": "known", "d1_limit_triggers_severe": False, "severe_headroom_pct": 0.03},
+            }, 85.0),
+            # 300001.SZ: prev_day_badges 含 dodge_ordinary -> 入 bypass_group
+            _rec("300001.SZ", "chinext", {
+                "status": "normal",
+                "prev_day_badges": [{"code": "dodge_ordinary"}],
+                "next_day_headroom": {"status": "known", "d1_limit_triggers_severe": False, "severe_headroom_pct": 0.25},
+            }, 80.0),
+            # 000004.SZ: 空间充裕普通股 -> 不入任何异动组
+            _rec("000004.SZ", "main", {
+                "status": "normal",
+                "next_day_headroom": {"status": "known", "d1_limit_triggers_severe": False, "severe_headroom_pct": 0.18},
+            }, 60.0),
+        ],
+        "audit": {},
+    }, {"stock_generation": "g1", "cutoff": "16:00"})
+
+    # D0->D1: severe_group (000001) -2%; bypass_group (000003 +5%, 300001 +5% -> +5%) > 全A (+1.4%) 且 > severe (-2%) -> hit
+    _write_enriched_day(tmp_path, d0, [
+        {"symbol": "000001.SZ", "close": 10.0, "boards": 1},
+        {"symbol": "000002.SZ", "close": 10.0, "boards": 0},
+        {"symbol": "000003.SZ", "close": 10.0, "boards": 1},
+        {"symbol": "300001.SZ", "close": 10.0, "boards": 0},
+        {"symbol": "000004.SZ", "close": 10.0, "boards": 0},
+    ])
+    _write_enriched_day(tmp_path, d1, [
+        {"symbol": "000001.SZ", "close": 9.8, "boards": 0},
+        {"symbol": "000002.SZ", "close": 9.9, "boards": 0},
+        {"symbol": "000003.SZ", "close": 10.5, "boards": 0},
+        {"symbol": "300001.SZ", "close": 10.5, "boards": 0},
+        {"symbol": "000004.SZ", "close": 10.0, "boards": 0},
+    ])
+
+    bars_d0 = {s: {"close": 10.0, "amount": 5e8, "consecutive_limit_ups": 1 if s in ("000001.SZ", "000003.SZ") else 0}
+               for s in ("000001.SZ", "000002.SZ", "000003.SZ", "300001.SZ", "000004.SZ")}
+    _hb, sev_g, byp_g = recap_scorecard._resolve_ecology_groups(tmp_path, d0, {"stages": {}}, bars_d0)
+    assert sev_g == {"000001.SZ"}
+    assert byp_g == {"000003.SZ", "300001.SZ"}
+
+    _write_archive(tmp_path, d0, {
+        "abnormal_ecology": {
+            "status": "done",
+            "data_slice": {"samples": []},
+            "output": {
+                "stage": "abnormal_ecology", "regime_preference": "bypass_group",
+                "benchmark_symbols": [], "verdict_tag": "绕异动占优", "summary_80c": "绕异动", "cited_memory_ids": [],
+            },
+        },
+    })
+    sc = recap_scorecard.sync_scorecard(tmp_path, d1)
+    assert sc["days"][d0]["stages"]["abnormal_ecology"]["d1"] == "hit"

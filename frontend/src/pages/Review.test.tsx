@@ -1909,3 +1909,34 @@ it('opens DistillDraftModal from MemoryPlaybookDrawer while keeping Review heade
     expect(host.querySelector('[role="dialog"][aria-label="复盘思路蒸馏"]')).toBeTruthy()
   } finally { await act(async () => root.unmount()); qc.clear() }
 })
+
+it('passes archive scorecard down to PipelineStageCard to render D+1/D+3 badges', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  mocks.publication.mockResolvedValue({ as_of: '2026-10-08', published: false, overview: null })
+  mocks.pipelineArchive.mockResolvedValue({
+    status: 'ok',
+    archive: sampleArchive('2026-10-08'),
+    scorecard: {
+      d1_due_date: '2026-10-09',
+      d3_due_date: '2026-10-13',
+      stages: {
+        index_style: { verdict: 'range_structural', verdict_tag: '良性震荡轮动', d1: 'hit', d3: 'pending' },
+      },
+    },
+  })
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  try {
+    await act(async () => root.render(
+      <AuthContext.Provider value={guestUser}>
+        <MemoryRouter initialEntries={['/review?date=2026-10-08']}>
+          <QueryClientProvider client={qc}><Review /></QueryClientProvider>
+        </MemoryRouter>
+      </AuthContext.Provider>,
+    ))
+    await settle()
+    expect(host.querySelector('[data-scorecard-badge="index_style-D+1"]')?.textContent).toContain('已验证命中')
+    expect(host.querySelector('[data-scorecard-badge="index_style-D+3"]')?.textContent).toContain('待到期')
+  } finally { await act(async () => root.unmount()); qc.clear() }
+})

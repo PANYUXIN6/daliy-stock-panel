@@ -50,7 +50,7 @@ export function loadNewAccountDefaults(): Required<NewAccountDefaults> {
   return {
     cash: src.cash ?? '1000000',
     commissionWan: src.commissionWan ?? '2.5',
-    stampQian: src.stampQian ?? '1',
+    stampQian: src.stampQian ?? '0.5',
     slippageBps: src.slippageBps ?? '5',
   }
 }

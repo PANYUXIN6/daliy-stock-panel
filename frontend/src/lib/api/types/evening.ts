@@ -92,6 +92,7 @@ export interface MindsetDecision {
   flags?: {
     index_distortion: boolean | null
     high_low_switch_tolerate: boolean
+    reversal_wave_lag_exempt?: boolean
   }
 }
 export interface EveningObservation {
@@ -312,18 +313,30 @@ export interface IndexWaveBar {
   causal: WaveLabel | null; retrospective: WaveLabel | null
 }
 export type IndexWaves = Record<IndexCode, IndexWaveBar[]>
+export type DipEntryMode = 'intraday_dip_5m' | 'tail_1430' | 'support_touch'
+
+export interface ConceptCoverage {
+  exact_pit_days: number
+  lagged_pit_days: number
+  fallback_days: number
+  first_pit_date: string | null
+}
+
 export interface BacktestMetric {
   n: number; evaluated: number; hit_count: number; defense_count: number
   win: number | null; hit: number | null; loss: number | null; broken: number | null
   median: number | null; odds: number | null
+  locked_limit_down_count?: number
+  status_counts?: Record<string, number>
 }
 export interface EveningBacktest {
   pool: string; notice: string; as_of: string; reports: number; sessions: number
+  concept_coverage?: ConceptCoverage
   diagnostics: { day: string; reason: string }[]
   groups: { group: string; count: number; touch: number | null; touch_count: number; windows: BacktestMetric[] }[]
   samples: { day: string; symbol: string; name: string; group: string; status: string; access: string
     track?: PoolId; strategy_track?: TrackId; attack_grade?: "A1" | "A2" | null; slow_climb_grade?: "T0" | "T1" | "T2" | null
-    entry_basis?: "next_open" | "support_touch" | "report_close" | "intraday_5m_confirm"
-    entry: number | null; entry_date: string | null; gap: number | null; stopped_on?: string | null
+    entry_basis?: "next_open" | "support_touch" | "report_close" | "intraday_5m_confirm" | "intraday_dip_5m" | "tail_1430"
+    entry: number | null; entry_date: string | null; gap: number | null; stopped_on?: string | null; stop_deferred_days?: number
     windows: { n: number; date: string | null; status: string; net: number | null; hit: boolean | null; broken: boolean | null }[] }[]
 }

@@ -53,6 +53,50 @@ const VERIFICATION_STATUS_OPTIONS: readonly VerificationStatus[] = [
   'deprecated',
 ]
 
+function MemoryStatsBadge({ card, vStatus }: { card: MemoryCard; vStatus: VerificationStatus }) {
+  const stats = card.memory_stats
+  if (!stats || stats.evaluated_days <= 0) return null
+  const pct = stats.hit_rate !== null && Number.isFinite(stats.hit_rate)
+    ? Math.round(stats.hit_rate * 100)
+    : null
+  if (
+    stats.decided_days >= 10
+    && stats.hit_rate !== null
+    && stats.hit_rate >= 0.6
+    && (vStatus === 'pending' || vStatus === 'unassessed')
+  ) {
+    return (
+      <span
+        data-memory-stats="promote"
+        className="inline-flex items-center rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-400"
+        title={`当前版本 v${stats.revision}：共评 ${stats.evaluated_days} 日，命中 ${stats.hits} / 证伪 ${stats.misses} / 中性 ${stats.neutrals}`}
+      >
+        实证胜率 {pct}%（{stats.decided_days} 次）· 建议标记已验证
+      </span>
+    )
+  }
+  if (stats.decided_days >= 10 && stats.hit_rate !== null && stats.hit_rate < 0.45) {
+    return (
+      <span
+        data-memory-stats="warning"
+        className="inline-flex items-center rounded-full border border-danger/40 bg-danger/10 px-2 py-0.5 text-[10px] font-medium text-danger"
+        title={`当前版本 v${stats.revision}：共评 ${stats.evaluated_days} 日，命中 ${stats.hits} / 证伪 ${stats.misses} / 中性 ${stats.neutrals}（策略 A 不自动停用，请管理员决定）`}
+      >
+        实证胜率偏低 {pct}%（{stats.decided_days} 次）· 建议修订或停用
+      </span>
+    )
+  }
+  return (
+    <span
+      data-memory-stats="neutral"
+      className="inline-flex items-center rounded-full border border-border bg-elevated px-2 py-0.5 text-[10px] text-secondary"
+      title={`当前版本 v${stats.revision}：命中 ${stats.hits} / 证伪 ${stats.misses} / 中性 ${stats.neutrals}`}
+    >
+      近 {stats.evaluated_days} 日已评 · 决胜 {stats.decided_days} 次{pct !== null && stats.decided_days > 0 ? `（${pct}%）` : ''}
+    </span>
+  )
+}
+
 function getVerificationStatus(card: MemoryCard): VerificationStatus {
   return card.verification_status ?? 'unassessed'
 }
@@ -669,8 +713,9 @@ export function MemoryPlaybookDrawer({
                                   </p>
                                 )}
                               </div>
-                              {(sourceNote || revision > 1) && (
+                              {(sourceNote || revision > 1 || (card.memory_stats && card.memory_stats.evaluated_days > 0)) && (
                                 <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-border/40 pt-1.5 text-[10px] text-muted">
+                                  <MemoryStatsBadge card={card} vStatus={vStatus} />
                                   {sourceNote && <span>来源：{sourceNote}</span>}
                                   {revision > 1 && (
                                     <span className="rounded border border-border bg-elevated px-1.5 py-0.5 font-mono text-[9px] text-secondary">

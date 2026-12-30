@@ -273,6 +273,113 @@ describe('PipelineStageCard', () => {
       await act(async () => root.unmount())
     }
   })
+
+  it('renders D+1/D+3 scorecard badges and Stage 3 three-state news_catalyst & seal_sequence', async () => {
+    const stage3Data: PipelineStageRuntime = {
+      ...sampleStageData,
+      data_slice: {
+        top_branches: [
+          {
+            sector_id: 's1',
+            sector_name: '商业航天',
+            seal_sequence: [
+              { symbol: '000001.SZ', name: '航天一哥', first_seal_time: '09:31:00', open_board_count: 0, is_broken: false },
+            ],
+            prev_seal_sequence: [
+              { symbol: '000002.SZ', name: '旧龙', first_seal_time: '09:40:00', open_board_count: 2, is_broken: true },
+            ],
+          },
+          {
+            sector_id: 's2',
+            sector_name: '人形机器人',
+            seal_sequence: [],
+            prev_seal_sequence: null,
+          },
+          {
+            sector_id: 's3',
+            sector_name: '固态电池',
+            seal_sequence: [],
+            prev_seal_sequence: [],
+          },
+        ],
+        news_catalyst: {
+          coverage_status: 'partial',
+          ext_news_enabled: true,
+          branches: {
+            s1: {
+              status: 'has_items',
+              covered_leaders: 3,
+              total_leaders: 3,
+              items: [{
+                symbol: '000001.SZ',
+                name: '航天一哥',
+                title: '签订重大火箭发射合同',
+                category: 'business_catalyst',
+                published_date: '2026-10-08',
+                source: 'cninfo',
+              }],
+            },
+            s2: {
+              status: 'no_recent_material_announcement',
+              covered_leaders: 3,
+              total_leaders: 3,
+              items: [],
+            },
+            s3: {
+              status: 'fetch_unavailable',
+              covered_leaders: 1,
+              total_leaders: 3,
+              items: [],
+            },
+          },
+        },
+      },
+    }
+    const scorecard = {
+      d1_due_date: '2026-10-09',
+      d3_due_date: '2026-10-13',
+      stages: {
+        index_style: { verdict: 'bullish', verdict_tag: '看多', d1: 'hit' as const, d3: 'pending' as const },
+        branch_verdict: [
+          { sector_id: 's1', sector_name: '商业航天', tag: '主线证伪降级轮动', d1: 'hit' as const, d3: 'miss' as const },
+        ],
+      },
+    }
+
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="branch_verdict"
+          data={stage3Data}
+          scorecard={scorecard}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={false}
+          isRunningAny={false}
+          auditExpanded={true}
+        />,
+      ))
+      expect(host.querySelector('[data-scorecard-badge="branch_verdict-D+1"]')?.textContent).toContain('已验证命中')
+      expect(host.querySelector('[data-scorecard-badge="branch_verdict-D+3"]')?.textContent).toContain('事后证伪')
+      // 三态公告催化明确区分
+      const catEl = host.querySelector('[data-stage3-catalysts]')!
+      expect(catEl.textContent).toContain('签订重大火箭发射合同')
+      expect(catEl.textContent).toContain('近5日无重要公告')
+      expect(catEl.textContent).toContain('公告抓取不可用（1/3 · 非无公告）')
+      expect(catEl.textContent).toContain('含扩展快讯')
+      // 当日 vs 前日首封时序
+      const sealEl = host.querySelector('[data-stage3-seal-sequence]')!
+      expect(sealEl.textContent).toContain('09:31:00')
+      expect(sealEl.textContent).toContain('航天一哥')
+      expect(sealEl.textContent).toContain('旧龙')
+      expect(sealEl.textContent).toContain('炸板')
+      expect(sealEl.textContent).toContain('封板时序缺失')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
 })
 
 describe('recapPipelineStore', () => {

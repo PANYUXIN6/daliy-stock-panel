@@ -36,6 +36,7 @@ from app.strategy.intraday_features import build_feature_frame, confirm_intraday
 logger = logging.getLogger(__name__)
 _STOP_LOCK_GUARD = threading.Lock()
 _STOP_LOCKED_TODAY: set[tuple[str, str, str, str]] = set()
+_BUY_REJECTED_TODAY: set[tuple[str, str, str, str]] = set()
 
 
 def _dir(data_dir: Path, account_id: str) -> Path:
@@ -495,6 +496,21 @@ def _mark_stop_locked(data_dir: Path, account_id: str, day_str: str, symbol: str
         _STOP_LOCKED_TODAY.add(key)
 
 
+def _mark_buy_rejected(data_dir: Path, account_id: str, day_str: str, symbol: str) -> None:
+    key = _stop_lock_key(data_dir, account_id, day_str, symbol)
+    with _STOP_LOCK_GUARD:
+        if any(item[2] != day_str for item in _BUY_REJECTED_TODAY):
+            stale = {item for item in _BUY_REJECTED_TODAY if item[2] != day_str}
+            _BUY_REJECTED_TODAY.difference_update(stale)
+        _BUY_REJECTED_TODAY.add(key)
+
+
+def _is_buy_rejected_today(data_dir: Path, account_id: str, day_str: str, symbol: str) -> bool:
+    key = _stop_lock_key(data_dir, account_id, day_str, symbol)
+    with _STOP_LOCK_GUARD:
+        return key in _BUY_REJECTED_TODAY
+
+
 def _is_stop_locked_today(
     data_dir: Path,
     account_id: str,
@@ -781,6 +797,8 @@ def _evaluate_account_evening_buys(
                 continue
             if _has_same_day_evening_buy_attempt(orders_snap, day_str, sym, evening_sources):
                 continue
+            if _is_buy_rejected_today(data_dir, account_id, day_str, sym):
+                continue
             if _is_stop_locked_today(data_dir, account_id, day_str, sym, orders_snap, evening_sources):
                 continue
             if _in_cooldown(data_dir, rule, sym, int(rule.get("cooldown_days", 0)), account_id,
@@ -816,6 +834,7 @@ def _evaluate_account_evening_buys(
                 trade_date=day_str,
             )
             if err:
+                _mark_buy_rejected(data_dir, account_id, day_str, sym)
                 logger.info("paper evening_plan %s(%s): %s 下单被拒: %s", rule["name"], account_id, sym, err)
                 continue
             events.extend(auto_order_events([order], account_id))

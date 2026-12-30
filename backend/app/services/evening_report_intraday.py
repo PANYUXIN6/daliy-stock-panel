@@ -482,18 +482,30 @@ def _load_symbol_concepts(data_dir: Path, prev_day: str | None, symbols: set[str
         if out:
             return out
     try:
+        from app.services.ext_data import clone_ext_config
+        from app.services.ext_presets import get_preset
         from app.tickflow.sector_review_reader import SectorReviewReader
 
+        preset = get_preset("ext_gn_ths")
+        if preset is None:
+            return out
+        prev_d = date.fromisoformat(prev_day)
         reader = SectorReviewReader(data_dir)
-        cls_df = reader.classification("ext_gn_ths", date.fromisoformat(prev_day))
-        if cls_df is not None and not cls_df.is_empty():
+        cls_df, _ = reader.classification_with_date(
+            clone_ext_config(preset, mode="timeseries"), "所属概念", prev_d,
+        )
+        if cls_df is None or cls_df.is_empty():
+            cls_df = reader.classification(preset, "所属概念", prev_d)
+        if cls_df is not None and not cls_df.is_empty() and {"symbol", "所属概念"} <= set(cls_df.columns):
             sub = cls_df.filter(pl.col("symbol").is_in(sorted(symbols)))
-            for r in sub.iter_rows(named=True):
-                sym = str(r.get("symbol") or "").strip().upper()
-                sid = str(r.get("sector_id") or "").strip()
-                sname = str(r.get("sector_name") or "").strip()
-                if sym and (sid or sname):
-                    out.setdefault(sym, []).append((sid, sname))
+            for sym, raw_labels in sub.select("symbol", "所属概念").iter_rows():
+                sym_u = str(sym or "").strip().upper()
+                if not sym_u:
+                    continue
+                for raw in str(raw_labels or "").replace("；", ";").split(";"):
+                    label = raw.strip()
+                    if label:
+                        out.setdefault(sym_u, []).append((label, label))
     except Exception:  # noqa: BLE001 - 概念表缺失按空概念优雅降级
         logger.debug("读取独立股展示概念失败(%s)", prev_day, exc_info=True)
     return out

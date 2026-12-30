@@ -796,3 +796,117 @@ def test_1430_slot_recomputes_live_decision_and_excludes_0925_negative_actions(t
     assert doc["decision"]["flags"]["reversal_wave_lag_exempt"] is True
     assert doc["decision"]["position_cap"] == pytest.approx(0.6)
     assert [c["symbol"] for c in doc["payload"]["pullback_candidates"]] == ["000003.SZ"]
+
+
+def test_0925_recap_risk_falls_back_to_ext_gn_ths_timeseries_without_readiness(tmp_path: Path):
+    """回归：无 readiness(prev_day) 时，无 primary_branch 的独立 W/S 股从 ext_gn_ths/timeseries 解析展示概念。"""
+    from app.services import ext_presets
+
+    _seed_calendar(tmp_path, ["2026-11-02", "2026-11-03"])
+    preset = ext_presets.get_preset("ext_gn_ths")
+    prepared = ext_presets.PreparedPreset(
+        preset,
+        [
+            {"股票代码": "300010.SZ", "股票简称": "独立全负", "所属概念": "伪概念;一波流", "symbol": "300010.SZ", "code": "300010"},
+            {"股票代码": "300011.SZ", "股票简称": "独立混合", "所属概念": "伪概念;真主线", "symbol": "300011.SZ", "code": "300011"},
+        ],
+    )
+    ext_presets.commit_prepared_preset(prepared, tmp_path, target_day=date(2026, 11, 2))
+    assert EveningReportStore(tmp_path).readiness("2026-11-02") is None
+
+    atomic_json(recap_pipeline.archive_path(tmp_path, "2026-11-02"), {
+        "version": "recap-pipeline-v2",
+        "as_of": "2026-11-02",
+        "status": "completed",
+        "stages": {
+            "branch_verdict": {
+                "status": "done",
+                "output": {
+                    "branch_verdicts": [
+                        {"sector_id": "伪概念", "sector_name": "伪概念", "tag": "主线证伪降级轮动", "reason": "x"},
+                        {"sector_id": "一波流", "sector_name": "一波流", "tag": "一波流套利", "reason": "x"},
+                        {"sector_id": "真主线", "sector_name": "真主线", "tag": "真主线扩张", "reason": "x"},
+                    ],
+                },
+            },
+            "core_expectation": {"status": "done", "output": {"stock_warnings": []}},
+        },
+    })
+    report = {
+        "trade_date": "2026-11-02",
+        "next_trade_date": "2026-11-03",
+        "records": [
+            {"symbol": "300010.SZ", "name": "独立全负", "selected": True,
+             "observation": {"pool": {"id": "W"}, "next_day_plan": {"support_price": 20.0, "stop_price": 19.0}}},
+            {"symbol": "300011.SZ", "name": "独立混合", "selected": True,
+             "observation": {"pool": {"id": "W"}, "next_day_plan": {"support_price": 20.0, "stop_price": 19.0}}},
+        ],
+    }
+    auc = pl.DataFrame([
+        {"symbol": "300010.SZ", "prev_close": 20.0, "auction_price": 20.1, "open_gap_pct": 0.005},
+        {"symbol": "300011.SZ", "prev_close": 20.0, "auction_price": 20.1, "open_gap_pct": 0.005},
+    ])
+    doc = evening_report_intraday.build_0925_slot(
+        KlineRepository(DataStore(tmp_path)), date(2026, 11, 3), auc,
+        index_quotes={"sh_gap": 0.002, "cyb_gap": 0.002}, report=report, send_brief=False,
+    )
+    risks = {it["symbol"]: it["recap_risk"] for it in doc["payload"]["items"]}
+    assert risks["300010.SZ"]["branch_falsified"] is True
+    assert set(risks["300010.SZ"]["tags"]) == {"主线证伪降级轮动", "一波流套利"}
+    assert risks["300011.SZ"]["branch_falsified"] is False
+    assert risks["300011.SZ"]["tags"] == []
+
+
+def test_paper_auto_rejected_buy_attempted_at_most_once_same_day(tmp_path: Path, monkeypatch):
+    """回归：paper.create_order 拒单后同日仅试 1 次，后续行情轮询不得重复刷单。"""
+    owner = UserContext("2" * 32, "guest", tmp_path)
+    with user_scope(owner):
+        # 权益 100000（已有持仓 90000 + 现金 10000），单票上限 15000，买 100 股*100 元=10000 元+佣金滑点触发资金不足拒单
+        paper.create_account(tmp_path, 100_000.0, account_id="tight_cash")
+        paper._append_fill(tmp_path, {
+            "seq": 1, "ts": "2026-11-02T10:00:00+08:00", "date": "2026-11-02",
+            "order_id": "o_exist", "symbol": "600001.SH", "asset_type": "stock",
+            "side": "buy", "qty": 900, "price": 100.0, "fee": 0.0, "kind": "fill",
+        }, account_id="tight_cash")
+        positions, cash = paper.replay_positions(tmp_path, account_id="tight_cash")
+        acc = paper.get_account(tmp_path, "tight_cash")
+        acc["cash"] = cash
+        paper.save_account(tmp_path, acc, "tight_cash")
+        paper._write_positions(tmp_path, positions, "tight_cash")
+        paper_auto.create_auto_rule(tmp_path, {
+            "name": "晚报紧资金", "match_kind": "evening_plan", "match_id": "all",
+            "side": "auto", "size_mode": "fixed_amount", "size_value": 10_000.0,
+            "order_type": "market", "cooldown_days": 0,
+        }, account_id="tight_cash")
+
+        orig_create = paper.create_order
+        calls = {"n": 0}
+
+        def tracked_create(*args, **kwargs):
+            calls["n"] += 1
+            return orig_create(*args, **kwargs)
+
+        monkeypatch.setattr(paper, "create_order", tracked_create)
+        slot_0925 = {
+            "previous_trade_date": "2026-11-02",
+            "decision": {"pre_ok": True, "no_open": False, "position_cap": 1.0},
+            "payload": {"items": []},
+        }
+        slot_1430 = {
+            "previous_trade_date": "2026-11-02",
+            "decision": {"pre_ok": True, "no_open": False, "position_cap": 1.0},
+            "payload": {
+                "open_allowed": True,
+                "gem_washout_candidates": [{"symbol": "300020.SZ", "price": 100.0, "stop_price": 95.0}],
+                "pullback_candidates": [],
+            },
+        }
+        for minute in (30, 31, 32):
+            evs = paper_auto.evaluate_evening_intraday_for_user(
+                tmp_path, date(2026, 11, 3), {"600001.SH": 100.0, "300020.SZ": 100.0},
+                now=datetime(2026, 11, 3, 14, minute, 5, tzinfo=CN_TZ),
+                slot_0925=slot_0925, slot_1430=slot_1430,
+                report={"records": []}, account_ids=["tight_cash"],
+            )
+            assert evs == []
+        assert calls["n"] == 1

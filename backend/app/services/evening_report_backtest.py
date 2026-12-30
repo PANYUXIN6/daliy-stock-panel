@@ -264,24 +264,34 @@ def _limit_down_qfq(
     halts: set[tuple[str, str]],
     idx: int,
 ) -> float | None:
-    """由前一有效交易日原始收盘价结合板块涨跌幅限制算得当日跌停价，再按当日复权比折入前复权系。"""
+    """由前一有效交易日除权参考前收结合板块涨跌幅限制算得当日跌停价，再按当日复权比折入前复权系。"""
     bar = bars[idx]
     if bar.get("no_limit") is True or bar.get("is_no_limit") is True:
         return None
     c_qfq, c_raw = price(bar, "close"), price(bar, "raw_close")
     if not (c_qfq and c_raw):
         return None
-    prev_raw_close = None
+    prev_bar = None
     for j in range(idx - 1, -1, -1):
         if (symbol, days[j]) in halts:
             continue
-        prev_raw_close = price(bars[j], "raw_close")
-        if prev_raw_close is not None:
+        cand = bars[j]
+        if price(cand, "raw_close") is not None or price(cand, "close") is not None:
+            prev_bar = cand
             break
-    if prev_raw_close is None:
+    if prev_bar is None:
+        return None
+    prev_qfq = price(prev_bar, "close")
+    prev_raw = price(prev_bar, "raw_close")
+    if prev_qfq is not None:
+        # 用前日 qfq 折算至当日 raw 口径：平日常态等价于 prev_raw，除权日精确等于除权参考价
+        prev_ref_raw = prev_qfq * (c_raw / c_qfq)
+    elif prev_raw is not None:
+        prev_ref_raw = prev_raw
+    else:
         return None
     lp_pct = price_limit_pct(symbol, date.fromisoformat(days[idx]), is_risk_warning=bool(bar.get("is_st")))
-    ld_raw = limit_price(prev_raw_close, lp_pct, up=False)
+    ld_raw = limit_price(prev_ref_raw, lp_pct, up=False)
     return ld_raw * (c_qfq / c_raw)
 
 

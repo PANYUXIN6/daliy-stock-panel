@@ -392,6 +392,7 @@ def commit_prepared_preset(
         logger.info("内置扩展表 %s 拉取并提交成功: %d 行", config.id, n)
         return n
 
+    ts_df = _build_timeseries_frame(prepared.rows, config, data_dir, trade_day)
     ts_dir = data_dir / "ext_data" / config.id / "timeseries" / f"date={trade_day.isoformat()}"
     ts_path = ts_dir / "part.parquet"
     bak_path = ts_dir / "part.parquet.bak"
@@ -402,7 +403,6 @@ def commit_prepared_preset(
     else:
         bak_path.unlink(missing_ok=True)
 
-    ts_df = _build_timeseries_frame(prepared.rows, config, data_dir, trade_day)
     try:
         atomic_write_parquet(ts_df, ts_path)
     except BaseException:

@@ -659,3 +659,64 @@ def test_tail_1430_w_minute_fallback_causal_gate_and_missing_minutes(private_own
     by_sym = {s["symbol"]: s for s in res["samples"]}
     assert by_sym[sym_ok]["status"] == "已成交" and by_sym[sym_ok]["entry"] == pytest.approx(12.2)
     assert by_sym[sym_miss]["status"] == "分钟数据不足" and by_sym[sym_miss]["entry"] is None
+
+
+def test_stop_exit_limit_down_floor_uses_ex_adjusted_prev_close_on_split_day():
+    """除权日止损离场：跌停下限必须按除权后参考前收（~9.0）而非除权前原始价（18.0）钳制，防止假盈利。"""
+    days = ["2026-10-16", "2026-10-19", "2026-10-20", "2026-10-21", "2026-10-22", "2026-10-23", "2026-10-26"]
+    sym = "600001.SH"
+    rec = {
+        "symbol": sym,
+        "observation": {
+            "pool": {"id": "A"},
+            "next_day_plan": {"stop_price": 19.0, "basis_close": 20.0},  # 除权后 adj_stop = 9.5
+            "values": {},
+            "wave": {},
+        },
+    }
+    prices = {
+        # D, D+1 为除权前：原始价 20.0，as_of 前复权 10.0
+        (sym, days[0]): {
+            "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0,
+            "raw_close": 20.0, "raw_high": 20.4, "raw_low": 19.6,
+            "signal_limit_up": False, "signal_limit_down": False,
+        },
+        (sym, days[1]): {
+            "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0,
+            "raw_close": 20.0, "raw_high": 20.4, "raw_low": 19.6,
+            "signal_limit_up": False, "signal_limit_down": False,
+        },
+        # D+2 10 送 10 除权日：除权参考前收 = 10.0，真实跌停价 = 9.0；开盘 9.40 破 adj_stop 9.50
+        (sym, days[2]): {
+            "open": 9.40, "high": 9.50, "low": 9.10, "close": 9.20,
+            "raw_close": 9.20, "raw_high": 9.50, "raw_low": 9.10,
+            "signal_limit_up": False, "signal_limit_down": False,
+        },
+    }
+    for d in days[3:]:
+        prices[(sym, d)] = {
+            "open": 9.20, "high": 9.40, "low": 9.00, "close": 9.30,
+            "raw_close": 9.30, "raw_high": 9.40, "raw_low": 9.00,
+            "signal_limit_up": False, "signal_limit_down": False,
+        }
+
+    res = evaluate_sample(
+        rec, days, prices, set(), basis="auto", support="either",
+        gap_min=-0.04, gap_max=0.04, as_of=days[-1], stop_exit=True, stop_slippage_bps=25.0,
+    )
+    buy_mult = 1.0 + COMMISSION_PCT + NORMAL_SLIPPAGE_BPS / 10000.0
+    slipped = 9.40 * (1.0 - 25.0 / 10000.0)
+    assert slipped > 9.0
+    expected_net = slipped * (1.0 - COMMISSION_PCT - STAMP_TAX_PCT) / (10.0 * buy_mult) - 1.0
+    assert res["stopped_on"] == days[2]
+    assert res["windows"][0]["net"] == pytest.approx(expected_net)
+    assert res["windows"][0]["net"] < 0.0
+
+    # 若除权日开盘在跌停价 9.00，钳制到 9.00 而非滑穿至 8.9775，也绝不钳制至除权前 18.00
+    prices[(sym, days[2])].update(open=9.00, low=9.00)
+    res_ld = evaluate_sample(
+        rec, days, prices, set(), basis="auto", support="either",
+        gap_min=-0.04, gap_max=0.04, as_of=days[-1], stop_exit=True, stop_slippage_bps=25.0,
+    )
+    expected_ld_net = 9.00 * (1.0 - COMMISSION_PCT - STAMP_TAX_PCT) / (10.0 * buy_mult) - 1.0
+    assert res_ld["windows"][0]["net"] == pytest.approx(expected_ld_net)

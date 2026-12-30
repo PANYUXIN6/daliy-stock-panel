@@ -54,7 +54,7 @@ PAPER_LOCK = threading.RLock()
 # 费用默认值 — 与回测 engine.py 一致
 DEFAULT_COMMISSION_PCT = 0.00025   # 双边佣金 万2.5
 MIN_COMMISSION = 5.0               # 佣金最低 5 元
-DEFAULT_STAMP_TAX_PCT = 0.001      # 印花税, 仅卖出
+DEFAULT_STAMP_TAX_PCT = 0.0005     # 印花税, 仅卖出 (现行 A 股万五)
 DEFAULT_SLIPPAGE_BPS = 5.0         # 滑点 (bps, 万分之5)
 
 MAX_POSTPONE_DAYS = 3             # 顺延上限: 连续 N 个交易日无法成交自动过期

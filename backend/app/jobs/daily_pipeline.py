@@ -896,7 +896,9 @@ def _run_now(
         for kind in ("concept", "industry"):
             try:
                 prepared = prefetch.result("prefetch_" + kind)
-                classifications[prepared.config.id] = ext_presets.commit_prepared_preset(prepared, repo.store.data_dir)
+                classifications[prepared.config.id] = ext_presets.commit_prepared_preset(
+                    prepared, repo.store.data_dir, target_day=today,
+                )
                 observation = getattr(prepared, "observation", None)
                 if observation:
                     classification_observations.append({**observation, "kind": kind})
@@ -926,6 +928,7 @@ def _run_now(
         asyncio.run(ext_presets.sync_classifications(
             repo.store.data_dir, classifications,
             lambda _stage, pct, msg: emit("sync_classifications", 89, msg, stage_pct=pct),
+            target_day=today,
         ))
         invalidate_rotation_cache()
 

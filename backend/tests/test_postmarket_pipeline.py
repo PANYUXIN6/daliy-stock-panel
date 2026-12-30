@@ -147,7 +147,8 @@ def closing(tmp_path, monkeypatch):
             "complete": True, "symbols": list(controls.symbols), "memberships": [],
         })
 
-    def commit_classification(prepared, data_dir):
+    def commit_classification(prepared, data_dir, **kwargs):
+        assert kwargs.get("target_day") == DAY
         if prepared.config.id == "ext_gn_ths":
             steps.append("classifications")
         return 2

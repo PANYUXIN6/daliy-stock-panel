@@ -473,3 +473,42 @@ def test_v3_tracking_db_auto_renames_and_rebuilds_v4_database(history):
     assert policy == ('mainline-track-v4',)
     rows = tracking.personal_history(history.root)['records']
     assert len(rows) == 1 and rows[0]['symbol'] == SYMBOL
+
+
+def test_prepare_tracking_replaces_existing_legacy_cleans_wal_shm_and_guards_symlink(history):
+    import sqlite3
+
+    path = tracking._shared_path(history.root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execute("INSERT INTO meta VALUES('selection_policy', 'mainline-track-v3')")
+        db.execute("CREATE TABLE note(val TEXT)")
+        db.execute("INSERT INTO note VALUES('second-v3')")
+    new_v3_bytes = path.read_bytes()
+
+    legacy = path.with_name('tracking.mainline-track-v3.sqlite3')
+    legacy.write_bytes(b'older-backup')
+    companions = [
+        path.with_name('tracking.sqlite3-wal'),
+        path.with_name('tracking.sqlite3-shm'),
+        path.with_name('tracking.mainline-track-v3.sqlite3-wal'),
+        path.with_name('tracking.mainline-track-v3.sqlite3-shm'),
+    ]
+    for c in companions:
+        c.write_bytes(b'stale-wal-shm')
+
+    tracking._prepare_tracking(path)
+    assert not path.exists()
+    assert legacy.is_file() and legacy.read_bytes() == new_v3_bytes
+    assert all(not c.exists() for c in companions)
+
+    # 符号链接防护仍然生效
+    path.write_bytes(new_v3_bytes)
+    legacy.unlink()
+    outside = history.root / 'outside.sqlite3'
+    outside.write_bytes(b'keep')
+    legacy.symlink_to(outside)
+    with pytest.raises(ValueError, match='符号链接'):
+        tracking._prepare_tracking(path)
+    assert outside.read_bytes() == b'keep'

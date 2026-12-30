@@ -182,6 +182,9 @@ def backtest(request: Request, start: _date, end: _date, pool: Literal['live', '
              segment_start: _date | None = None, segment_end: _date | None = None,
              stop_exit: bool = False,
              a_entry: Literal['next_open', 'intraday_5m_confirm'] = 'next_open',
+             dip_entry: Literal['intraday_dip_5m', 'tail_1430', 'support_touch'] = 'intraday_dip_5m',
+             stop_slippage_bps: float = Query(25.0, ge=0.0, le=200.0, allow_inf_nan=False),
+             pit_only: bool = False,
              track: Literal['all', 'mainline', 'gem_washout', 'slow_climb'] = 'all'):
     from app.services.evening_report_backtest import analyze
     _interval(start, end)
@@ -192,4 +195,5 @@ def backtest(request: Request, start: _date, end: _date, pool: Literal['live', '
                    dimension=dimension, benchmark=benchmark, mode=mode,
                    segment_start=str(segment_start) if segment_start else None,
                    segment_end=str(segment_end) if segment_end else None,
-                   stop_exit=stop_exit, a_entry=a_entry, track=track)
+                   stop_exit=stop_exit, a_entry=a_entry, dip_entry=dip_entry,
+                   stop_slippage_bps=stop_slippage_bps, pit_only=pit_only, track=track)

@@ -246,7 +246,10 @@ class SectorReviewReader:
         )
         return frame.select("symbol", "date", "price", "amount", "reason", "formal_complete")
 
-    def classification(self, config, field: str, cutoff: date) -> pl.DataFrame:
+    def classification_with_date(
+        self, config, field: str, cutoff: date
+    ) -> tuple[pl.DataFrame, date | None]:
+        """读取分类表，timeseries 模式下同步返回实际命中的快照日期。"""
         base = self.data_dir / "ext_data" / config.id
         files = (
             sorted((base / "timeseries").rglob("*.parquet"))
@@ -254,18 +257,29 @@ class SectorReviewReader:
             else sorted(base.glob("*.parquet"))
         )
         if not files:
-            return pl.DataFrame()
+            return pl.DataFrame(), None
         lf = pl.scan_parquet(files, hive_partitioning=True)
         columns = lf.collect_schema().names()
         if field not in columns:
-            return pl.DataFrame()
-        if config.mode == "timeseries":
-            if "date" not in columns:
-                return pl.DataFrame()
-            lf = lf.filter(pl.col("date").cast(pl.Date) <= cutoff)
-            lf = lf.filter(pl.col("date") == pl.col("date").max())
+            return pl.DataFrame(), None
         needed = {field, "symbol", "code", "股票代码", "代码"}
         for mapping in (config.symbol_map, config.code_map):
             if mapping.get("type") == "mapped":
                 needed.add(mapping.get("col"))
-        return guarded_collect(lf.select([c for c in columns if c in needed]))
+        selected = [c for c in columns if c in needed]
+        if config.mode == "timeseries":
+            if "date" not in columns:
+                return pl.DataFrame(), None
+            lf = lf.with_columns(pl.col("date").cast(pl.Date).alias("_pit_date"))
+            lf = lf.filter(pl.col("_pit_date") <= cutoff)
+            lf = lf.filter(pl.col("_pit_date") == pl.col("_pit_date").max())
+            frame = guarded_collect(lf.select([*selected, "_pit_date"]))
+            if frame.is_empty():
+                return pl.DataFrame(), None
+            matched = frame["_pit_date"][0]
+            matched_date = matched if isinstance(matched, date) else date.fromisoformat(str(matched)[:10])
+            return frame.drop("_pit_date"), matched_date
+        return guarded_collect(lf.select(selected)), None
+
+    def classification(self, config, field: str, cutoff: date) -> pl.DataFrame:
+        return self.classification_with_date(config, field, cutoff)[0]

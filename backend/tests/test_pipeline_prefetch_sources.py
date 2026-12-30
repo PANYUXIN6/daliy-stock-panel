@@ -90,9 +90,9 @@ async def test_classifications_fetch_concurrently_then_commit_without_overwritin
             return [{"symbol": "600000.SH", "concepts": ["金融"]}]
         return [{"symbol": "600000.SH", "industries": ["金融", "银行"]}]
 
-    def commit(prepared, root):
+    def commit(prepared, root, **kwargs):
         commits.append(prepared.config.id)
-        return original_commit(prepared, root)
+        return original_commit(prepared, root, **kwargs)
 
     monkeypatch.setattr(ext_presets, "_fetch_classification_rows", fetch)
     monkeypatch.setattr(ext_presets, "commit_prepared_preset", commit)

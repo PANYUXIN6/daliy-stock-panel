@@ -7,11 +7,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
+import os
+import shutil
+from collections import defaultdict
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from threading import Event
 
@@ -24,8 +29,12 @@ from app.services.ext_data import (
     ExtConfigStore,
     ExtField,
     PullConfig,
+    apply_config_mapping,
+    build_code_lookup,
+    cast_df_to_schema,
     rows_to_parquet,
 )
+from app.services.fs_utils import atomic_write_parquet
 
 logger = logging.getLogger(__name__)
 
@@ -325,15 +334,103 @@ async def prepare_preset(
     return PreparedPreset(config, rows, observation)
 
 
-def commit_prepared_preset(prepared: PreparedPreset, data_dir: Path, *, keep_strategy_cache: bool = False) -> int:
-    """由所属任务线程提交单表；保留用户已保存的配置。"""
+_PIT_PRESET_IDS = ("ext_gn_ths", "ext_hy_ths")
+
+
+def _resolve_trade_day(data_dir: Path, target_day: date | None) -> date:
+    """管道提交显式绑定 target_day；手动 fetch_preset 回退至 <= cn_today() 的最近已确认交易日。"""
+    if target_day is not None:
+        return target_day
+    today = cn_today()
+    from app.services.trading_day import calendar_status
+
+    days = calendar_status(data_dir).get("days") or []
+    eligible = [str(d)[:10] for d in days if str(d)[:10] <= today.isoformat()]
+    if eligible:
+        return date.fromisoformat(eligible[-1])
+    return today
+
+
+def _build_timeseries_frame(
+    rows: list[dict],
+    config: ExtConfig,
+    data_dir: Path,
+    trade_day: date,
+) -> pl.DataFrame:
+    df = pl.DataFrame(rows, infer_schema_length=None)
+    lookup = build_code_lookup(data_dir)
+    df = apply_config_mapping(df, config, data_dir, lookup=lookup)
+    if "symbol" in df.columns:
+        df = df.with_columns(pl.col("symbol").cast(pl.Utf8))
+    df = cast_df_to_schema(df, config.fields)
+    return df.with_columns(pl.lit(trade_day, dtype=pl.Date).alias("date"))
+
+
+def commit_prepared_preset(
+    prepared: PreparedPreset,
+    data_dir: Path,
+    *,
+    target_day: date | None = None,
+    keep_strategy_cache: bool = False,
+) -> int:
+    """由所属任务线程提交单表；保留用户已保存的配置。
+
+    对 ext_gn_ths / ext_hy_ths 先原子写入 timeseries/date={trade_day}/part.parquet，
+    再更新顶层快照；顶层失败时从 .bak 原子回滚（或清理新建分区）后重抛异常。
+    """
     config = prepared.config
+    trade_day = _resolve_trade_day(data_dir, target_day)
     store = ExtConfigStore(data_dir)
     if store.get(config.id) is None:
         store.upsert(config)
-    n = rows_to_parquet(prepared.rows, config, data_dir, snapshot_date=cn_today(),
-                        replace_snapshot=True, keep_strategy_cache=keep_strategy_cache)
-    logger.info("内置扩展表 %s 拉取并提交成功: %d 行", config.id, n)
+
+    if config.id not in _PIT_PRESET_IDS:
+        n = rows_to_parquet(
+            prepared.rows, config, data_dir, snapshot_date=trade_day,
+            replace_snapshot=True, keep_strategy_cache=keep_strategy_cache,
+        )
+        logger.info("内置扩展表 %s 拉取并提交成功: %d 行", config.id, n)
+        return n
+
+    ts_dir = data_dir / "ext_data" / config.id / "timeseries" / f"date={trade_day.isoformat()}"
+    ts_path = ts_dir / "part.parquet"
+    bak_path = ts_dir / "part.parquet.bak"
+    had_existing = ts_path.exists()
+    ts_dir.mkdir(parents=True, exist_ok=True)
+    if had_existing:
+        shutil.copy2(ts_path, bak_path)
+    else:
+        bak_path.unlink(missing_ok=True)
+
+    ts_df = _build_timeseries_frame(prepared.rows, config, data_dir, trade_day)
+    try:
+        atomic_write_parquet(ts_df, ts_path)
+    except BaseException:
+        if had_existing and bak_path.exists():
+            os.replace(bak_path, ts_path)
+        else:
+            ts_path.unlink(missing_ok=True)
+            with suppress(OSError):
+                ts_dir.rmdir()
+        raise
+
+    try:
+        n = rows_to_parquet(
+            prepared.rows, config, data_dir, snapshot_date=trade_day,
+            replace_snapshot=True, keep_strategy_cache=keep_strategy_cache,
+        )
+    except BaseException:
+        if had_existing and bak_path.exists():
+            os.replace(bak_path, ts_path)
+        else:
+            ts_path.unlink(missing_ok=True)
+            with suppress(OSError):
+                ts_dir.rmdir()
+        raise
+    else:
+        bak_path.unlink(missing_ok=True)
+
+    logger.info("内置扩展表 %s 拉取并提交成功 (%s): %d 行", config.id, trade_day.isoformat(), n)
     return n
 
 
@@ -341,6 +438,8 @@ async def sync_classifications(
     data_dir: Path,
     results: dict[str, int],
     on_progress: Callable[[str, int, str], None],
+    *,
+    target_day: date | None = None,
 ) -> dict[str, int]:
     """两路纯取数并发，主线程顺序写入，保留部分结果和取消检查点。"""
     presets = _presets()
@@ -355,8 +454,99 @@ async def sync_classifications(
         outcome = prepared[index]
         if isinstance(outcome, BaseException):
             raise outcome
-        results[config.id] = commit_prepared_preset(outcome, data_dir)
+        results[config.id] = commit_prepared_preset(outcome, data_dir, target_day=target_day)
         # 先记录已写入数据, 再让进度回调检查取消, 保证取消也会发布本表。
         on_progress("classifications", int((index + 1) * 95 / len(presets)), f"{config.label}同步完成, {results[config.id]} 行")
     on_progress("done", 100, "概念与行业分类同步完成")
     return results
+
+
+def _wide_rows_from_memberships(
+    item: dict,
+    *,
+    field_name: str,
+    name_map: dict[str, str],
+) -> list[dict]:
+    """将 ready/*.json 中关系型 memberships 聚合还原为 ext_gn_ths/ext_hy_ths 宽表行。"""
+    memberships = item.get("memberships")
+    if not isinstance(memberships, list):
+        return []
+    grouped: dict[str, set[str]] = defaultdict(set)
+    for raw_sym in item.get("symbols") or ():
+        if isinstance(raw_sym, str) and raw_sym.strip():
+            grouped[raw_sym.strip()]
+    for m in memberships:
+        if not isinstance(m, dict):
+            continue
+        sym = (m.get("symbol") or "").strip()
+        label = _dimension_label(m.get("sector_name") or m.get("sector_id"))
+        if sym:
+            grouped[sym]
+            if label:
+                grouped[sym].add(label)
+    if not grouped:
+        return []
+    return [
+        {
+            "股票代码": sym,
+            "股票简称": name_map.get(sym, ""),
+            field_name: ";".join(sorted(labels)),
+            "symbol": sym,
+            "code": _symbol_to_code(sym),
+        }
+        for sym, labels in sorted(grouped.items())
+    ]
+
+
+def backfill_timeseries_from_readiness(data_dir: Path) -> dict[str, int]:
+    """扫描 ready/*.json（complete==True）幂等补写缺失的 ext_gn_ths/ext_hy_ths 时序分区。"""
+    root = Path(data_dir)
+    ready_dir = root / "evening_report" / "ready"
+    written = {"ext_gn_ths": 0, "ext_hy_ths": 0}
+    if not ready_dir.is_dir():
+        return written
+    kind_spec = {
+        "concept": ("ext_gn_ths", "所属概念"),
+        "industry": ("ext_hy_ths", "所属同花顺行业"),
+    }
+    for path in sorted(ready_dir.glob("*.json")):
+        try:
+            day_obj = date.fromisoformat(path.stem)
+            evidence = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError) as exc:
+            logger.warning("跳过损坏的就绪文件 %s: %s", path.name, exc)
+            continue
+        if not isinstance(evidence, dict) or evidence.get("complete") is not True:
+            continue
+        classifications = evidence.get("classifications")
+        if not isinstance(classifications, list):
+            continue
+        name_map = {
+            m["symbol"].strip(): str(m.get("name") or "")
+            for m in (evidence.get("metadata") or ())
+            if isinstance(m, dict) and isinstance(m.get("symbol"), str) and m["symbol"].strip()
+        }
+        for item in classifications:
+            if not isinstance(item, dict) or item.get("complete") is False:
+                continue
+            spec = kind_spec.get(item.get("kind"))
+            if spec is None:
+                continue
+            config_id, field_name = spec
+            ts_path = root / "ext_data" / config_id / "timeseries" / f"date={day_obj.isoformat()}" / "part.parquet"
+            if ts_path.exists():
+                continue
+            config = get_preset(config_id)
+            if config is None:
+                continue
+            rows = _wide_rows_from_memberships(item, field_name=field_name, name_map=name_map)
+            if not rows:
+                continue
+            try:
+                ts_df = _build_timeseries_frame(rows, config, root, day_obj)
+                ts_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_parquet(ts_df, ts_path)
+                written[config_id] += 1
+            except Exception as exc:  # noqa: BLE001 - 单日补写失败记日志跳过，不阻断启动与回放
+                logger.warning("回填 %s %s 时序分区失败: %s", config_id, day_obj.isoformat(), exc)
+    return written

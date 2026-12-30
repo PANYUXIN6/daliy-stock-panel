@@ -912,9 +912,9 @@ def test_1430_gem_washout_uses_qfq_d1_low_on_ex_rights_day(tmp_path: Path):
              "volume": 1_000_000.0, "amount": 1.6e8, "consecutive_limit_ups": 0}
             for s in syms
         ]
-    # 模拟 10 送 10 除权：D-1 原始价为前复权价的 2 倍（qfq low=11.40 vs raw_low=22.80）
+    # 模拟 10 送 10 除权：D-1 原始价为前复权价的 2 倍（qfq low=11.82 vs raw_low=23.64）
     rows_by_day[prev_day] = [
-        {"symbol": "300010.SZ", "close": 12.0, "low": 11.40, "raw_close": 24.0, "raw_high": 24.0, "raw_low": 22.80,
+        {"symbol": "300010.SZ", "close": 12.0, "low": 11.82, "raw_close": 24.0, "raw_high": 24.0, "raw_low": 23.64,
          "volume": 3_000_000.0, "amount": 4.0e8, "consecutive_limit_ups": 1},
         *[{"symbol": f"6001{i:02d}.SH", "close": 11.0, "low": 10.2, "raw_close": 11.0, "raw_high": 11.0, "raw_low": 10.2,
            "volume": 1_500_000.0, "amount": 2.0e8, "consecutive_limit_ups": 1}
@@ -923,9 +923,9 @@ def test_1430_gem_washout_uses_qfq_d1_low_on_ex_rights_day(tmp_path: Path):
     repo = _write_enriched_partitions(tmp_path, rows_by_day)
 
     # D 日除权后：raw_close == close == 12.2, ma5 == 11.95 (factor = 1.0)
-    # 7% 兜底为 11.95 * 0.93 = 11.1135；上限为 11.95 * 0.995 = 11.89025。
-    # 若正确读取前复权 low=11.40 → stop_price = 11.40；
-    # 若漏读 low 而混用 raw_low=22.80 → 22.80 > support=11.95 会误触发 7% 兜底 11.11。
+    # 7% 兜底为 11.1135；MA5下方3%=11.5915；D日最低价下方1%=11.781；上限为 11.95 * 0.995 = 11.89025。
+    # 若正确读取前复权 low=11.82 → stop_price = 11.82；
+    # 若漏读 low 而混用 raw_low=23.64 → 23.64 > 上限会退回 11.78。
     live_rows = [
         {
             "symbol": "300010.SZ", "prev_close": 12.0,
@@ -949,4 +949,4 @@ def test_1430_gem_washout_uses_qfq_d1_low_on_ex_rights_day(tmp_path: Path):
     gem = doc["payload"]["gem_washout_candidates"]
     assert len(gem) == 1 and gem[0]["symbol"] == "300010.SZ"
     assert gem[0]["support_price"] == pytest.approx(11.95)
-    assert gem[0]["stop_price"] == pytest.approx(11.40)
+    assert gem[0]["stop_price"] == pytest.approx(11.82)

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import copy
 import logging
 import math
 from datetime import date
@@ -16,11 +17,13 @@ from statistics import median
 
 import polars as pl
 
+from app.indicators.abnormal_rules import advance as _advance_abnormal
 from app.indicators.abnormal_rules import project_next_day_headroom
 from app.market_time import cn_now
 from app.polars_guard import guarded_collect
 from app.price_limits import is_risk_warning_name, limit_price, price_limit_pct
 from app.services import (
+    abnormal_moves,
     dragon_tiger_seats,
     evening_report_gem_washout,
     evening_report_mindset,
@@ -30,8 +33,10 @@ from app.services import (
     market_eye,
     trading_day,
 )
+from app.services.evening_report_rules import dip_stop_price
 from app.services.evening_report_rules import is_tradable_record as _is_tradable_record
 from app.services.evening_report_store import EveningReportStore, atomic_json, read_json
+from app.services.evening_report_tracks import headroom_tight as _is_headroom_tight
 from app.services.shared_runtime import publish_data_update
 from app.tickflow.repository import _partition_files_in_range, _scan_kline_files
 
@@ -648,13 +653,16 @@ def _resolve_vwap_map(live_map: dict[str, dict], symbols: list[str], day: date, 
     return vwap_map
 
 
+_VOL_SCALE_1430 = 240.0 / 210.0
+
+
 def _gem_pre_check(
     row: dict | None,
     d1: dict | None,
     sym: str,
     day: date,
-) -> tuple[float, float, float, float, float, float, float] | None:
-    """D-1 首板/非一字 + D 日未涨跌停/涨跌幅/守MA5 快速前置过滤（复用盘后 W 轨核心规则）。"""
+) -> tuple[float, float, float, float, float, float, float, float] | None:
+    """D-1 首板/非一字 + D 日 14:30 等效全天量比(240/210)/涨跌幅/守MA5 快速前置过滤。"""
     if not row or not d1 or is_risk_warning_name(row.get("name")):
         return None
     is_lu, is_ld = _row_limit_flags(row, sym, day)
@@ -665,6 +673,7 @@ def _gem_pre_check(
     ma5 = _finite(row.get("ma5"))
     pc = _finite(row.get("prev_close"))
     vol_d = _finite(row.get("volume"))
+    vol_d_equiv = vol_d * _VOL_SCALE_1430 if vol_d is not None else None
     cpos = _close_position(row)
     chg = _finite(row.get("change_pct"))
     if chg is None:
@@ -678,7 +687,7 @@ def _gem_pre_check(
         ma5=ma5,
         chg=chg,
         cpos=cpos,
-        vol_d=vol_d,
+        vol_d=vol_d_equiv,
         is_limit_up=is_lu,
         is_limit_down=is_ld,
         require_d1_signal_limit_up=False,
@@ -686,10 +695,60 @@ def _gem_pre_check(
     if checked is None:
         return None
     vol_prev, d1_amt, vol_ratio_d1 = checked
-    return rc, float(c_qfq), float(ma5), float(cpos), vol_ratio_d1, vol_prev, d1_amt
+    return rc, float(rl), float(c_qfq), float(ma5), float(cpos), vol_ratio_d1, vol_prev, d1_amt
 
 
-def _select_gem_washout_1430(
+def _abnormal_blocked_1430(
+    data_dir: Path,
+    prior_days: list[str],
+    day_str: str,
+    syms: list[str],
+    pre: dict[str, tuple[float, float, float, float, float, float, float, float]],
+) -> set[str]:
+    """基于截至 D-1 的异动状态机与 D 日 14:30 点时价推演次日严异空间，拦截受限标的。"""
+    if not syms or not prior_days:
+        return set()
+    try:
+        cal_days = trading_day.calendar_status(data_dir).get("days") or []
+        next_day_str = next((str(d)[:10] for d in cal_days if str(d)[:10] > day_str), None)
+        states = abnormal_moves.daily_states(data_dir, prior_days, [(s, "") for s in syms]) or {}
+    except Exception:  # noqa: BLE001 - 历史异动状态不可用时不阻断 14:30 候选筛选
+        logger.debug("14:30 创业板洗盘轨异动空间校验跳过", exc_info=True)
+        return set()
+    blocked: set[str] = set()
+    for sym in syms:
+        pair = states.get(sym)
+        if not pair:
+            continue
+        state, prev_res = pair
+        if isinstance(prev_res, dict) and (
+            prev_res.get("status") == "severe_triggered"
+            or prev_res.get("key_monitoring") is True
+            or (isinstance(prev_res.get("key_monitoring"), dict) and prev_res["key_monitoring"].get("active") is True)
+        ):
+            blocked.add(sym)
+            continue
+        if state is None:
+            continue
+        rc, _, c_qfq, *_ = pre[sym]
+        est_state = copy.deepcopy(state)
+        est_res = _advance_abnormal(est_state, day_str, c_qfq, est_state.prev_index, None, estimate=False)
+        if isinstance(est_res, dict) and (
+            est_res.get("status") == "severe_triggered"
+            or est_res.get("key_monitoring") is True
+            or (isinstance(est_res.get("key_monitoring"), dict) and est_res["key_monitoring"].get("active") is True)
+        ):
+            blocked.add(sym)
+            continue
+        hd = project_next_day_headroom(
+            est_state, next_day_str, c_qfq, rc, symbol=sym, is_risk_warning=False,
+        )
+        if _is_headroom_tight({"next_day_headroom": hd}, "chinext"):
+            blocked.add(sym)
+    return blocked
+
+
+def select_gem_washout_1430(
     live_map: dict[str, dict],
     prev_lu: set[str],
     mainline_excluded: set[str],
@@ -701,9 +760,10 @@ def _select_gem_washout_1430(
     st_symbols: set[str],
     name_map: dict[str, str],
 ) -> list[dict]:
+    """14:30 点时创业板首板洗盘轨共享选择器（实盘 14:30 槽与 tail_1430 回测严格同源）。"""
     if day is None or repo is None or len(prior_days) < 22:
         return []
-    pre: dict[str, tuple[float, float, float, float, float, float, float]] = {}
+    pre: dict[str, tuple[float, float, float, float, float, float, float, float]] = {}
     for sym in sorted(prev_lu):
         if not _GEM_RE.match(sym) or sym in mainline_excluded or sym in st_symbols:
             continue
@@ -729,14 +789,15 @@ def _select_gem_washout_1430(
     fin_map = evening_report_risk_screen.screen_financial_risks(
         data_dir, day_str, [{"symbol": s, "name": live_map[s].get("name") or name_map.get(s), "board": "chinext"} for s in syms],
     )
+    abn_blocked = _abnormal_blocked_1430(data_dir, prior_days, day_str, syms, pre)
     ranked: list[tuple[tuple[float, float, float, str], dict]] = []
     d2_day, d22_day = prior_days[-2], prior_days[-22]
     d62_day = prior_days[-62] if len(prior_days) >= 62 else None
     for sym in syms:
-        if (fin_map.get(sym) or {}).get("excluded") is True or sym in dump_set:
+        if (fin_map.get(sym) or {}).get("excluded") is True or sym in dump_set or sym in abn_blocked:
             continue
         sym_rows = hist_by_sym[sym]
-        rc, c_qfq, ma5, cpos, vol_ratio_d1, _, d1_amt = pre[sym]
+        rc, low_1430, c_qfq, ma5, cpos, vol_ratio_d1, _, d1_amt = pre[sym]
         amts_5 = [a for d in prior_days[-5:] if (a := _finite((sym_rows.get(d) or {}).get("amount"))) and a > 0]
         prior_20 = [a for d in prior_days[-21:-1] if (a := _finite((sym_rows.get(d) or {}).get("amount"))) and a > 0]
         c_d2 = _finite((sym_rows.get(d2_day) or {}).get("close"))
@@ -757,18 +818,40 @@ def _select_gem_washout_1430(
         )
         if scored is None:
             continue
-        d1_low = _finite((d1_rows.get(sym) or {}).get("low")) or _finite((d1_rows.get(sym) or {}).get("raw_low"))
-        plan = evening_report_gem_washout.washout_plan({"close": c_qfq, "raw_close": rc, "ma5": ma5}, d1_low)
+        factor = rc / c_qfq if c_qfq > 0 else 1.0
+        support_raw = ma5 * factor
+        d1_low_qfq = _finite((d1_rows.get(sym) or {}).get("low"))
+        d1_low_raw = (
+            d1_low_qfq * factor
+            if d1_low_qfq is not None and d1_low_qfq > 0
+            else _finite((d1_rows.get(sym) or {}).get("raw_low"))
+        )
+        stop_price, _, _ = dip_stop_price(
+            support_raw,
+            {
+                "MA5下方3%": support_raw * 0.97,
+                "D-1首板最低价": d1_low_raw,
+                "D日最低价下方1%": low_1430 * 0.99,
+            },
+            floor_ratio=0.93,
+        )
         vw = vwap_map.get(sym)
+        price_floor = max(stop_price, vw * 0.99) if (vw is not None and vw > 0) else stop_price
+        if rc < price_floor - 1e-12:
+            continue
         ranked.append(((-scored["purity"], scored["vol_ratio_d1"], scored["abs_dist_ma5"], sym), {
             "symbol": sym, "name": live_map[sym].get("name") or name_map.get(sym) or sym, "track": "gem_washout",
-            "price": round(rc, 2), "ma5": round(ma5, 2), "close_position": round(cpos, 3),
+            "price": round(rc, 2), "ma5": round(ma5, 2), "low_1430": round(low_1430, 2),
+            "close_position": round(cpos, 3),
             "vol_ratio_d1": round(scored["vol_ratio_d1"], 3), "purity_score": scored["purity"],
             "vwap": round(vw, 2) if vw is not None else None, "vwap_checked": vw is not None and vw > 0,
-            **({"support_price": round(plan["support_price"], 2), "stop_price": round(plan["stop_price"], 2)} if plan else {}),
+            "support_price": round(support_raw, 2), "stop_price": round(stop_price, 2),
         }))
     ranked.sort(key=lambda item: item[0])
     return [row for _, row in ranked[:evening_report_gem_washout.MAX_QUOTA]]
+
+
+_select_gem_washout_1430 = select_gem_washout_1430
 
 
 def _screen_1430_candidates(

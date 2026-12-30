@@ -67,9 +67,9 @@ def test_t1_to_t5_sellable_dates_fee_and_peak_excluding_entry_day():
     assert [w["date"] for w in sample["windows"]] == DAYS[2:]
     assert [w["hit"] for w in sample["windows"]] == [False, True, True, True, True]
     window = sample["windows"][0]
-    assert window["net"] == pytest.approx(0.9995 / 1.0005 - 1)
+    assert window["net"] == pytest.approx(0.99875 / 1.00075 - 1)
     assert sample["windows"][1]["broken"] is True
-    assert sample["windows"][-1]["net"] == pytest.approx(57 * 0.9995 / (50 * 1.0005) - 1)
+    assert sample["windows"][-1]["net"] == pytest.approx(57 * 0.99875 / (50 * 1.00075) - 1)
     assert evaluate(basis="report_close")["entry_date"] == DAYS[0]
     assert evaluate(as_of=DAYS[3])["windows"][2]["status"] == "未到期"
 
@@ -266,7 +266,7 @@ def test_selected_support_overrides_plan_only_for_explicit_line(basis, support, 
     record = {**RECORD, "observation": {**RECORD["observation"], "pool": {"id": "B"},
                                         "next_day_plan": {"support_price": 97., "basis_close": 100.}}}
     result = evaluate_sample(record, DAYS, market(), set(), basis=basis, support=support,
-                             gap_min=-.04, gap_max=.02, as_of=DAYS[-1])
+                             gap_min=-.04, gap_max=.02, as_of=DAYS[-1], dip_entry="support_touch")
     assert result["entry"] == pytest.approx(fill)
 
 
@@ -316,7 +316,7 @@ def test_stop_exit_obeys_t1_and_locks_subsequent_windows():
     assert res["stopped_on"] == DAYS[3]
     assert res["windows"][0]["status"] == "可评价"
     assert res["windows"][0]["hit"] is True
-    expected_stop_net = 46.5 * 0.9995 / (50.0 * 1.0005) - 1
+    expected_stop_net = (46.5 * (1 - 0.0025) * (1 - 0.00025 - 0.0005)) / (50.0 * 1.00075) - 1
     assert res["windows"][1]["status"] == "止损离场"
     assert res["windows"][1]["net"] == pytest.approx(expected_stop_net)
     assert res["windows"][2]["status"] == "已止损"
@@ -361,13 +361,15 @@ def test_a_entry_intraday_5m_confirm_and_track_auto_basis():
     )
     assert short_res["entry"] is None and short_res["status"] == "分钟数据不足"
 
-    # W / S(T0) 自动走 support_touch，S(T1) 自动走 report_close 观察
+    # W / S(T0) 自动默认走 intraday_dip_5m，显式 dip_entry="support_touch" 走 support_touch，S(T1) 走 report_close 观察
     s_t0 = {**RECORD, "observation": {**RECORD["observation"], "track": "slow_climb",
                                       "pool": {"id": "S"}, "slow_climb": {"grade": "T0"}}}
     s_t1 = {**RECORD, "observation": {**RECORD["observation"], "track": "slow_climb",
                                       "pool": {"id": "S"}, "slow_climb": {"grade": "T1"}}}
     assert evaluate_sample(s_t0, DAYS, p, set(), basis="auto", support="either",
-                           gap_min=-0.04, gap_max=0.02, as_of=DAYS[-1])["entry_basis"] == "support_touch"
+                           gap_min=-0.04, gap_max=0.02, as_of=DAYS[-1])["entry_basis"] == "intraday_dip_5m"
+    assert evaluate_sample(s_t0, DAYS, p, set(), basis="auto", support="either",
+                           gap_min=-0.04, gap_max=0.02, as_of=DAYS[-1], dip_entry="support_touch")["entry_basis"] == "support_touch"
     assert evaluate_sample(s_t1, DAYS, p, set(), basis="auto", support="either",
                            gap_min=-0.04, gap_max=0.02, as_of=DAYS[-1])["entry_basis"] == "report_close"
 

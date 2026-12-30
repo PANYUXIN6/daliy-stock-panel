@@ -13,14 +13,17 @@ import polars as pl
 from app.services.evening_report_niche import LIQUIDITY, liquidity_check
 from app.services.evening_report_rules import compare, ensure_str_date, finite
 
-RULE_VERSION = "consolidation-v1"
+RULE_VERSION = "consolidation-v2"
 MIN_SESSIONS = 3
 FIRST_SIGNAL_MAX_SESSIONS = 5
 MAX_SESSIONS = 8
 ANCHOR_RETURN_THRESHOLDS: dict[str, float] = {"main": 0.07, "chinext": 0.10}
 MAX_RANGE_PCT = 0.06
 MAX_SHRINK_VOLUME_RATIO = 0.80
+MAX_CONSOLIDATION_MEAN_VOL_RATIO = 0.75
+MAX_CONSOLIDATION_MAX_VOL_RATIO = 1.10
 MIN_BREAKOUT_VOLUME_RATIO = 1.20
+MIN_IDENTITY_SCORE = 27.0
 
 _GRADE_RANK = {"strong": 0, "normal": 1}
 _HELD_MA5_RANK = {True: 0, False: 1}
@@ -79,6 +82,57 @@ def _liquidity_at_day(
         "amount_max_5d": max(amounts_5) if amounts_5 else None,
     }
     return liquidity_check(values, board)
+
+
+def _consolidation_volume_shrunk(
+    vols_by_idx: Mapping[int, float],
+    a_idx: int,
+    end_idx: int,
+    vol_a: float,
+) -> bool:
+    """校验非突破整理区间 [A+1..end_idx] 均量 <= 0.75*V[A] 且单日最大量 <= 1.10*V[A]。"""
+    if end_idx <= a_idx or not finite(vol_a, positive=True):
+        return False
+    consol_vols = [vols_by_idx.get(idx) for idx in range(a_idx + 1, end_idx + 1)]
+    if any(not finite(v, positive=True) for v in consol_vols):
+        return False
+    vals = [float(v) for v in consol_vols]  # type: ignore[arg-type]
+    mean_ratio = fmean(vals) / vol_a
+    max_ratio = max(vals) / vol_a
+    return (
+        compare(mean_ratio, MAX_CONSOLIDATION_MEAN_VOL_RATIO, "le") is True
+        and compare(max_ratio, MAX_CONSOLIDATION_MAX_VOL_RATIO, "le") is True
+    )
+
+
+def extract_hot_concept_symbols(
+    facts: pl.DataFrame | None,
+    members: pl.DataFrame | None,
+    calendar: list[str],
+    trade_date: str,
+) -> set[str]:
+    """提取在 [D-10..D] 曾入全市场 W 前 10（且 W > 0）的概念所涵盖的全部成员股。"""
+    if facts is None or facts.is_empty() or members is None or members.is_empty():
+        return set()
+    dates = [str(d) for d in calendar if str(d) <= str(trade_date)]
+    window = dates[-11:]
+    if not window:
+        return set()
+    recent = (
+        ensure_str_date(facts)
+        .filter(pl.col("date").is_in(window))
+        .sort(["date", "W", "sector_id"], descending=[False, True, False], nulls_last=True)
+        .with_columns(
+            (
+                (pl.col("W") > 0)
+                & (pl.col("W").rank("ordinal", descending=True).over("date") <= 10)
+            ).alias("_in_top10")
+        )
+    )
+    hot_ids = recent.filter(pl.col("_in_top10"))["sector_id"].unique().to_list()
+    if not hot_ids:
+        return set()
+    return set(members.filter(pl.col("sector_id").is_in(hot_ids))["symbol"].unique().to_list())
 
 
 def _make_outcome(
@@ -261,6 +315,7 @@ def _evaluate_anchor(
                 if (
                     compare(range_pct, MAX_RANGE_PCT, "le") is True
                     and compare(vol_vs_anchor, MAX_SHRINK_VOLUME_RATIO, "le") is True
+                    and _consolidation_volume_shrunk(vols_by_idx, a_idx, t, vol_a)
                     and liq["passed"] is True
                 ):
                     first_signal_idx = t
@@ -292,6 +347,11 @@ def _evaluate_anchor(
                     anchor_date, k_total, "exited", "prior_breakout_completed",
                     detail_date=day_t, first_signal_date=first_date,
                 )
+            if not _consolidation_volume_shrunk(vols_by_idx, a_idx, d_idx - 1, vol_a):
+                return None, _make_outcome(
+                    anchor_date, k_total, "rejected", "consolidation_volume_not_shrunk",
+                    detail_date=day_t, first_signal_date=first_date,
+                )
             held_ma5: bool | None = False if ma5_broken else (None if ma5_missing_seen else True)
             item = _build_item(
                 symbol=symbol, name=name, board=board,
@@ -321,6 +381,13 @@ def _evaluate_anchor(
     if first_signal_idx is None:
         return None, _make_outcome(anchor_date, k_total, "rejected", "no_first_signal", detail_date=trade_date)
 
+    first_date = calendar[first_signal_idx]
+    if not _consolidation_volume_shrunk(vols_by_idx, a_idx, d_idx, vol_a):
+        return None, _make_outcome(
+            anchor_date, k_total, "rejected", "consolidation_volume_not_shrunk",
+            detail_date=trade_date, first_signal_date=first_date,
+        )
+
     row_d = rows[trade_date]
     c_d = float(row_d["close"])
     v_d = float(row_d["volume"])
@@ -332,7 +399,6 @@ def _evaluate_anchor(
     else:
         grade = None
     held_ma5 = False if ma5_broken else (None if ma5_missing_seen else True)
-    first_date = calendar[first_signal_idx]
     item = _build_item(
         symbol=symbol, name=name, board=board,
         anchor_date=anchor_date, first_signal_date=first_date,
@@ -615,6 +681,8 @@ def select_consolidation_watch(
     *,
     trade_date: str | None = None,
     groups: Mapping[tuple[str], pl.DataFrame] | None = None,
+    hot_concept_symbols: set[str] | frozenset[str] | None = None,
+    identity_scores: Mapping[str, float | None] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> dict:
     """批量识别晚报强势整理观察池（P 池），返回标准结构（rule_version / summary / items）。"""
@@ -651,6 +719,17 @@ def select_consolidation_watch(
     candidate_symbols = sorted(
         _prescreen_anchor_symbols(prices, meta_map, cal_window, anchor_days, norm_halts)
     )
+    if hot_concept_symbols is not None or identity_scores is not None:
+        hot_set = hot_concept_symbols or frozenset()
+        id_map = identity_scores or {}
+        candidate_symbols = [
+            sym for sym in candidate_symbols
+            if (sym in hot_set)
+            or (
+                finite(id_map.get(sym))
+                and compare(float(id_map[sym]), MIN_IDENTITY_SCORE, "ge") is True  # type: ignore[arg-type]
+            )
+        ]
     if not candidate_symbols:
         return empty
 

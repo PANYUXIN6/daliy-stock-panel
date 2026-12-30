@@ -731,8 +731,8 @@ def test_v4_version_constants_values_frame_and_member_facts_compat(inputs):
     from app.services.evening_report_rules import RULE_VERSION, SELECTION_POLICY_VERSION
     from app.services.evening_report_tracks import VERSION as TRACK_VERSION
 
-    assert RULE_VERSION == "evening-v4"
-    assert SELECTION_POLICY_VERSION == "mainline-track-v4"
+    assert RULE_VERSION == "evening-v5"
+    assert SELECTION_POLICY_VERSION == "mainline-track-v5"
     assert TRACK_VERSION == "attack-rule-v4"
 
     cal = inputs.calendar

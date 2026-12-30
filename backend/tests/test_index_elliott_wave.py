@@ -176,3 +176,68 @@ def test_atr_needs_fourteen_consecutive_bars_after_gap(tmp_path):
     for segment in (rows[:19], rows[19:]):
         assert all(r["causal"] is None for r in segment[:13])
         assert segment[13]["causal"]["wave"] == "1"
+
+
+def test_benign_pullback_causal_only_after_5wave_impulse_and_ma20_guard():
+    # 5-wave upward impulse: p0=100 -> p1=120 -> p2=110 -> p3=145 -> p4=127 -> p5=160
+    # Then single-leg pullback to 137.2 (retrace = (160 - 137.2) / (160 - 100) = 38% <= 50%).
+    # While close >= ma20 -> causal is ("横盘", "A", "良性回踩"); when close < ma20 -> ("下杀", "A", "锯齿").
+    # After rebound completes the A leg, retrospective stays traditional ("下杀", "A", "锯齿"), NOT "良性回踩".
+    closes = [100.0] * 20
+    for target, steps in [
+        (120.0, 8),
+        (110.0, 8),
+        (145.0, 8),
+        (127.0, 8),
+        (160.0, 8),
+        (146.0, 6),  # shallow pullback ~23% from p0=100, still above ma20
+        (137.2, 6),  # ~38% retrace from p0=100, drops below ma20
+        (149.0, 8),
+        (131.0, 8),
+    ]:
+        start = closes[-1]
+        closes.extend(start + (target - start) * n / steps for n in range(1, steps + 1))
+
+    frame = pl.DataFrame([
+        {
+            "date": date(2025, 1, 1) + timedelta(days=i),
+            "open": p,
+            "high": p + 0.1,
+            "low": p - 0.1,
+            "close": p,
+        }
+        for i, p in enumerate(closes)
+    ])
+    rows = index_elliott_wave(frame)
+    benign_days = [r for r in rows if (r["causal"] or {}).get("pattern") == "良性回踩"]
+    assert benign_days, "expected at least one causal 良性回踩 bar after 5-wave impulse"
+    for r in benign_days:
+        assert r["causal"]["regime"] == "横盘"
+        assert r["causal"]["wave"] == "A"
+    # Retrospective labels must NEVER be overwritten to 良性回踩
+    assert all((r["retrospective"] or {}).get("pattern") != "良性回踩" for r in rows)
+    # Prefix invariance holds across benign pullback bars
+    for n in range(55, len(rows), 2):
+        prefix = index_elliott_wave(frame.head(n))
+        assert [r["causal"] for r in prefix] == [r["causal"] for r in rows[:n]]
+
+
+def test_benign_pullback_helper_5wave_3wave_and_boundaries():
+    from app.indicators.index_elliott_wave import _is_benign_pullback
+
+    # 1) 5-wave impulse: p0=100..p5=160, 38% retrace -> 137.2
+    seq5 = pivots([100, 120, 110, 145, 127, 160, 137.2])
+    assert _is_benign_pullback(seq5, ("下杀", "A", "锯齿"), close=140.0, ma20=138.0) is True
+    # close < ma20 -> False
+    assert _is_benign_pullback(seq5, ("下杀", "A", "锯齿"), close=137.5, ma20=138.0) is False
+    # retrace > 50% (129.0 -> 51.7%) -> False
+    seq5_deep = pivots([100, 120, 110, 145, 127, 160, 129.0])
+    assert _is_benign_pullback(seq5_deep, ("下杀", "A", "锯齿"), close=140.0, ma20=138.0) is False
+
+    # 2) 3-wave impulse: p0=100, p1=140, p2=135, p3=150, pullback to 130 (retrace=(150-130)/(150-100)=40% <= 50%)
+    seq3 = pivots([100, 140, 135, 150, 130.0])
+    assert classify(seq3) == ("下杀", "C", "锯齿")
+    assert _is_benign_pullback(seq3, ("下杀", "C", "锯齿"), close=136.0, ma20=135.0) is True
+    # retrace > 50% relative to p0=100 (124.0 -> 52%) -> False
+    seq3_deep = pivots([100, 140, 135, 150, 124.0])
+    assert _is_benign_pullback(seq3_deep, ("下杀", "C", "锯齿"), close=136.0, ma20=135.0) is False

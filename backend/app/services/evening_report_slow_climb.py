@@ -8,14 +8,16 @@ import polars as pl
 from app.services.evening_report_rules import dip_stop_price, ensure_str_date, finite, ratio
 from app.services.evening_report_tracks import headroom_tight
 
-VERSION = "slow-climb-v1"
+VERSION = "slow-climb-v2"
 MAX_QUOTA = 5
 MIN_AMOUNT_5D = 2.5e8
+MIN_AMOUNT_20D = 3.0e8
 SLOPE_MIN = 0.004
 SLOPE_MAX = 0.018
 R2_MIN = 0.82
 MAX_DRAWDOWN_20D = 0.08
 MIN_DAILY_RET_10D = -0.05
+MAX_DAILY_RET_20D = 0.12
 
 GRADE_REASONS = {
     "T0": "慢爬通道贴线缩量低吸",
@@ -36,7 +38,9 @@ def _slow_climb_plan(v: dict) -> dict | None:
         "MA20": ma20 * factor if finite(ma20, positive=True) else None,
         "多空线下方3%": bull * 0.97 * factor if finite(bull, positive=True) else None,
     }
-    stop_price, stop_basis, floor_applied = dip_stop_price(support, candidates)
+    stop_price, stop_basis, floor_applied = dip_stop_price(
+        support, candidates, floor_ratio=0.95, floor_label="5%兜底",
+    )
     return {
         "track": "S",
         "reference_prices": {"reference": support, "close": raw_close},
@@ -144,7 +148,11 @@ def select_slow_climb(
             ((pl.col("_y") - pl.col("_y").mean()) ** 2).sum().alias("_syy"),
             pl.col("_dd").max().alias("max_drawdown_20d"),
             pl.col("_daily_ret").filter(pl.col("date").is_in(win10)).min().alias("min_ret_10d"),
+            pl.col("_daily_ret").max().alias("max_ret_20d"),
             pl.col("amount").filter(pl.col("date").is_in(win5)).mean().alias("amount_mean_5d"),
+            pl.col("amount").mean().alias("amount_mean_20d"),
+            pl.col("ma5").filter(pl.col("date") == day).first().alias("ma5_d"),
+            pl.col("ma10").filter(pl.col("date") == day).first().alias("ma10_d"),
             pl.col("ma20").filter(pl.col("date") == day).first().alias("ma20_d"),
             pl.col("ma20").filter(pl.col("date") == d10_ago).first().alias("ma20_d10"),
         )
@@ -154,10 +162,17 @@ def select_slow_climb(
             & (pl.col("_sxx") > 0)
             & (pl.col("_syy") > 0)
             & (pl.col("amount_mean_5d") >= MIN_AMOUNT_5D)
+            & (pl.col("amount_mean_20d") >= MIN_AMOUNT_20D)
             & (pl.col("max_drawdown_20d") <= MAX_DRAWDOWN_20D + 1e-12)
             & (pl.col("min_ret_10d") > MIN_DAILY_RET_10D)
+            & pl.col("max_ret_20d").is_finite()
+            & (pl.col("max_ret_20d") < MAX_DAILY_RET_20D - 1e-12)
+            & pl.col("ma5_d").is_finite()
+            & pl.col("ma10_d").is_finite()
             & pl.col("ma20_d").is_finite()
             & pl.col("ma20_d10").is_finite()
+            & (pl.col("ma5_d") > pl.col("ma10_d"))
+            & (pl.col("ma10_d") > pl.col("ma20_d"))
             & (pl.col("ma20_d") > pl.col("ma20_d10"))
         )
         .with_columns(

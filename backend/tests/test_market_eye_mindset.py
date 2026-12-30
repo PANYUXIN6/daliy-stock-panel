@@ -86,18 +86,31 @@ def test_compute_style_spread_ranks_leading_style():
 
 
 def test_mindset_gateway_pre_ok_tiers_and_position_cap(tmp_path):
-    # 1) 核按钮熔断 -> pre_ok=False, no_open, position_cap=0.0
+    # 1) 昨涨停低红盘且高大面触发硬熔断 -> pre_ok=False, no_open, position_cap=0.0；
+    #    纯核按钮改为连续线性扣仓（不再触发硬熔断）
     snap = build_close_snapshot(
         "2026-10-15",
         market={"phase": "rally", "state": "strong", "limit_up": 65, "limit_down": 6,
-                "previous_limit_up_valid": 20, "prev_lu_red_rate": 0.50,
-                "prev_lu_big_loss_rate": 0.15, "nuclear_button_count": 4, "loss_effect_trend": "neutral"},
+                "active_non_st": 4800,
+                "previous_limit_up_valid": 20, "prev_lu_red_rate": 0.25,
+                "prev_lu_big_loss_rate": 0.35, "nuclear_button_count": 4, "loss_effect_trend": "neutral"},
     )
     assert "pre_ok" not in snap and "position_cap" not in snap and "open_tracks" not in snap
+    assert snap["breadth"]["active_non_st"] == 4800
     save_snapshot(tmp_path, snap)
     assert load_snapshot(tmp_path, "2026-10-15", "close")["version"] == "market-eye-v2"
     dec = evaluate_mindset(snap)
     assert dec["pre_ok"] is False and dec["tier"] == "no_open" and dec["position_cap"] == 0.0
+
+    # 1b) 核按钮 4/20=20%（红盘/大面健康）不再硬熔断，而是连续扣减 0.40 且强制 A1 关 relay
+    nuc_dec = mindset_from_market(
+        {"phase": "rally", "state": "strong", "limit_up": 65, "limit_down": 6,
+         "previous_limit_up_valid": 20, "prev_lu_red_rate": 0.50,
+         "prev_lu_big_loss_rate": 0.15, "nuclear_button_count": 4, "loss_effect_trend": "neutral"},
+    )
+    assert nuc_dec["pre_ok"] is True and nuc_dec["tier"] == "active_rotation"
+    assert nuc_dec["position_cap"] == pytest.approx(0.6)
+    assert nuc_dec["a_min_grade"] == "A1" and "relay" not in nuc_dec["open_tracks"]["mainline_A"]
 
     # 2) 样本不足 10 不误触发硬熔断
     small = mindset_from_market({"phase": "rally", "state": "strong", "previous_limit_up_valid": 8,
@@ -329,6 +342,7 @@ def test_save_ready_close_snapshot_populates_style_space_and_mainline(tmp_path):
     assert snap is not None
     assert snap["version"] == "market-eye-v2"
     assert "index_context" in snap and "abnormal_ecology" in snap
+    assert snap["breadth"]["active_non_st"] == 5
     assert snap["style_spread"]["leading_style"] == "chinext_20cm"
     assert snap["style_spread"]["pools"]["chinext_20cm"]["count"] == 1
     assert snap["style_spread"]["pools"]["main_boards"]["count"] == 1
@@ -514,6 +528,7 @@ def test_compute_index_context_warmup_quote_ts_and_rebound_state_machine(tmp_pat
     ctx_pending = compute_index_context(tmp_path, cal, cal[-1], {cal[-2]: 1e12, cal[-1]: 1e12})
     assert ctx_pending["rebound_status"] == "rebound_pending"
     assert ctx_pending["sh_above_ma5"] is True
+    assert ctx_pending["cyb_above_ma5"] is True
     assert ctx_pending["sh_above_ma5_days_10d"] is not None and ctx_pending["cyb_above_ma5_days_10d"] is not None
 
     # 2) D-1 双指数深 V，D 均守住中位（>= c29）且量能 >= 90% -> confirmed；缺 total_amount -> None；缩量 <90% -> falsified
@@ -556,18 +571,19 @@ def test_mindset_v4_distortion_rebound_order_high_low_switch_and_intraday_slots(
     assert reb["tier"] == "conservative" and reb["a_min_grade"] == "A1"
     assert reb["rebound_status"] == "rebound_pending" and reb["position_cap"] == pytest.approx(0.2)
 
-    # 3) 高低切核按钮容错：纯核按钮熔断豁免 -> defensive_converge(0.3)；但不覆写 limit_down>=20 / ice / ebb+weak / 0925 熔断
+    # 3) 高低切核按钮连续扣仓减半（4/20=20% -> 惩罚 0.40 减半为 0.20，1.0 -> 0.80）；不覆写 limit_down>=22 / ice / ebb+weak
     base_hl = {
         "phase": "rally", "state": "strong", "limit_down": 5, "previous_limit_up_valid": 20,
         "prev_lu_red_rate": 0.55, "prev_lu_big_loss_rate": 0.15, "nuclear_button_count": 4,
         "nuclear_ge3_ratio": 0.85, "low_board_touched_count": 6, "low_board_seal_rate": 0.80,
     }
     ok_hl = mindset_from_market(base_hl)
-    assert ok_hl["pre_ok"] is True and ok_hl["tier"] == "defensive_converge"
-    assert ok_hl["position_cap"] == pytest.approx(0.3) and ok_hl["flags"]["high_low_switch_tolerate"] is True
-    for bad_override in ({"limit_down": 20}, {"phase": "ice"}, {"phase": "ebb", "state": "weak"}):
+    assert ok_hl["pre_ok"] is True and ok_hl["tier"] == "active_rotation"
+    assert ok_hl["position_cap"] == pytest.approx(0.8) and ok_hl["flags"]["high_low_switch_tolerate"] is True
+    assert ok_hl["a_min_grade"] == "A1" and "relay" not in ok_hl["open_tracks"]["mainline_A"]
+    for bad_override in ({"limit_down": 22}, {"phase": "ice"}, {"phase": "ebb", "state": "weak"}):
         blocked = mindset_from_market({**base_hl, **bad_override})
-        assert blocked["tier"] == "no_open" and blocked["flags"]["high_low_switch_tolerate"] is False
+        assert blocked["tier"] == "no_open" and blocked["pre_ok"] is False and blocked["flags"]["high_low_switch_tolerate"] is False
 
     # 4) 0925 / 1430 槽透传 prev_eye.sentiment.limit_up_median_20d 且不触发 index_distortion / rebound_status
     (tmp_path / "calendar").mkdir(parents=True)
@@ -599,3 +615,77 @@ def test_mindset_v4_distortion_rebound_order_high_low_switch_and_intraday_slots(
     assert s1430 is not None
     assert s1430["market_eye"]["sentiment"]["limit_up_median_20d"] == pytest.approx(50.0)
     assert s1430["decision"]["rebound_status"] is None and s1430["decision"]["flags"]["index_distortion"] is None
+
+
+def test_mindset_v5_nuclear_continuity_anti_dust_and_reversal_wave_exemption():
+    # 1) Continuity around r = 9.9% vs 10.1% when pre-nuclear remaining cap >= 0.30 (defensive_converge=0.30)
+    base = {
+        "phase": "climax", "state": "strong", "limit_down": 5,
+        "previous_limit_up_valid": 1000, "prev_lu_red_rate": 0.55, "prev_lu_big_loss_rate": 0.15,
+        "loss_effect_trend": "neutral",
+    }
+    cap_99 = mindset_from_market({**base, "nuclear_button_count": 99})   # r = 9.9%
+    cap_101 = mindset_from_market({**base, "nuclear_button_count": 101}) # r = 10.1%
+    assert cap_99["tier"] == "defensive_converge" and cap_101["tier"] == "defensive_converge"
+    assert abs(cap_99["position_cap"] - cap_101["position_cap"]) < 0.02
+    assert cap_99["a_min_grade"] == "A2" and cap_101["a_min_grade"] == "A1"
+
+    # 2) Anti-dust truncation (< 0.15): defensive_converge (0.3) - down wave (0.2) = 0.10 < 0.15 ->
+    #    truncated to 0.0, tier="no_open", all tracks/pools closed, PRESERVING original pre_ok!
+    dust_true = mindset_from_market(
+        {**base, "nuclear_button_count": 0},
+        index_waves={"000001.SH": {"regime": "下杀", "pattern": "锯齿"}},
+    )
+    assert dust_true["position_cap"] == 0.0
+    assert dust_true["tier"] == "no_open" and dust_true["no_open"] is True
+    assert dust_true["pre_ok"] is True  # preserved!
+    assert dust_true["open_tracks"] == {"mainline_A": [], "mainline_B": [], "gem_washout": False, "slow_climb": []}
+    assert dust_true["pools"]["A"] == [] and dust_true["pools"]["B"] == []
+    assert "15%" in dust_true["reason"]
+
+    dust_none = mindset_from_market(
+        {"phase": "climax", "state": "strong", "limit_down": 5, "loss_effect_trend": "neutral"},
+        index_waves={"000001.SH": {"regime": "下杀", "pattern": "锯齿"}},
+    )
+    assert dust_none["tier"] == "no_open" and dust_none["position_cap"] == 0.0
+    assert dust_none["pre_ok"] is None  # preserved!
+
+    # 3) Reversal wave lag exemption in ignite_repair:
+    down_wave = {"000001.SH": {"regime": "下杀", "pattern": "锯齿"}}
+    # 3a) rebound_status == "confirmed" exempts lagged down-wave -0.2
+    exempt_reb = mindset_from_market(
+        {"phase": "ignite", "state": "range", "loss_effect_trend": "neutral"},
+        index_waves=down_wave,
+        index_context={"sh_above_ma5": False, "cyb_above_ma5": False, "rebound_status": "confirmed"},
+    )
+    assert exempt_reb["tier"] == "ignite_repair"
+    assert exempt_reb["flags"]["reversal_wave_lag_exempt"] is True
+    assert exempt_reb["position_cap"] == pytest.approx(0.6)
+    assert "基准指数下杀浪-0.2" not in exempt_reb["position_cap_deductions"]
+
+    # 3b) dual index above MA5 + strong/lean_strong + loss_trend != expanding exempts lagged down-wave -0.2
+    exempt_ma5 = mindset_from_market(
+        {"phase": "repair", "state": "lean_strong", "loss_effect_trend": "converging"},
+        index_waves=down_wave,
+        index_context={"sh_above_ma5": True, "cyb_above_ma5": True, "rebound_status": None},
+    )
+    assert exempt_ma5["flags"]["reversal_wave_lag_exempt"] is True
+    assert exempt_ma5["position_cap"] == pytest.approx(0.6)
+
+    # 3c) NOT exempted when loss_trend == "expanding" or cyb_above_ma5 is False
+    not_exempt = mindset_from_market(
+        {"phase": "repair", "state": "strong", "loss_effect_trend": "expanding"},
+        index_waves=down_wave,
+        index_context={"sh_above_ma5": True, "cyb_above_ma5": True, "rebound_status": None},
+    )
+    assert not_exempt["flags"]["reversal_wave_lag_exempt"] is False
+    assert "基准指数下杀浪-0.2" in not_exempt["position_cap_deductions"]
+    assert not_exempt["position_cap"] == pytest.approx(0.2)  # 0.6 - 0.2 - 0.2
+
+    # 4) Benign pullback ("横盘", "良性回踩") does NOT deduct -0.2 down wave
+    benign = mindset_from_market(
+        {"phase": "ignite", "state": "range", "loss_effect_trend": "neutral"},
+        index_waves={"000001.SH": {"regime": "横盘", "wave": "A", "pattern": "良性回踩"}},
+    )
+    assert benign["position_cap"] == pytest.approx(0.6)
+    assert "基准指数下杀浪-0.2" not in benign["position_cap_deductions"]

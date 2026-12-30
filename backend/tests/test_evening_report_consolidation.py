@@ -113,45 +113,28 @@ def test_weihong_success_timeline_and_no_lookahead():
     r_18 = evaluate_symbol_consolidation("300508.SZ", rows, cal, board="chinext", trade_date="2026-12-18", name="维宏股份")
     assert r_18["item"] is None
 
-    # 12-21（k=3）：首次强势横盘
+    # 12-21（k=3）与 12-22（k=4）：consolidation-v2 下区间均量比 0.783 / 0.7625 > 0.75，暂不入池
     r_21 = evaluate_symbol_consolidation("300508.SZ", rows, cal, board="chinext", trade_date="2026-12-21", name="维宏股份")
-    item_21 = r_21["item"]
-    assert item_21 is not None
-    assert item_21["anchor_date"] == "2026-12-16"
-    assert item_21["first_signal_date"] == "2026-12-21"
-    assert item_21["sessions_since_anchor"] == 3
-    assert item_21["is_new"] is True
-    assert item_21["state"] == "watch"
-    assert item_21["grade"] == "strong"
-    assert item_21["held_ma5"] is True
-    assert math.isclose(item_21["anchor_return"], 54.96 / 45.80 - 1.0, abs_tol=1e-12)
-    assert math.isclose(item_21["prior_upper_close"], 57.10, abs_tol=1e-12)
-    assert math.isclose(item_21["range_pct"], 57.10 / 54.50 - 1.0, abs_tol=1e-12)
-    assert math.isclose(item_21["volume_vs_anchor"], 0.59, abs_tol=1e-12)
-    assert math.isclose(item_21["anchor_body_mid"], (47.00 + 54.96) / 2.0, abs_tol=1e-12)
-    assert item_21["breakout_volume_ratio"] is None
-
-    # 12-22（k=4）：继续强势横盘
+    assert r_21["item"] is None
     r_22 = evaluate_symbol_consolidation("300508.SZ", rows, cal, board="chinext", trade_date="2026-12-22", name="维宏股份")
-    item_22 = r_22["item"]
-    assert item_22 is not None
-    assert item_22["state"] == "watch"
-    assert item_22["grade"] == "strong"
-    assert item_22["held_ma5"] is True
-    assert item_22["is_new"] is False
-    assert item_22["first_signal_date"] == "2026-12-21"
+    assert r_22["item"] is None
 
-    # 12-23（k=5）：盘中最低 55.83 低于 MA5 55.96，但收盘 57.01 仍守住两条线
+    # 12-23（k=5）：A+1..D 均量比 (1.07+0.69+0.59+0.70+0.68)/5 = 0.746 <= 0.75 且最大 1.07 <= 1.10 -> 首次强势横盘
     r_23 = evaluate_symbol_consolidation("300508.SZ", rows, cal, board="chinext", trade_date="2026-12-23", name="维宏股份")
     item_23 = r_23["item"]
     assert item_23 is not None
+    assert item_23["anchor_date"] == "2026-12-16"
+    assert item_23["first_signal_date"] == "2026-12-23"
+    assert item_23["is_new"] is True
     assert item_23["state"] == "watch"
     assert item_23["grade"] == "strong"
     assert item_23["held_ma5"] is True
     assert item_23["sessions_since_anchor"] == 5
+    assert math.isclose(item_23["anchor_return"], 54.96 / 45.80 - 1.0, abs_tol=1e-12)
     assert math.isclose(item_23["distance_to_upper_close"], 57.01 / 57.10 - 1.0, abs_tol=1e-12)
+    assert math.isclose(item_23["anchor_body_mid"], (47.00 + 54.96) / 2.0, abs_tol=1e-12)
 
-    # 12-24（k=6）：放量突破，先确认突破而非平台过宽
+    # 12-24（k=6）：放量突破，突破前整理日 A+1..D-1 均量 0.746 <= 0.75，先确认突破而非平台过宽
     r_24 = evaluate_symbol_consolidation("300508.SZ", rows, cal, board="chinext", trade_date="2026-12-24", name="维宏股份")
     item_24 = r_24["item"]
     assert item_24 is not None
@@ -176,7 +159,7 @@ def test_weihong_success_timeline_and_no_lookahead():
         "2026-12-28": _bar("2026-12-28", open_=60.0, close=30.0, volume=9999.0, amount=1e8, ma5=50.0, bull_bear_line=52.0),
         "2026-12-29": _bar("2026-12-29", open_=30.0, close=25.0, volume=9999.0, amount=1e8, ma5=40.0, bull_bear_line=48.0),
     }
-    for check_day, prev_item in (("2026-12-21", item_21), ("2026-12-23", item_23), ("2026-12-24", item_24)):
+    for check_day, prev_item in (("2026-12-23", item_23), ("2026-12-24", item_24)):
         rerun = evaluate_symbol_consolidation(
             "300508.SZ", extended_rows, extended_cal, board="chinext", trade_date=check_day, name="维宏股份",
         )
@@ -190,8 +173,8 @@ def test_weihong_counterexample_break_bull_bear_no_revival():
     rows = {
         "2026-11-09": _bar("2026-11-09", open_=41.0, close=42.00, volume=900.0, amount=4e8, ma5=41.50, bull_bear_line=41.00),
         "2026-11-10": _bar("2026-11-10", open_=43.0, close=48.50, volume=va, amount=9e8, ma5=44.00, bull_bear_line=43.50),
-        "2026-11-11": _bar("2026-11-11", open_=48.6, close=49.80, volume=va * 0.90, amount=8e8, ma5=46.00, bull_bear_line=45.00),
-        "2026-11-12": _bar("2026-11-12", open_=49.5, close=49.10, volume=va * 0.85, amount=7e8, ma5=47.50, bull_bear_line=46.00),
+        "2026-11-11": _bar("2026-11-11", open_=48.6, close=49.80, volume=va * 0.80, amount=8e8, ma5=46.00, bull_bear_line=45.00),
+        "2026-11-12": _bar("2026-11-12", open_=49.5, close=49.10, volume=va * 0.75, amount=7e8, ma5=47.50, bull_bear_line=46.00),
         "2026-11-13": _bar("2026-11-13", open_=49.2, close=49.55, volume=va * 0.65, amount=6e8, ma5=48.59, bull_bear_line=46.72),
         "2026-11-16": _bar("2026-11-16", open_=49.0, close=45.20, volume=va * 0.70, amount=6e8, ma5=48.43, bull_bear_line=46.68),
         # 假设 11-17/11-18 重新拉回多空线之上，同一启动日仍不得复活
@@ -218,8 +201,8 @@ def test_ma5_dip_and_recovery_and_bull_bear_priority():
     rows = {
         cal[0]: _bar(cal[0], open_=9.8, close=10.0, volume=1000.0, amount=4e8, ma5=9.9, bull_bear_line=9.8),
         cal[1]: _bar(cal[1], open_=10.1, close=11.0, volume=2000.0, amount=6e8, ma5=10.2, bull_bear_line=10.0),
-        cal[2]: _bar(cal[2], open_=11.0, close=11.2, volume=1800.0, amount=6e8, ma5=10.6, bull_bear_line=10.4),
-        cal[3]: _bar(cal[3], open_=11.1, close=11.1, volume=1700.0, amount=5e8, ma5=10.9, bull_bear_line=10.6),
+        cal[2]: _bar(cal[2], open_=11.0, close=11.2, volume=1600.0, amount=6e8, ma5=10.6, bull_bear_line=10.4),
+        cal[3]: _bar(cal[3], open_=11.1, close=11.1, volume=1400.0, amount=5e8, ma5=10.9, bull_bear_line=10.6),
         # 第 3 天：守住多空线 10.70，但收在 MA5(11.05) 下方
         cal[4]: _bar(cal[4], open_=11.0, close=10.90, volume=1200.0, amount=5e8, ma5=11.05, bull_bear_line=10.70),
         # 第 4 天：收回 MA5(11.10) 上方
@@ -254,9 +237,9 @@ def test_bull_bear_line_boundaries():
         cal[0]: _bar(cal[0], open_=9.8, close=10.0, volume=1000.0, amount=5e8, ma5=9.9, bull_bear_line=9.8),
         cal[1]: _bar(cal[1], open_=10.2, close=11.0, volume=2000.0, amount=6e8, ma5=10.3, bull_bear_line=10.1),
         # 第 1 天：盘中最低 9.50 跌破多空线 10.50，但收盘 11.10 收回
-        cal[2]: _bar(cal[2], open_=11.0, high=11.2, low=9.50, close=11.10, volume=1800.0, amount=6e8, ma5=10.7, bull_bear_line=10.50),
+        cal[2]: _bar(cal[2], open_=11.0, high=11.2, low=9.50, close=11.10, volume=1600.0, amount=6e8, ma5=10.7, bull_bear_line=10.50),
         # 第 2 天：收盘恰等于多空线 10.80
-        cal[3]: _bar(cal[3], open_=11.0, high=11.1, low=10.20, close=10.80, volume=1700.0, amount=5e8, ma5=10.8, bull_bear_line=10.80),
+        cal[3]: _bar(cal[3], open_=11.0, high=11.1, low=10.20, close=10.80, volume=1500.0, amount=5e8, ma5=10.8, bull_bear_line=10.80),
         # 第 3 天：收盘恰等于多空线 10.90
         cal[4]: _bar(cal[4], open_=10.8, high=11.0, low=10.10, close=10.90, volume=1400.0, amount=5e8, ma5=10.9, bull_bear_line=10.90),
     }
@@ -278,17 +261,18 @@ def test_bull_bear_line_boundaries():
 
 
 def test_range_shrink_and_first_signal_window_boundaries():
-    """宽度恰为 6%、量比恰为 80% 均通过；第 5 天可首入，第 6 天无首入信号不能入池；续留期不复检缩量。"""
+    """宽度恰为 6%、首入日量比恰为 80%（且整理期均量 <= 75% V[A]）均通过；第 5 天可首入，第 6 天无首入信号不能入池。"""
     cal = _calendar("2026-10-19", 9)
-    # 恰 6% 宽度：min=10.0, max=10.6 -> 10.6/10.0 - 1 == 0.06；恰 80% 量比：1600 / 2000 == 0.80
+    # 恰 6% 宽度：min=10.0, max=10.6 -> 10.6/10.0 - 1 == 0.06；首入日恰 80% 量比：1600 / 2000 == 0.80，
+    # 整理期均值 (1400+1400+1600)/3 = 1466.7 <= 1500 (0.75*VA)
     exact_rows = {
         cal[0]: _bar(cal[0], open_=8.9, close=9.0, volume=1000.0, amount=5e8, ma5=8.9, bull_bear_line=8.8),
         cal[1]: _bar(cal[1], open_=9.2, close=10.0, volume=2000.0, amount=6e8, ma5=9.3, bull_bear_line=9.2),
-        cal[2]: _bar(cal[2], open_=10.1, close=10.6, volume=1900.0, amount=6e8, ma5=9.8, bull_bear_line=9.6),
-        cal[3]: _bar(cal[3], open_=10.5, close=10.2, volume=1800.0, amount=5e8, ma5=10.0, bull_bear_line=9.8),
+        cal[2]: _bar(cal[2], open_=10.1, close=10.6, volume=1400.0, amount=6e8, ma5=9.8, bull_bear_line=9.6),
+        cal[3]: _bar(cal[3], open_=10.5, close=10.2, volume=1400.0, amount=5e8, ma5=10.0, bull_bear_line=9.8),
         cal[4]: _bar(cal[4], open_=10.2, close=10.3, volume=1600.0, amount=5e8, ma5=10.2, bull_bear_line=9.9),
-        # 第 4 天续留期恢复放量（V/VA = 0.95 > 0.80），未突破且宽度 <= 6%，仍续留
-        cal[5]: _bar(cal[5], open_=10.3, close=10.4, volume=1900.0, amount=5e8, ma5=10.3, bull_bear_line=10.0),
+        # 第 4 天单日量比 0.80（仍使整体均值 (1400+1400+1600+1600)/4 = 1500 == 0.75*VA），未突破且宽度 <= 6%，仍续留
+        cal[5]: _bar(cal[5], open_=10.3, close=10.4, volume=1600.0, amount=5e8, ma5=10.3, bull_bear_line=10.0),
     }
     res_eq = evaluate_symbol_consolidation("300508.SZ", exact_rows, cal, board="chinext", trade_date=cal[4])
     assert res_eq["item"] is not None
@@ -298,21 +282,21 @@ def test_range_shrink_and_first_signal_window_boundaries():
     res_keep = evaluate_symbol_consolidation("300508.SZ", exact_rows, cal, board="chinext", trade_date=cal[5])
     assert res_keep["item"] is not None
     assert res_keep["item"]["state"] == "watch"
-    assert res_keep["item"]["volume_vs_anchor"] > 0.80
+    assert math.isclose(res_keep["item"]["volume_vs_anchor"], 0.80, abs_tol=1e-12)
 
     # 宽度略超 6%（10.61/10.0 - 1 = 0.061）不通过
-    too_wide = {**exact_rows, cal[2]: _bar(cal[2], open_=10.1, close=10.61, volume=1900.0, amount=6e8, ma5=9.8, bull_bear_line=9.6)}
+    too_wide = {**exact_rows, cal[2]: _bar(cal[2], open_=10.1, close=10.61, volume=1400.0, amount=6e8, ma5=9.8, bull_bear_line=9.6)}
     assert evaluate_symbol_consolidation("300508.SZ", too_wide, cal, board="chinext", trade_date=cal[4])["item"] is None
 
-    # 首次达标在第 5 天 vs 第 6 天
+    # 首次达标在第 5 天 vs 第 6 天（前4天均值 <= 0.75 但 k=3,4 当日 V/VA > 0.80，第 5 天降至 0.60 且均值 <= 0.75）
     day5_rows = {
         cal[0]: _bar(cal[0], open_=8.9, close=9.0, volume=1000.0, amount=5e8, ma5=8.9, bull_bear_line=8.8),
         cal[1]: _bar(cal[1], open_=9.2, close=10.0, volume=2000.0, amount=6e8, ma5=9.3, bull_bear_line=9.2),
-        cal[2]: _bar(cal[2], open_=10.0, close=10.2, volume=1900.0, amount=6e8, ma5=9.8, bull_bear_line=9.6),
-        cal[3]: _bar(cal[3], open_=10.2, close=10.1, volume=1800.0, amount=5e8, ma5=10.0, bull_bear_line=9.8),
-        cal[4]: _bar(cal[4], open_=10.1, close=10.2, volume=1800.0, amount=5e8, ma5=10.1, bull_bear_line=9.9),  # k=3 未缩量
-        cal[5]: _bar(cal[5], open_=10.2, close=10.3, volume=1700.0, amount=5e8, ma5=10.2, bull_bear_line=10.0),  # k=4 未缩量
-        cal[6]: _bar(cal[6], open_=10.3, close=10.2, volume=1600.0, amount=5e8, ma5=10.2, bull_bear_line=10.0),  # k=5 恰 80% 首次达标
+        cal[2]: _bar(cal[2], open_=10.0, close=10.2, volume=1300.0, amount=6e8, ma5=9.8, bull_bear_line=9.6),
+        cal[3]: _bar(cal[3], open_=10.2, close=10.1, volume=1300.0, amount=5e8, ma5=10.0, bull_bear_line=9.8),
+        cal[4]: _bar(cal[4], open_=10.1, close=10.2, volume=1700.0, amount=5e8, ma5=10.1, bull_bear_line=9.9),  # k=3 未缩量 (>0.80)
+        cal[5]: _bar(cal[5], open_=10.2, close=10.3, volume=1700.0, amount=5e8, ma5=10.2, bull_bear_line=10.0),  # k=4 未缩量 (>0.80)
+        cal[6]: _bar(cal[6], open_=10.3, close=10.2, volume=1500.0, amount=5e8, ma5=10.2, bull_bear_line=10.0),  # k=5 均值=1500(0.75) 首次达标
         cal[7]: _bar(cal[7], open_=10.2, close=10.3, volume=1200.0, amount=5e8, ma5=10.2, bull_bear_line=10.0),  # k=6
     }
     r_d5 = evaluate_symbol_consolidation("300508.SZ", day5_rows, cal, board="chinext", trade_date=cal[6])
@@ -835,3 +819,59 @@ def test_finalize_five_pool_overlap_mapping_and_anchor_prev_missing():
         "300508.SZ", {r["date"]: r for r in rows_missing_prev}, cal, board="chinext", trade_date=cal[4],
     )
     assert {o["anchor_date"]: o["reason"] for o in single_prev["outcomes"]}[cal[1]] == "anchor_prev_missing_formal_bar"
+
+
+def test_consolidation_v2_volume_contraction_and_heat_identity_filters():
+    assert RULE_VERSION == "consolidation-v2"
+    cal = _calendar("2026-12-01", 7)
+    va = 2000.0
+    base = {
+        cal[0]: _bar(cal[0], open_=9.0, close=9.0, volume=1000.0, amount=5e8, ma5=9.0, bull_bear_line=8.9),
+        cal[1]: _bar(cal[1], open_=9.2, close=10.0, volume=va, amount=6e8, ma5=9.3, bull_bear_line=9.2),
+        cal[2]: _bar(cal[2], open_=10.0, close=10.2, volume=va * 0.70, amount=5e8, ma5=9.8, bull_bear_line=9.6),
+        cal[3]: _bar(cal[3], open_=10.2, close=10.1, volume=va * 0.70, amount=5e8, ma5=10.0, bull_bear_line=9.8),
+        cal[4]: _bar(cal[4], open_=10.1, close=10.15, volume=va * 0.70, amount=5e8, ma5=10.1, bull_bear_line=9.9),
+    }
+    # 1) Single-day spike > 1.10*V[A] rejected even when mean <= 0.75*V[A] (1.11 + 0.50 + 0.50)/3 = 0.703
+    spike_rows = {
+        **base,
+        cal[2]: _bar(cal[2], open_=10.0, close=10.2, volume=va * 1.11, amount=5e8, ma5=9.8, bull_bear_line=9.6),
+        cal[3]: _bar(cal[3], open_=10.2, close=10.1, volume=va * 0.50, amount=5e8, ma5=10.0, bull_bear_line=9.8),
+        cal[4]: _bar(cal[4], open_=10.1, close=10.15, volume=va * 0.50, amount=5e8, ma5=10.1, bull_bear_line=9.9),
+    }
+    assert evaluate_symbol_consolidation("300508.SZ", spike_rows, cal, board="chinext", trade_date=cal[4])["item"] is None
+
+    # 2) Post-first-signal non-breakout volume spike pushing mean > 0.75*V[A] rejected in watch state
+    post_spike = {
+        **base,
+        cal[5]: _bar(cal[5], open_=10.15, close=10.18, volume=va * 1.05, amount=5e8, ma5=10.1, bull_bear_line=9.95),
+    }
+    # mean(0.70, 0.70, 0.70, 1.05) = 0.7875 > 0.75
+    res_ps = evaluate_symbol_consolidation("300508.SZ", post_spike, cal, board="chinext", trade_date=cal[5])
+    assert res_ps["item"] is None
+    assert {o["anchor_date"]: o["reason"] for o in res_ps["outcomes"]}[cal[1]] == "consolidation_volume_not_shrunk"
+
+    # 3) Breakout day itself MAY have volume > 1.10*V[A] (e.g. 1.60*V[A]) as long as pre-breakout A+1..D-1 shrunk
+    bo_rows = {
+        **base,
+        cal[5]: _bar(cal[5], open_=10.2, close=10.80, volume=va * 1.60, amount=8e8, ma5=10.2, bull_bear_line=10.0),
+    }
+    res_bo = evaluate_symbol_consolidation("300508.SZ", bo_rows, cal, board="chinext", trade_date=cal[5])
+    assert res_bo["item"] is not None and res_bo["item"]["state"] == "breakout"
+
+    # 4) Filter ① in select_consolidation_watch: hot_concept_symbols OR identity_score >= 27
+    batch_rows = [
+        {**r, "symbol": sym}
+        for sym in ("300001.SZ", "300002.SZ", "300003.SZ", "300004.SZ")
+        for r in base.values()
+    ]
+    meta = [_meta(sym, board="chinext") for sym in ("300001.SZ", "300002.SZ", "300003.SZ", "300004.SZ")]
+    res_f1 = select_consolidation_watch(
+        pl.DataFrame(batch_rows),
+        meta,
+        cal[:5],
+        trade_date=cal[4],
+        hot_concept_symbols={"300001.SZ"},
+        identity_scores={"300001.SZ": 0.0, "300002.SZ": 27.0, "300003.SZ": 26.9, "300004.SZ": None},
+    )
+    assert [it["symbol"] for it in res_f1["items"]] == ["300001.SZ", "300002.SZ"]

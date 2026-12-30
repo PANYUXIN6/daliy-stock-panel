@@ -68,6 +68,36 @@ PROMO_MIN_POOL = 10
 # 平滑与持续性: EMA alpha≈1/3 (约 5 日), 阶段切换需连续 CONFIRM_DAYS 日同标签
 _EMA_ALPHA = 1.0 / 3.0
 _CONFIRM_DAYS = 2
+_QUANTILE_WINDOW = 120
+_QUANTILE_MIN_SAMPLES = 40
+_SCALE_BASE = 4500.0
+_SCALE_MIN = 0.5
+_SCALE_MAX = 1.8
+
+
+def _quantile(values: list[float], p: float) -> float:
+    """线性插值经验分位数（与 NumPy/Polars linear 口径一致）。"""
+    ordered = sorted(values)
+    n = len(ordered)
+    if n == 1:
+        return ordered[0]
+    pos = p * (n - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return ordered[lo]
+    return ordered[lo] + (pos - lo) * (ordered[hi] - ordered[lo])
+
+
+def _cold_start_scale(change_valid_count) -> float:
+    if (
+        isinstance(change_valid_count, (int, float))
+        and not isinstance(change_valid_count, bool)
+        and math.isfinite(change_valid_count)
+        and change_valid_count > 0
+    ):
+        return min(_SCALE_MAX, max(_SCALE_MIN, float(change_valid_count) / _SCALE_BASE))
+    return 1.0
 
 
 def with_prev_consecutive(df: pl.DataFrame) -> pl.DataFrame:
@@ -182,10 +212,36 @@ def classify_phase_series(daily: pl.DataFrame) -> pl.DataFrame:
     promo_s = _ema([float(v) if v is not None else None for v in rows["promo_rate"].to_list()])
     seal_s = _ema([float(v) if v is not None else None for v in rows["seal_rate"].to_list()])
 
-    def raw_label(i: int) -> str:
+    complete_flags = (
+        [v is True for v in rows["is_complete_day"].to_list()]
+        if "is_complete_day" in rows.columns else [True] * n
+    )
+    method_versions = rows["method_version"].to_list() if "method_version" in rows.columns else [None] * n
+    exclude_sts = rows["exclude_st"].to_list() if "exclude_st" in rows.columns else [None] * n
+    valid_counts = rows["change_valid_count"].to_list() if "change_valid_count" in rows.columns else [None] * n
+
+    eligible_by_key: dict[tuple, list[int]] = {}
+
+    def _q(series: list[float | None], win_idx: list[int], p: float, fallback: float) -> float:
+        samples = [series[j] for j in win_idx if series[j] is not None]
+        if len(samples) >= _QUANTILE_MIN_SAMPLES:
+            return _quantile(samples, p)
+        return fallback
+
+    def raw_label(i: int, win_idx: list[int]) -> str:
         h, fb, g2, pr, sr = height_s[i], first_s[i], ge2_s[i], promo_s[i], seal_s[i]
         if h is None or fb is None or g2 is None:
             return PHASE_UNKNOWN
+        scale = _cold_start_scale(valid_counts[i])
+        q_ge2_15 = _q(ge2_s, win_idx, 0.15, 6.0 * scale)
+        q_ge2_25 = _q(ge2_s, win_idx, 0.25, 8.0 * scale)
+        q_ge2_50 = _q(ge2_s, win_idx, 0.50, 12.0 * scale)
+        q_ge2_55 = _q(ge2_s, win_idx, 0.55, 12.0 * scale)
+        q_ge2_60 = _q(ge2_s, win_idx, 0.60, 15.0 * scale)
+        q_ge2_90 = _q(ge2_s, win_idx, 0.90, 25.0 * scale)
+        q_first_15 = _q(first_s, win_idx, 0.15, 24.0 * scale)
+        q_first_90 = _q(first_s, win_idx, 0.90, 88.0 * scale)
+        q_height_60 = _q(height_s, win_idx, 0.60, 7.0)
         # 变化规则要求完整的 6 行窗口，不能把不足 5 日当成 5 日。
         history_ok = i >= 5 and all(
             x is not None for series in (height_s, ge2_s, promo_s)
@@ -194,26 +250,31 @@ def classify_phase_series(daily: pl.DataFrame) -> pl.DataFrame:
         g2_prev = ge2_s[i - 5] if history_ok else None
         h_prev = height_s[i - 5] if history_ok else None
         # 高潮
-        if g2 >= CLIMAX_GE2 or fb >= CLIMAX_FIRST_BOARD:
+        if g2 >= max(35.0, q_ge2_90 * 1.35) or fb >= max(130.0, q_first_90 * 1.60):
             return PHASE_CLIMAX
         # 主升
-        if h >= RALLY_HEIGHT and g2 >= RALLY_GE2 and pr is not None and pr >= RALLY_PROMO:
+        if g2 >= max(10.0, q_ge2_60) and h >= max(5.0, q_height_60) and pr is not None and pr >= RALLY_PROMO:
             return PHASE_RALLY
-        if pr is not None and pr >= RALLY_PROMO_ALT and g2 >= RALLY_GE2_ALT and h >= RALLY_HEIGHT_ALT:
+        if pr is not None and pr >= RALLY_PROMO_ALT and g2 >= q_ge2_50 and h >= RALLY_HEIGHT_ALT:
             return PHASE_RALLY
         # 冰点: 高度/宽度/首板同时贴地 — 优先于退潮(持续死寂的市场是"短线低迷"
         # 而非"自高位退潮"; 退潮的规则 B 不带 from_high 条件, 顺序反了会把
         # 长期冰点误标成退潮)
-        if h <= ICE_HEIGHT and g2 <= ICE_GE2 and fb <= ICE_FIRST_BOARD:
+        if g2 <= max(3.0, q_ge2_15) and fb <= max(12.0, q_first_15) and h <= ICE_HEIGHT:
             return PHASE_ICE
         # 退潮: 自高位回落 + 晋级率坍塌, 或晋级/封板双弱
-        from_high = history_ok and (g2_prev >= EBB_RECENT_GE2 or h_prev >= EBB_RECENT_HEIGHT)
+        from_high = history_ok and (g2_prev >= q_ge2_55 or h_prev >= EBB_RECENT_HEIGHT)
         if from_high and (pr <= EBB_PROMO and g2 < g2_prev):
             return PHASE_EBB
         if pr is not None and sr is not None and pr <= EBB_PROMO_STRICT and sr <= EBB_SEAL:
             return PHASE_EBB
         # 启动: 自低位扩张
-        if history_ok and g2 - g2_prev >= IGNITE_GE2_DELTA and g2 >= IGNITE_GE2 and pr >= IGNITE_PROMO:
+        if (
+            history_ok
+            and g2 - g2_prev >= max(2.5, q_ge2_50 * 0.25)
+            and g2 >= max(4.0, q_ge2_25)
+            and pr >= IGNITE_PROMO
+        ):
             return PHASE_IGNITE
         if history_ok and h - h_prev >= IGNITE_HEIGHT_DELTA and h >= IGNITE_HEIGHT and pr >= IGNITE_PROMO_SOFT:
             return PHASE_IGNITE
@@ -229,7 +290,11 @@ def classify_phase_series(daily: pl.DataFrame) -> pl.DataFrame:
     pending: str | None = None
     pending_run = 0
     for i in range(n):
-        raw = raw_label(i)
+        key = (method_versions[i], exclude_sts[i])
+        win_idx = eligible_by_key.get(key, [])[-_QUANTILE_WINDOW:]
+        raw = raw_label(i, win_idx)
+        if complete_flags[i]:
+            eligible_by_key.setdefault(key, []).append(i)
         if raw in {PHASE_UNKNOWN, PHASE_UNCLASSIFIED}:
             # 无证据时立即撤销旧阶段，不能沿用昨天的修复/活跃。
             current = raw

@@ -64,6 +64,7 @@ def extract_index_waves_for_day(data_dir: Path, day: str) -> dict:
 def _empty_index_context() -> dict:
     return {
         "sh_above_ma5": None,
+        "cyb_above_ma5": None,
         "sh_above_ma5_days_10d": None,
         "cyb_above_ma5_days_10d": None,
         "rebound_status": None,
@@ -168,6 +169,8 @@ def compute_index_context(
     cyb = series["399006.SZ"]
     if sh["close"][last] is not None and sh["ma5"][last] is not None:
         result["sh_above_ma5"] = bool(sh["close"][last] >= sh["ma5"][last] - 1e-12)
+    if cyb["close"][last] is not None and cyb["ma5"][last] is not None:
+        result["cyb_above_ma5"] = bool(cyb["close"][last] >= cyb["ma5"][last] - 1e-12)
     result["sh_close_position"] = sh["close_position"][last]
     result["cyb_close_position"] = cyb["close_position"][last]
 
@@ -221,13 +224,24 @@ def build_close_snapshot(
     space_metrics: dict | None = None,
     index_context: dict | None = None,
     abnormal_ecology: dict | None = None,
+    active_non_st: int | None = None,
 ) -> dict:
     """构造收盘槽纯事实 MarketEyeSnapshot（严禁包含 pre_ok / position_cap / open_tracks）。"""
     market = market or {}
     sentiment_obj = market.get("sentiment") or {}
     classification = sentiment_obj.get("classification") or market.get("classification") or {}
     evidence = classification.get("evidence") or {}
+    coverage = sentiment_obj.get("coverage") or {}
     prem = evidence.get("previous_limit_up_premium") or {}
+    resolved_active = active_non_st
+    if resolved_active is None:
+        raw_active = market.get("active_non_st")
+        if raw_active is None:
+            raw_active = market.get("change_valid_count")
+        if raw_active is None:
+            raw_active = coverage.get("valid_change_count")
+        if finite(raw_active, positive=True):
+            resolved_active = int(raw_active)
     return {
         "version": VERSION,
         "trade_date": trade_date,
@@ -240,6 +254,7 @@ def build_close_snapshot(
             "up_pct": market.get("up_pct"),
             "above_ma20_pct": market.get("above_ma20_pct"),
             "total_amount": market.get("total_amount"),
+            "active_non_st": resolved_active,
         },
         "sentiment": {
             "phase": market.get("phase") or classification.get("phase") or "unknown",
@@ -607,6 +622,15 @@ def build_close_snapshot_for_ready(
         logger.debug("盘眼异动生态计算跳过(%s): %s", day_str, exc)
 
     space_metrics = _compute_close_space_metrics(day_str, non_st_df, names, enriched_market)
+    active_non_st: int | None = None
+    if not non_st_df.is_empty():
+        today_non_st = non_st_df.filter(pl.col("date") == day)
+        if not halts.is_empty() and not today_non_st.is_empty():
+            today_halts = halts.filter(pl.col("date") == day_str).select("symbol")
+            if not today_halts.is_empty():
+                today_non_st = today_non_st.join(today_halts, on="symbol", how="anti")
+        if today_non_st.height > 0:
+            active_non_st = int(today_non_st.height)
     concept_obs = next((o for o in classifications if o.get("kind") == "concept"), None)
     memberships = (concept_obs or {}).get("memberships") or []
     branches = _compute_close_mainline_branches(data_dir, day_str, cal, df, halts, memberships, meta_df)
@@ -620,4 +644,5 @@ def build_close_snapshot_for_ready(
         space_metrics=space_metrics,
         index_context=index_context,
         abnormal_ecology=abnormal_ecology,
+        active_non_st=active_non_st,
     )

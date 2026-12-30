@@ -4,8 +4,8 @@ import math
 
 import polars as pl
 
-RULE_VERSION = "evening-v4"
-SELECTION_POLICY_VERSION = "mainline-track-v4"
+RULE_VERSION = "evening-v5"
+SELECTION_POLICY_VERSION = "mainline-track-v5"
 Tri = bool | None
 
 

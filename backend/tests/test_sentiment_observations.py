@@ -526,3 +526,43 @@ def test_real_repository_warmup_preserves_observation_source(
             repo._warmup_thread.join(timeout=15)
         repo.db.close()
         peer.db.close()
+
+
+def test_build_observations_passes_full_causal_history_for_120d_sentiment_quantiles():
+    from app.services.market_sentiment import INPUT_VERSION
+
+    base = date(2025, 1, 1)
+    rows = []
+    for i in range(46):
+        d = base + timedelta(days=i)
+        prev_d = (base + timedelta(days=i - 1)).isoformat() if i > 0 else "2024-12-31"
+        # First 45 days have high limit_up (90..134); day 45 drops to 75 with high broken_rate and negative premium.
+        # Under old 5d slice (N<40), 75 >= 60 -> heat=high, state=hot_fragile.
+        # Under full causal history (N=45 >= 40), Q(0.40)=107.6 -> 75 < 107.6 -> heat=low, state=cold!
+        is_last = i == 45
+        rows.append({
+            "date": d,
+            "previous_trade_date": prev_d,
+            "method_version": so.VERSION,
+            "sentiment_inputs_version": INPUT_VERSION,
+            "exclude_st": True,
+            "is_complete_day": True,
+            "phase": "rally",
+            "limit_up": 75 if is_last else 90 + i,
+            "broken_rate": 0.40 if is_last else 0.20,
+            "promo_rate": 0.25,
+            "promo_pool": 15,
+            "previous_limit_up_premium": -0.02 if is_last else 0.01,
+            "previous_limit_up_pool": 15,
+            "previous_limit_up_valid": 15,
+            "previous_limit_up_suspended": 0,
+            "previous_limit_up_missing": 0,
+            "previous_limit_up_complete": True,
+            "change_valid_count": 4500,
+        })
+    result = _series(rows)
+    cls = result[-1]["sentiment"]["classification"]
+    assert cls["heat_level"] == "low"
+    assert cls["sentiment_state"] == "cold"
+    # Verify prefix invariance
+    assert _series(rows[:45])[-1]["sentiment"]["classification"] == result[44]["sentiment"]["classification"]

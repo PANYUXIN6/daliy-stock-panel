@@ -470,7 +470,7 @@ def test_v3_tracking_db_auto_renames_and_rebuilds_v4_database(history):
     assert archived.is_file() and archived.read_bytes() == v3_bytes
     with sqlite3.connect(path) as db:
         policy = db.execute("SELECT value FROM meta WHERE key='selection_policy'").fetchone()
-    assert policy == ('mainline-track-v4',)
+    assert policy == ('mainline-track-v5',)
     rows = tracking.personal_history(history.root)['records']
     assert len(rows) == 1 and rows[0]['symbol'] == SYMBOL
 

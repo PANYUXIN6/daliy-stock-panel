@@ -324,6 +324,7 @@ class AutoRuleModel(BaseModel):
     order_type: str = "next_open"
     cooldown_days: int = 5
     max_positions: int = 0             # 最大同时持仓标的数, 0 不限 (对齐回测口径)
+    respect_recap_warnings: bool = False
     enabled: bool = True
 
 
@@ -340,6 +341,19 @@ def create_auto_rule(request: Request, body: AutoRuleModel, account: str = Query
         rule = paper_auto.create_auto_rule(_data_dir(request), body.model_dump(), _acc(request, account))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    _invalidate_background_active(request)
+    return {"rule": rule}
+
+
+@router.put("/auto_rules/{rule_id}")
+def update_auto_rule(request: Request, rule_id: str, body: AutoRuleModel, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
+    from app.strategy import paper_auto
+    try:
+        rule = paper_auto.update_auto_rule(_data_dir(request), rule_id, body.model_dump(), _acc(request, account))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if rule is None:
+        raise HTTPException(status_code=404, detail=f"规则不存在: {rule_id}")
     _invalidate_background_active(request)
     return {"rule": rule}
 
@@ -381,6 +395,7 @@ class ArenaSourceModel(BaseModel):
     order_type: str = "next_open"
     cooldown_days: int = 5
     max_positions: int = 0             # 最大同时持仓标的数, 0 不限 (对齐回测口径)
+    respect_recap_warnings: bool = False
 
 
 class ArenaBatchModel(BaseModel):
@@ -422,6 +437,7 @@ def arena_batch_create(request: Request, body: ArenaBatchModel):
                 "order_type": src.order_type,
                 "cooldown_days": src.cooldown_days,
                 "max_positions": src.max_positions,
+                "respect_recap_warnings": src.respect_recap_warnings,
                 "enabled": True,
             }
             paper_auto.validate_rule(rule)  # 全部通过前不落盘 (fail-closed)

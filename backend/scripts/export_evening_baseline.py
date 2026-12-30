@@ -170,7 +170,7 @@ def main():
 
     allowed_versions = {
         "baseline": ("theme-observation-v2",),
-        "current": ("mainline-track-v3", "mainline-track-v4"),
+        "current": ("mainline-track-v3", "mainline-track-v4", "mainline-track-v5"),
     }[args.selection]
     if SELECTION_POLICY_VERSION not in allowed_versions:
         parser.error(f"所选引擎 {SELECTION_POLICY_VERSION} 不在允许范围 {allowed_versions} 内")

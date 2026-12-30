@@ -216,7 +216,10 @@ def test_managed_rules_rotate_after_publication_and_preserve_manual_disable(tmp_
     assert client.post("/api/monitor-rules", json={**paused, "enabled": True}).status_code == 400
     assert custom_signals.load_all(tmp_path)[0]["enabled"] is False
     dip = monitor_rules.load_one(tmp_path, "evening_b_600001_sh")
-    assert [c["value"] for c in dip["conditions"]] == [10.1, 9.3]
+    assert dip["type"] == "signal"
+    assert dip["conditions"] == [{"field": monitor.DIP_SIGNAL_FIELD, "op": "truth"}]
+    assert dip["source"]["support_price"] == pytest.approx(10.0)
+    assert dip["source"]["stop_price"] == pytest.approx(9.3)
     monitor.sync_after_publication(tmp_path, report("A"))
     restored = monitor_rules.load_one(tmp_path, "evening_a_attack")
     assert restored["enabled"] and not monitor_rules.load_one(tmp_path, dip["id"])

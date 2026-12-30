@@ -303,73 +303,92 @@ def test_paper_auto_evening_plan_cap_and_pre_ok_gate(tmp_path: Path):
         )
         report = _sample_report()
         prices = {"000001.SZ": 10.0, "000002.SZ": 20.0, "300001.SZ": 30.0, "300002.SZ": 15.0}
+        # 构造 5m 触发特征帧：A 池弱转强 + B / S(T0) 5m 右侧企稳
+        am_dt = [datetime(2026, 11, 3, 9, 30) + timedelta(minutes=i) for i in range(6)]
+        attack_feats = pl.DataFrame({
+            "symbol": ["000001.SZ"] * 6, "datetime": am_dt,
+            "price": [10.0] * 6, "vwap": [9.95] * 6,
+            "vol_ratio_5m_today": [1.0, 1.0, 1.0, 1.0, 2.5, 2.5],
+            "pct_vs_prev_close": [0.01] * 6,
+        })
+        dip_b_feats = pl.DataFrame({
+            "symbol": ["000002.SZ"] * 6, "datetime": am_dt,
+            "price": [20.0] * 6, "vwap": [19.9] * 6, "day_low": [19.8] * 6, "ret_5m": [0.005] * 6,
+        })
+        dip_s_feats = pl.DataFrame({
+            "symbol": ["300001.SZ"] * 6, "datetime": am_dt,
+            "price": [30.0] * 6, "vwap": [29.9] * 6, "day_low": [29.8] * 6, "ret_5m": [0.004] * 6,
+        })
+        frames = {"000001.SZ": attack_feats, "000002.SZ": dip_b_feats, "300001.SZ": dip_s_feats}
+        morning_now = datetime(2026, 11, 3, 10, 5, tzinfo=CN_TZ)
 
         # 1. pre_ok=False 熔断时必须 0 下单
-        blocked = paper_auto.execute_evening_plan_orders(
+        blocked = paper_auto.evaluate_evening_intraday_for_user(
             tmp_path,
             date(2026, 11, 3),
             prices,
-            account_id="ev_acc",
+            feature_frames=frames,
+            now=morning_now,
             slot_0925={"previous_trade_date": "2026-11-02", "decision": {"pre_ok": False, "position_cap": 0.0, "no_open": True}},
             report=report,
+            account_ids=["ev_acc"],
         )
-        assert blocked["orders"] == []
-        assert blocked["skipped_reason"] is not None
+        assert blocked == []
 
         # 2. pre_ok=True, position_cap=0.40, 3 只可交易标的（自动跳过 S(T1)）
-        # 单票上限 = min(100000*0.15, 100000*0.40/3) = 13333.33 -> 100 股向下取整
-        ok = paper_auto.execute_evening_plan_orders(
+        # 单票上限 = min(100000*0.15, 100000*0.40/3) = 13333.33 -> 100 股向下取整，且强制 market 单并当轮撮合
+        evs = paper_auto.evaluate_evening_intraday_for_user(
             tmp_path,
             date(2026, 11, 3),
             prices,
-            account_id="ev_acc",
+            feature_frames=frames,
+            now=morning_now,
             slot_0925={"previous_trade_date": "2026-11-02", "decision": {"pre_ok": True, "position_cap": 0.40, "no_open": False}, "payload": {"items": []}},
             report=report,
+            account_ids=["ev_acc"],
         )
-        by_sym = {o["symbol"]: o["qty"] for o in ok["orders"]}
+        orders = paper.load_orders(tmp_path, "ev_acc")
+        by_sym = {o["symbol"]: o["qty"] for o in orders}
         assert set(by_sym) == {"000001.SZ", "000002.SZ", "300001.SZ"}  # 300002.SZ (S T1) 不参与跟单
         assert by_sym["000001.SZ"] == 1300  # floor(13333.33 / 10 / 100) * 100
         assert by_sym["000002.SZ"] == 600   # floor(13333.33 / 20 / 100) * 100
         assert by_sym["300001.SZ"] == 400   # floor(13333.33 / 30 / 100) * 100
-        assert all(q % 100 == 0 for q in by_sym.values())
-        total_notional = sum(by_sym[s] * prices[s] for s in by_sym)
-        assert total_notional <= 100_000.0 * 0.40
-        assert all(o["source"] == f"auto:{rule['id']}" for o in ok["orders"])
+        assert all(o["order_type"] == "market" and o["status"] == "filled" for o in orders)
+        assert all(o["source"] == f"auto:{rule['id']}" for o in orders)
+        assert any(e["type"] == "fill" for e in evs)
 
-        # 3. 模拟今日成交后收到 evening_stop_ 事件，T+1 冻结可卖为 0，应被 paper.create_order 拦截
-        pos_path = paper._root(tmp_path, "ev_acc") / "positions.json"
-        atomic_json(pos_path, {
-            "positions": {
-                "000001.SZ": {
-                    "asset_type": "stock", "qty": 1300, "avg_cost": 10.0, "available_qty": 0,
-                    "lots": [{"date": date.today().isoformat(), "qty": 1300}],
-                },
-            },
-        })
-        sell_orders = paper_auto.on_rule_events(
+        # 3. 当日买入受 T+1 冻结不可卖：现价破止损仍不产生卖单
+        same_day_stop = paper_auto.evaluate_evening_intraday_for_user(
             tmp_path,
-            [{"rule_id": "evening_stop_000001_sz", "symbol": "000001.SZ", "price": 9.5}],
-            account_id="ev_acc",
+            date(2026, 11, 3),
+            {**prices, "000001.SZ": 9.5},
+            feature_frames=frames,
+            now=datetime(2026, 11, 3, 10, 30, tzinfo=CN_TZ),
+            slot_0925={"previous_trade_date": "2026-11-02", "decision": {"pre_ok": False, "position_cap": 0.0, "no_open": True}},
+            report=report,
+            account_ids=["ev_acc"],
         )
-        assert sell_orders == []
+        assert same_day_stop == []
 
-        # 4. 若为昨日持仓（T+1 已解冻可卖），evening_stop_ 应自动全平卖出
-        atomic_json(pos_path, {
-            "positions": {
-                "000001.SZ": {
-                    "asset_type": "stock", "qty": 1300, "avg_cost": 10.0, "available_qty": 1300,
-                    "lots": [{"date": "2026-11-01", "qty": 1300}],
-                },
-            },
-        })
-        sell_ok = paper_auto.on_rule_events(
+        # 4. 次日（T+1 解冻）跌破 evening_stop_price=9.60 且未封跌停：自动全平 market 卖单并当轮立即成交
+        next_day_stop = paper_auto.evaluate_evening_intraday_for_user(
             tmp_path,
-            [{"rule_id": "evening_stop_000001_sz", "symbol": "000001.SZ", "price": 9.5}],
-            account_id="ev_acc",
+            date(2026, 11, 4),
+            {"000001.SZ": 9.5},
+            now=datetime(2026, 11, 4, 10, 0, tzinfo=CN_TZ),
+            slot_0925={"previous_trade_date": "2026-11-03", "decision": {"pre_ok": False, "position_cap": 0.0, "no_open": True}},
+            report={"records": []},
+            prev_close_map={"000001.SZ": 10.0},
+            account_ids=["ev_acc"],
         )
-        assert len(sell_ok) == 1
-        assert sell_ok[0]["side"] == "sell"
-        assert sell_ok[0]["qty"] == 1300
+        sell_orders = [o for o in paper.load_orders(tmp_path, "ev_acc") if o["side"] == "sell"]
+        assert len(sell_orders) == 1
+        assert sell_orders[0]["qty"] == 1300
+        assert sell_orders[0]["order_type"] == "market"
+        assert sell_orders[0]["status"] == "filled"
+        assert any(e["type"] == "fill" and e["side"] == "sell" for e in next_day_stop)
+        pos_after = paper.load_positions(tmp_path, "ev_acc")["000001.SZ"]
+        assert pos_after["qty"] == 0 and pos_after["evening_stop_price"] is None
 
 
 def test_0925_auction_reads_next_day_headroom_contract():
@@ -552,8 +571,13 @@ def test_0925_circuit_breakers_and_auction_board_index_collection(tmp_path: Path
         repo1, day, pl.DataFrame(auc1), index_quotes={"sh_gap": 0.002, "cyb_gap": 0.003}, report={"records": []}, send_brief=False,
     )
     assert doc1["market_eye"]["sentiment"]["nuclear_button_count"] == 4
-    assert doc1["decision"]["pre_ok"] is False
-    assert "核按钮扩散触发熔断" in doc1["decision"]["pre_ok_reasons"]
+    assert doc1["market_eye"]["sentiment"]["limit_down"] == 4
+    # v5: 核按钮改连续扣仓（不再硬熔断 pre_ok），且 r>=10% 时降 A 池至 A1、关接力、低于15%防碎仓归零仍保 pre_ok=True
+    assert doc1["decision"]["pre_ok"] is True
+    assert doc1["decision"]["a_min_grade"] == "A1"
+    assert "relay" not in doc1["decision"]["open_tracks"]["mainline_A"]
+    assert doc1["decision"]["position_cap"] == 0.0
+    assert doc1["decision"]["no_open"] is True
 
     # 2) 条件②：0个核按钮但红盘率 < 0.35 且大面率 >= 0.25
     root2 = tmp_path / "cond2"

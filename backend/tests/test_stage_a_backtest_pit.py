@@ -200,7 +200,7 @@ def test_pit_three_tier_lookup_and_analyze_pit_only_coverage(private_owner, tmp_
     ]:
         atomic_json(evening_report_sandbox.sandbox_path(tmp_path, d_str), {
             "trade_date": d_str, "mode": "sandbox", "status": "complete",
-            "selection_policy_version": "mainline-track-v4",
+            "selection_policy_version": "mainline-track-v5",
             "concept_source": c_src, "concept_snapshot_date": c_snap,
             "coverage": {"missing": 0}, "market": {"phase": "rally"},
             "records": [rec],
@@ -497,7 +497,7 @@ def test_tail_1430_w_dropoff_qfq_and_b_zero_leakage_and_api_params(private_owner
     # D-1 与 D 沙盒快照：D 15:00 仅保留 b_sym（w_sym 已脱榜），D-1 情绪为 repair
     atomic_json(evening_report_sandbox.sandbox_path(tmp_path, days[0]), {
         "trade_date": days[0], "mode": "sandbox", "status": "complete",
-        "selection_policy_version": "mainline-track-v4", "concept_source": "point_in_time",
+        "selection_policy_version": "mainline-track-v5", "concept_source": "point_in_time",
         "concept_snapshot_date": days[0], "coverage": {"missing": 0},
         "market": {"phase": "repair"}, "records": [],
     })
@@ -511,7 +511,7 @@ def test_tail_1430_w_dropoff_qfq_and_b_zero_leakage_and_api_params(private_owner
     }
     atomic_json(evening_report_sandbox.sandbox_path(tmp_path, days[1]), {
         "trade_date": days[1], "mode": "sandbox", "status": "complete",
-        "selection_policy_version": "mainline-track-v4", "concept_source": "point_in_time",
+        "selection_policy_version": "mainline-track-v5", "concept_source": "point_in_time",
         "concept_snapshot_date": days[1], "coverage": {"missing": 0},
         "market": {"phase": "climax"}, "records": [b_rec],
     })
@@ -629,7 +629,7 @@ def test_tail_1430_w_minute_fallback_causal_gate_and_missing_minutes(private_own
     # D-1 心法开放 gem_washout；D 15:00 心法关闭 gem_washout -> 因果门控应按 D-1 放行！
     atomic_json(evening_report_sandbox.sandbox_path(tmp_path, prev_day), {
         "trade_date": prev_day, "mode": "sandbox", "status": "complete",
-        "selection_policy_version": "mainline-track-v4", "concept_source": "point_in_time",
+        "selection_policy_version": "mainline-track-v5", "concept_source": "point_in_time",
         "concept_snapshot_date": prev_day, "coverage": {"missing": 0},
         "market": {"phase": "rally"},
         "regime_route": {"pre_ok": True, "no_open": False, "open_tracks": {"gem_washout": True}},
@@ -637,7 +637,7 @@ def test_tail_1430_w_minute_fallback_causal_gate_and_missing_minutes(private_own
     })
     atomic_json(evening_report_sandbox.sandbox_path(tmp_path, day_d), {
         "trade_date": day_d, "mode": "sandbox", "status": "complete",
-        "selection_policy_version": "mainline-track-v4", "concept_source": "point_in_time",
+        "selection_policy_version": "mainline-track-v5", "concept_source": "point_in_time",
         "concept_snapshot_date": day_d, "coverage": {"missing": 0},
         "market": {"phase": "ebb"},
         "regime_route": {"pre_ok": False, "no_open": True, "open_tracks": {"gem_washout": False}},

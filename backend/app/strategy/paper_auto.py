@@ -16,18 +16,26 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import threading
 import uuid
 from datetime import date as _date
 from datetime import datetime
+from datetime import time as _time
 from pathlib import Path
 
-from app.market_time import cn_now
+import polars as pl
+
+from app.market_time import CN_TZ, cn_now
 from app.services.fs_utils import atomic_write_text
 from app.services.path_locks import path_lock
 from app.services.private_storage import identifier
 from app.strategy import paper
+from app.strategy.intraday_features import build_feature_frame, confirm_intraday_dip_5m_entry
 
 logger = logging.getLogger(__name__)
+_STOP_LOCK_GUARD = threading.Lock()
+_STOP_LOCKED_TODAY: set[tuple[str, str, str, str]] = set()
 
 
 def _dir(data_dir: Path, account_id: str) -> Path:
@@ -80,6 +88,9 @@ def validate_rule(rule: dict) -> None:
     max_positions = rule.get("max_positions", 0)
     if isinstance(max_positions, bool) or not isinstance(max_positions, int) or max_positions < 0:
         raise ValueError("max_positions 必须是非负整数 (0 = 不限制)")
+    respect_recap = rule.get("respect_recap_warnings", False)
+    if not isinstance(respect_recap, bool):
+        raise ValueError("respect_recap_warnings 必须是布尔值")
 
 
 def normalize_rule(rule: dict) -> dict:
@@ -89,9 +100,10 @@ def normalize_rule(rule: dict) -> dict:
     # 存量缺字段规则保持原买入语义；新界面显式传 auto。
     d.setdefault("side", "buy")
     d.setdefault("size_mode", "fixed_amount")
-    d.setdefault("order_type", "next_open")
+    d.setdefault("order_type", "market" if d.get("match_kind") == "evening_plan" else "next_open")
     d.setdefault("cooldown_days", 5)
     d.setdefault("max_positions", 0)   # 0 = 不限制 (对齐回测 max_positions 语义)
+    d["respect_recap_warnings"] = bool(d.get("respect_recap_warnings", False))
     d.setdefault("enabled", True)
     d.setdefault("created_at", _now_iso())
     return d
@@ -128,6 +140,28 @@ def create_auto_rule(data_dir: Path, rule: dict, account_id: str = paper.DEFAULT
     return save_auto_rule(data_dir, rule, account_id)
 
 
+def update_auto_rule(
+    data_dir: Path,
+    rule_id: str,
+    patch: dict,
+    account_id: str = paper.DEFAULT_ACCOUNT_ID,
+) -> dict | None:
+    p = _rule_path(data_dir, account_id, rule_id)
+    with path_lock(p):
+        if not p.exists():
+            return None
+        existing = normalize_rule(json.loads(p.read_text(encoding="utf-8")))
+        merged = normalize_rule({
+            **existing,
+            **patch,
+            "id": existing["id"],
+            "created_at": existing["created_at"],
+        })
+        validate_rule(merged)
+        atomic_write_text(p, json.dumps(merged, ensure_ascii=False, indent=2))
+        return merged
+
+
 def delete_auto_rule(data_dir: Path, rule_id: str, account_id: str = paper.DEFAULT_ACCOUNT_ID) -> bool:
     p = _rule_path(data_dir, account_id, rule_id)
     with path_lock(p):
@@ -151,7 +185,7 @@ def _matches(rule: dict, ev: dict) -> bool:
     if rule["match_kind"] == "strategy":
         return ev.get("source") == "strategy" and ev.get("strategy_id") == rule["match_id"]
     if rule["match_kind"] == "evening_plan":
-        return rule.get("side") == "auto" and str(ev.get("rule_id") or "").startswith("evening_stop_")
+        return False
     return ev.get("rule_id") == rule["match_id"]
 
 
@@ -185,20 +219,22 @@ def _in_cooldown(
     account_id: str,
     *,
     orders: list[dict] | None = None,
+    today_date: _date | None = None,
 ) -> bool:
     """同规则同 symbol 最近一次有效自动下单是否仍在冷却期 (排除 cancelled/expired)。"""
     if cooldown_days <= 0:
         return False
     prefix = f"auto:{rule['id']}"
-    today = cn_now().date()
+    today = today_date or cn_now().date()
     source_orders = orders if orders is not None else paper.load_orders(data_dir, account_id)
     for order in source_orders:
         if order.get("status") in ("cancelled", "expired"):
             continue
         if order.get("source") != prefix or order.get("symbol") != symbol:
             continue
+        raw_day = order.get("trade_date") or str(order.get("created_at") or "")[:10]
         try:
-            created = _date.fromisoformat(order["created_at"][:10])
+            created = _date.fromisoformat(raw_day[:10])
         except (KeyError, ValueError):
             continue
         if (today - created).days < cooldown_days:
@@ -428,167 +464,498 @@ def _evening_plan_pools(match_id: str) -> set[str]:
     return {"A", "B", "W", "S"} if not tokens or "ALL" in tokens else tokens
 
 
-def _pending_buy_notional(data_dir: Path, account_id: str, prices: dict[str, float]) -> float:
+def _order_trade_day(order: dict) -> str:
+    raw = order.get("trade_date") or str(order.get("created_at") or "")[:10]
+    return str(raw)[:10]
+
+
+def _pending_buy_notional(orders: list[dict], prices: dict[str, float], *, symbol: str | None = None) -> float:
     total = 0.0
-    for order in paper.load_orders(data_dir, account_id):
-        if order.get("status") == "pending" and order.get("side") == "buy":
-            px = float(prices.get(order["symbol"]) or order.get("ref_price") or 0.0)
-            total += max(0.0, px * int(order.get("qty") or 0))
+    for order in orders:
+        if order.get("status") != "pending" or order.get("side") != "buy":
+            continue
+        if symbol is not None and order.get("symbol") != symbol:
+            continue
+        px = float(prices.get(order["symbol"]) or order.get("ref_price") or 0.0)
+        total += max(0.0, px * int(order.get("qty") or 0))
     return total
 
 
-def execute_evening_plan_orders(
+def _stop_lock_key(data_dir: Path, account_id: str, day_str: str, symbol: str) -> tuple[str, str, str, str]:
+    scope_root = str(paper._root(data_dir, account_id).resolve())
+    return (scope_root, account_id, day_str, symbol)
+
+
+def _mark_stop_locked(data_dir: Path, account_id: str, day_str: str, symbol: str) -> None:
+    key = _stop_lock_key(data_dir, account_id, day_str, symbol)
+    with _STOP_LOCK_GUARD:
+        if any(item[2] != day_str for item in _STOP_LOCKED_TODAY):
+            stale = {item for item in _STOP_LOCKED_TODAY if item[2] != day_str}
+            _STOP_LOCKED_TODAY.difference_update(stale)
+        _STOP_LOCKED_TODAY.add(key)
+
+
+def _is_stop_locked_today(
+    data_dir: Path,
+    account_id: str,
+    day_str: str,
+    symbol: str,
+    orders: list[dict],
+    evening_sources: set[str],
+) -> bool:
+    key = _stop_lock_key(data_dir, account_id, day_str, symbol)
+    with _STOP_LOCK_GUARD:
+        if key in _STOP_LOCKED_TODAY:
+            return True
+    for order in orders:
+        if (
+            order.get("side") == "sell"
+            and order.get("status") != "cancelled"
+            and order.get("symbol") == symbol
+            and order.get("source") in evening_sources
+            and _order_trade_day(order) == day_str
+        ):
+            return True
+    return False
+
+
+def confirm_evening_attack_5m_entry(
+    feature_frame: pl.DataFrame | None,
+    *,
+    eps: float = 1e-10,
+) -> dict | None:
+    """内置 A 池 5 分钟弱转强入场纯函数（不依赖管理员私有 custom_signals）。
+
+    对齐 evening_attack_5m 契约（min_bars=5）：
+      1) vol_ratio_5m_today >= 2.0
+      2) price > vwap（且 vwap > 0）
+      3) pct_vs_prev_close > 0.0
+    """
+    if feature_frame is None or feature_frame.is_empty():
+        return None
+    needed = {"price", "vwap", "vol_ratio_5m_today", "pct_vs_prev_close"}
+    feats = feature_frame
+    if not needed.issubset(feats.columns):
+        raw = feats if "symbol" in feats.columns else feats.with_columns(pl.lit("_").alias("symbol"))
+        feats = build_feature_frame(raw)
+    if feats.is_empty() or not needed.issubset(feats.columns):
+        return None
+    hits = (
+        feats.with_row_index("_idx")
+        .filter(
+            (pl.col("_idx") >= 4)
+            & pl.col("price").is_not_null()
+            & pl.col("vwap").is_not_null()
+            & (pl.col("vwap") > 0.0)
+            & pl.col("vol_ratio_5m_today").is_not_null()
+            & pl.col("pct_vs_prev_close").is_not_null()
+            & (pl.col("vol_ratio_5m_today") >= 2.0 - eps)
+            & (pl.col("price") > pl.col("vwap") + eps)
+            & (pl.col("pct_vs_prev_close") > 0.0)
+        )
+    )
+    if hits.is_empty():
+        return None
+    row = hits.row(0, named=True)
+    px = row.get("price")
+    if isinstance(px, bool) or not isinstance(px, (int, float)) or not math.isfinite(float(px)) or float(px) <= 0:
+        return None
+    return {
+        "price": float(px),
+        "datetime": row.get("datetime"),
+        "idx": int(row["_idx"]),
+    }
+
+
+def _evaluate_account_evening_stops(
+    data_dir: Path,
+    day_str: str,
+    prices: dict[str, float],
+    account_id: str,
+    auto_stop_rules: list[dict],
+    *,
+    prev_close_map: dict[str, float] | None = None,
+) -> list[dict]:
+    """跨日破位止损（side=='auto'）：按实时 sell_capacity 全平（含除权碎股），封跌停静默待机防刷废单。"""
+    if not auto_stop_rules:
+        return []
+    stop_rule_id = str(auto_stop_rules[0]["id"])
+    events: list[dict] = []
+    positions = paper.load_positions(data_dir, account_id)
+    for sym, pos in sorted(positions.items()):
+        if (pos.get("qty") or 0) <= 0:
+            continue
+        stop_px = pos.get("evening_stop_price")
+        if stop_px is None or isinstance(stop_px, bool):
+            continue
+        stop_val = float(stop_px)
+        raw_px = prices.get(sym)
+        if raw_px is None or raw_px <= 0 or raw_px >= stop_val - 1e-10:
+            continue
+        held = paper.sell_capacity(data_dir, sym, account_id, today=day_str)
+        if held is None:
+            continue
+        available, pending_sell = held
+        sellable = available - pending_sell
+        if sellable <= 0:
+            continue
+        _mark_stop_locked(data_dir, account_id, day_str, sym)
+        asset_type = pos.get("asset_type", "stock")
+        prev_c = (prev_close_map or {}).get(sym)
+        if prev_c is None:
+            prev_c = paper._prev_close(data_dir, sym, asset_type, day_str)
+        if prev_c is not None and prev_c > 0:
+            _, down_px = paper.limit_prices(float(prev_c), sym, asset_type)
+            if float(raw_px) <= down_px + 1e-9:
+                logger.info(
+                    "paper evening_stop %s(%s): 现价 %.2f 封死跌停 %.2f，静默待机等待翘板/次日开板",
+                    sym, account_id, raw_px, down_px,
+                )
+                continue
+        order, err = paper.create_order(
+            data_dir,
+            sym,
+            "sell",
+            account_id=account_id,
+            qty=int(sellable),
+            order_type="market",
+            asset_type=asset_type,
+            ref_price=float(raw_px),
+            source=f"auto:{stop_rule_id}",
+            allow_odd_lot_sell=True,
+            trade_date=day_str,
+        )
+        if err:
+            logger.info("paper evening_stop %s(%s) 下单被拒: %s", sym, account_id, err)
+            continue
+        events.extend(auto_order_events([order], account_id))
+        events.extend(
+            paper.evaluate_intraday(data_dir, {sym: float(raw_px)}, account_id=account_id, today=day_str)
+        )
+    return events
+
+
+def _has_same_day_evening_buy_attempt(
+    orders: list[dict],
+    day_str: str,
+    symbol: str,
+    evening_sources: set[str],
+) -> bool:
+    return any(
+        o.get("side") == "buy"
+        and o.get("status") != "cancelled"
+        and o.get("symbol") == symbol
+        and o.get("source") in evening_sources
+        and _order_trade_day(o) == day_str
+        for o in orders
+    )
+
+
+def _evaluate_account_evening_buys(
+    data_dir: Path,
+    day_date: _date,
+    day_str: str,
+    prices: dict[str, float],
+    account_id: str,
+    acc: dict,
+    buy_rules: list[dict],
+    evening_sources: set[str],
+    *,
+    is_tail_slot: bool,
+    feature_frames: dict[str, pl.DataFrame],
+    slot_0925: dict | None,
+    slot_1430: dict | None,
+    report: dict | None,
+) -> list[dict]:
+    from app.services import evening_report_intraday, evening_report_monitor
+
+    if is_tail_slot:
+        if slot_1430 is None:
+            return []
+        decision = slot_1430.get("decision") or {}
+    else:
+        if report is None:
+            return []
+        decision = (slot_0925 or {}).get("decision") or report.get("mindset_decision") or {}
+
+    position_cap = float(decision.get("position_cap") or 0.0)
+    if decision.get("pre_ok") is False or decision.get("no_open") or position_cap <= 0:
+        return []
+
+    slot_0925_items = ((slot_0925 or {}).get("payload") or {}).get("items") or []
+    blocked_0925 = {
+        str(item["symbol"])
+        for item in slot_0925_items
+        if item.get("symbol") and item.get("action") in evening_report_monitor.NEGATIVE_0925_ACTIONS
+    }
+    recap_risk_map: dict[str, dict] = {
+        str(item["symbol"]): (item.get("recap_risk") or {})
+        for item in slot_0925_items
+        if item.get("symbol")
+    }
+    report_tradable = [
+        row for row in ((report or {}).get("records") or [])
+        if evening_report_intraday._is_tradable_record(row)
+    ]
+
+    def _recap_blocked(sym: str, respect: bool, cand_risk: dict | None = None) -> bool:
+        if not respect:
+            return False
+        risk = cand_risk if isinstance(cand_risk, dict) else (recap_risk_map.get(sym) or {})
+        return bool(risk.get("branch_falsified") or risk.get("stock_warned"))
+
+    events: list[dict] = []
+    ov = paper.overview(data_dir, prices, account_id=account_id)
+    equity = float(ov.get("total") or acc.get("cash") or 0.0)
+    if equity <= 0:
+        return events
+    orders_snap = paper.load_orders(data_dir, account_id)
+    positions_snap = paper.load_positions(data_dir, account_id)
+    used_notional = float(ov.get("market_value") or 0.0) + _pending_buy_notional(orders_snap, prices)
+    remaining = max(0.0, equity * position_cap - used_notional)
+
+    for rule in buy_rules:
+        if remaining <= 0:
+            break
+        allowed_pools = _evening_plan_pools(rule.get("match_id", "all"))
+        respect_recap = bool(rule.get("respect_recap_warnings", False))
+        morning_eligible = [
+            row for row in report_tradable
+            if ((row.get("observation") or {}).get("pool") or {}).get("id") in allowed_pools
+            and row["symbol"] not in blocked_0925
+            and not _recap_blocked(row["symbol"], respect_recap)
+        ]
+
+        triggered: list[tuple[str, float, float | None]] = []
+        if is_tail_slot:
+            payload_1430 = (slot_1430 or {}).get("payload") or {}
+            tail_w = [
+                cand for cand in (payload_1430.get("gem_washout_candidates") or [])
+                if "W" in allowed_pools
+                and cand.get("symbol")
+                and not _recap_blocked(str(cand["symbol"]), respect_recap, cand.get("recap_risk"))
+            ]
+            tail_pb = [
+                cand for cand in (payload_1430.get("pullback_candidates") or [])
+                if cand.get("pool") in allowed_pools
+                and cand.get("symbol")
+                and str(cand["symbol"]) not in blocked_0925
+                and not _recap_blocked(str(cand["symbol"]), respect_recap, cand.get("recap_risk"))
+            ]
+            n_eligible = len({r["symbol"] for r in morning_eligible} | {str(c["symbol"]) for c in tail_w})
+            for cand in (*tail_w, *tail_pb):
+                sym = str(cand["symbol"])
+                px = float(prices.get(sym) or cand.get("price") or 0.0)
+                if px > 0:
+                    triggered.append((sym, px, cand.get("stop_price")))
+        else:
+            n_eligible = len(morning_eligible)
+            for row in morning_eligible:
+                sym = str(row["symbol"])
+                obs = row.get("observation") or {}
+                pool_id = (obs.get("pool") or {}).get("id")
+                plan = obs.get("next_day_plan") or {}
+                sup = plan.get("support_price")
+                stp = plan.get("stop_price")
+                hit = (
+                    confirm_evening_attack_5m_entry(feature_frames.get(sym))
+                    if pool_id == "A"
+                    else confirm_intraday_dip_5m_entry(feature_frames.get(sym), sup, stp)
+                )
+                if hit is None:
+                    continue
+                px = float(prices.get(sym) or hit["price"] or 0.0)
+                if px > 0:
+                    triggered.append((sym, px, stp))
+
+        if not triggered:
+            continue
+        per_stock_cap = min(equity * 0.15, equity * position_cap / max(n_eligible, 2))
+        max_positions = int(rule.get("max_positions", 0))
+        for sym, px, stop_price in triggered:
+            if remaining <= 0:
+                break
+            if (positions_snap.get(sym) or {}).get("qty", 0) > 0:
+                continue
+            if any(o.get("status") == "pending" and o.get("side") == "buy" and o.get("symbol") == sym for o in orders_snap):
+                continue
+            if _has_same_day_evening_buy_attempt(orders_snap, day_str, sym, evening_sources):
+                continue
+            if _is_stop_locked_today(data_dir, account_id, day_str, sym, orders_snap, evening_sources):
+                continue
+            if _in_cooldown(data_dir, rule, sym, int(rule.get("cooldown_days", 0)), account_id,
+                            orders=orders_snap, today_date=day_date):
+                continue
+            if max_positions > 0:
+                used_slots = _position_slots_used(
+                    data_dir, account_id, positions=positions_snap, orders=orders_snap,
+                )
+                if len(used_slots) >= max_positions and sym not in used_slots:
+                    continue
+            held_mv = max(0.0, float((positions_snap.get(sym) or {}).get("qty") or 0) * px)
+            pending_sym = _pending_buy_notional(orders_snap, prices, symbol=sym)
+            cap_left = max(0.0, per_stock_cap - held_mv - pending_sym)
+            budget = min(cap_left, remaining)
+            if rule["size_mode"] == "fixed_amount":
+                budget = min(budget, float(rule["size_value"]))
+            elif rule["size_mode"] == "pct_equity":
+                budget = min(budget, equity * float(rule["size_value"]) / 100.0)
+            qty = paper.qty_from_amount(budget, px)
+            if qty <= 0 or held_mv + pending_sym + qty * px > per_stock_cap + 1e-6:
+                continue
+            order, err = paper.create_order(
+                data_dir,
+                sym,
+                "buy",
+                account_id=account_id,
+                qty=qty,
+                order_type="market",
+                ref_price=px,
+                source=f"auto:{rule['id']}",
+                evening_stop_price=stop_price,
+                trade_date=day_str,
+            )
+            if err:
+                logger.info("paper evening_plan %s(%s): %s 下单被拒: %s", rule["name"], account_id, sym, err)
+                continue
+            events.extend(auto_order_events([order], account_id))
+            fill_events = paper.evaluate_intraday(
+                data_dir, {sym: px}, account_id=account_id, today=day_str,
+            )
+            events.extend(fill_events)
+            orders_snap = paper.load_orders(data_dir, account_id)
+            positions_snap = paper.load_positions(data_dir, account_id)
+            if fill_events or order.get("status") == "pending":
+                remaining = max(0.0, remaining - qty * px)
+    return events
+
+
+def evaluate_evening_intraday_for_user(
     data_dir: Path,
     day: _date | str,
     prices: dict[str, float],
     *,
-    account_id: str = paper.DEFAULT_ACCOUNT_ID,
+    feature_frames: dict[str, pl.DataFrame] | None = None,
+    now: datetime | None = None,
     slot_0925: dict | None = None,
+    slot_1430: dict | None = None,
     report: dict | None = None,
-) -> dict:
-    """按前日晚报可交易计划与当日 09:25 盘前网关执行模拟盘晚报跟单。
-
-    单票上限：min(equity * 0.15, equity * position_cap / max(N, 2))，向下取整为 100 股；
-    总持仓 + 待成交买单不超过 equity * position_cap；pre_ok=False 或 position_cap<=0 时跳过全部买入。
-    """
+    prev_close_map: dict[str, float] | None = None,
+    account_ids: list[str] | None = None,
+) -> list[dict]:
+    """共享每分钟晚报盘中评估器（在当前 user_scope 内对所有活跃模拟盘账户评估止损与买卖）。"""
     from app.services import evening_report_intraday
     from app.services.evening_report_store import EveningReportStore
 
-    day_str = day.isoformat() if isinstance(day, _date) else _date.fromisoformat(str(day)).isoformat()
-    acc = paper.get_account(data_dir, account_id)
-    if acc is None or acc.get("status") != "active":
-        return {"orders": [], "skipped_reason": "账户不存在或已冻结"}
-    rules = [
-        r for r in load_auto_rules(data_dir, account_id, enabled_only=True)
-        if r.get("match_kind") == "evening_plan" and r.get("side") in ("buy", "auto")
-    ]
-    if not rules:
-        return {"orders": [], "skipped_reason": "未启用晚报计划跟单规则"}
+    day_date = day if isinstance(day, _date) else _date.fromisoformat(str(day))
+    day_str = day_date.isoformat()
+    now_dt = now or cn_now()
+    is_tail_slot = now_dt.time() >= _time(14, 30)
+    frames = feature_frames or {}
+
+    target_accounts = account_ids if account_ids is not None else paper.list_account_ids(data_dir)
+    if not target_accounts:
+        return []
+
+    active_accounts: list[tuple[str, dict, list[dict]]] = []
+    for acc_id in target_accounts:
+        acc = paper.get_account(data_dir, acc_id)
+        if acc is None or acc.get("status") != "active":
+            continue
+        ev_rules = [
+            r for r in load_auto_rules(data_dir, acc_id, enabled_only=True)
+            if r.get("match_kind") == "evening_plan" and r.get("side") in ("buy", "auto")
+        ]
+        if ev_rules:
+            active_accounts.append((acc_id, acc, ev_rules))
+    if not active_accounts:
+        return []
 
     if slot_0925 is None:
         slot_0925 = evening_report_intraday.load_intraday_slot(data_dir, day_str, "0925")
+    if is_tail_slot and slot_1430 is None:
+        slot_1430 = evening_report_intraday.load_intraday_slot(data_dir, day_str, "1430")
     if report is None:
-        prev = (slot_0925 or {}).get("previous_trade_date") or evening_report_intraday._previous_trade_date(data_dir, day_str)
-        report = EveningReportStore(data_dir).get(prev, view=True) if prev else None
-    if not report:
-        return {"orders": [], "skipped_reason": "缺少前一日正式晚报"}
+        prev = (
+            (slot_0925 or {}).get("previous_trade_date")
+            or (slot_1430 or {}).get("previous_trade_date")
+            or evening_report_intraday._previous_trade_date(data_dir, day_str)
+        )
+        report = EveningReportStore(data_dir).get(prev, view=False) if prev else None
 
-    decision = (slot_0925 or {}).get("decision") or report.get("mindset_decision") or {}
-    pre_ok = decision.get("pre_ok")
-    position_cap = float(decision.get("position_cap") or 0.0)
-    if pre_ok is False or decision.get("no_open") or position_cap <= 0:
-        return {
-            "orders": [],
-            "skipped_reason": "盘前网关禁止开仓或仓位上限为0",
-            "pre_ok": pre_ok,
-            "position_cap": position_cap,
-        }
-
-    blocked_symbols = {
-        item["symbol"]
-        for item in ((slot_0925 or {}).get("payload") or {}).get("items", [])
-        if item.get("action") in ("abandon", "skip")
-    }
-    created: list[dict] = []
-    per_stock_cap_last = 0.0
-    with paper.PAPER_LOCK:
-        ov = paper.overview(data_dir, prices, account_id=account_id)
-        equity = float(ov.get("total") or acc.get("cash") or 0.0)
-        if equity <= 0:
-            return {"orders": [], "skipped_reason": "账户总权益不足", "pre_ok": pre_ok, "position_cap": position_cap}
-        used_notional = float(ov.get("market_value") or 0.0) + _pending_buy_notional(data_dir, account_id, prices)
-        remaining = max(0.0, equity * position_cap - used_notional)
-        for rule in rules:
-            allowed_pools = _evening_plan_pools(rule.get("match_id", "all"))
-            tradable = [
-                row for row in report.get("records", [])
-                if evening_report_intraday._is_tradable_record(row)
-                and ((row.get("observation") or {}).get("pool") or {}).get("id") in allowed_pools
-                and row["symbol"] not in blocked_symbols
-            ]
-            if not tradable:
-                continue
-            per_stock_cap = min(equity * 0.15, equity * position_cap / max(len(tradable), 2))
-            per_stock_cap_last = per_stock_cap
-            max_positions = int(rule.get("max_positions", 0))
-            for row in tradable:
-                if remaining <= 0:
-                    break
-                sym = row["symbol"]
-                px = float(prices.get(sym) or 0.0)
-                if px <= 0:
-                    continue
-                if _in_cooldown(data_dir, rule, sym, int(rule.get("cooldown_days", 0)), account_id):
-                    continue
-                if max_positions > 0:
-                    used = _position_slots_used(data_dir, account_id)
-                    if len(used) >= max_positions and sym not in used:
-                        continue
-                budget = min(per_stock_cap, remaining)
-                if rule["size_mode"] == "fixed_amount":
-                    budget = min(budget, float(rule["size_value"]))
-                elif rule["size_mode"] == "pct_equity":
-                    budget = min(budget, equity * float(rule["size_value"]) / 100.0)
-                qty = paper.qty_from_amount(budget, px)
-                if qty <= 0:
-                    continue
-                order, err = paper.create_order(
-                    data_dir, sym, "buy",
-                    account_id=account_id,
-                    qty=qty,
-                    order_type=rule["order_type"],
-                    ref_price=px,
-                    source=f"auto:{rule['id']}",
-                )
-                if err:
-                    logger.info("paper evening_plan %s: %s 下单被拒: %s", rule["name"], sym, err)
-                    continue
-                created.append(order)
-                remaining = max(0.0, remaining - qty * px)
-    return {
-        "orders": created,
-        "skipped_reason": None,
-        "pre_ok": pre_ok,
-        "position_cap": position_cap,
-        "per_stock_cap": round(per_stock_cap_last, 2),
-    }
+    all_events: list[dict] = []
+    for acc_id, acc, ev_rules in active_accounts:
+        evening_sources = {f"auto:{r['id']}" for r in ev_rules}
+        auto_stop_rules = [r for r in ev_rules if r.get("side") == "auto"]
+        all_events.extend(
+            _evaluate_account_evening_stops(
+                data_dir,
+                day_str,
+                prices,
+                acc_id,
+                auto_stop_rules,
+                prev_close_map=prev_close_map,
+            )
+        )
+        all_events.extend(
+            _evaluate_account_evening_buys(
+                data_dir,
+                day_date,
+                day_str,
+                prices,
+                acc_id,
+                acc,
+                ev_rules,
+                evening_sources,
+                is_tail_slot=is_tail_slot,
+                feature_frames=frames,
+                slot_0925=slot_0925,
+                slot_1430=slot_1430,
+                report=report,
+            )
+        )
+    return all_events
 
 
-def execute_evening_plan_for_all_accounts(
+def execute_evening_1430_for_all_accounts(
     data_dir: Path,
     day: _date | str,
     prices: dict[str, float],
     *,
+    slot_1430: dict | None = None,
     slot_0925: dict | None = None,
     report: dict | None = None,
+    prev_close_map: dict[str, float] | None = None,
 ) -> dict[str, list[dict]]:
-    """为所有启用 evening_plan 规则的活跃模拟盘账户执行当日跟单。
-
-    若调用方已处于 user_scope 内则处理当前用户；后台定时任务无用户上下文时，
-    按活跃用户逐个进入 user_scope 执行，严格保持多用户个人数据隔离。
-    """
+    """14:30 尾盘槽完成后为所有活跃用户立即触发一次尾盘评估（同日幂等，与行情轮询防重）。"""
     from app.services import auth
     from app.services.user_context import UserContext, current_user, user_scope
 
+    day_date = day if isinstance(day, _date) else _date.fromisoformat(str(day))
+    tail_now = datetime.combine(day_date, _time(14, 30, 5), tzinfo=CN_TZ)
     results: dict[str, list[dict]] = {}
 
-    def _run_current(prefix: str = "") -> None:
-        for account_id in paper.list_account_ids(data_dir):
-            res = execute_evening_plan_orders(
-                data_dir, day, prices, account_id=account_id, slot_0925=slot_0925, report=report,
-            )
-            if res["orders"]:
-                results[f"{prefix}{account_id}"] = res["orders"]
-
     if current_user(required=False) is not None:
-        _run_current()
+        evs = evaluate_evening_intraday_for_user(
+            data_dir, day_date, prices, now=tail_now,
+            slot_0925=slot_0925, slot_1430=slot_1430, report=report, prev_close_map=prev_close_map,
+        )
+        if evs:
+            results["current"] = evs
         return results
 
     for account in auth.get_store(data_dir).list_active_users():
+        if account.get("deletion_pending") or not account.get("is_active", True):
+            continue
         user = UserContext(account["id"], account["role"], data_dir)
         try:
             with user_scope(user):
-                _run_current(prefix=f"{account['id']}:")
+                evs = evaluate_evening_intraday_for_user(
+                    data_dir, day_date, prices, now=tail_now,
+                    slot_0925=slot_0925, slot_1430=slot_1430, report=report, prev_close_map=prev_close_map,
+                )
+                if evs:
+                    results[account["id"]] = evs
         except Exception:
-            logger.exception("用户 %s 晚报模拟盘跟单失败", account["id"])
+            logger.exception("用户 %s 14:30 晚报模拟盘尾盘跟单失败", account["id"])
     return results

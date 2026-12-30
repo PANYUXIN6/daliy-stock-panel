@@ -38,6 +38,7 @@ from app.services.evening_report_rules import is_tradable_record as _is_tradable
 from app.services.evening_report_store import EveningReportStore, atomic_json, read_json
 from app.services.evening_report_tracks import headroom_tight as _is_headroom_tight
 from app.services.shared_runtime import publish_data_update
+from app.strategy.intraday_features import confirm_tail_1430_pullback_entry
 from app.tickflow.repository import _partition_files_in_range, _scan_kline_files
 
 logger = logging.getLogger(__name__)
@@ -59,7 +60,14 @@ def intraday_slot_path(data_dir: Path, day: str, slot: str) -> Path:
 
 
 def load_intraday_slot(data_dir: Path, day: str, slot: str) -> dict | None:
-    return read_json(intraday_slot_path(data_dir, day, slot))
+    doc = read_json(intraday_slot_path(data_dir, day, slot))
+    if isinstance(doc, dict) and slot == "0925":
+        items = (doc.get("payload") or {}).get("items")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and not isinstance(item.get("recap_risk"), dict):
+                    item["recap_risk"] = _default_recap_risk()
+    return doc
 
 
 def save_intraday_slot(data_dir: Path, day: str, slot: str, payload: dict) -> Path:
@@ -259,45 +267,60 @@ def _auction_sentiment(
     day: date,
     *,
     nuclear_watch: set[str] | None = None,
+    ge3_prev: set[str] | None = None,
     st_symbols: set[str] | None = None,
 ) -> dict:
-    """基于 09:25 竞价快照统计昨涨停红盘率、大面率、核按钮与溢价中位数。"""
+    """基于 09:25 竞价快照统计实时跌停、有效非ST家数、昨涨停溢价/红盘/大面与核按钮。"""
     watch = prev_lu | (nuclear_watch or set())
-    if auction_frame.is_empty() or not watch:
+    ge3_set = ge3_prev or set()
+    if auction_frame.is_empty():
         return {
+            "active_non_st": None,
+            "limit_down": None,
             "prev_lu_valid": 0,
             "prev_lu_red_rate": None,
             "prev_lu_big_loss_rate": None,
             "nuclear_button_count": 0,
+            "nuclear_ge3_ratio": None,
             "prev_lu_auction_premium": None,
         }
-    sub = auction_frame.filter(pl.col("symbol").is_in(sorted(watch)))
     gaps: list[float] = []
-    red = big_loss = nuclear = 0
-    for row in sub.iter_rows(named=True):
+    active_non_st = limit_down = red = big_loss = nuclear = nuclear_ge3 = 0
+    for row in auction_frame.iter_rows(named=True):
         sym = row.get("symbol")
         if not sym or sym.endswith(".BJ") or (st_symbols and sym in st_symbols) or is_risk_warning_name(row.get("name")):
             continue
-        gap = _finite(row.get("open_gap_pct"))
         ap = _finite(row.get("auction_price"))
         pc = _finite(row.get("prev_close"))
-        if gap is None or ap is None or pc is None or pc <= 0:
+        if ap is None or ap <= 0 or pc is None or pc <= 0:
             continue
+        active_non_st += 1
+        lp_dn = limit_price(pc, price_limit_pct(sym, day, is_risk_warning=False), up=False)
+        is_ld = ap <= lp_dn + 1e-4
+        if is_ld:
+            limit_down += 1
+        gap = _finite(row.get("open_gap_pct"))
+        if gap is None:
+            gap = ap / pc - 1.0
         if sym in prev_lu:
             gaps.append(gap)
             if gap > 0:
                 red += 1
             if gap <= -0.05:
                 big_loss += 1
-        lp_dn = limit_price(pc, price_limit_pct(sym, day, is_risk_warning=False), up=False)
-        if ap <= lp_dn + 1e-4:
+        if sym in watch and is_ld:
             nuclear += 1
+            if sym in ge3_set:
+                nuclear_ge3 += 1
     valid = len(gaps)
     return {
+        "active_non_st": active_non_st if active_non_st > 0 else None,
+        "limit_down": limit_down,
         "prev_lu_valid": valid,
         "prev_lu_red_rate": round(red / valid, 4) if valid else None,
         "prev_lu_big_loss_rate": round(big_loss / valid, 4) if valid else None,
         "nuclear_button_count": nuclear,
+        "nuclear_ge3_ratio": round(nuclear_ge3 / nuclear, 4) if nuclear > 0 else None,
         "prev_lu_auction_premium": round(median(gaps), 4) if valid else None,
     }
 
@@ -381,6 +404,166 @@ def _dispatch_brief(title: str, subtitle: str, body: str, event_type: str, meta:
         logger.warning("晚报盘中槽简报推送失败: %s", title, exc_info=True)
 
 
+_NEGATIVE_BRANCH_TAGS = frozenset({"主线证伪降级轮动", "一波流套利"})
+
+
+def _default_recap_risk() -> dict:
+    return {"branch_falsified": False, "stock_warned": False, "tags": []}
+
+
+def _load_prev_recap_risk_context(data_dir: Path, prev_day: str | None) -> dict:
+    """只读读取前一日四步复盘归档，提取负向分支与负向个股预警索引。"""
+    empty = {"all_s3_ids": set(), "neg_by_id": {}, "neg_by_name": {}, "warned_syms": set()}
+    if not prev_day:
+        return empty
+    try:
+        from app.services import recap_pipeline
+
+        archive = recap_pipeline.get_archive(data_dir, prev_day)
+    except Exception:  # noqa: BLE001 - 复盘归档读取失败优雅降级为空风险
+        logger.warning("读取前一日复盘归档失败(%s)", prev_day, exc_info=True)
+        return empty
+    if not isinstance(archive, dict):
+        return empty
+    stages = archive.get("stages") or {}
+    all_s3_ids: set[str] = set()
+    neg_by_id: dict[str, str] = {}
+    neg_by_name: dict[str, str] = {}
+    s3 = stages.get("branch_verdict")
+    if isinstance(s3, dict) and s3.get("status") == "done" and isinstance(s3.get("output"), dict):
+        for bv in s3["output"].get("branch_verdicts") or []:
+            if not isinstance(bv, dict):
+                continue
+            sid = str(bv.get("sector_id") or "").strip()
+            sname = str(bv.get("sector_name") or "").strip()
+            tag = str(bv.get("tag") or "").strip()
+            if sid:
+                all_s3_ids.add(sid)
+            if tag in _NEGATIVE_BRANCH_TAGS:
+                if sid:
+                    neg_by_id[sid] = tag
+                if sname:
+                    neg_by_name[sname] = tag
+    warned_syms: set[str] = set()
+    s4 = stages.get("core_expectation")
+    if isinstance(s4, dict) and s4.get("status") == "done" and isinstance(s4.get("output"), dict):
+        for sw in s4["output"].get("stock_warnings") or []:
+            if not isinstance(sw, dict):
+                continue
+            sym = str(sw.get("symbol") or "").strip().upper()
+            polarity = str(sw.get("polarity") or "negative_warning").strip()
+            if sym and polarity == "negative_warning":
+                warned_syms.add(sym)
+    return {
+        "all_s3_ids": all_s3_ids,
+        "neg_by_id": neg_by_id,
+        "neg_by_name": neg_by_name,
+        "warned_syms": warned_syms,
+    }
+
+
+def _load_symbol_concepts(data_dir: Path, prev_day: str | None, symbols: set[str]) -> dict[str, list[tuple[str, str]]]:
+    """为无 primary_branch 的独立 W/S 标的只读提取前一日展示概念 (sector_id, sector_name)。"""
+    if not prev_day or not symbols:
+        return {}
+    out: dict[str, list[tuple[str, str]]] = {}
+    ready = EveningReportStore(data_dir).readiness(prev_day)
+    if isinstance(ready, dict) and ready.get("complete") is True:
+        for obs in ready.get("classifications") or []:
+            if obs.get("kind") != "concept":
+                continue
+            for m in obs.get("memberships") or []:
+                sym = str(m.get("symbol") or "").strip().upper()
+                if sym in symbols:
+                    sid = str(m.get("sector_id") or "").strip()
+                    sname = str(m.get("sector_name") or "").strip()
+                    if sid or sname:
+                        out.setdefault(sym, []).append((sid, sname))
+        if out:
+            return out
+    try:
+        from app.tickflow.sector_review_reader import SectorReviewReader
+
+        reader = SectorReviewReader(data_dir)
+        cls_df = reader.classification("ext_gn_ths", date.fromisoformat(prev_day))
+        if cls_df is not None and not cls_df.is_empty():
+            sub = cls_df.filter(pl.col("symbol").is_in(sorted(symbols)))
+            for r in sub.iter_rows(named=True):
+                sym = str(r.get("symbol") or "").strip().upper()
+                sid = str(r.get("sector_id") or "").strip()
+                sname = str(r.get("sector_name") or "").strip()
+                if sym and (sid or sname):
+                    out.setdefault(sym, []).append((sid, sname))
+    except Exception:  # noqa: BLE001 - 概念表缺失按空概念优雅降级
+        logger.debug("读取独立股展示概念失败(%s)", prev_day, exc_info=True)
+    return out
+
+
+def _extract_record_concepts(row: dict, fallback_map: dict[str, list[tuple[str, str]]]) -> list[tuple[str, str]]:
+    obs = row.get("observation") or {}
+    raw_list = obs.get("display_concepts") or obs.get("concepts") or row.get("concepts")
+    if isinstance(raw_list, list) and raw_list:
+        parsed: list[tuple[str, str]] = []
+        for item in raw_list:
+            if isinstance(item, dict):
+                sid = str(item.get("id") or item.get("sector_id") or "").strip()
+                sname = str(item.get("name") or item.get("sector_name") or "").strip()
+                if sid or sname:
+                    parsed.append((sid, sname))
+            elif isinstance(item, str) and item.strip():
+                parsed.append(("", item.strip()))
+        if parsed:
+            return parsed
+    return fallback_map.get(str(row.get("symbol") or "").strip().upper(), [])
+
+
+def _compute_recap_risk(row: dict, recap_ctx: dict, symbol_concepts: dict[str, list[tuple[str, str]]]) -> dict:
+    """按 §4.2(1) 精确派生每只计划股的 recap_risk。"""
+    sym = str(row.get("symbol") or "").strip().upper()
+    stock_warned = sym in recap_ctx["warned_syms"]
+    branch_falsified = False
+    tags: list[str] = []
+    all_s3_ids = recap_ctx["all_s3_ids"]
+    neg_by_id = recap_ctx["neg_by_id"]
+    neg_by_name = recap_ctx["neg_by_name"]
+
+    obs = row.get("observation") or {}
+    pb = obs.get("primary_branch")
+    if isinstance(pb, dict) and (pb.get("id") or pb.get("name")):
+        pb_id = str(pb.get("id") or "").strip()
+        pb_name = str(pb.get("name") or "").strip()
+        matched_tag = None
+        if pb_id and pb_id in neg_by_id:
+            matched_tag = neg_by_id[pb_id]
+        elif pb_name and (not pb_id or pb_id not in all_s3_ids) and pb_name in neg_by_name:
+            matched_tag = neg_by_name[pb_name]
+        if matched_tag:
+            branch_falsified = True
+            tags.append(matched_tag)
+    else:
+        concepts = _extract_record_concepts(row, symbol_concepts)
+        if concepts:
+            matched_tags: list[str] = []
+            all_negative = True
+            for cid, cname in concepts:
+                hit = None
+                if cid and cid in neg_by_id:
+                    hit = neg_by_id[cid]
+                elif cname and (not cid or cid not in all_s3_ids) and cname in neg_by_name:
+                    hit = neg_by_name[cname]
+                if hit is None:
+                    all_negative = False
+                    break
+                if hit not in matched_tags:
+                    matched_tags.append(hit)
+            if all_negative and matched_tags:
+                branch_falsified = True
+                tags.extend(matched_tags)
+    if stock_warned:
+        tags.append("stock_negative_warning")
+    return {"branch_falsified": branch_falsified, "stock_warned": stock_warned, "tags": tags}
+
+
 def _extract_index_gaps(auction_frame: pl.DataFrame, index_quotes: dict | None) -> tuple[float | None, float | None]:
     if isinstance(index_quotes, dict):
         sh = _finite(index_quotes.get("sh_gap", index_quotes.get("000001.SH")))
@@ -403,7 +586,7 @@ def build_0925_slot(
     report: dict | None = None,
     send_brief: bool = True,
 ) -> dict:
-    """生成 09:25 盘前网关快照，落地 intraday_slots 与 market_eye，并在熔断时暂停 A 池进攻监控。"""
+    """生成 09:25 盘前网关快照，落地 intraday_slots 与 market_eye，并同步托管买入监控与前日复盘风险。"""
     data_dir = repo.store.data_dir
     day_str = day.isoformat()
     st_symbols, _ = _instrument_meta(repo, data_dir)
@@ -413,14 +596,29 @@ def build_0925_slot(
     if report is None and previous:
         report = EveningReportStore(data_dir).get(previous, view=False)
 
-    prev_lu, recent_ge2, _ = _prev_limit_context(repo, data_dir, prior_days, st_symbols)
+    prev_lu, recent_ge2, d1_rows = _prev_limit_context(repo, data_dir, prior_days, st_symbols)
+    ge3_prev = {
+        sym for sym, row in d1_rows.items()
+        if row.get("consecutive_limit_ups") is not None and int(row["consecutive_limit_ups"]) >= 3
+    }
     auc_sent = _auction_sentiment(
-        auction_frame, prev_lu, day, nuclear_watch=prev_lu | recent_ge2, st_symbols=st_symbols,
+        auction_frame,
+        prev_lu,
+        day,
+        nuclear_watch=prev_lu | recent_ge2,
+        ge3_prev=ge3_prev,
+        st_symbols=st_symbols,
     )
     sh_gap, cyb_gap = _extract_index_gaps(auction_frame, index_quotes)
     prev_sent = (prev_eye or {}).get("sentiment") or {}
     prev_breadth = (prev_eye or {}).get("breadth") or {}
     limit_up_median_20d = prev_sent.get("limit_up_median_20d")
+    auc_active = auc_sent.get("active_non_st")
+    live_active_non_st = (
+        auc_active
+        if (auc_active is not None and auc_active >= 1000)
+        else (prev_breadth.get("active_non_st") or auc_active)
+    )
     snapshot = {
         "version": market_eye.VERSION,
         "trade_date": day_str,
@@ -428,15 +626,26 @@ def build_0925_slot(
         "generated_at": cn_now().isoformat(),
         "previous_trade_date": previous,
         "index_waves": (prev_eye or {}).get("index_waves") or {},
-        "breadth": {"state": prev_breadth.get("state") or "unavailable"},
+        "index_context": (prev_eye or {}).get("index_context"),
+        "breadth": {
+            "state": prev_breadth.get("state") or "unavailable",
+            "active_non_st": live_active_non_st,
+        },
         "sentiment": {
             "phase": prev_sent.get("phase") or "unknown",
             "sentiment_state": prev_sent.get("sentiment_state"),
             "limit_up": prev_sent.get("limit_up"),
             "limit_up_median_20d": limit_up_median_20d,
-            "limit_down": prev_sent.get("limit_down"),
+            "limit_down": auc_sent["limit_down"],
             "loss_effect_trend": prev_sent.get("loss_effect_trend") or "unknown",
-            **auc_sent,
+            "low_board_touched_count": prev_sent.get("low_board_touched_count"),
+            "low_board_seal_rate": prev_sent.get("low_board_seal_rate"),
+            "prev_lu_valid": auc_sent["prev_lu_valid"],
+            "prev_lu_red_rate": auc_sent["prev_lu_red_rate"],
+            "prev_lu_big_loss_rate": auc_sent["prev_lu_big_loss_rate"],
+            "nuclear_button_count": auc_sent["nuclear_button_count"],
+            "nuclear_ge3_ratio": auc_sent["nuclear_ge3_ratio"],
+            "prev_lu_auction_premium": auc_sent["prev_lu_auction_premium"],
         },
         "auction": {
             "sh_gap": sh_gap,
@@ -451,16 +660,24 @@ def build_0925_slot(
     )
 
     quote_map = {r["symbol"]: r for r in auction_frame.iter_rows(named=True)} if not auction_frame.is_empty() else {}
+    tradable_rows = [row for row in (report or {}).get("records", []) if _is_tradable_record(row)]
+    recap_ctx = _load_prev_recap_risk_context(data_dir, previous)
+    no_pb_syms = {
+        str(row["symbol"]).strip().upper()
+        for row in tradable_rows
+        if not ((row.get("observation") or {}).get("primary_branch"))
+    }
+    symbol_concepts = _load_symbol_concepts(data_dir, previous, no_pb_syms) if (no_pb_syms and (recap_ctx["neg_by_id"] or recap_ctx["neg_by_name"])) else {}
     graded = [
-        _grade_plan_auction(row, quote_map.get(row["symbol"]), day)
-        for row in (report or {}).get("records", [])
-        if _is_tradable_record(row)
+        {
+            **_grade_plan_auction(row, quote_map.get(row["symbol"]), day),
+            "recap_risk": _compute_recap_risk(row, recap_ctx, symbol_concepts),
+        }
+        for row in tradable_rows
     ]
 
-    monitor_suspended = False
-    if decision.get("pre_ok") is False:
-        reason = "09:25盘前网关熔断：" + ("；".join(decision.get("pre_ok_reasons") or []) or decision.get("reason") or "禁止开仓")
-        monitor_suspended = evening_report_monitor.suspend_attack_for_pre_ok(data_dir, day_str, reason)
+    gate_changed = evening_report_monitor.apply_0925_gate(data_dir, day_str, decision, graded)
+    monitor_suspended = bool(gate_changed and (decision.get("pre_ok") is False or decision.get("no_open") is True))
 
     market_eye.save_snapshot(data_dir, snapshot)
     doc = {
@@ -487,20 +704,6 @@ def build_0925_slot(
     }
     save_intraday_slot(data_dir, day_str, "0925", doc)
     publish_data_update(data_dir, ["evening_intraday_slot"])
-    try:
-        from app.strategy import paper_auto
-
-        prices = {
-            sym: float(q["auction_price"])
-            for sym, q in quote_map.items()
-            if _finite(q.get("auction_price")) and float(q["auction_price"]) > 0
-        }
-        if prices:
-            paper_auto.execute_evening_plan_for_all_accounts(
-                data_dir, day, prices, slot_0925=doc, report=report,
-            )
-    except Exception:  # noqa: BLE001 - 模拟盘晚报跟单异常不得影响 09:25 网关落盘
-        logger.warning("09:25 晚报模拟盘跟单执行失败", exc_info=True)
     if send_brief:
         gate = "通过" if decision.get("pre_ok") is True else ("熔断禁止开仓" if decision.get("pre_ok") is False else "待核验")
         subtitle = f"{day_str} 09:25 · 盘前闸门:{gate} · 仓位上限:{round(decision['position_cap'] * 100)}%"
@@ -534,13 +737,15 @@ def _live_market_stats(
     day: date,
     *,
     nuclear_watch: set[str] | None = None,
+    d1_rows: dict[str, dict] | None = None,
     st_symbols: set[str] | None = None,
 ) -> tuple[dict, dict]:
     """基于 14:30 内存实时快照计算盘中宽度与情绪事实（零网络调用）。"""
     watch = prev_lu | (nuclear_watch or set())
-    up = total = lu = ld = above_ma20 = ma20_valid = 0
+    d1_map = d1_rows or {}
+    up = total = active_non_st = lu = ld = above_ma20 = ma20_valid = 0
     prev_gaps: list[float] = []
-    prev_red = prev_big_loss = nuclear = 0
+    prev_red = prev_big_loss = nuclear = nuclear_ge3 = low_touched = low_sealed = 0
     has_ma20 = "ma20" in live_frame.columns
     for row in live_frame.iter_rows(named=True):
         sym = row.get("symbol")
@@ -571,17 +776,26 @@ def _live_market_stats(
                     above_ma20 += 1
         st = (bool(st_symbols) and sym in st_symbols) or is_risk_warning_name(row.get("name"))
         if not st:
+            active_non_st += 1
             is_lu, is_ld = _row_limit_flags(row, sym, day)
             if is_lu:
                 lu += 1
             if is_ld:
                 ld += 1
+            d1_consec = int((d1_map.get(sym) or {}).get("consecutive_limit_ups") or 0)
+            rh = _finite(row.get("raw_high", row.get("high")))
+            if d1_consec < 2 and rc is not None and rc > 0 and rh is not None and pc is not None and pc > 0:
+                pc_raw = pc / (c_qfq / rc) if (c_qfq and rc > 0) else pc
+                lp_up = limit_price(pc_raw, price_limit_pct(sym, day, is_risk_warning=False), up=True)
+                if is_lu or rh >= lp_up - 1e-4:
+                    low_touched += 1
+                    if is_lu:
+                        low_sealed += 1
             if sym in prev_lu:
                 prev_gaps.append(pct)
                 if pct > 0:
                     prev_red += 1
                 h_qfq = _finite(row.get("high", row.get("raw_high")))
-                rh = _finite(row.get("raw_high", h_qfq))
                 if c_qfq is not None and h_qfq is not None and h_qfq > 0:
                     drop = (1.0 - c_qfq / h_qfq) >= 0.12 - 1e-12
                 elif rc is not None and rh is not None and rh > 0:
@@ -592,13 +806,20 @@ def _live_market_stats(
                     prev_big_loss += 1
             if sym in watch and is_ld:
                 nuclear += 1
+                if d1_consec >= 3:
+                    nuclear_ge3 += 1
     up_pct = round(up / total * 100, 2) if total else None
     above_pct = round(above_ma20 / ma20_valid * 100, 2) if ma20_valid else None
     state = "unavailable"
     if up_pct is not None:
         state = "strong" if up_pct >= 65 else "lean_strong" if up_pct >= 52 else "range" if up_pct >= 40 else "lean_weak" if up_pct >= 28 else "weak"
     valid = len(prev_gaps)
-    breadth = {"state": state, "up_pct": up_pct, "above_ma20_pct": above_pct}
+    breadth = {
+        "state": state,
+        "up_pct": up_pct,
+        "above_ma20_pct": above_pct,
+        "active_non_st": active_non_st if active_non_st > 0 else None,
+    }
     sent = {
         "limit_up": lu,
         "limit_down": ld,
@@ -606,9 +827,71 @@ def _live_market_stats(
         "prev_lu_red_rate": round(prev_red / valid, 4) if valid else None,
         "prev_lu_big_loss_rate": round(prev_big_loss / valid, 4) if valid else None,
         "nuclear_button_count": nuclear,
+        "nuclear_ge3_ratio": round(nuclear_ge3 / nuclear, 4) if nuclear > 0 else None,
+        "low_board_touched_count": low_touched,
+        "low_board_seal_rate": round(low_sealed / low_touched, 4) if low_touched > 0 else None,
         "prev_lu_premium": round(median(prev_gaps), 4) if valid else None,
     }
     return breadth, sent
+
+
+def _compute_live_index_context_1430(
+    data_dir: Path,
+    prior_days: list[str],
+    quote_service,
+    live_frame: pl.DataFrame,
+    prev_eye: dict | None,
+) -> dict:
+    """零网络现算 14:30 双指数是否站上 MA5（基于内存指数实时快照 + 最近 4 个正式收盘日）。"""
+    base = dict((prev_eye or {}).get("index_context") or market_eye._empty_index_context())
+    live_idx: dict[str, float] = {}
+    if quote_service is not None and hasattr(quote_service, "get_index_quotes"):
+        try:
+            idx_df = quote_service.get_index_quotes(["000001.SH", "399006.SZ"])
+            if idx_df is not None and not idx_df.is_empty():
+                for r in idx_df.iter_rows(named=True):
+                    val = _finite(r.get("close", r.get("last_price")))
+                    if r.get("symbol") in ("000001.SH", "399006.SZ") and val and val > 0:
+                        live_idx[str(r["symbol"])] = val
+        except Exception:  # noqa: BLE001 - 实时指数缓存异常时回退前值
+            logger.debug("14:30 读取实时指数缓存失败", exc_info=True)
+    if len(live_idx) < 2 and not live_frame.is_empty() and "symbol" in live_frame.columns:
+        sub = live_frame.filter(pl.col("symbol").is_in(["000001.SH", "399006.SZ"]))
+        for r in sub.iter_rows(named=True):
+            sym = str(r.get("symbol") or "")
+            val = _finite(r.get("raw_close", r.get("close")))
+            if sym and sym not in live_idx and val and val > 0:
+                live_idx[sym] = val
+    if not live_idx or len(prior_days) < 4:
+        return base
+    prev4 = [date.fromisoformat(d) for d in prior_days[-4:]]
+    idx_dir = data_dir / "kline_index_daily"
+    parts = _partition_files_in_range(idx_dir, min(prev4), max(prev4), dates=prev4) if idx_dir.is_dir() else []
+    if not parts:
+        return base
+    try:
+        lf = _scan_kline_files(
+            parts,
+            pl.col("date").is_in(prev4) & pl.col("symbol").is_in(list(live_idx)),
+            time_column="date",
+        )
+        if "quote_ts" in lf.collect_schema().names():
+            lf = lf.filter(pl.col("quote_ts").is_null())
+        hist = guarded_collect(lf.select("symbol", "date", "close")).unique(["symbol", "date"], keep="last")
+    except (OSError, pl.exceptions.PolarsError):
+        return base
+    for code, field in (("000001.SH", "sh_above_ma5"), ("399006.SZ", "cyb_above_ma5")):
+        cur = live_idx.get(code)
+        if cur is None:
+            continue
+        closes = [
+            float(v) for v in hist.filter(pl.col("symbol") == code)["close"].to_list()
+            if _finite(v) and float(v) > 0
+        ]
+        if len(closes) == 4:
+            ma5 = (sum(closes) + cur) / 5.0
+            base[field] = bool(cur >= ma5 - 1e-12)
+    return base
 
 
 def _close_position(row: dict) -> float | None:
@@ -866,6 +1149,9 @@ def _screen_1430_candidates(
     st_symbols: set[str] | None = None,
     name_map: dict[str, str] | None = None,
     decision: dict | None = None,
+    blocked_0925: set[str] | None = None,
+    recap_ctx: dict | None = None,
+    symbol_concepts: dict[str, list[tuple[str, str]]] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """14:30 两类尾盘先手确认：W 轨创业板首板次日缩量企稳 + B/S(T0) 贴线企稳。"""
     live_map = {r["symbol"]: r for r in live_frame.iter_rows(named=True)} if not live_frame.is_empty() else {}
@@ -884,10 +1170,11 @@ def _screen_1430_candidates(
     )
 
     st_set = st_symbols or set()
+    blocked_set = blocked_0925 or set()
     names = name_map or {}
     allowed_b = set(open_tracks.get("mainline_B") or ())
     allow_slow_t0 = "T0" in (open_tracks.get("slow_climb") or ())
-    pullback_hits: list[dict] = []
+    candidates: list[tuple[dict, str, dict, float, float]] = []
     for rec in (report or {}).get("records", []):
         if not rec.get("selected"):
             continue
@@ -903,7 +1190,7 @@ def _screen_1430_candidates(
             if not allowed_b or (niche_id and niche_id not in allowed_b):
                 continue
         sym = rec["symbol"]
-        if sym in st_set:
+        if sym in st_set or sym in blocked_set:
             continue
         plan = obs.get("next_day_plan") or {}
         support, stop = _finite(plan.get("support_price")), _finite(plan.get("stop_price"))
@@ -911,21 +1198,41 @@ def _screen_1430_candidates(
         if not row or support is None or stop is None or is_risk_warning_name(row.get("name")):
             continue
         vol = _finite(row.get("volume"))
-        rc, cpos = _finite(row.get("raw_close", row.get("close"))), _close_position(row)
-        if (vol is not None and vol <= 0) or rc is None or cpos is None or rc < stop or rc > support * 1.02 or cpos < 0.50:
+        if vol is not None and vol <= 0:
             continue
-        pullback_hits.append({
+        candidates.append((rec, pool_id, row, support, stop))
+
+    vwap_map = _resolve_vwap_map(live_map, [c[0]["symbol"] for c in candidates], day, repo) if (candidates and day is not None) else {}
+    pullback_hits: list[dict] = []
+    for rec, pool_id, row, support, stop in candidates:
+        sym = rec["symbol"]
+        obs = rec.get("observation") or {}
+        rc = _finite(row.get("raw_close", row.get("close")))
+        rh = _finite(row.get("raw_high", row.get("high")))
+        rl = _finite(row.get("raw_low", row.get("low")))
+        vw = vwap_map.get(sym)
+        if not confirm_tail_1430_pullback_entry(rc, rh, rl, vw, support, stop):
+            continue
+        cpos = _close_position(row)
+        item = {
             "symbol": sym,
             "name": rec.get("name") or row.get("name") or names.get(sym) or sym,
             "pool": pool_id,
             "track": "slow_climb" if pool_id == "S" else "mainline_B",
             "branch_name": (obs.get("primary_branch") or {}).get("name"),
-            "price": round(rc, 2),
+            "price": round(float(rc), 2),
             "support_price": round(support, 2),
             "stop_price": round(stop, 2),
-            "close_position": round(cpos, 3),
-        })
+            "vwap": round(vw, 2) if vw is not None else None,
+            "close_position": round(float(cpos if cpos is not None else 0.5), 3),
+        }
+        if recap_ctx is not None:
+            item["recap_risk"] = _compute_recap_risk(rec, recap_ctx, symbol_concepts or {})
+        pullback_hits.append(item)
     pullback_hits.sort(key=lambda item: (-item["close_position"], item["symbol"]))
+    if recap_ctx is not None and gem_hits:
+        for item in gem_hits:
+            item["recap_risk"] = _compute_recap_risk({"symbol": item["symbol"], "observation": {}}, recap_ctx, symbol_concepts or {})
     return gem_hits[:3], pullback_hits[:8]
 
 
@@ -964,8 +1271,14 @@ def build_1430_slot(
 
     prev_lu, recent_ge2, d1_rows = _prev_limit_context(repo, data_dir, prior_days, st_symbols)
     breadth, live_sent = _live_market_stats(
-        live_frame, prev_lu, day, nuclear_watch=prev_lu | recent_ge2, st_symbols=st_symbols,
+        live_frame,
+        prev_lu,
+        day,
+        nuclear_watch=prev_lu | recent_ge2,
+        d1_rows=d1_rows,
+        st_symbols=st_symbols,
     )
+    live_index_ctx = _compute_live_index_context_1430(data_dir, prior_days, quote_service, live_frame, prev_eye)
     prev_sent = (prev_eye or {}).get("sentiment") or {}
     limit_up_median_20d = prev_sent.get("limit_up_median_20d")
     snapshot = {
@@ -975,6 +1288,7 @@ def build_1430_slot(
         "generated_at": cn_now().isoformat(),
         "previous_trade_date": previous,
         "index_waves": (prev_eye or {}).get("index_waves") or {},
+        "index_context": live_index_ctx,
         "breadth": breadth,
         "sentiment": {
             "phase": prev_sent.get("phase") or "unknown",
@@ -989,11 +1303,29 @@ def build_1430_slot(
         limit_up_median_20d=limit_up_median_20d,
     )
     allow_screen = decision.get("pre_ok") is not False and not decision.get("no_open")
+    slot_0925 = load_intraday_slot(data_dir, day_str, "0925")
+    blocked_0925 = {
+        str(item["symbol"])
+        for item in ((slot_0925 or {}).get("payload") or {}).get("items", [])
+        if item.get("symbol") and item.get("action") in evening_report_monitor.NEGATIVE_0925_ACTIONS
+    }
+    recap_ctx = _load_prev_recap_risk_context(data_dir, previous)
+    cand_syms_for_concepts = set(prev_lu) | {
+        str(rec["symbol"]).strip().upper()
+        for rec in (report or {}).get("records", [])
+        if rec.get("symbol") and not ((rec.get("observation") or {}).get("primary_branch"))
+    }
+    symbol_concepts = (
+        _load_symbol_concepts(data_dir, previous, cand_syms_for_concepts)
+        if (cand_syms_for_concepts and (recap_ctx["neg_by_id"] or recap_ctx["neg_by_name"]))
+        else {}
+    )
     gem_hits, pullback_hits = (
         _screen_1430_candidates(
             live_frame, prev_lu, report,
             day=day, repo=repo, prior_days=prior_days, d1_rows=d1_rows,
             st_symbols=st_symbols, name_map=name_map, decision=decision,
+            blocked_0925=blocked_0925, recap_ctx=recap_ctx, symbol_concepts=symbol_concepts,
         )
         if allow_screen else ([], [])
     )
@@ -1020,6 +1352,21 @@ def build_1430_slot(
     }
     save_intraday_slot(data_dir, day_str, "1430", doc)
     publish_data_update(data_dir, ["evening_intraday_slot"])
+    if allow_screen and (data_dir / "auth" / "auth.sqlite3").is_file():
+        try:
+            from app.strategy import paper_auto
+
+            live_prices = {
+                str(r["symbol"]): float(px)
+                for r in live_frame.iter_rows(named=True)
+                if r.get("symbol") and (px := _finite(r.get("raw_close", r.get("close")))) and px > 0
+            }
+            if live_prices:
+                paper_auto.execute_evening_1430_for_all_accounts(
+                    data_dir, day, live_prices, slot_1430=doc, slot_0925=slot_0925, report=report,
+                )
+        except Exception:  # noqa: BLE001 - 14:30 模拟盘尾盘跟单异常不得影响 14:30 槽落盘
+            logger.warning("14:30 晚报模拟盘尾盘跟单执行失败", exc_info=True)
     if send_brief:
         subtitle = f"{day_str} 14:30 · 仓位上限:{round(decision['position_cap'] * 100)}%"
         lines = [

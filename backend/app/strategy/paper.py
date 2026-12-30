@@ -394,6 +394,9 @@ def create_order(
     asset_type: str | None = None,
     ref_price: float | None = None,
     source: str = "manual",
+    evening_stop_price: float | None = None,
+    allow_odd_lot_sell: bool = False,
+    trade_date: str | None = None,
 ) -> tuple[dict | None, str | None]:
     """创建订单并校验。qty 与 amount 二选一 (amount 按参考价折算百股)。
 
@@ -430,7 +433,9 @@ def create_order(
             if qty <= 0:
                 return None, f"金额不足以买一手 (参考价 {ref_price})"
         qty = int(qty)
-        if qty <= 0 or qty % LOT_SIZE != 0:
+        if qty <= 0:
+            return None, f"数量必须是 {LOT_SIZE} 的整数倍"
+        if side == "buy" and qty % LOT_SIZE != 0:
             return None, f"数量必须是 {LOT_SIZE} 的整数倍"
 
         acc_cash = float(acc["cash"])
@@ -440,10 +445,12 @@ def create_order(
             if est_price > 0 and qty * est_price * (1 + acc["slippage_bps"] / 10000) + buy_fee(qty, est_price, acc["commission_pct"]) > acc_cash:
                 return None, f"可用资金不足 (需约 {qty * est_price:.0f}, 可用 {acc_cash:.0f})"
         else:
-            held = sell_capacity(data_dir, symbol, account_id)
+            held = sell_capacity(data_dir, symbol, account_id, today=trade_date)
             if held is None:
                 return None, f"无 {symbol} 持仓, 不能卖出"
             available, pending_sell = held
+            if qty % LOT_SIZE != 0 and not (allow_odd_lot_sell and qty == available - pending_sell):
+                return None, f"数量必须是 {LOT_SIZE} 的整数倍"
             if qty > available:
                 return None, f"可卖数量不足 (T+1): 可卖 {available}, 请求数量 {qty}"
             if pending_sell + qty > available:
@@ -460,6 +467,17 @@ def create_order(
             and len([p for p in positions.values() if p["qty"] > 0]) >= MAX_POSITION_SYMBOLS
         ):
             return None, f"持仓标的数已达上限 {MAX_POSITION_SYMBOLS}, 不能再开新仓"
+
+        norm_stop: float | None = None
+        if side == "buy" and evening_stop_price is not None:
+            if (
+                isinstance(evening_stop_price, bool)
+                or not isinstance(evening_stop_price, (int, float))
+                or not math.isfinite(float(evening_stop_price))
+                or float(evening_stop_price) <= 0
+            ):
+                return None, "evening_stop_price 必须是有限正数"
+            norm_stop = round(float(evening_stop_price), 6)
 
         order = {
             "id": _new_id("order"),
@@ -478,6 +496,10 @@ def create_order(
             "fees": None,
             "reason": None,
         }
+        if norm_stop is not None:
+            order["evening_stop_price"] = norm_stop
+        if trade_date is not None:
+            order["trade_date"] = trade_date
         save_order(data_dir, order, account_id)
         return order, None
 
@@ -529,6 +551,13 @@ def load_positions(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> dict
     return replay_positions(data_dir, account_id=account_id)[0]
 
 
+def _positive_stop_price(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return round(val, 6) if math.isfinite(val) and val > 0 else None
+
+
 def replay_positions(
     data_dir: Path,
     fills: list[dict] | None = None,
@@ -537,8 +566,8 @@ def replay_positions(
     """由台账重放推导 (持仓, 现金)。纯函数 — 重建与校验的唯一权威实现。
 
     持仓结构: {symbol: {asset_type, qty, avg_cost, available_qty,
-                        lots: [{date: 'YYYY-MM-DD', qty}]}}
-    corp_action 行: 数量乘 factor、成本除以 factor、日期归属保持原 buy_date。
+                        evening_stop_price, lots: [{date: 'YYYY-MM-DD', qty}]}}
+    corp_action 行: 数量乘 factor、成本与晚报止损价除以 factor、日期归属保持原 buy_date。
     """
     acc = get_account(data_dir, account_id)
     cash = float(acc["initial_cash"]) if acc else 0.0
@@ -555,6 +584,8 @@ def replay_positions(
                 lot["qty"] = round(lot["qty"] * factor, 6)
             pos["qty"] = round(pos["qty"] * factor, 6)
             pos["avg_cost"] = round(pos["avg_cost"] / factor, 6) if factor else 0.0
+            if pos.get("evening_stop_price") is not None and factor > 0:
+                pos["evening_stop_price"] = round(float(pos["evening_stop_price"]) / factor, 6)
             pos["available_qty"] = round(sum(lot["qty"] for lot in pos["lots"]), 6)
             continue
         side, qty, price, fee = f["side"], int(f["qty"]), float(f["price"]), float(f.get("fee", 0))
@@ -562,11 +593,15 @@ def replay_positions(
             cash -= qty * price + fee
             pos = positions.setdefault(symbol, {
                 "asset_type": f.get("asset_type", "stock"),
-                "qty": 0, "avg_cost": 0.0, "available_qty": 0, "lots": [],
+                "qty": 0, "avg_cost": 0.0, "available_qty": 0,
+                "evening_stop_price": None, "lots": [],
             })
+            was_flat = pos["qty"] <= 1e-9
             total_cost = pos["avg_cost"] * pos["qty"] + qty * price + fee
             pos["qty"] += qty
             pos["avg_cost"] = round(total_cost / pos["qty"], 6) if pos["qty"] else 0.0
+            if was_flat:
+                pos["evening_stop_price"] = _positive_stop_price(f.get("evening_stop_price"))
             pos["lots"].append({"date": f.get("date", ""), "qty": qty})
         else:
             cash += qty * price - fee
@@ -575,7 +610,8 @@ def replay_positions(
                 logger.warning("replay: sell without position %s (台账异常)", symbol)
                 pos = positions.setdefault(symbol, {
                     "asset_type": f.get("asset_type", "stock"),
-                    "qty": 0, "avg_cost": 0.0, "available_qty": 0, "lots": [],
+                    "qty": 0, "avg_cost": 0.0, "available_qty": 0,
+                    "evening_stop_price": None, "lots": [],
                 })
             remain = qty
             # FIFO 消耗批次; 台账正常时不会透支, 防御性 clamp
@@ -587,14 +623,20 @@ def replay_positions(
                 remain -= take
             pos["lots"] = [lot for lot in pos["lots"] if lot["qty"] > 1e-9]
             pos["qty"] = max(0, pos["qty"] - qty)
-            if pos["qty"] == 0:
+            if pos["qty"] <= 1e-9:
+                pos["qty"] = 0
                 pos["avg_cost"] = 0.0
+                pos["evening_stop_price"] = None
         pos["available_qty"] = _available_of(pos)
     return positions, round(cash, 2)
 
 
 def sell_capacity(
-    data_dir: Path, symbol: str, account_id: str = DEFAULT_ACCOUNT_ID,
+    data_dir: Path,
+    symbol: str,
+    account_id: str = DEFAULT_ACCOUNT_ID,
+    *,
+    today: str | None = None,
 ) -> tuple[int, int] | None:
     """(T+1 可卖数量, 同 symbol 已挂 pending 卖出合计); 无持仓返回 None。
 
@@ -605,7 +647,7 @@ def sell_capacity(
     pos = load_positions(data_dir, account_id).get(symbol)
     if pos is None or pos["qty"] <= 0:
         return None
-    available = _available_of(pos, cn_today().isoformat())
+    available = _available_of(pos, today or cn_today().isoformat())
     pending_sell = sum(
         int(o["qty"]) for o in load_orders(data_dir, account_id)
         if o["status"] == "pending" and o["side"] == "sell" and o["symbol"] == symbol
@@ -616,8 +658,8 @@ def sell_capacity(
 def _available_of(pos: dict, today: str | None = None) -> int:
     """T+1 可卖数量: buy_date < today 的批次之和。today 为空则全部可卖 (重建口径)。"""
     if today is None:
-        return int(sum(lot["qty"] for lot in pos["lots"]))
-    return int(sum(lot["qty"] for lot in pos["lots"] if lot["date"] < today))
+        return int(round(sum(lot["qty"] for lot in pos["lots"]), 6))
+    return int(round(sum(lot["qty"] for lot in pos["lots"] if lot["date"] < today), 6))
 
 
 def _append_fill(data_dir: Path, fill: dict, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
@@ -705,7 +747,7 @@ def _fill_order(
         pos_map = positions_snapshot if positions_snapshot is not None else load_positions(data_dir, account_id)
         pos = pos_map.get(symbol)
         avail = _available_of(pos, day) if pos else 0
-        if pos is None or pos["qty"] < qty or avail < qty:
+        if pos is None or pos["qty"] + 1e-9 < qty or avail < qty:
             _expire(data_dir, order, f"可卖数量不足 (T+1): 可卖 {avail}", account_id)
             return None
         pending_sell = sum(
@@ -732,6 +774,10 @@ def _fill_order(
         "kind": "fill",
         "channel": channel,
     }
+    if side == "buy":
+        esp = _positive_stop_price(order.get("evening_stop_price"))
+        if esp is not None:
+            fill["evening_stop_price"] = esp
     _append_fill(data_dir, fill, account_id)
 
     order["status"] = "filled"
@@ -803,12 +849,18 @@ def _fill_event(fill: dict, account_id: str) -> dict:
     }
 
 
-def evaluate_intraday(data_dir: Path, snapshot: dict[str, float], account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
+def evaluate_intraday(
+    data_dir: Path,
+    snapshot: dict[str, float],
+    account_id: str = DEFAULT_ACCOUNT_ID,
+    *,
+    today: str | None = None,
+) -> list[dict]:
     """盘中钩子: 用最新快照价撮合 pending 即时单。返回本次成交事件列表。
 
     前收盘价预读在 PAPER_LOCK 外按 date=* 倒序有界完成，避免持锁扫描历史 Parquet。
     """
-    today = cn_today().isoformat()
+    day_str = today or cn_today().isoformat()
     with PAPER_LOCK:
         initial_pending = [
             (o["symbol"], o.get("asset_type", "stock"))
@@ -822,7 +874,7 @@ def evaluate_intraday(data_dir: Path, snapshot: dict[str, float], account_id: st
     # 锁外预热前收盘价 (有界读取 + 缓存)
     prev_close_map: dict[tuple[str, str], float | None] = {}
     for sym, asset_type in set(initial_pending):
-        prev_close_map[(sym, asset_type)] = _prev_close(data_dir, sym, asset_type, today)
+        prev_close_map[(sym, asset_type)] = _prev_close(data_dir, sym, asset_type, day_str)
 
     events: list[dict] = []
     with PAPER_LOCK:
@@ -840,7 +892,7 @@ def evaluate_intraday(data_dir: Path, snapshot: dict[str, float], account_id: st
                 data_dir,
                 order,
                 float(price),
-                today,
+                day_str,
                 account_id,
                 prev_close_map=prev_close_map,
                 orders_snapshot=all_orders,
@@ -1269,6 +1321,7 @@ def overview(data_dir: Path, price_map: dict[str, float] | None = None, account_
             "pnl": round(pos["qty"] * (last - pos["avg_cost"]), 2),
             "pnl_pct": round((last / pos["avg_cost"] - 1) * 100, 2) if pos["avg_cost"] else 0.0,
             "available_qty": _available_of(pos, today),
+            "evening_stop_price": pos.get("evening_stop_price"),
         })
     return {
         "initialized": True,

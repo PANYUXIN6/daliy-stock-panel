@@ -1397,6 +1397,7 @@ class QuoteService:
                         if engine.has_rule_type("volume_delta"):
                             eval_df = self._inject_volume_delta(eval_df)
                         eval_df = self._inject_intraday_signals(eval_df, engine, "stock")
+                        eval_df = self._inject_evening_dip_signals(eval_df, engine, round_data)
                         rule_events = engine.evaluate(eval_df, asset_type="stock")
                         if engine.consume_strategy_result_updates():
                             self.notify_strategy_results_updated()
@@ -1516,6 +1517,29 @@ class QuoteService:
                                 data_dir, rule_events, account_id=acc_id, strategy_events=strategy_events,
                             )
                             paper_events.extend(paper_auto.auto_order_events(created, account_id=acc_id))
+                    has_evening_rule = any(
+                        any(
+                            r.get("match_kind") == "evening_plan" and r.get("side") in ("buy", "auto")
+                            for r in paper_auto.load_auto_rules(data_dir, acc_id, enabled_only=True)
+                        )
+                        for acc_id in account_ids
+                    )
+                    if has_evening_rule:
+                        ev_ctx = self._prepare_evening_intraday_context(enriched_today, round_data)
+                        paper_events.extend(
+                            paper_auto.evaluate_evening_intraday_for_user(
+                                data_dir,
+                                ev_ctx["today"],
+                                snapshot,
+                                feature_frames=ev_ctx["feature_frames"],
+                                now=ev_ctx["now"],
+                                slot_0925=ev_ctx["slot_0925"],
+                                slot_1430=ev_ctx["slot_1430"],
+                                report=ev_ctx["report"],
+                                prev_close_map=ev_ctx["prev_close_map"],
+                                account_ids=account_ids,
+                            )
+                        )
                     # 成交/自动跟单下单推送 (V3): 复用监控中心既有管道 —— SSE toast /
                     # 语音 (前端按 source 拼文案) / alert_store 留痕 /
                     # Webhook。全部静默降级。
@@ -1648,6 +1672,131 @@ class QuoteService:
             signals=self._load_intraday_signal_defs(),
         )
         return evaluator.inject(enriched, signals)
+
+    def _prepare_evening_intraday_context(
+        self,
+        enriched_today: pl.DataFrame,
+        round_data: dict,
+        *,
+        extra_symbols: set[str] | None = None,
+    ) -> dict:
+        """每分钟批量读取一次晚报候选股 1m 特征帧，供管理员托管低吸提醒与全用户 paper_auto 共享。"""
+        from app.services import evening_report_intraday
+        from app.services.evening_report_rules import is_tradable_record
+        from app.services.evening_report_store import EveningReportStore
+        from app.strategy.intraday_features import build_feature_frame
+
+        cached_round = round_data.get("evening_intraday_ctx")
+        extra = set(extra_symbols or ())
+        if cached_round is not None and extra.issubset(cached_round["cand_syms"]):
+            return cached_round
+
+        data_dir = self._app_state.repo.store.data_dir
+        now = cn_now()
+        today_d = now.date()
+        today_str = today_d.isoformat()
+        bucket = now.strftime("%Y%m%d%H%M")
+
+        slot_0925 = evening_report_intraday.load_intraday_slot(data_dir, today_str, "0925")
+        slot_1430 = (
+            evening_report_intraday.load_intraday_slot(data_dir, today_str, "1430")
+            if now.time() >= dt_time(14, 30)
+            else None
+        )
+        prev_day = (
+            (slot_0925 or {}).get("previous_trade_date")
+            or (slot_1430 or {}).get("previous_trade_date")
+            or evening_report_intraday._previous_trade_date(data_dir, today_str)
+        )
+        report = EveningReportStore(data_dir).get(prev_day, view=False) if prev_day else None
+        cand_syms = {
+            str(r["symbol"])
+            for r in ((report or {}).get("records") or [])
+            if r.get("symbol") and is_tradable_record(r)
+        } | extra
+
+        prev_close_map: dict[str, float] = {}
+        cols = set(enriched_today.columns)
+        if "prev_close" in cols:
+            for sym, pc in zip(
+                enriched_today["symbol"].to_list(),
+                enriched_today["prev_close"].to_list(),
+                strict=False,
+            ):
+                if sym and pc is not None and float(pc) > 0:
+                    prev_close_map[str(sym)] = float(pc)
+        elif {"raw_close", "change_pct"} <= cols:
+            for sym, rc, chg in zip(
+                enriched_today["symbol"].to_list(),
+                enriched_today["raw_close"].to_list(),
+                enriched_today["change_pct"].to_list(),
+                strict=False,
+            ):
+                if sym and rc is not None and chg is not None and float(chg) > -1.0 and float(rc) > 0:
+                    prev_close_map[str(sym)] = float(rc) / (1.0 + float(chg))
+
+        feature_frames: dict[str, pl.DataFrame] = {}
+        if cand_syms and self._repo is not None and hasattr(self._repo, "get_minute_batch"):
+            minute_cache = getattr(self, "_evening_minute_cache", None)
+            frozen_syms = frozenset(cand_syms)
+            if (
+                minute_cache is not None
+                and minute_cache[0] == bucket
+                and frozen_syms.issubset(minute_cache[1])
+            ):
+                feature_frames = minute_cache[2]
+            else:
+                try:
+                    minute_df = self._repo.get_minute_batch(
+                        sorted(cand_syms), today_d, asset_type="stock", adjust=False,
+                    )
+                    if minute_df is not None and not minute_df.is_empty():
+                        cand_pc = {s: prev_close_map[s] for s in cand_syms if s in prev_close_map}
+                        feat_df = build_feature_frame(minute_df, prev_close=cand_pc, cutoff=now)
+                        if not feat_df.is_empty():
+                            for part in feat_df.partition_by("symbol", maintain_order=False):
+                                feature_frames[str(part["symbol"][0])] = part
+                    self._evening_minute_cache = (bucket, frozen_syms, feature_frames)
+                except Exception:  # noqa: BLE001 - 分钟特征读取失败不阻断监控与止损评估
+                    logger.warning("晚报盘中 1m 特征批量读取失败", exc_info=True)
+
+        ctx = {
+            "now": now,
+            "today": today_d,
+            "today_str": today_str,
+            "slot_0925": slot_0925,
+            "slot_1430": slot_1430,
+            "report": report,
+            "cand_syms": cand_syms,
+            "prev_close_map": prev_close_map,
+            "feature_frames": feature_frames,
+        }
+        round_data["evening_intraday_ctx"] = ctx
+        return ctx
+
+    def _inject_evening_dip_signals(
+        self,
+        enriched: pl.DataFrame,
+        engine,
+        round_data: dict,
+    ) -> pl.DataFrame:
+        """为管理员托管的 evening_b_* / evening_dip_* 规则注入共享 5m 右侧确认信号列。"""
+        if self._app_state is None or not getattr(engine, "rules", None):
+            return enriched
+        from app.services import evening_report_monitor
+
+        data_dir = self._app_state.repo.store.data_dir
+        today_str = cn_today().isoformat()
+        dip_syms = evening_report_monitor.dip_5m_symbols(engine.rules.values(), data_dir, today_str)
+        if not dip_syms:
+            return enriched
+        ctx = self._prepare_evening_intraday_context(enriched, round_data, extra_symbols=dip_syms)
+        hits = evening_report_monitor.evaluate_dip_5m_rules(
+            engine.rules.values(), ctx["feature_frames"], data_dir, today_str,
+        )
+        field = evening_report_monitor.DIP_SIGNAL_FIELD
+        base = enriched.drop(field) if field in enriched.columns else enriched
+        return base.with_columns(pl.col("symbol").is_in(sorted(hits)).alias(field))
 
     def _load_intraday_signal_defs(self) -> list[dict]:
         """加载自定义盘中信号定义(带指纹缓存); 失败时退化为仅内置 4 信号。"""

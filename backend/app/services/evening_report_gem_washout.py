@@ -15,7 +15,7 @@ from app.services.evening_report_rules import (
 )
 from app.services.evening_report_tracks import headroom_tight
 
-VERSION = "gem-washout-v1"
+VERSION = "gem-washout-v2"
 MAX_QUOTA = 3
 GEM_RE = re.compile(r"^30[01]\d{3}\.SZ$")
 _GEM_RE = GEM_RE
@@ -117,7 +117,7 @@ def score_washout_history(
     micro_ok, purity = micro_purity(micro_row)
     if not micro_ok:
         return None
-    if micro_row is None and not (0.8 - 1e-12 <= d1_ratio <= 6.0 + 1e-12):
+    if not (0.8 - 1e-12 <= d1_ratio <= 6.0 + 1e-12):
         return None
     vol_cap, min_cpos = vol_cap_and_min_cpos(d1_ratio)
     if vol_ratio_d1 > vol_cap + 1e-12 or cpos < min_cpos - 1e-12:
@@ -138,14 +138,30 @@ def score_washout_history(
     }
 
 
-def washout_plan(v: dict, prev_low: float | None) -> dict | None:
+def washout_plan(v: dict, prev_low: float | None, *, d_low: float | None = None) -> dict | None:
     close, raw_close, ma5 = v.get("close"), v.get("raw_close"), v.get("ma5")
     factor = ratio(raw_close, close)
     if not (factor and finite(ma5, positive=True)):
         return None
     support = ma5 * factor
     d1_low_raw = prev_low * factor if finite(prev_low, positive=True) else None
-    stop_price, stop_basis, floor_applied = dip_stop_price(support, {"D-1首板最低价": d1_low_raw})
+    if finite(d_low, positive=True):
+        d_low_raw = float(d_low) * factor
+    elif finite(v.get("raw_low"), positive=True):
+        d_low_raw = float(v["raw_low"])
+    elif finite(v.get("low"), positive=True):
+        d_low_raw = float(v["low"]) * factor
+    else:
+        d_low_raw = None
+    stop_price, stop_basis, floor_applied = dip_stop_price(
+        support,
+        {
+            "MA5下方3%": support * 0.97,
+            "D-1首板最低价": d1_low_raw,
+            "D日最低价下方1%": d_low_raw * 0.99 if d_low_raw is not None else None,
+        },
+        floor_ratio=0.93,
+    )
     return {
         "track": "W",
         "reference_prices": {"reference": support, "close": raw_close},

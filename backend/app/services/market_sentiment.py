@@ -15,6 +15,8 @@ import polars as pl
 VERSION = "market-sentiment-v1"
 INPUT_VERSION = "market-sentiment-inputs-v1"
 MIN_SAMPLE = 10
+QUANTILE_WINDOW = 120
+QUANTILE_MIN_SAMPLES = 40
 COHORTS = {
     "previous_limit_up": ("signal_limit_up", "previous_limit_up_premium"),
     "previous_broken": ("signal_broken_limit_up", "previous_broken_performance"),
@@ -22,7 +24,27 @@ COHORTS = {
 
 
 def _number(value):
-    return value if isinstance(value, (int, float)) and math.isfinite(value) else None
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+
+
+def _quantile(values: list[float], p: float) -> float:
+    ordered = sorted(values)
+    n = len(ordered)
+    if n == 1:
+        return ordered[0]
+    pos = p * (n - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return ordered[lo]
+    return ordered[lo] + (pos - lo) * (ordered[hi] - ordered[lo])
+
+
+def _cold_start_scale(change_valid_count) -> float:
+    val = _number(change_valid_count)
+    if val is None or val <= 0:
+        return 1.0
+    return min(1.8, max(0.5, float(val) / 4500.0))
 
 
 def _and(*values):
@@ -83,7 +105,22 @@ def classify_sentiment(row: dict, prior_rows: list[dict]) -> dict:
          if complete and pool is not None and pool >= MIN_SAMPLE
          and row.get("sentiment_inputs_version") == INPUT_VERSION
          and row.get("previous_trade_date") is not None else None)
-    prior = sorted((r for r in prior_rows if str(r["date"]) < as_of), key=lambda r: str(r["date"]))[-5:]
+    all_prior = sorted((r for r in prior_rows if str(r["date"]) < as_of), key=lambda r: str(r["date"]))
+    prior = all_prior[-5:]
+    complete_prior = [
+        r for r in all_prior
+        if r.get("is_complete_day") is True
+        and r.get("method_version") == row.get("method_version")
+        and r.get("exclude_st") == row.get("exclude_st")
+    ][-QUANTILE_WINDOW:]
+    lu_hist = [val for r in complete_prior if (val := _number(r.get("limit_up"))) is not None]
+    if len(lu_hist) >= QUANTILE_MIN_SAMPLES:
+        medium_thresh = _quantile(lu_hist, 0.40)
+        high_thresh = _quantile(lu_hist, 0.70)
+    else:
+        scale = _cold_start_scale(row.get("change_valid_count"))
+        medium_thresh = round(40 * scale)
+        high_thresh = round(60 * scale)
     chain = [*prior, row]
     consecutive = len(prior) == 5 and all(
         str(current.get("previous_trade_date")) == str(previous["date"])
@@ -154,9 +191,9 @@ def classify_sentiment(row: dict, prior_rows: list[dict]) -> dict:
         loss_effect_trend = "converging"
     else:
         loss_effect_trend = "neutral"
-    heat = "unknown" if n is None else "high" if n >= 60 else "medium" if n >= 40 else "low"
+    heat = "unknown" if n is None else "high" if n >= high_thresh else "medium" if n >= medium_thresh else "low"
     quality = "unknown" if b is None else "good" if b < .25 else "divergent" if b < .35 else "fragile"
-    hot = _test(n, lambda v: v >= 60)
+    hot = _test(n, lambda v: v >= high_thresh)
     high_b = _test(b, lambda v: v >= .35)
     low_b = _test(b, lambda v: v < .25)
     p_change = votes[2]["change"]
@@ -164,9 +201,9 @@ def classify_sentiment(row: dict, prior_rows: list[dict]) -> dict:
         ("hot_fragile", _and(hot, high_b)),
         ("hot", _and(hot, low_b, _test(p, lambda v: v > 0))),
         ("warm", _and(hot, _test(b, lambda v: .25 <= v < .35))),
-        ("cold", _and(_test(n, lambda v: v < 40), high_b,
+        ("cold", _and(_test(n, lambda v: v < medium_thresh), high_b,
                       _or(_test(p, lambda v: v < 0), _test(j, lambda v: v < .15)))),
-        ("repair", _and(_test(n, lambda v: v < 60), low_b,
+        ("repair", _and(_test(n, lambda v: v < high_thresh), low_b,
                         _test(p_change, lambda v: v >= .005 - 1e-12),
                         None if direction == "unknown" else direction == "improving")),
     ]

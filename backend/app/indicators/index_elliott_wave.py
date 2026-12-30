@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import polars as pl
@@ -72,6 +73,32 @@ def _state(label):
     return dict(zip(("regime", "wave", "pattern"), label, strict=True), manual=False)
 
 
+def _is_benign_pullback(
+    seq: list[Pivot],
+    label: tuple[str, str, str],
+    close: float,
+    ma20: float | None,
+) -> bool:
+    """实时 causal 良性回踩判定：确认上升 5 浪或 3 浪后的首段单腿浅回调（<=50%）且站稳 MA20。"""
+    if label[0] != "下杀" or label[2] != "锯齿":
+        return False
+    if ma20 is None or not math.isfinite(ma20) or close < ma20 - 1e-12:
+        return False
+    if len(seq) < 2 or not seq[-2].high or seq[-1].high:
+        return False
+    if len(seq) >= 7 and impulse(seq[-7:-1]) and label == ("下杀", "A", "锯齿"):
+        p_low, p_high = seq[-7].price, seq[-2].price
+    elif len(seq) >= 5 and impulse(seq[-5:-1]):
+        p_low, p_high = seq[-5].price, seq[-2].price
+    else:
+        return False
+    if p_high <= p_low:
+        return False
+    current_low = seq[-1].price
+    retrace = (p_high - current_low) / (p_high - p_low)
+    return retrace <= 0.50 + 1e-12
+
+
 def index_elliott_wave(bars: pl.DataFrame) -> list[dict]:
     """Process one consecutive formal OHLC series. Only confirmed legs receive retrospective labels."""
     if bars.is_empty():
@@ -90,9 +117,13 @@ def index_elliott_wave(bars: pl.DataFrame) -> list[dict]:
     def boxed(day):
         return any(start <= day and (end is None or day < end) for start, end in intervals)
 
-    atrs = compute_indicators(
-        bars.with_columns(pl.lit("index").alias("symbol")), needed={"atr_14"}, assume_sorted=True
-    )["atr_14"].to_list()
+    indicators = compute_indicators(
+        bars.with_columns(pl.lit("index").alias("symbol")),
+        needed={"atr_14", "ma20"},
+        assume_sorted=True,
+    )
+    atrs = indicators["atr_14"].to_list()
+    ma20s = indicators["ma20"].to_list()
     highs, lows = bars["high"].to_list(), bars["low"].to_list()
 
     def next_candidate(pivot, through):
@@ -142,16 +173,30 @@ def index_elliott_wave(bars: pl.DataFrame) -> list[dict]:
                 confirmed_pivot = candidate.price
                 rows[candidate.index].update(pivot=candidate.price, confirmed_at=day)
                 candidate = next_candidate(candidate, i)
-        label = _state(classify([*points[-11:], candidate], boxed(day))) if points else None
+        is_boxed = boxed(day)
         if reversal and day in breaks:
             broken_level, break_index = breaks[day], i
+        is_broken_active = False
         if broken_level is not None:
             if close >= broken_level or i - break_index > 20:
                 broken_level = None
-            elif day in breaks or (label and label["regime"] == "下杀"):
-                label = _state(
-                    ("下杀", label["wave"] if label and label["wave"] in "ABC" else "A", "破位")
-                )
+            else:
+                is_broken_active = True
+        label = None
+        if points:
+            seq = [*points[-11:], candidate]
+            raw_label = classify(seq, is_boxed)
+            if (
+                not is_boxed
+                and not is_broken_active
+                and _is_benign_pullback(seq, raw_label, close, ma20s[i])
+            ):
+                raw_label = ("横盘", "A", "良性回踩")
+            label = _state(raw_label)
+        if is_broken_active and (day in breaks or (label and label["regime"] == "下杀")):
+            label = _state(
+                ("下杀", label["wave"] if label and label["wave"] in "ABC" else "A", "破位")
+            )
         rows.append(
             {
                 **bar,

@@ -13,7 +13,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from app.indicators.abnormal_rules import VERSION as ABNORMAL_RULE_VERSION
-from app.market_time import cn_now
+from app.market_time import cn_now, cn_today
 from app.services.evening_report_archive import (
     ATTEMPT_RETENTION_DAYS,
     AUDIT_RETENTION_DAYS,
@@ -222,14 +222,26 @@ class EveningReportStore:
         with _LOCK:
             previous_entries: list[dict] = []
             if self._path(day).exists():
+                prior = read_json(self._path(day))
+                prior_entries = (
+                    [item for item in prior['versions'] if isinstance(item, dict)]
+                    if isinstance(prior, dict) and isinstance(prior.get('versions'), list)
+                    else []
+                )
+                prior_head = prior_entries[0] if prior_entries else None
                 if not overwrite:
                     report = self.get(day)
-                    if report is None:
+                    if report is not None:
+                        return report
+                    is_same_day_legacy_policy = (
+                        date.fromisoformat(day) == cn_today()
+                        and isinstance(prior_head, dict)
+                        and isinstance(prior_head.get('selection_policy_version'), str)
+                        and prior_head.get('selection_policy_version') != SELECTION_POLICY_VERSION
+                    )
+                    if not is_same_day_legacy_policy:
                         raise ValueError('该日已发布，定稿口径不符或归档无法读取，保留原件')
-                    return report
-                prior = read_json(self._path(day))
-                if isinstance(prior, dict) and isinstance(prior.get('versions'), list):
-                    previous_entries = [item for item in prior['versions'] if isinstance(item, dict)]
+                previous_entries = prior_entries
             if payload.get('selection_policy_version', SELECTION_POLICY_VERSION) != SELECTION_POLICY_VERSION:
                 raise ValueError('只能发布现行选股规则的晚报')
             report = {**payload, 'selection_policy_version': SELECTION_POLICY_VERSION, 'date': day, 'mode': 'live', 'status': 'published',

@@ -10,6 +10,7 @@ from app.services.abnormal_moves import abnormal_risk_notes
 from app.services.evening_report_audit import annotate_audit
 from app.services.evening_report_branch import rank_branches
 from app.services.evening_report_consolidation import (
+    extract_hot_concept_symbols,
     finalize_consolidation_watch,
     select_consolidation_watch,
 )
@@ -299,6 +300,7 @@ def apply_observation(inputs, calendar, cancel):
         str_prices,
         calendar,
         halts,
+        branches=branches,
         groups=groups,
         records=records,
         all_rows=rows,
@@ -319,6 +321,7 @@ def _build_consolidation_watch(
     calendar: list[str],
     halts,
     *,
+    branches: dict,
     groups,
     records: dict[str, dict],
     all_rows: list[dict],
@@ -328,6 +331,23 @@ def _build_consolidation_watch(
     dump_today: dict[str, list[str]],
     cancel,
 ) -> dict:
+    hot_concept_symbols = extract_hot_concept_symbols(
+        branches.get("facts"), branches.get("members"), calendar, inputs.trade_date,
+    )
+    identity_scores: dict[str, float | None] = {}
+    history_df = branches.get("history")
+    if history_df is not None and not history_df.is_empty() and "identity_score" in history_df.columns:
+        hist_today = ensure_str_date(history_df).filter(pl.col("date") == inputs.trade_date)
+        for sym, score in hist_today.select("symbol", "identity_score").iter_rows():
+            if finite(score):
+                identity_scores[str(sym)] = float(score)
+    for sym, rec in records.items():
+        obs = rec["observation"]
+        if obs.get("primary_branch") is None:
+            continue
+        vals = obs.get("values") or {}
+        eff = vals.get("effective_identity_score")
+        identity_scores[sym] = float(eff) if finite(eff) else None
     raw_watch = select_consolidation_watch(
         str_prices,
         inputs.metadata,
@@ -335,6 +355,8 @@ def _build_consolidation_watch(
         halts,
         trade_date=inputs.trade_date,
         groups=groups,
+        hot_concept_symbols=hot_concept_symbols,
+        identity_scores=identity_scores,
         cancel_check=cancel,
     )
     selected_pool_map = {

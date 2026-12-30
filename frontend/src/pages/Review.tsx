@@ -734,11 +734,11 @@ export function Review() {
             </div>
           )}
 
-          {/* 无 v4 晚报降级提示 */}
+          {/* 无晚报降级提示 */}
           {pipelineArchive && (pipelineArchive.degraded_without_evening_report || !pipelineArchive.evening_report_available) && (
             <div className="flex items-center gap-2 rounded-btn border border-warning/35 bg-warning/10 px-3 py-2 text-xs text-warning">
               <AlertTriangle className="h-4 w-4 shrink-0" />
-              <span>目标日尚未发布 v4 晚报定稿，环节 3–4 已按盘眼与主线快照降级研判（缺少的个股预期差字段置空）。</span>
+              <span>目标日尚未发布现行晚报定稿，环节 3–4 已按盘眼与主线快照降级研判（缺少的个股预期差字段置空）。</span>
             </div>
           )}
 

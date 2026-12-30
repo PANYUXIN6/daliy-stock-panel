@@ -63,6 +63,12 @@ DataFactId = Literal[
     "attack_mainline_2d",
     "previous_view",
     "evening_report",
+    "ecology_samples_ready",
+    "branch_mid_health_ready",
+    "branch_seal_order_ready",
+    "branch_catalysts_ready",
+    "core_expectation_metrics_ready",
+    "core_5d_trajectory_ready",
 ]
 
 STAGE_IDS: tuple[StageId, ...] = (
@@ -353,6 +359,85 @@ def _check_evening_report(data_slice: dict[str, Any]) -> bool:
     return data_slice.get("evening_report_available") is True
 
 
+def _check_ecology_samples_ready(data_slice: dict[str, Any]) -> bool:
+    samples = data_slice.get("samples")
+    return isinstance(samples, list) and len(samples) > 0
+
+
+def _check_branch_mid_health_ready(data_slice: dict[str, Any]) -> bool:
+    branches = data_slice.get("top_branches")
+    return (
+        isinstance(branches, list)
+        and len(branches) > 0
+        and all(isinstance(b, dict) and isinstance(b.get("mid_health"), dict) for b in branches)
+    )
+
+
+def _check_branch_seal_order_ready(data_slice: dict[str, Any]) -> bool:
+    branches = data_slice.get("top_branches")
+    return (
+        isinstance(branches, list)
+        and len(branches) > 0
+        and all(isinstance(b, dict) and b.get("seal_sequence") is not None for b in branches)
+    )
+
+
+def _check_branch_catalysts_ready(data_slice: dict[str, Any]) -> bool:
+    top_branches = data_slice.get("top_branches")
+    if not isinstance(top_branches, list) or not top_branches:
+        return False
+    nc = data_slice.get("news_catalyst")
+    if not isinstance(nc, dict):
+        return False
+    branches_map = nc.get("branches")
+    if not isinstance(branches_map, dict):
+        return False
+    for br in top_branches[:5]:
+        if not isinstance(br, dict):
+            return False
+        sid = str(br.get("sector_id") or "")
+        entry = branches_map.get(sid)
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("status") == "fetch_unavailable":
+            return False
+        covered = entry.get("covered_leaders")
+        total = entry.get("total_leaders")
+        if not (_is_int(covered) and _is_int(total) and covered == total):
+            return False
+    return True
+
+
+def _check_core_expectation_metrics_ready(data_slice: dict[str, Any]) -> bool:
+    if (
+        data_slice.get("evening_report_available") is False
+        or data_slice.get("degraded_without_evening_report") is True
+    ):
+        return False
+    stocks = data_slice.get("stocks")
+    if not isinstance(stocks, list) or not stocks:
+        return False
+    return any(
+        isinstance(s, dict)
+        and isinstance(s.get("remaining_abnormal_headroom"), dict)
+        and _is_finite_num(s.get("beta_pos"))
+        and _is_finite_num(s.get("beta_neg"))
+        for s in stocks
+    )
+
+
+def _check_core_5d_trajectory_ready(data_slice: dict[str, Any]) -> bool:
+    stocks = data_slice.get("stocks")
+    if not isinstance(stocks, list) or not stocks:
+        return False
+    return all(
+        isinstance(s, dict)
+        and isinstance(s.get("recent_5d"), list)
+        and len(s["recent_5d"]) > 0
+        for s in stocks
+    )
+
+
 _INDEX_ONLY: tuple[StageId, ...] = ("index_style",)
 
 DATA_FACT_REGISTRY: dict[DataFactId, DataFactSpec] = {
@@ -417,8 +502,34 @@ DATA_FACT_REGISTRY: dict[DataFactId, DataFactSpec] = {
         "缺少上一交易日第一步观点，跳过前日观点回检",
     ),
     "evening_report": DataFactSpec(
-        "evening_report", "当日正式v4晚报定稿", STAGE_IDS, _check_evening_report,
-        "当日无正式 v4 晚报定稿，当前基于降级切片判断",
+        "evening_report", "当日正式晚报定稿", STAGE_IDS, _check_evening_report,
+        "当日无正式晚报定稿，当前基于降级切片判断",
+    ),
+    "ecology_samples_ready": DataFactSpec(
+        "ecology_samples_ready", "异动与绕异动样本反馈", ("abnormal_ecology",), _check_ecology_samples_ready,
+        "缺少近期进异动/绕异动样本反馈，禁止确认市场生态体制切换或新标杆成型",
+    ),
+    "branch_mid_health_ready": DataFactSpec(
+        "branch_mid_health_ready", "分支中位股健康度指标", ("branch_verdict",), _check_branch_mid_health_ready,
+        "缺少分支中位股健康度指标，禁止以中位崩塌为依据证伪主线",
+    ),
+    "branch_seal_order_ready": DataFactSpec(
+        "branch_seal_order_ready", "分支盘中首封先后序", ("branch_verdict",), _check_branch_seal_order_ready,
+        "缺少当日分支盘中首封时序数据，禁止判断先封领涨与后排跟风先后顺序",
+    ),
+    "branch_catalysts_ready": DataFactSpec(
+        "branch_catalysts_ready", "分支领涨股公告催化快照", ("branch_verdict",), _check_branch_catalysts_ready,
+        "分支领涨股近 5 日公告催化覆盖不全，不得断言分支无公告催化或凭空假设利好/利空消息",
+    ),
+    "core_expectation_metrics_ready": DataFactSpec(
+        "core_expectation_metrics_ready", "核心股异动空间与顺逆风指标", ("core_expectation",),
+        _check_core_expectation_metrics_ready,
+        "缺少核心股异动剩余空间与顺逆风 Beta 指标，禁止进行三核异动不对称约束交叉证伪",
+    ),
+    "core_5d_trajectory_ready": DataFactSpec(
+        "core_5d_trajectory_ready", "核心股近5日量价轨迹", ("core_expectation",),
+        _check_core_5d_trajectory_ready,
+        "缺少核心股近 5 日量价轨迹序列，禁止仅凭单日截面推断连续趋势或分歧演化",
     ),
 }
 
@@ -558,12 +669,16 @@ _INITIAL_SEED_SPECS: tuple[dict[str, Any], ...] = (
         "title": "护盘失真与止跌 K 次日确认",
         "condition": "上证站上 5 日线但创业板持续弱于 5 日线，或下跌通道出现单日深 V 反抽时",
         "principle": "上证失真看创业板与 5 日线；单边下跌中深 V 默认仅修正斜率，次日缩量走弱即证伪。",
-        "invalidation_condition": "",
+        "invalidation_condition": "创业板同步站稳 5 日线且次日放量收阳反包、市场下跌面明显收窄时，护盘失真或斜率修正判断失效。",
         "verification_status": "unassessed",
         "revision": 1,
         "enabled": True,
         "source_note": "内置初始记忆卡",
-        "data_requirements": None,
+        "data_requirements": {
+            "all_of": ["sh_daily_2d", "cyb_daily_2d"],
+            "any_of": [],
+            "optional": ["breadth_2d"],
+        },
         "updated_at": _SEED_UPDATED_AT,
     },
     {
@@ -572,12 +687,16 @@ _INITIAL_SEED_SPECS: tuple[dict[str, Any], ...] = (
         "title": "红利平推的存量失血镜像",
         "condition": "银行、煤炭、公用事业、石油石化、交通运输等防御权重走高，伴随缩量或大容量成长趋势池走弱时",
         "principle": "防御权重走高若伴随缩量及大容量成长趋势池负反馈，定性为被动避险对冲而非风险偏好回暖。",
-        "invalidation_condition": "",
+        "invalidation_condition": "两市放量突破 20 日均额且大容量成长趋势池同步走强、赚钱效应扩散时，存量避险失血定性失效。",
         "verification_status": "unassessed",
         "revision": 1,
         "enabled": True,
         "source_note": "内置初始记忆卡",
-        "data_requirements": None,
+        "data_requirements": {
+            "all_of": ["sh_daily_2d"],
+            "any_of": [],
+            "optional": ["market_amount_20d", "breadth_2d"],
+        },
         "updated_at": _SEED_UPDATED_AT,
     },
     {
@@ -586,12 +705,16 @@ _INITIAL_SEED_SPECS: tuple[dict[str, Any], ...] = (
         "title": "推仓三要素缺一不重仓",
         "condition": "评估市场周期基准、进攻节奏与仓位上限时",
         "principle": "仅在节点 × 主线 × 核心共振时推仓；无节点无主线期只围绕高地位独立核心局部交易。",
-        "invalidation_condition": "",
+        "invalidation_condition": "节点信号、连续主线扩散与核心领涨反馈三要素同时成立且无极端亏钱反证时，控仓限制解除。",
         "verification_status": "unassessed",
         "revision": 1,
         "enabled": True,
         "source_note": "内置初始记忆卡",
-        "data_requirements": None,
+        "data_requirements": {
+            "all_of": ["sh_daily_2d"],
+            "any_of": [],
+            "optional": ["attack_mainline_2d", "breadth_2d", "evening_report"],
+        },
         "updated_at": _SEED_UPDATED_AT,
     },
     {
@@ -600,12 +723,16 @@ _INITIAL_SEED_SPECS: tuple[dict[str, Any], ...] = (
         "title": "异动标杆试错与模仿切换",
         "condition": "对比近窗口进异动组反馈与绕异动标杆表现、研判投机风格时",
         "principle": "观察进异动组死亡率与首只绕异动赚钱标杆；抱团风格成型后会弱化板块后排效应，核心间呈半独立运行。",
-        "invalidation_condition": "",
+        "invalidation_condition": "监管尺度逆转或原标杆股连续大面跌停导致模仿效应中止时，原异动生态体制判断失效。",
         "verification_status": "unassessed",
         "revision": 1,
         "enabled": True,
         "source_note": "内置初始记忆卡",
-        "data_requirements": None,
+        "data_requirements": {
+            "all_of": ["ecology_samples_ready"],
+            "any_of": [],
+            "optional": ["evening_report"],
+        },
         "updated_at": _SEED_UPDATED_AT,
     },
     {
@@ -614,12 +741,16 @@ _INITIAL_SEED_SPECS: tuple[dict[str, Any], ...] = (
         "title": "中位股亏钱效应证伪主线",
         "condition": "按主线观察的热门分支出现中位股高大面率、明显负反馈或中位崩塌降级时",
         "principle": "按主线观察的新题材若出现中位股巨大亏钱效应，立即降级为轮动一波流做法，砍中后排只留最高地位核心。",
-        "invalidation_condition": "",
+        "invalidation_condition": "分支中位股次日反包修复、晋级率回升且无批量核按钮跌停时，主线证伪降级结论失效。",
         "verification_status": "unassessed",
         "revision": 1,
         "enabled": True,
         "source_note": "内置初始记忆卡",
-        "data_requirements": None,
+        "data_requirements": {
+            "all_of": ["branch_mid_health_ready"],
+            "any_of": [],
+            "optional": ["branch_seal_order_ready", "branch_catalysts_ready", "evening_report"],
+        },
         "updated_at": _SEED_UPDATED_AT,
     },
     {
@@ -628,15 +759,21 @@ _INITIAL_SEED_SPECS: tuple[dict[str, Any], ...] = (
         "title": "三核异动不对称约束交叉证伪",
         "condition": "同方向核心股横向比较剩余异动空间、前日绕异动次日表现与顺逆风强弱时",
         "principle": "同方向核心股中，无异动者不卡位反走弱 + 绕过异动者不加速反分歧 + 受异动者跟跌不跟涨，即判定板块进攻合力瓦解。",
-        "invalidation_condition": "",
+        "invalidation_condition": "无异动核心主动放量卡位封板、绕异动标杆次日延续加速且受限核心抗跌企稳时，合力瓦解判断失效。",
         "verification_status": "unassessed",
         "revision": 1,
         "enabled": True,
         "source_note": "内置初始记忆卡",
-        "data_requirements": None,
+        "data_requirements": {
+            "all_of": ["core_expectation_metrics_ready"],
+            "any_of": [],
+            "optional": ["core_5d_trajectory_ready", "evening_report"],
+        },
         "updated_at": _SEED_UPDATED_AT,
     },
 )
+
+_SEED_BY_ID: dict[str, dict[str, Any]] = {spec["id"]: spec for spec in _INITIAL_SEED_SPECS}
 
 
 def _base_dir(data_dir: Path | None = None) -> Path:
@@ -649,6 +786,30 @@ def memories_path(data_dir: Path | None = None) -> Path:
 
 def default_seed_cards() -> list[MemoryCard]:
     return [MemoryCard.model_validate(spec) for spec in _INITIAL_SEED_SPECS]
+
+
+def _backfill_builtin_cards(cards: list[MemoryCard]) -> tuple[list[MemoryCard], bool]:
+    """对 revision==1 且 data_requirements is None 的内置 M01-M06 原位幂等补齐反证与依赖，不升 revision 且保留原 enabled。"""
+    changed = False
+    out: list[MemoryCard] = []
+    for card in cards:
+        seed = _SEED_BY_ID.get(card.id)
+        if seed is not None and card.revision == 1 and card.data_requirements is None:
+            seed_reqs = seed.get("data_requirements")
+            reqs_obj = CardDataRequirements.model_validate(seed_reqs) if seed_reqs is not None else None
+            invalidation = card.invalidation_condition.strip() or str(seed.get("invalidation_condition") or "")
+            out.append(
+                card.model_copy(
+                    update={
+                        "invalidation_condition": invalidation,
+                        "data_requirements": reqs_obj,
+                    }
+                )
+            )
+            changed = True
+        else:
+            out.append(card)
+    return out, changed
 
 
 def _now_iso() -> str:
@@ -687,6 +848,7 @@ def _read_state_readonly(path: Path) -> tuple[bool, list[MemoryCard]]:
             cards.append(MemoryCard.model_validate(item))
         except ValidationError:
             logger.warning("跳过格式无效的记忆卡记录: %r", item)
+    cards, _ = _backfill_builtin_cards(cards)
     return seeded, cards
 
 
@@ -899,13 +1061,14 @@ def select_stage_memories(
 
 
 def ensure_seeded(data_dir: Path | None = None) -> bool:
-    """在 collector 首次写盘或流水线运行时将 6 张初始种子卡原子落盘。"""
+    """在 collector 首次写盘或流水线运行时将 6 张初始种子卡原子落盘，并原位幂等补齐旧版 M01-M06 依赖与反证。"""
     base = _base_dir(data_dir)
     path = memories_path(base)
     wrote = False
     with path_lock(path):
         seeded, cards, existed = _read_state_strict(path)
-        if not existed or not seeded:
+        cards, backfilled = _backfill_builtin_cards(cards)
+        if not existed or not seeded or backfilled:
             _write_cards_locked(path, cards)
             wrote = True
     if wrote:

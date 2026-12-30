@@ -14,6 +14,7 @@ from app.services import (
     dragon_tiger,
     recap_memories,
     recap_pipeline,
+    recap_scorecard,
     recap_slices,
 )
 from app.services.ai_credit_stream import (
@@ -243,14 +244,38 @@ def get_recap_pipeline_archive(
     request: Request,
     date: str | None = Query(default=None, description="目标交易日 YYYY-MM-DD，缺省取最新归档日"),
 ):
-    """只读读取指定日期或最新日期的四步复盘归档（全部已登录用户可见）。"""
+    """只读读取指定日期或最新日期的四步复盘归档（全部已登录用户可见，附带当日核销记录）。"""
     data_dir = request.app.state.repo.store.data_dir
     target = _parse_iso_date(date, field_name="date") if date else None
     archive = recap_pipeline.get_archive(data_dir, target)
     if archive is None:
         resolved_date = target or recap_slices.resolve_default_as_of(data_dir)
         return {"status": "not_run", "date": resolved_date}
-    return {"status": "ok", "archive": archive}
+    archive_date = str(archive.get("as_of") or target or "")
+    day_scorecard = recap_scorecard.get_day_scorecard(data_dir, archive_date) if archive_date else None
+    return {"status": "ok", "archive": archive, "scorecard": day_scorecard}
+
+
+@router.get("/pipeline/scorecard")
+def get_recap_pipeline_scorecard(
+    request: Request,
+    date: str | None = Query(default=None, description="复盘目标日 YYYY-MM-DD，缺省返回完整核销台账"),
+):
+    """只读读取四步复盘零 LLM 客观核销台账（全部已登录用户可见）。"""
+    data_dir = request.app.state.repo.store.data_dir
+    if date:
+        iso = _parse_iso_date(date, field_name="date")
+        return {
+            "status": "ok",
+            "date": iso,
+            "scorecard": recap_scorecard.get_day_scorecard(data_dir, iso),
+        }
+    return recap_scorecard.load_scorecard(data_dir) or {
+        "version": recap_scorecard.SCORECARD_VERSION,
+        "updated_at": None,
+        "days": {},
+        "memory_stats": {},
+    }
 
 
 @router.get("/pipeline/dates")
@@ -291,9 +316,14 @@ def list_recap_memories(
     request: Request,
     stage: StageId | None = None,
 ):
-    """只读列出全局长期记忆卡（文件缺失时内存返回 6 张默认种子卡且绝不写盘）。"""
+    """只读列出全局长期记忆卡（文件缺失时内存返回 6 张默认种子卡且绝不写盘，附当前 revision 客观胜率）。"""
     data_dir = request.app.state.repo.store.data_dir
-    return recap_memories.list_memories(data_dir, stage=stage)
+    result = recap_memories.list_memories(data_dir, stage=stage)
+    stats_map = recap_scorecard.get_memory_stats(data_dir)
+    for card in result["cards"]:
+        key = f"{card['id']}@r{card.get('revision', 1)}"
+        card["memory_stats"] = stats_map.get(key)
+    return result
 
 
 @router.post("/memories", status_code=201)

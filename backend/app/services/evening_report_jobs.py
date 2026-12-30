@@ -449,7 +449,17 @@ async def _queue_tracking(repo, day: str) -> dict | None:
         def check():
             progress('evening_tracking', 30, '记录观察历史并更新到期价格表现…', skip_log=True)
 
-        return lambda: refresh_after_publication(data_dir, day, cancel_check=check, request_key=key)
+        def run():
+            result = refresh_after_publication(data_dir, day, cancel_check=check, request_key=key)
+            try:
+                from app.services import recap_scorecard
+
+                recap_scorecard.sync_scorecard(data_dir, day)
+            except Exception:  # noqa: BLE001 - 核销台账失败只记日志，不阻断晚报回看任务
+                logger.warning('盘后复盘核销台账同步失败(%s)', day, exc_info=True)
+            return result
+
+        return run
 
     try:
         return await job_runner.submit_job(repo, None, make_run, request_key=key,

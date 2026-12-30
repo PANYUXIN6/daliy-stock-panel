@@ -277,16 +277,20 @@ def test_stage3_and_stage4_with_v4_evening_report_and_degraded_fallback(tmp_path
             }),
         )
 
-    # 先测无 v4 晚报的降级路径（仅 mainline_history）
+    # 先测无晚报的降级路径（仅 mainline_history）
     s3_deg, meta3 = recap_slices.build_stage_slice(tmp_path, as_of, "branch_verdict")
     assert meta3["degraded_without_evening_report"] is True
     assert s3_deg["degraded_without_evening_report"] is True
-    assert s3_deg["news_catalyst"] is None
+    assert isinstance(s3_deg["news_catalyst"], dict)
+    assert s3_deg["news_catalyst"]["ext_news_enabled"] is False
+    assert s3_deg["previous_scorecard"] == {"available": False, "recent_days": []}
+    assert all(b["seal_sequence"] is None and b["prev_seal_sequence"] is None for b in s3_deg["top_branches"])
     assert s3_deg["avg_top5_consecutive_days_20d"] == 3.0  # (4 + 2) / 2
     s4_deg, meta4 = recap_slices.build_stage_slice(tmp_path, as_of, "core_expectation")
     assert meta4["degraded_without_evening_report"] is True
     assert s4_deg["stocks"]
     assert all(row["bypass_stalled"] is None and row["beta_pos"] is None for row in s4_deg["stocks"])
+    assert all(isinstance(row["recent_5d"], list) and len(row["recent_5d"]) >= 1 for row in s4_deg["stocks"])
 
     # 发布正式 v4 晚报后再测正常路径
     report_payload = {
@@ -339,7 +343,10 @@ def test_stage3_and_stage4_with_v4_evening_report_and_degraded_fallback(tmp_path
 
     s3_ok, meta3_ok = recap_slices.build_stage_slice(tmp_path, as_of, "branch_verdict")
     assert meta3_ok == {"evening_report_available": True, "degraded_without_evening_report": False}
-    assert s3_ok["news_catalyst"] is None
+    assert isinstance(s3_ok["news_catalyst"], dict)
+    assert s3_ok["news_catalyst"]["coverage_status"] == "cached_only"
+    assert s3_ok["news_catalyst"]["branches"]["S1"]["status"] == "fetch_unavailable"
+    assert s3_ok["previous_scorecard"] == {"available": False, "recent_days": []}
     assert len(s3_ok["branch_mid_collapse"]) == 1
     assert s3_ok["branch_mid_collapse"][0]["symbol"] == "000002.SZ"
     b_map = {b["sector_id"]: b for b in s3_ok["top_branches"]}
@@ -353,6 +360,9 @@ def test_stage3_and_stage4_with_v4_evening_report_and_degraded_fallback(tmp_path
     assert set(s4_ok["stocks"][0]["related_branches"]) == {"AI算力", "机器人"}
     assert s4_ok["stocks"][1]["bypass_stalled"] is True
     assert s4_ok["stocks"][1]["asymmetric_weakness"] is True
+    assert len(s4_ok["stocks"][0]["recent_5d"]) == 2
+    assert s4_ok["stocks"][0]["recent_5d"][-1][0] == as_of
+    assert s4_ok["stocks"][0]["recent_5d"][-1][4] == 3
 
 
 def test_stage2_multi_day_dodge_ranked_in_top10_and_halted_days_return_none(tmp_path, monkeypatch):
@@ -715,3 +725,106 @@ def test_resolve_default_as_of_aligns_three_sources_and_ignores_invalid_or_futur
     assert recap_slices.resolve_default_as_of(tmp_path) == "2026-11-27"
     meta = recap_slices.check_slice_availability(tmp_path, "2026-11-27")
     assert meta == {"evening_report_available": False, "degraded_without_evening_report": True}
+
+
+def test_stage3_seal_sequence_and_previous_scorecard_cold_start_and_settled(tmp_path):
+    from app.services import limit_up_micro, recap_scorecard
+
+    days = _make_weekdays(date(2026, 10, 20), 6)
+    as_of, prev_day = days[-1], days[-2]
+    _setup_calendar(tmp_path, days)
+
+    store = EveningReportStore(tmp_path)
+    store.save_readiness(as_of, {
+        "complete": True,
+        "classifications": [{
+            "kind": "concept",
+            "memberships": [
+                *[{"symbol": f"00000{i}.SZ", "sector_id": "S1", "sector_name": "AI算力"} for i in range(1, 8)],
+                {"symbol": "000010.SZ", "sector_id": "S2", "sector_name": "机器人"},
+            ],
+        }],
+    })
+    store.save(as_of, {
+        "trade_date": as_of,
+        "selection_policy_version": SELECTION_POLICY_VERSION,
+        "branches": [
+            {"id": "S1", "name": "AI算力", "rank": 1, "score": 90.0, "is_persistent": True, "dims": {}, "mid_health": {"mid_big_loss_rate": 0.1}},
+            {"id": "S2", "name": "机器人", "rank": 2, "score": 70.0, "is_persistent": False, "dims": {}, "mid_health": {"mid_big_loss_rate": 0.2}},
+        ],
+        "selected": ["000001.SZ"],
+        "records": [],
+        "audit": {},
+    }, {"stock_generation": "g1", "cutoff": "16:00"})
+
+    _write_parquet(
+        tmp_path / "instruments" / "instruments.parquet",
+        pl.DataFrame({
+            "symbol": [f"00000{i}.SZ" for i in range(1, 8)] + ["000010.SZ"],
+            "name": [f"算力股{i}" for i in range(1, 8)] + ["机器股10"],
+        }),
+    )
+
+    # 当日 limit_up_micro 分区存在：S1 有 7 只封板股（验证按 first_seal_time 升序截断前 6），S2 无封板股（应为 []）
+    times = ["09:45", "09:31", "10:15", "09:35", "11:00", "09:50", "13:05"]
+    _write_parquet(
+        limit_up_micro.micro_path(tmp_path, as_of),
+        pl.DataFrame([
+            {
+                "symbol": f"00000{i}.SZ",
+                "trade_date": as_of,
+                "first_seal_time": times[i - 1],
+                "open_board_count": 1 if i == 1 else 0,
+            }
+            for i in range(1, 8)
+        ]),
+    )
+    # 写入当日 enriched（含 signal_broken_limit_up，标记 000001.SZ 炸板）
+    _write_parquet(
+        tmp_path / "kline_daily_enriched" / f"date={as_of}" / "part.parquet",
+        pl.DataFrame({
+            "symbol": [f"00000{i}.SZ" for i in range(1, 8)],
+            "date": [date.fromisoformat(as_of)] * 7,
+            "close": [10.0] * 7,
+            "amount": [5e8] * 7,
+            "consecutive_limit_ups": [0, 1, 1, 1, 1, 1, 1],
+            "signal_broken_limit_up": [True, False, False, False, False, False, False],
+            "quote_ts": [None] * 7,
+        }),
+    )
+
+    # 损坏 scorecard.json 时优雅降级
+    sc_path = recap_scorecard.scorecard_path(tmp_path)
+    sc_path.parent.mkdir(parents=True, exist_ok=True)
+    sc_path.write_text("{corrupt", encoding="utf-8")
+
+    s3, _ = recap_slices.build_stage_slice(tmp_path, as_of, "branch_verdict")
+    assert s3["previous_scorecard"] == {"available": False, "recent_days": []}
+    b_map = {b["sector_id"]: b for b in s3["top_branches"]}
+    assert b_map["S1"]["prev_seal_sequence"] is None  # 前日无分区 -> None
+    assert b_map["S2"]["seal_sequence"] == []  # 当日分区存在但分支无封板 -> []
+    seq = b_map["S1"]["seal_sequence"]
+    assert len(seq) == 6
+    assert [x["first_seal_time"] for x in seq] == ["09:31", "09:35", "09:45", "09:50", "10:15", "11:00"]
+    assert seq[0]["name"] == "算力股2"
+    broken_row = next(x for x in seq if x["symbol"] == "000001.SZ")
+    assert broken_row["is_broken"] is True and broken_row["open_board_count"] == 1
+
+    # 写入有效 scorecard.json（4 个历史日：1 个 pending 不入，3 个已核销按最近 3 日回注；当日不入）
+    atomic_json(sc_path, {
+        "version": recap_scorecard.SCORECARD_VERSION,
+        "updated_at": "2026-10-20T16:00:00+08:00",
+        "days": {
+            days[0]: {"d1_due_date": days[1], "d3_due_date": days[3], "cited_memories": {}, "stages": {"index_style": {"verdict": "bullish", "verdict_tag": "偏多", "d1": "hit", "d3": "hit"}, "abnormal_ecology": None, "branch_verdict": [], "core_expectation": []}},
+            days[1]: {"d1_due_date": days[2], "d3_due_date": days[4], "cited_memories": {}, "stages": {"index_style": {"verdict": "defensive_bearish", "verdict_tag": "防御", "d1": "miss", "d3": "neutral"}, "abnormal_ecology": None, "branch_verdict": [], "core_expectation": []}},
+            days[2]: {"d1_due_date": days[3], "d3_due_date": days[5], "cited_memories": {}, "stages": {"index_style": {"verdict": "bullish", "verdict_tag": "多头", "d1": "hit", "d3": "pending"}, "abnormal_ecology": None, "branch_verdict": [], "core_expectation": []}},
+            days[3]: {"d1_due_date": days[4], "d3_due_date": "", "cited_memories": {}, "stages": {"index_style": {"verdict": "range_structural", "verdict_tag": "震荡", "d1": "hit", "d3": "pending"}, "abnormal_ecology": None, "branch_verdict": [], "core_expectation": []}},
+            prev_day: {"d1_due_date": as_of, "d3_due_date": "", "cited_memories": {}, "stages": {"index_style": {"verdict": "bullish", "verdict_tag": "待核销", "d1": "pending", "d3": "pending"}, "abnormal_ecology": None, "branch_verdict": [], "core_expectation": []}},
+            as_of: {"d1_due_date": "", "d3_due_date": "", "cited_memories": {}, "stages": {"index_style": {"verdict": "bullish", "verdict_tag": "当日", "d1": "hit", "d3": "pending"}, "abnormal_ecology": None, "branch_verdict": [], "core_expectation": []}},
+        },
+        "memory_stats": {},
+    })
+    s3_with_sc, _ = recap_slices.build_stage_slice(tmp_path, as_of, "branch_verdict")
+    prev_sc = s3_with_sc["previous_scorecard"]
+    assert prev_sc["available"] is True
+    assert [d["recap_date"] for d in prev_sc["recent_days"]] == [days[3], days[2], days[1]]

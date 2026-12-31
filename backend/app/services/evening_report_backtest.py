@@ -87,7 +87,11 @@ def benchmark_label(indexed, benchmark, day, board):
 
 def price(row, key):
     value = row.get(key)
-    return value if isinstance(value, (float, int)) and isfinite(value) and value > 0 else None
+    return (
+        value
+        if isinstance(value, (float, int)) and not isinstance(value, bool) and isfinite(value) and value > 0
+        else None
+    )
 
 
 def _is_observation_only(obs: dict) -> bool:
@@ -128,12 +132,92 @@ def _clean_minute_day(
     return frame.filter(pred).unique("datetime").sort("datetime")
 
 
+def _daily_adj_ratio(buy_bar: dict, *, adj_ratio: float | None = None) -> float | None:
+    """返回当日原始价 -> as_of 前复权评价系的显式复权乘数 F(T)/F(as_of)。
+
+    严格仅依赖当日确定的公司行为因子或显式 raw/qfq 成对字段，绝不从分钟收盘反推。
+    任何显式提供但非法（None / <= 0 / NaN）的因子或原始价基准均 fail-closed 返回 None。
+    """
+    if adj_ratio is not None:
+        return (
+            float(adj_ratio)
+            if isinstance(adj_ratio, (int, float))
+            and not isinstance(adj_ratio, bool)
+            and isfinite(adj_ratio)
+            and adj_ratio > 0
+            else None
+        )
+    for key in ("adj_ratio", "adj_factor"):
+        if key in buy_bar:
+            return price(buy_bar, key)
+    if "raw_open" in buy_bar:
+        o_qfq, o_raw = price(buy_bar, "open"), price(buy_bar, "raw_open")
+        return (o_qfq / o_raw) if (o_qfq and o_raw) else None
+    if "raw_close" in buy_bar:
+        c_qfq, c_raw = price(buy_bar, "close"), price(buy_bar, "raw_close")
+        return (c_qfq / c_raw) if (c_qfq and c_raw) else None
+    h_qfq, h_raw = price(buy_bar, "high"), price(buy_bar, "raw_high")
+    l_qfq, l_raw = price(buy_bar, "low"), price(buy_bar, "raw_low")
+    if h_qfq and h_raw and l_qfq and l_raw:
+        r_hi, r_lo = h_qfq / h_raw, l_qfq / l_raw
+        if abs(r_hi / r_lo - 1.0) <= 1e-6:
+            return r_hi
+    return None
+
+
+def _resolve_minute_scale(
+    frame: pl.DataFrame,
+    buy_bar: dict,
+    minute_basis: str = "auto",
+    *,
+    adj_ratio: float | None = None,
+) -> float | None:
+    """将分钟K价零穿越折算至 as_of 前复权评价系，无法确定价格基准时 fail-closed 返回 None。
+
+    严禁使用 buy_close / last_min_close 反推比例，避免将 15:00 收盘信息反向注入盘中执行。
+    """
+    if minute_basis == "qfq":
+        return 1.0
+    if minute_basis not in ("raw", "auto"):
+        return None
+    qfq_ratio = _daily_adj_ratio(buy_bar, adj_ratio=adj_ratio)
+    if qfq_ratio is None:
+        return None
+    if minute_basis == "raw":
+        return qfq_ratio
+
+    bar_open = price(buy_bar, "open")
+    min_open_raw = frame["open"][0] if len(frame) > 0 else None
+    min_open = (
+        float(min_open_raw)
+        if isinstance(min_open_raw, (int, float))
+        and not isinstance(min_open_raw, bool)
+        and isfinite(min_open_raw)
+        and min_open_raw > 0
+        else None
+    )
+    if abs(qfq_ratio - 1.0) <= 1e-6:
+        if bar_open is not None and min_open is not None and abs(min_open / bar_open - 1.0) > 0.15:
+            return None
+        return 1.0
+    if bar_open is None or min_open is None:
+        return None
+    err_qfq = abs(min_open / bar_open - 1.0)
+    err_raw = abs((min_open * qfq_ratio) / bar_open - 1.0)
+    if err_qfq == err_raw or min(err_qfq, err_raw) > 0.05:
+        return None
+    return qfq_ratio if err_raw < err_qfq else 1.0
+
+
 def confirm_intraday_5m_entry(
     minute_frame: pl.DataFrame | None,
     symbol: str,
     buy_day: str,
     day_close: float,
-    buy_close: float | None,
+    buy_bar: dict | float | None = None,
+    *,
+    minute_basis: str = "auto",
+    adj_ratio: float | None = None,
 ) -> tuple[str, float | None]:
     """按 evening_attack_5m 契约在 D+1 分钟K 中匹配首次 5 分钟弱转强触发价。"""
     from app.strategy.intraday_features import build_feature_frame
@@ -141,8 +225,10 @@ def confirm_intraday_5m_entry(
     frame = _clean_minute_day(minute_frame, buy_day)
     if frame is None or len(frame) < 216:
         return "分钟数据不足", None
-    last_min_close = frame["close"][-1]
-    scale = (buy_close / last_min_close) if (buy_close and last_min_close and last_min_close > 0) else 1.0
+    bar_dict = buy_bar if isinstance(buy_bar, dict) else {}
+    scale = _resolve_minute_scale(frame, bar_dict, minute_basis, adj_ratio=adj_ratio)
+    if scale is None:
+        return "分钟价格基准未知", None
     prev_close_minute_basis = day_close / scale
     if "symbol" not in frame.columns:
         frame = frame.with_columns(pl.lit(symbol).alias("symbol"))
@@ -167,7 +253,10 @@ def _confirm_intraday_dip_5m_backtest(
     buy_day: str,
     line: float,
     adj_stop: float | None,
-    buy_close: float | None,
+    buy_bar: dict,
+    *,
+    minute_basis: str = "auto",
+    adj_ratio: float | None = None,
 ) -> tuple[str, float | None]:
     """复用 intraday_features.confirm_intraday_dip_5m_entry 匹配低吸 5m 右侧首触发价。"""
     from app.strategy.intraday_features import build_feature_frame, confirm_intraday_dip_5m_entry
@@ -175,8 +264,9 @@ def _confirm_intraday_dip_5m_backtest(
     frame = _clean_minute_day(minute_frame, buy_day)
     if frame is None or len(frame) < 216:
         return "分钟数据不足", None
-    last_min_close = float(frame["close"][-1])
-    scale = (buy_close / last_min_close) if (buy_close and last_min_close > 0) else 1.0
+    scale = _resolve_minute_scale(frame, buy_bar, minute_basis, adj_ratio=adj_ratio)
+    if scale is None:
+        return "分钟价格基准未知", None
     support_m = line / scale
     stop_m = (adj_stop / scale) if adj_stop is not None else (support_m * 0.93)
     if "symbol" not in frame.columns:
@@ -186,23 +276,6 @@ def _confirm_intraday_dip_5m_backtest(
     if hit is None:
         return "盘中低吸未确认", None
     return "已成交", float(hit["price"]) * scale
-
-
-def _causal_1430_scale(frame: pl.DataFrame, buy_bar: dict, minute_basis: str) -> float:
-    """将 <=14:30 分钟价零穿越折算至 as_of 前复权评价系（绝不依赖 14:31..15:00 收盘价）。"""
-    c_qfq, c_raw = price(buy_bar, "close"), price(buy_bar, "raw_close")
-    qfq_ratio = (c_qfq / c_raw) if (c_qfq and c_raw) else 1.0
-    if minute_basis == "raw":
-        return qfq_ratio
-    if minute_basis == "qfq" or abs(qfq_ratio - 1.0) <= 1e-6:
-        return 1.0
-    bar_open = price(buy_bar, "open")
-    min_open = float(frame["open"][0]) if len(frame) > 0 else None
-    if bar_open and min_open and min_open > 0:
-        err_qfq = abs(min_open / bar_open - 1.0)
-        err_raw = abs((min_open * qfq_ratio) / bar_open - 1.0)
-        return qfq_ratio if err_raw < err_qfq else 1.0
-    return qfq_ratio
 
 
 def _confirm_tail_1430_pullback_backtest(
@@ -215,6 +288,7 @@ def _confirm_tail_1430_pullback_backtest(
     *,
     slot_1430: dict | None = None,
     minute_basis: str = "auto",
+    adj_ratio: float | None = None,
 ) -> tuple[str, float | None]:
     """B / S(T0) 在 D+1 14:30 的尾盘先手确认（优先实盘 1430 槽，否则严格消费 <=14:30 分钟K）。"""
     from app.strategy.intraday_features import confirm_tail_1430_pullback_entry
@@ -232,14 +306,17 @@ def _confirm_tail_1430_pullback_backtest(
         p_raw = price(hit, "price")
         if p_raw is None:
             return "14:30尾盘未确认", None
-        c_qfq, c_raw = price(buy_bar, "close"), price(buy_bar, "raw_close")
-        qfq_ratio = (c_qfq / c_raw) if (c_qfq and c_raw) else 1.0
+        qfq_ratio = _daily_adj_ratio(buy_bar, adj_ratio=adj_ratio)
+        if qfq_ratio is None:
+            return "行情待核实", None
         return "已成交", p_raw * qfq_ratio
 
     frame = _clean_minute_day(minute_frame, buy_day, max_time=time(14, 30))
     if frame is None or len(frame) < 180:
         return "分钟数据不足", None
-    scale = _causal_1430_scale(frame, buy_bar, minute_basis)
+    scale = _resolve_minute_scale(frame, buy_bar, minute_basis, adj_ratio=adj_ratio)
+    if scale is None:
+        return "分钟价格基准未知", None
     p_1430 = float(frame["close"][-1]) * scale
     hi_1430 = float(frame["high"].max()) * scale
     lo_1430 = float(frame["low"].min()) * scale
@@ -507,12 +584,12 @@ def evaluate_sample(
             status = preset_status
         else:
             d_bar = bars[entry_idx] if entry_idx < len(bars) else {}
-            d_qfq, d_raw = price(d_bar, "close"), price(d_bar, "raw_close")
+            d_qfq = price(d_bar, "close")
+            qfq_ratio = _daily_adj_ratio(d_bar)
             raw_fill = price(preset_entry, "raw_fill")
-            if raw_fill is None or d_qfq is None:
+            if raw_fill is None or d_qfq is None or qfq_ratio is None:
                 status = "行情待核实"
             else:
-                qfq_ratio = (d_qfq / d_raw) if d_raw else 1.0
                 fill = raw_fill * qfq_ratio
                 raw_stop = price(preset_entry, "raw_stop")
                 if raw_stop is not None:
@@ -533,7 +610,9 @@ def evaluate_sample(
             status = "开盘过滤"
     elif basis == "intraday_5m_confirm":
         if gap_min - 1e-10 <= gap <= gap_max + 1e-10:
-            status, fill = confirm_intraday_5m_entry(minute_frame, symbol, buy_day, day_close, price(buy, "close"))
+            status, fill = confirm_intraday_5m_entry(
+                minute_frame, symbol, buy_day, day_close, buy, minute_basis=minute_basis,
+            )
         else:
             status = "开盘过滤"
     elif basis == "intraday_dip_5m":
@@ -547,7 +626,7 @@ def evaluate_sample(
             status = "支撑待核实"
         else:
             status, fill = _confirm_intraday_dip_5m_backtest(
-                minute_frame, symbol, buy_day, line, adj_stop, price(buy, "close"),
+                minute_frame, symbol, buy_day, line, adj_stop, buy, minute_basis=minute_basis,
             )
             if fill is not None:
                 touched = True
@@ -873,7 +952,13 @@ def _extract_w_tail_1430_for_day(
         frame = by_sym[sym]
         d1 = d1_rows.get(sym) or {}
         d1_cq, d1_cr = price(d1, "close"), price(d1, "raw_close")
-        qfq_ratio = d_qfq_ratio.get(sym) or ((d1_cq / d1_cr) if (d1_cq and d1_cr) else 1.0)
+        qfq_ratio = d_qfq_ratio.get(sym) or ((d1_cq / d1_cr) if (d1_cq and d1_cr) else None)
+        if qfq_ratio is None:
+            missing_results.append((
+                "分钟价格基准未知",
+                {"symbol": sym, "name": name_map.get(sym) or sym, "track": "gem_washout"},
+            ))
+            continue
         p_raw = float(frame["close"][-1])
         h_raw = float(frame["high"].max())
         l_raw = float(frame["low"].min())
@@ -1165,18 +1250,20 @@ def analyze(
             as_of,
             days=dates,
             symbols={row["symbol"] for row, _, _, _, _ in month},
+            include_multipliers=True,
             include_constraints=True,
         )
-        prices = {
-            (r["symbol"], str(r["date"])): r
-            for r in market.prices.iter_rows(named=True)
-            if r["formal"]
-        }
+        multipliers = market.provenance.get("evaluation_multipliers") or {}
+        prices = {}
+        for r in market.prices.iter_rows(named=True):
+            if r["formal"]:
+                sym_k, day_k = r["symbol"], str(r["date"])
+                if sym_k in multipliers and day_k in multipliers[sym_k]:
+                    r["adj_ratio"] = multipliers[sym_k][day_k]
+                prices[(sym_k, day_k)] = r
         halts = {(r["symbol"], str(r["date"])) for r in market.provenance["suspensions"]}
         minute_map: dict[tuple[str, str], pl.DataFrame] = {}
-        raw_minute_map: dict[tuple[str, str], pl.DataFrame] = {}
-        need_qfq_minutes: list[tuple[str, str]] = []
-        need_raw_1430: dict[str, set[str]] = defaultdict(set)
+        need_minutes_by_day: dict[str, set[str]] = defaultdict(set)
         for row, days, _, _, preset in month:
             if preset is not None or len(days) <= 1 or days[1] > as_of.isoformat():
                 continue
@@ -1189,28 +1276,18 @@ def analyze(
                 if basis == "auto"
                 else basis
             )
-            if eff_basis in ("intraday_5m_confirm", "intraday_dip_5m"):
-                need_qfq_minutes.append((row["symbol"], days[1]))
-            elif eff_basis == "tail_1430" and _slot_1430_for(days[1]) is None:
-                need_raw_1430[days[1]].add(row["symbol"])
+            if eff_basis in ("intraday_5m_confirm", "intraday_dip_5m") or (
+                eff_basis == "tail_1430" and _slot_1430_for(days[1]) is None
+            ):
+                need_minutes_by_day[days[1]].add(row["symbol"])
 
-        if need_qfq_minutes:
+        if need_minutes_by_day:
             repo = _get_repo()
-            m_symbols = sorted({s for s, _ in need_qfq_minutes})
-            m_dates = sorted({date.fromisoformat(d) for _, d in need_qfq_minutes})
-            m_frame = repo.get_minute_by_dates(m_symbols, m_dates)
-            if not m_frame.is_empty() and {"symbol", "datetime"} <= set(m_frame.columns):
-                with_day = m_frame.with_columns(pl.col("datetime").dt.date().cast(pl.String).alias("_day"))
-                for (sym, d_str), sub in with_day.partition_by(["symbol", "_day"], as_dict=True).items():
-                    minute_map[(sym, d_str)] = sub.drop("_day")
-
-        if need_raw_1430:
-            repo = _get_repo()
-            for d_str, syms_set in need_raw_1430.items():
+            for d_str, syms_set in need_minutes_by_day.items():
                 m_frame = repo.get_minute_batch(sorted(syms_set), date.fromisoformat(d_str), adjust=False)
                 if not m_frame.is_empty() and {"symbol", "datetime"} <= set(m_frame.columns):
                     for (sym,), sub in m_frame.partition_by("symbol", as_dict=True).items():
-                        raw_minute_map[(sym, d_str)] = sub
+                        minute_map[(sym, d_str)] = sub
 
         for row, days, group, published_at, preset in month:
             buy_day = days[1] if len(days) > 1 else None
@@ -1227,12 +1304,8 @@ def analyze(
                     else basis
                 )
             )
-            use_raw_1430 = eff_basis == "tail_1430" and preset is None and buy_day is not None
-            m_frame_for_sample = (
-                raw_minute_map.get((row["symbol"], buy_day))
-                if use_raw_1430
-                else (minute_map.get((row["symbol"], buy_day)) if buy_day else None)
-            )
+            use_slot_1430 = eff_basis == "tail_1430" and preset is None and buy_day is not None
+            m_frame_for_sample = minute_map.get((row["symbol"], buy_day)) if buy_day else None
             result = evaluate_sample(
                 row,
                 days,
@@ -1249,8 +1322,8 @@ def analyze(
                 dip_entry=dip_entry,
                 stop_slippage_bps=stop_slippage_bps,
                 minute_frame=m_frame_for_sample,
-                slot_1430=_slot_1430_for(buy_day) if use_raw_1430 else None,
-                minute_basis="raw" if (use_raw_1430 and is_raw_min) else "auto",
+                slot_1430=_slot_1430_for(buy_day) if use_slot_1430 else None,
+                minute_basis="raw" if is_raw_min else "auto",
                 preset_entry=preset,
             )
             samples.append(

@@ -518,9 +518,13 @@ def _validate_stage_output(
                 if sname:
                     name_to_sids.setdefault(sname, []).append(sid)
         unique_name_to_sid = {k: v[0] for k, v in name_to_sids.items() if len(v) == 1}
-        if valid_sids:
+        branch_verdicts = dumped.get("branch_verdicts") or []
+        if not valid_sids:
+            if branch_verdicts:
+                raise ValueError("当日切片无热门分支，branch_verdicts 必须为空列表 []")
+        else:
             covered_sids: set[str] = set()
-            for bv in dumped.get("branch_verdicts") or []:
+            for bv in branch_verdicts:
                 sid = str(bv.get("sector_id") or "").strip()
                 if sid not in valid_sids:
                     if sid in unique_name_to_sid:
@@ -697,11 +701,35 @@ def _safe_sync_scorecard(data_dir: Path, as_of: str) -> None:
         logger.warning("复盘核销台账同步失败(%s)", as_of, exc_info=True)
 
 
-def _safe_prefetch_announcements(data_dir: Path, as_of: str, *, budget_s: float = 20.0) -> None:
+_PREFETCH_BUDGET_S = 20.0
+
+
+def _safe_prefetch_announcements(
+    data_dir: Path,
+    as_of: str,
+    *,
+    budget_s: float = _PREFETCH_BUDGET_S,
+) -> None:
     try:
         recap_catalysts.prefetch_recap_announcements(data_dir, as_of, budget_s=budget_s)
     except Exception:  # noqa: BLE001 - 公告预取异常记录日志，不阻断第 3 步切片装配
         logger.warning("复盘巨潮公告预取失败(%s)", as_of, exc_info=True)
+
+
+async def _run_prefetch_with_budget(
+    data_dir: Path,
+    as_of: str,
+    *,
+    budget_s: float | None = None,
+) -> None:
+    eff_budget = _PREFETCH_BUDGET_S if budget_s is None else max(0.0, float(budget_s))
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(_safe_prefetch_announcements, data_dir, as_of, budget_s=eff_budget),
+            timeout=eff_budget,
+        )
+    except TimeoutError:
+        logger.warning("复盘巨潮公告预取超过总预算(%.2fs)，已超时跳过(%s)", eff_budget, as_of)
 
 
 async def stream_pipeline_run(
@@ -738,7 +766,7 @@ async def stream_pipeline_run(
             yield _emit({"type": "stage_start", "stage": stage, "index": index})
             t0 = time.perf_counter()
             if stage == "branch_verdict":
-                await asyncio.to_thread(_safe_prefetch_announcements, base, iso)
+                await _run_prefetch_with_budget(base, iso)
             data_slice, meta = await asyncio.to_thread(
                 recap_slices.build_stage_slice, base, iso, stage,
             )
@@ -872,7 +900,7 @@ async def stream_pipeline_rerun(
         else:
             await asyncio.to_thread(_safe_sync_scorecard, base, iso)
             if stage == "branch_verdict":
-                await asyncio.to_thread(_safe_prefetch_announcements, base, iso)
+                await _run_prefetch_with_budget(base, iso)
             data_slice, meta = await asyncio.to_thread(
                 recap_slices.build_stage_slice, base, iso, stage,
             )

@@ -112,13 +112,46 @@ def _day_has_d1_settled(day_entry: dict[str, Any]) -> bool:
     return False
 
 
+def _project_stage_as_of(
+    stage_id: str,
+    val: Any,
+    *,
+    d3_visible: bool,
+) -> Any:
+    """只读构造截至 as_of 的因果投影；未到期 d3 统一掩码为 pending，绝不修改磁盘冻结态。"""
+    if stage_id in ("index_style", "abnormal_ecology"):
+        if not isinstance(val, dict):
+            return None
+        projected = dict(val)
+        if not d3_visible:
+            projected["d3"] = "pending"
+        return projected
+    if stage_id == "branch_verdict":
+        if not isinstance(val, list):
+            return []
+        out_bv: list[dict[str, Any]] = []
+        for it in val:
+            if not isinstance(it, dict):
+                continue
+            projected = dict(it)
+            if not d3_visible:
+                projected["d3"] = "pending"
+            out_bv.append(projected)
+        return out_bv
+    if stage_id == "core_expectation":
+        if not isinstance(val, list):
+            return []
+        return [dict(it) for it in val if isinstance(it, dict)]
+    return val
+
+
 def get_previous_scorecard(
     data_dir: Path,
     as_of: str,
     *,
     limit: int = 3,
 ) -> dict[str, Any]:
-    """只读提取 recap_date < as_of 且至少 d1 已核销的最近 3 个复盘日；冷启动或损坏优雅降级。"""
+    """只读提取截至 as_of 因果可见（recap_date < as_of 且 d1_due_date <= as_of）的最近 3 个已核销复盘日。"""
     empty = {"available": False, "recent_days": []}
     try:
         iso = date.fromisoformat(as_of).isoformat()
@@ -128,24 +161,31 @@ def get_previous_scorecard(
     if not sc:
         return empty
     days_map = sc.get("days") or {}
-    matched_dates = sorted(
-        (
-            d for d, entry in days_map.items()
-            if isinstance(d, str) and d < iso and isinstance(entry, dict) and _day_has_d1_settled(entry)
-        ),
-        reverse=True,
-    )[:limit]
+    matched_dates: list[str] = []
+    for d, entry in days_map.items():
+        if not (isinstance(d, str) and d < iso and isinstance(entry, dict)):
+            continue
+        d1_due = str(entry.get("d1_due_date") or "").strip()[:10]
+        if not (len(d1_due) == 10 and d1_due <= iso):
+            continue
+        if _day_has_d1_settled(entry):
+            matched_dates.append(d)
+    matched_dates.sort(reverse=True)
+    matched_dates = matched_dates[:limit]
     if not matched_dates:
         return empty
     recent_days: list[dict[str, Any]] = []
     for d in matched_dates:
-        stages = (days_map[d].get("stages") or {})
+        entry = days_map[d]
+        d3_due = str(entry.get("d3_due_date") or "").strip()[:10]
+        d3_visible = len(d3_due) == 10 and d3_due <= iso
+        stages = entry.get("stages") or {}
         recent_days.append({
             "recap_date": d,
-            "index_style": stages.get("index_style"),
-            "abnormal_ecology": stages.get("abnormal_ecology"),
-            "branch_verdict": list(stages.get("branch_verdict") or []),
-            "core_expectation": list(stages.get("core_expectation") or []),
+            "index_style": _project_stage_as_of("index_style", stages.get("index_style"), d3_visible=d3_visible),
+            "abnormal_ecology": _project_stage_as_of("abnormal_ecology", stages.get("abnormal_ecology"), d3_visible=d3_visible),
+            "branch_verdict": _project_stage_as_of("branch_verdict", stages.get("branch_verdict"), d3_visible=d3_visible),
+            "core_expectation": _project_stage_as_of("core_expectation", stages.get("core_expectation"), d3_visible=d3_visible),
         })
     return {"available": True, "recent_days": recent_days}
 
@@ -198,12 +238,20 @@ def _is_limit_down(row: dict[str, Any]) -> bool:
     return int(row.get("consecutive_limit_downs") or 0) >= 1
 
 
-def _load_pit_branch_memberships(data_dir: Path, recap_date: str) -> dict[str, set[str]]:
-    """严格仅从当日 readiness 或 ext_gn_ths/timeseries(date<=D) 读取分支成分；绝不回退当前顶层快照。"""
+def load_pit_concept_memberships(
+    data_dir: Path,
+    cutoff: str,
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """严格仅从 cutoff 当日 readiness 或 ext_gn_ths/timeseries(date<=cutoff) 读取概念成分。
+
+    返回 (branch_id_or_name -> {symbol}, symbol -> {branch_name})；
+    无可用点时历史成分时返回 ({}, {})，绝不回退顶层最新快照。
+    """
     root = Path(data_dir)
     by_branch: dict[str, set[str]] = {}
+    by_symbol: dict[str, set[str]] = {}
 
-    readiness = EveningReportStore(root).readiness(recap_date)
+    readiness = EveningReportStore(root).readiness(cutoff)
     if readiness and isinstance(readiness.get("classifications"), list):
         concept_obs = next(
             (o for o in readiness["classifications"] if o.get("kind") == "concept"),
@@ -213,38 +261,42 @@ def _load_pit_branch_memberships(data_dir: Path, recap_date: str) -> dict[str, s
             sym = str(row.get("symbol") or "").strip().upper()
             if not sym:
                 continue
-            for key in (str(row.get("sector_id") or "").strip(), str(row.get("sector_name") or "").strip()):
+            sid = str(row.get("sector_id") or "").strip()
+            sname = str(row.get("sector_name") or "").strip()
+            for key in (sid, sname):
                 if key:
                     by_branch.setdefault(key, set()).add(sym)
+            if sname:
+                by_symbol.setdefault(sym, set()).add(sname)
         if by_branch:
-            return by_branch
+            return by_branch, by_symbol
 
     ts_dir = root / "ext_data" / "ext_gn_ths" / "timeseries"
     if not ts_dir.is_dir():
-        return {}
+        return by_branch, by_symbol
     candidates: list[tuple[str, Path]] = []
     for p in ts_dir.glob("date=*"):
         if not p.is_dir():
             continue
         ds = p.name[5:15]
-        if len(ds) == 10 and ds <= recap_date:
+        if len(ds) == 10 and ds <= cutoff:
             candidates.append((ds, p))
     if not candidates:
-        return {}
+        return by_branch, by_symbol
     _, latest_dir = max(candidates, key=lambda x: x[0])
     files = sorted(latest_dir.glob("*.parquet"))
     if not files:
-        return {}
+        return by_branch, by_symbol
     try:
         df = pl.read_parquet(files)
     except (OSError, pl.exceptions.PolarsError):
-        return {}
+        return by_branch, by_symbol
     if df.is_empty():
-        return {}
+        return by_branch, by_symbol
     sym_col = next((c for c in ("symbol", "code", "股票代码", "代码") if c in df.columns), None)
     gn_col = next((c for c in df.columns if "概念" in c or "concept" in c.lower()), None)
     if not sym_col or not gn_col:
-        return {}
+        return by_branch, by_symbol
     for row in df.select([sym_col, gn_col]).to_dicts():
         sym = str(row.get(sym_col) or "").strip().upper()
         raw = row.get(gn_col)
@@ -254,7 +306,13 @@ def _load_pit_branch_memberships(data_dir: Path, recap_date: str) -> dict[str, s
             clean = name.strip()
             if clean:
                 by_branch.setdefault(clean, set()).add(sym)
-    return by_branch
+                by_symbol.setdefault(sym, set()).add(clean)
+    return by_branch, by_symbol
+
+
+def _load_pit_branch_memberships(data_dir: Path, recap_date: str) -> dict[str, set[str]]:
+    """严格仅从当日 readiness 或 ext_gn_ths/timeseries(date<=D) 读取分支成分；绝不回退当前顶层快照。"""
+    return load_pit_concept_memberships(data_dir, recap_date)[0]
 
 
 def _load_window_market_data(
@@ -562,7 +620,7 @@ def _resolve_ecology_groups(
                 severe_group.add(sym)
                 continue
             raw_badges: list[Any] = []
-            for key in ("badges", "today_badges", "prev_day_badges", "prev_badges"):
+            for key in ("badges", "today_badges"):
                 val = am.get(key)
                 if isinstance(val, list):
                     raw_badges.extend(val)
@@ -583,7 +641,9 @@ def _resolve_ecology_groups(
             sym = str(item.get("symbol") or "").upper()
             if sym not in bars_d:
                 continue
-            if item.get("kind") == "severe" and str(item.get("event_date") or "")[:10] == day_d:
+            if str(item.get("event_date") or "")[:10] != day_d:
+                continue
+            if item.get("kind") == "severe":
                 severe_group.add(sym)
             elif item.get("kind") == "dodge_abnormal" and sym not in severe_group and sym not in bypass_seen:
                 amt = _finite(bars_d[sym].get("amount")) or 0.0
@@ -591,7 +651,7 @@ def _resolve_ecology_groups(
                 bypass_ranked.append((0.0, -amt, sym))
 
     bypass_ranked.sort()
-    bypass_group = {sym for _, _, sym in bypass_ranked[:10]}
+    bypass_group = {sym for _, _, sym in [x for x in bypass_ranked if x[2] not in severe_group][:10]}
 
     benchmarks = {
         str(s).upper()

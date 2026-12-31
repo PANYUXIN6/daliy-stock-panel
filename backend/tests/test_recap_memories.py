@@ -785,9 +785,22 @@ def test_registry_matches_real_recap_index_and_minutes_output(tmp_path):
         "evening_report_available": False,
         "stocks": [{"symbol": "000001.SZ", "remaining_abnormal_headroom": {"status": "known"}, "beta_pos": 1.2, "beta_neg": 0.8}],
     }) is False
+    five_days = [
+        ["2026-10-14", 0.02, 1e8, 0.7, 0],
+        ["2026-10-15", 0.03, 1.1e8, 0.8, 0],
+        ["2026-10-16", 0.05, 1.2e8, 0.9, 1],
+        ["2026-10-19", 0.10, 1.3e8, 1.0, 2],
+        ["2026-10-20", 0.05, 1.4e8, 0.8, 0],
+    ]
     assert DATA_FACT_REGISTRY["core_5d_trajectory_ready"].check({
-        "stocks": [{"symbol": "000001.SZ", "recent_5d": [["2026-10-20", 0.05, 1e8, 0.8, 1]]}],
+        "stocks": [{"symbol": "000001.SZ", "recent_5d": five_days}],
     }) is True
+    assert DATA_FACT_REGISTRY["core_5d_trajectory_ready"].check({
+        "stocks": [{"symbol": "000001.SZ", "recent_5d": five_days[:4]}],
+    }) is False
+    assert DATA_FACT_REGISTRY["core_5d_trajectory_ready"].check({
+        "stocks": [{"symbol": "000001.SZ", "recent_5d": [five_days[-1]]}],
+    }) is False
     assert DATA_FACT_REGISTRY["core_5d_trajectory_ready"].check({
         "stocks": [{"symbol": "000001.SZ", "recent_5d": []}],
     }) is False
@@ -1033,3 +1046,52 @@ def test_custom_card_low_tests_comparable_without_structure_does_not_claim_doubl
     slice_far["indices"]["000001.SH"]["structure"]["low_tests"][0]["amount"] = None
     inj_f, _ = recap_memories.select_stage_memories("index_style", slice_far, [enabled_card])
     assert inj_f[0]["injection_status"] == "full" and inj_f[0]["runtime_constraint"] is None
+
+
+def test_core_5d_trajectory_requires_five_trading_days_and_degrades_m06(tmp_path):
+    """P2 #11 回归：核心股近 5 日停牌 1 日（仅 4 行）不得通过 core_5d_trajectory_ready，M06 必须降级。"""
+    full_5d = [
+        ["2026-10-14", 0.01, 1e8, 0.6, 0],
+        ["2026-10-15", 0.02, 1.1e8, 0.7, 0],
+        ["2026-10-16", 0.04, 1.2e8, 0.8, 0],
+        ["2026-10-19", 0.10, 1.5e8, 1.0, 1],
+        ["2026-10-20", 0.05, 1.6e8, 0.9, 1],
+    ]
+    halted_4d = [*full_5d[:3], full_5d[4]]  # 10-19 停牌缺失
+
+    base_stock = {
+        "symbol": "000001.SZ",
+        "remaining_abnormal_headroom": {"status": "known"},
+        "beta_pos": 1.3,
+        "beta_neg": 0.7,
+    }
+    slice_halted = {
+        "evening_report_available": True,
+        "degraded_without_evening_report": False,
+        "stocks": [
+            {**base_stock, "recent_5d": full_5d},
+            {**base_stock, "symbol": "000002.SZ", "recent_5d": halted_4d},
+        ],
+    }
+    assert DATA_FACT_REGISTRY["core_5d_trajectory_ready"].check(slice_halted) is False
+    inj_deg, skp_deg = recap_memories.select_stage_memories("core_expectation", slice_halted, data_dir=tmp_path)
+    assert skp_deg == []
+    m06_deg = next(c for c in inj_deg if c["id"] == "M06")
+    assert m06_deg["injection_status"] == "degraded"
+    assert "核心股近5日量价轨迹" in m06_deg["missing_data"]
+    assert m06_deg["runtime_constraint"] and "近 5 日量价轨迹" in m06_deg["runtime_constraint"]
+
+    slice_complete = {
+        "evening_report_available": True,
+        "degraded_without_evening_report": False,
+        "stocks": [
+            {**base_stock, "recent_5d": full_5d},
+            {**base_stock, "symbol": "000002.SZ", "recent_5d": full_5d},
+        ],
+    }
+    assert DATA_FACT_REGISTRY["core_5d_trajectory_ready"].check(slice_complete) is True
+    inj_full, skp_full = recap_memories.select_stage_memories("core_expectation", slice_complete, data_dir=tmp_path)
+    assert skp_full == []
+    m06_full = next(c for c in inj_full if c["id"] == "M06")
+    assert m06_full["injection_status"] == "full"
+    assert m06_full["missing_data"] == []

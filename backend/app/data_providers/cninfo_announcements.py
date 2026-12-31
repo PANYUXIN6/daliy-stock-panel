@@ -20,21 +20,40 @@ class AnnouncementSourceError(RuntimeError):
     pass
 
 
+class AnnouncementTimeoutError(AnnouncementSourceError, TimeoutError):
+    pass
+
+
+_DEFAULT_TIMEOUT_S = 8.0
+
+
+def _effective_timeout(timeout: float | None) -> float:
+    if timeout is None:
+        return _DEFAULT_TIMEOUT_S
+    val = float(timeout)
+    if val <= 0:
+        raise AnnouncementTimeoutError("巨潮公告请求预算已耗尽")
+    return min(_DEFAULT_TIMEOUT_S, val)
+
+
 def validate_symbol(symbol: str) -> str:
     if not _SYMBOL.fullmatch(symbol):
         raise ValueError("请提供沪深京 A 股股票代码，例如 600519.SH")
     return symbol
 
 
-def fetch_org_map() -> dict[str, str]:
+def fetch_org_map(*, timeout: float | None = None) -> dict[str, str]:
+    eff_timeout = _effective_timeout(timeout)
     try:
-        response = httpx.get(_ORG_URL, headers=_HEADERS, timeout=8)
+        response = httpx.get(_ORG_URL, headers=_HEADERS, timeout=eff_timeout)
         response.raise_for_status()
         rows = response.json()["stockList"]
         orgs = {row["code"]: row["orgId"] for row in rows if row["code"] and row["orgId"]}
         if not orgs:
             raise ValueError("空证券映射")
         return orgs
+    except httpx.TimeoutException as exc:
+        raise AnnouncementTimeoutError("巨潮证券映射获取超时，请稍后重试") from exc
     except (httpx.HTTPError, KeyError, ValueError, TypeError) as exc:
         raise AnnouncementSourceError("巨潮证券映射获取失败，请稍后重试") from exc
 
@@ -52,7 +71,15 @@ def _pdf_url(path) -> str | None:
     return f"https://static.cninfo.com.cn/{path}"
 
 
-def fetch_items(symbol: str, org_id: str, start: date, end: date) -> list[dict]:
+def fetch_items(
+    symbol: str,
+    org_id: str,
+    start: date,
+    end: date,
+    *,
+    timeout: float | None = None,
+) -> list[dict]:
+    eff_timeout = _effective_timeout(timeout)
     code, market = symbol.split(".")
     form = {
         "column": "bj" if market == "BJ" else "szse", "plate": market.lower(),
@@ -60,7 +87,7 @@ def fetch_items(symbol: str, org_id: str, start: date, end: date) -> list[dict]:
         "pageNum": "1", "pageSize": "30", "seDate": f"{start}~{end}",
     }
     try:
-        response = httpx.post(_QUERY_URL, data=form, headers=_HEADERS, timeout=8)
+        response = httpx.post(_QUERY_URL, data=form, headers=_HEADERS, timeout=eff_timeout)
         response.raise_for_status()
         payload = response.json()
         rows = payload["announcements"]
@@ -82,5 +109,7 @@ def fetch_items(symbol: str, org_id: str, start: date, end: date) -> list[dict]:
                 "pdf_url": _pdf_url(row.get("adjunctUrl")),
             })
         return items
+    except httpx.TimeoutException as exc:
+        raise AnnouncementTimeoutError("巨潮公告拉取超时，请稍后重试") from exc
     except (httpx.HTTPError, KeyError, ValueError, TypeError, OverflowError, OSError) as exc:
         raise AnnouncementSourceError("巨潮公告拉取失败，请稍后重试") from exc

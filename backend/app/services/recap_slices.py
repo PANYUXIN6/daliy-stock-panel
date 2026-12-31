@@ -436,7 +436,7 @@ def _build_index_style_slice(
     previous = _fallback_top5_branches(None, concepts(prev_day))
     top = recap_index.top_concepts(mainline, days[-2:])
     members = {
-        d: _load_concept_memberships(data_dir, d, allow_current_fallback=False)[0]
+        d: _load_concept_memberships(data_dir, d)[0]
         for d in days[-2:]
     }
 
@@ -753,59 +753,9 @@ def _build_abnormal_ecology_slice(
 def _load_concept_memberships(
     data_dir: Path,
     as_of: str,
-    *,
-    allow_current_fallback: bool = True,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-    """返回 (branch_name_or_id -> {symbol}, symbol -> {branch_name}) 映射。"""
-    root = Path(data_dir)
-    by_branch: dict[str, set[str]] = {}
-    by_symbol: dict[str, set[str]] = {}
-
-    # 优先读取当日晚报 readiness 中冻结的概念成分
-    readiness = EveningReportStore(root).readiness(as_of)
-    if readiness and isinstance(readiness.get("classifications"), list):
-        concept_obs = next(
-            (o for o in readiness["classifications"] if o.get("kind") == "concept"),
-            None,
-        )
-        for row in (concept_obs or {}).get("memberships") or []:
-            sym = _normalize_symbol(row.get("symbol"))
-            sid = str(row.get("sector_id") or "").strip()
-            sname = str(row.get("sector_name") or "").strip()
-            if not sym:
-                continue
-            for key in (sid, sname):
-                if key:
-                    by_branch.setdefault(key, set()).add(sym)
-            if sname:
-                by_symbol.setdefault(sym, set()).add(sname)
-        if by_branch:
-            return by_branch, by_symbol
-
-    if not allow_current_fallback:
-        return by_branch, by_symbol
-
-    # 回退读取 ext_gn_ths 扩展表
-    store = ExtConfigStore(root)
-    for cfg in store.load_all():
-        field = _dimension_field(cfg, "concept")
-        if not field:
-            continue
-        for row in _read_ext_rows(root, cfg, field):
-            raw_val = row.get(field)
-            if raw_val is None:
-                continue
-            names = [p.strip() for p in _HY_SEMI_SPLIT.split(str(raw_val)) if p.strip()]
-            keys = _symbol_keys(row, cfg)
-            full_syms = [k for k in keys if "." in k] or keys
-            for sym in full_syms:
-                norm = _normalize_symbol(sym)
-                if not norm:
-                    continue
-                for name in names:
-                    by_branch.setdefault(name, set()).add(norm)
-                    by_symbol.setdefault(norm, set()).add(name)
-    return by_branch, by_symbol
+    """严格按点时（readiness(as_of) -> ext_gn_ths/timeseries(date<=as_of)）读取概念成分，绝不回退顶层最新快照。"""
+    return recap_scorecard.load_pit_concept_memberships(data_dir, as_of)
 
 
 def _compute_branch_promotion_rates(
@@ -972,12 +922,18 @@ def _build_branch_seal_sequences(
     by_branch: dict[str, set[str]],
     symbol_names: dict[str, str],
 ) -> dict[str, list[dict[str, Any]] | None]:
-    """提取指定交易日各分支盘中首封先后序（按 first_seal_time 升序最多 6 只；无分区置 None，无封板置 []）。"""
-    if not day or not branches:
-        return {str(b.get("id") or b.get("sector_id") or ""): None for b in branches}
+    """提取指定交易日各分支盘中首封先后序（按 first_seal_time 升序最多 6 只；无分区或无 PIT 成分置 None，无封板置 []）。"""
+    if not day or not branches or not by_branch:
+        return {
+            str(b.get("id") or b.get("sector_id") or b.get("name") or b.get("sector_name") or ""): None
+            for b in branches
+        }
     path = limit_up_micro.micro_path(Path(data_dir), day)
     if not path.is_file():
-        return {str(b.get("id") or b.get("sector_id") or ""): None for b in branches}
+        return {
+            str(b.get("id") or b.get("sector_id") or b.get("name") or b.get("sector_name") or ""): None
+            for b in branches
+        }
 
     micro_map = limit_up_micro.load_limit_up_micro(Path(data_dir), [day])
     broken_map: dict[str, bool] = {}
@@ -1053,13 +1009,9 @@ def _build_branch_verdict_slice(
             if sym and row.get("name") and sym not in symbol_names:
                 symbol_names[sym] = str(row["name"])
     seal_today = _build_branch_seal_sequences(data_dir, as_of, raw_branches, by_branch, symbol_names)
-    prev_by_branch = (
-        _load_concept_memberships(data_dir, prev_day, allow_current_fallback=False)[0]
-        if prev_day
-        else {}
-    )
+    prev_by_branch = _load_concept_memberships(data_dir, prev_day)[0] if prev_day else {}
     seal_prev = _build_branch_seal_sequences(
-        data_dir, prev_day, raw_branches, prev_by_branch or by_branch, symbol_names,
+        data_dir, prev_day, raw_branches, prev_by_branch, symbol_names,
     )
 
     collapse_stocks: list[dict[str, Any]] = []
@@ -1193,11 +1145,23 @@ def _build_recent_5d_map(
         logger.warning("读取核心股近 5 日轨迹失败(%s)", as_of, exc_info=True)
         return {}
 
+    halted_by_sym: dict[str, set[str]] = {}
+    for item in read_suspensions(data_dir, query_days):
+        sym_h = _normalize_symbol(item.get("symbol"))
+        ds_h = str(item.get("date") or "")[:10]
+        if sym_h and ds_h:
+            halted_by_sym.setdefault(sym_h, set()).add(ds_h)
+
     by_sym_day: dict[str, dict[str, dict[str, Any]]] = {}
     for row in df.to_dicts():
         sym = _normalize_symbol(row.get("symbol"))
         ds = str(row.get("date") or "")[:10]
-        if sym and ds and not _is_enriched_bar_halted(row):
+        if (
+            sym
+            and ds
+            and ds not in halted_by_sym.get(sym, set())
+            and not _is_enriched_bar_halted(row)
+        ):
             by_sym_day.setdefault(sym, {})[ds] = row
 
     win_set = set(win_5d)
@@ -1245,11 +1209,7 @@ def _build_core_expectation_slice(
     mainline_today: pl.DataFrame,
 ) -> dict[str, Any]:
     degraded = evening_report is None
-    by_branch, by_symbol = _load_concept_memberships(
-        data_dir,
-        as_of,
-        allow_current_fallback=degraded,
-    )
+    by_branch, by_symbol = _load_concept_memberships(data_dir, as_of)
 
     if not degraded and evening_report is not None:
         top_branches = list((evening_report.get("branches") or [])[:5])

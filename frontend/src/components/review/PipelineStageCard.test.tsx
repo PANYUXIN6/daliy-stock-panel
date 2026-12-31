@@ -646,6 +646,155 @@ describe('PipelineStageCard', () => {
       await act(async () => root.unmount())
     }
   })
+
+  it('suppresses stage-level hit badge when Stage 4 rerun adds a new stock while keeping item-level matching exact', async () => {
+    const scorecard = {
+      d1_due_date: '2026-10-09',
+      d3_due_date: '2026-10-13',
+      stages: {
+        core_expectation: [
+          { symbol: '000001.SZ', polarity: 'negative_warning' as const, d1: 'hit' as const },
+        ],
+      },
+    }
+    const stage4WithAddedStock: PipelineStageRuntime = {
+      ...sampleStageData,
+      stale_upstream: false,
+      output: {
+        stage: 'core_expectation',
+        verdict_tag: '双标的负向预警',
+        summary_80c: '重跑保留甲并新增乙的负向预警',
+        key_points: ['甲延续弱势', '新增乙高位兑现风险'],
+        cited_memory_ids: [],
+        stock_warnings: [
+          { symbol: '000001.SZ', name: '甲', polarity: 'negative_warning', tag: '高位分歧预警', reason: '原冻结标的' },
+          { symbol: '000002.SZ', name: '乙', polarity: 'negative_warning', tag: '补跌风险预警', reason: '重跑新增标的' },
+        ],
+      },
+    }
+
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="core_expectation"
+          data={stage4WithAddedStock}
+          scorecard={scorecard}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={false}
+          isRunningAny={false}
+        />,
+      ))
+      expect(host.querySelector('[data-scorecard-badge]')).toBeNull()
+      const mismatch = host.querySelector('[data-scorecard-mismatch="core_expectation"]')
+      expect(mismatch?.textContent).toContain('原冻结名单（1 只）')
+      expect(mismatch?.textContent).toContain('D+1 已验证命中')
+      expect(mismatch?.textContent).toContain('重跑名单已变更')
+
+      const stockA = host.querySelector('[data-core-warning="000001.SZ"]')!
+      expect(stockA.querySelector('[data-core-scorecard-badge="000001.SZ-D+1"]')?.textContent).toContain('已验证命中')
+      expect(stockA.querySelector('[data-core-scorecard-mismatch]')).toBeNull()
+
+      const stockB = host.querySelector('[data-core-warning="000002.SZ"]')!
+      expect(stockB.querySelector('[data-core-scorecard-badge]')).toBeNull()
+      expect(stockB.querySelector('[data-core-scorecard-mismatch]')).toBeNull()
+      expect(stockB.textContent).not.toContain('已验证命中')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+
+  it('suppresses stage-level hit badge when Stage 3 rerun adds a new branch while keeping exact-match sets intact', async () => {
+    const scorecard = {
+      d1_due_date: '2026-10-09',
+      d3_due_date: '2026-10-13',
+      stages: {
+        branch_verdict: [
+          { sector_id: 'b_a', sector_name: 'Branch A', tag: '真主线扩张', d1: 'hit' as const, d3: 'hit' as const },
+        ],
+      },
+    }
+    const stage3WithAddedBranch: PipelineStageRuntime = {
+      ...sampleStageData,
+      stale_upstream: false,
+      output: {
+        stage: 'branch_verdict',
+        verdict_tag: '主线与套利并存',
+        summary_80c: '重跑保留 Branch A 并新增 Branch B',
+        key_points: ['Branch A 延续扩张', '新增 Branch B 套利观察'],
+        cited_memory_ids: [],
+        branch_verdicts: [
+          { sector_id: 'b_a', sector_name: 'Branch A', tag: '真主线扩张', reason: '原冻结分支' },
+          { sector_id: 'b_b', sector_name: 'Branch B', tag: '一波流套利', reason: '重跑新增分支' },
+        ],
+      },
+    }
+    const stage3ExactMatch: PipelineStageRuntime = {
+      ...sampleStageData,
+      stale_upstream: false,
+      output: {
+        stage: 'branch_verdict',
+        verdict_tag: '真主线扩张',
+        summary_80c: '与冻结分支名单完全一致',
+        key_points: ['Branch A 维持原判'],
+        cited_memory_ids: [],
+        branch_verdicts: [
+          { sector_id: 'b_a', sector_name: 'Branch A', tag: '真主线扩张', reason: '原冻结分支' },
+        ],
+      },
+    }
+
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="branch_verdict"
+          data={stage3WithAddedBranch}
+          scorecard={scorecard}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={false}
+          isRunningAny={false}
+        />,
+      ))
+      expect(host.querySelector('[data-scorecard-badge]')).toBeNull()
+      const mismatch = host.querySelector('[data-scorecard-mismatch="branch_verdict"]')
+      expect(mismatch?.textContent).toContain('原冻结分支（1 个）')
+      expect(mismatch?.textContent).toContain('D+1 已验证命中')
+      expect(mismatch?.textContent).toContain('重跑名单已变更')
+
+      const branchA = host.querySelector('[data-branch-verdict="b_a"]')!
+      expect(branchA.querySelector('[data-branch-scorecard-badge="b_a-D+1"]')?.textContent).toContain('已验证命中')
+      expect(branchA.querySelector('[data-branch-scorecard-badge="b_a-D+3"]')?.textContent).toContain('已验证命中')
+      expect(branchA.querySelector('[data-branch-scorecard-mismatch]')).toBeNull()
+
+      const branchB = host.querySelector('[data-branch-verdict="b_b"]')!
+      expect(branchB.querySelector('[data-branch-scorecard-badge]')).toBeNull()
+      expect(branchB.querySelector('[data-branch-scorecard-mismatch]')).toBeNull()
+      expect(branchB.textContent).not.toContain('已验证命中')
+
+      // 名单与方向完全一致时正常展示整步核销徽章
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="branch_verdict"
+          data={stage3ExactMatch}
+          scorecard={scorecard}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={false}
+          isRunningAny={false}
+        />,
+      ))
+      expect(host.querySelector('[data-scorecard-mismatch]')).toBeNull()
+      expect(host.querySelector('[data-scorecard-badge="branch_verdict-D+1"]')?.textContent).toContain('已验证命中')
+      expect(host.querySelector('[data-scorecard-badge="branch_verdict-D+3"]')?.textContent).toContain('已验证命中')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
 })
 
 describe('recapPipelineStore', () => {

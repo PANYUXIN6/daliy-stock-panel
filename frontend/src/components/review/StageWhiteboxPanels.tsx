@@ -179,11 +179,53 @@ export function resolveStageScorecard(
     if (items.length === 0) return { badges: [], mismatch: null }
     const currentBranches = output.branch_verdicts ?? []
     let matchedCount = 0
+    let entityMatchedForward = 0
     for (const item of items) {
       const cur = findCurrentBranchForFrozen(item, currentBranches)
-      if (cur && cur.tag.trim() === item.tag.trim()) matchedCount += 1
+      if (cur) {
+        entityMatchedForward += 1
+        if (cur.tag.trim() === item.tag.trim()) matchedCount += 1
+      }
     }
-    if (matchedCount < items.length) {
+    let reverseMatchedCount = 0
+    let entityMatchedReverse = 0
+    for (const cur of currentBranches) {
+      const frozen = findFrozenBranchEntry(cur, items)
+      if (frozen) {
+        entityMatchedReverse += 1
+        if (cur.tag.trim() === frozen.tag.trim()) reverseMatchedCount += 1
+      }
+    }
+    const d1 = aggregateScorecardStatuses(items.map(i => i.d1))
+    const d3 = aggregateScorecardStatuses(items.map(i => i.d3))
+    const sameEntitySet = (
+      currentBranches.length === items.length
+      && entityMatchedForward === items.length
+      && entityMatchedReverse === currentBranches.length
+    )
+    const isExactMatch = (
+      sameEntitySet
+      && matchedCount === items.length
+      && reverseMatchedCount === currentBranches.length
+    )
+    if (!isExactMatch) {
+      if (!sameEntitySet) {
+        const windowSummary = formatWindowSummary(d1 ?? undefined, d3 ?? undefined)
+        const label = matchedCount > 0 && matchedCount < items.length
+          ? `原冻结分支（${items.length} 个）· ${matchedCount}/${items.length} 项仍一致（重跑名单已变更）`
+          : windowSummary
+            ? `原冻结分支（${items.length} 个）· ${windowSummary}（重跑名单已变更）`
+            : `原冻结分支（${items.length} 个）· 重跑名单已变更`
+        return {
+          badges: [],
+          mismatch: {
+            label,
+            title: matchedCount === items.length
+              ? `历史核销台账仅对应原冻结的 ${items.length} 个分支，当前重跑分支名单为 ${currentBranches.length} 个，已隐藏整步汇总核销标签以避免误读`
+              : `历史核销台账仅对应原冻结的 ${items.length} 个分支，当前重跑分支名单或定性标签已变更，已隐藏整步汇总核销标签以避免误读`,
+          },
+        }
+      }
       return {
         badges: [],
         mismatch: {
@@ -194,8 +236,6 @@ export function resolveStageScorecard(
         },
       }
     }
-    const d1 = aggregateScorecardStatuses(items.map(i => i.d1))
-    const d3 = aggregateScorecardStatuses(items.map(i => i.d3))
     const summarize = (list: ScorecardVerdictStatus[]) =>
       `命中 ${list.filter(s => s === 'hit').length} / 证伪 ${list.filter(s => s === 'miss').length} / 中性 ${list.filter(s => s === 'neutral').length}`
     if (d1) badges.push({ window: 'D+1', status: d1, dueDate: scorecard.d1_due_date, detail: summarize(items.map(i => i.d1)) })
@@ -205,15 +245,62 @@ export function resolveStageScorecard(
 
   const coreItems = scorecard.stages.core_expectation ?? []
   if (coreItems.length === 0) return { badges: [], mismatch: null }
+  const currentWarnings = output.stock_warnings ?? []
   const currentBySymbol = new Map(
-    (output.stock_warnings ?? []).map(sw => [sw.symbol.trim().toUpperCase(), sw] as const),
+    currentWarnings.map(sw => [sw.symbol.trim().toUpperCase(), sw] as const),
+  )
+  const frozenBySymbol = new Map(
+    coreItems.map(item => [item.symbol.trim().toUpperCase(), item] as const),
   )
   let matchedCount = 0
+  let entityMatchedForward = 0
   for (const item of coreItems) {
     const cur = currentBySymbol.get(item.symbol.trim().toUpperCase())
-    if (cur && normalizePolarity(cur.polarity) === normalizePolarity(item.polarity)) matchedCount += 1
+    if (cur) {
+      entityMatchedForward += 1
+      if (normalizePolarity(cur.polarity) === normalizePolarity(item.polarity)) matchedCount += 1
+    }
   }
-  if (matchedCount < coreItems.length) {
+  let reverseMatchedCount = 0
+  let entityMatchedReverse = 0
+  for (const sw of currentWarnings) {
+    const frozen = frozenBySymbol.get(sw.symbol.trim().toUpperCase())
+    if (frozen) {
+      entityMatchedReverse += 1
+      if (normalizePolarity(sw.polarity) === normalizePolarity(frozen.polarity)) reverseMatchedCount += 1
+    }
+  }
+  const d1 = aggregateScorecardStatuses(coreItems.map(i => i.d1))
+  const sameEntitySet = (
+    currentWarnings.length === coreItems.length
+    && currentBySymbol.size === currentWarnings.length
+    && frozenBySymbol.size === coreItems.length
+    && entityMatchedForward === coreItems.length
+    && entityMatchedReverse === currentWarnings.length
+  )
+  const isExactMatch = (
+    sameEntitySet
+    && matchedCount === coreItems.length
+    && reverseMatchedCount === currentWarnings.length
+  )
+  if (!isExactMatch) {
+    if (!sameEntitySet) {
+      const windowSummary = formatWindowSummary(d1 ?? undefined)
+      const label = matchedCount > 0 && matchedCount < coreItems.length
+        ? `原冻结名单（${coreItems.length} 只）· ${matchedCount}/${coreItems.length} 项仍一致（重跑名单已变更）`
+        : windowSummary
+          ? `原冻结名单（${coreItems.length} 只）· ${windowSummary}（重跑名单已变更）`
+          : `原冻结名单（${coreItems.length} 只）· 重跑名单已变更`
+      return {
+        badges: [],
+        mismatch: {
+          label,
+          title: matchedCount === coreItems.length
+            ? `历史核销台账仅对应原冻结的 ${coreItems.length} 只个股，当前重跑名单为 ${currentWarnings.length} 只，已隐藏整步汇总核销标签以避免误读`
+            : `历史核销台账仅对应原冻结的 ${coreItems.length} 只个股，当前重跑名单或极性已变更，已隐藏整步汇总核销标签以避免误读`,
+        },
+      }
+    }
     return {
       badges: [],
       mismatch: {
@@ -224,7 +311,6 @@ export function resolveStageScorecard(
       },
     }
   }
-  const d1 = aggregateScorecardStatuses(coreItems.map(i => i.d1))
   if (d1) {
     const list = coreItems.map(i => i.d1)
     badges.push({

@@ -165,6 +165,49 @@ def _daily_adj_ratio(buy_bar: dict, *, adj_ratio: float | None = None) -> float 
     return None
 
 
+def _verified_opening_minute_price(frame: pl.DataFrame) -> float | None:
+    """仅当首根有效分钟K确为官方开盘分钟（09:30 或终点标签 09:31）时返回其开盘价。"""
+    if frame.is_empty() or not {"datetime", "open"} <= set(frame.columns):
+        return None
+    dt_dtype = frame.schema["datetime"]
+    if not isinstance(dt_dtype, pl.Datetime):
+        return None
+    dt_series = frame["datetime"]
+    if dt_dtype.time_zone is not None:
+        dt_series = dt_series.dt.convert_time_zone("Asia/Shanghai").dt.replace_time_zone(None)
+    first_idx = dt_series.arg_min()
+    if first_idx is None:
+        return None
+    first_dt = dt_series[first_idx]
+    if not isinstance(first_dt, datetime):
+        return None
+    first_t = first_dt.time()
+    if first_t == time(9, 30):
+        pass
+    elif first_t == time(9, 31):
+        # 起点标签（09:30..11:29, 13:00..14:59）含 13:00 且无 11:30/15:00；
+        # 若首根为 09:31 却呈起点标签特征，说明缺失 09:30 开盘根，不可用作开盘锚点。
+        times = dt_series.dt.time()
+        last_dt = dt_series.max()
+        has_1300 = bool((times == time(13, 0)).any())
+        has_end_marker = bool(((times == time(11, 30)) | (times == time(15, 0))).any())
+        if has_1300 or (
+            isinstance(last_dt, datetime) and last_dt.time() >= time(11, 30) and not has_end_marker
+        ):
+            return None
+    else:
+        return None
+    min_open_raw = frame["open"][first_idx]
+    return (
+        float(min_open_raw)
+        if isinstance(min_open_raw, (int, float))
+        and not isinstance(min_open_raw, bool)
+        and isfinite(min_open_raw)
+        and min_open_raw > 0
+        else None
+    )
+
+
 def _resolve_minute_scale(
     frame: pl.DataFrame,
     buy_bar: dict,
@@ -174,7 +217,8 @@ def _resolve_minute_scale(
 ) -> float | None:
     """将分钟K价零穿越折算至 as_of 前复权评价系，无法确定价格基准时 fail-closed 返回 None。
 
-    严禁使用 buy_close / last_min_close 反推比例，避免将 15:00 收盘信息反向注入盘中执行。
+    严禁使用 buy_close / last_min_close 反推比例，避免将 15:00 收盘信息反向注入盘中执行；
+    未标记 .raw_basis（minute_basis="auto"）时仅允许以经核验的官方开盘分钟作为锚点。
     """
     if minute_basis == "qfq":
         return 1.0
@@ -187,21 +231,13 @@ def _resolve_minute_scale(
         return qfq_ratio
 
     bar_open = price(buy_bar, "open")
-    min_open_raw = frame["open"][0] if len(frame) > 0 else None
-    min_open = (
-        float(min_open_raw)
-        if isinstance(min_open_raw, (int, float))
-        and not isinstance(min_open_raw, bool)
-        and isfinite(min_open_raw)
-        and min_open_raw > 0
-        else None
-    )
-    if abs(qfq_ratio - 1.0) <= 1e-6:
-        if bar_open is not None and min_open is not None and abs(min_open / bar_open - 1.0) > 0.15:
-            return None
-        return 1.0
+    min_open = _verified_opening_minute_price(frame)
     if bar_open is None or min_open is None:
         return None
+    if abs(qfq_ratio - 1.0) <= 1e-6:
+        if abs(min_open / bar_open - 1.0) > 0.15:
+            return None
+        return 1.0
     err_qfq = abs(min_open / bar_open - 1.0)
     err_raw = abs((min_open * qfq_ratio) / bar_open - 1.0)
     if err_qfq == err_raw or min(err_qfq, err_raw) > 0.05:

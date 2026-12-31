@@ -1,11 +1,16 @@
 import { AlertTriangle, Clock, Newspaper } from 'lucide-react'
 import type {
   BranchCatalystEntry,
+  BranchVerdict,
   RecapDayScorecard,
+  ScorecardBranchVerdict,
+  ScorecardCoreVerdict,
   ScorecardVerdictStatus,
   SealSequenceItem,
   Stage3NewsCatalyst,
   StageId,
+  StageOutputBase,
+  StockWarning,
 } from '@/lib/api'
 import { cn } from '@/lib/cn'
 
@@ -14,6 +19,112 @@ export const SCORECARD_STATUS_META: Record<ScorecardVerdictStatus, { label: stri
   miss: { label: '事后证伪', cls: 'border-danger/40 bg-danger/10 text-danger' },
   neutral: { label: '中性', cls: 'border-border bg-elevated text-secondary' },
   pending: { label: '待到期', cls: 'border-amber-500/35 bg-amber-500/10 text-amber-400' },
+}
+
+const FROZEN_VERDICT_LABELS: Record<string, string> = {
+  bullish: '偏多',
+  range_structural: '震荡结构',
+  defensive_bearish: '偏空防御',
+  multi_wave: '进异动多波',
+  bypass_group: '绕异动抱团',
+  contracting: '生态收缩退潮',
+  positive_karwei: '正向卡位',
+  negative_warning: '负向预警',
+}
+
+export interface StageScorecardBadge {
+  window: 'D+1' | 'D+3'
+  status: ScorecardVerdictStatus
+  dueDate?: string
+  detail?: string
+}
+
+export interface StageScorecardMismatch {
+  label: string
+  title: string
+}
+
+export interface StageScorecardResolution {
+  badges: StageScorecardBadge[]
+  mismatch: StageScorecardMismatch | null
+}
+
+export type BranchItemScorecardResolution =
+  | { kind: 'matched'; entry: ScorecardBranchVerdict }
+  | { kind: 'mismatched'; entry: ScorecardBranchVerdict; label: string; title: string }
+  | { kind: 'none' }
+
+export type CoreItemScorecardResolution =
+  | { kind: 'matched'; entry: ScorecardCoreVerdict }
+  | { kind: 'mismatched'; entry: ScorecardCoreVerdict; label: string; title: string }
+  | { kind: 'none' }
+
+function formatVerdictLabel(verdict?: string | null, verdictTag?: string | null): string {
+  const tag = verdictTag?.trim()
+  if (tag) return tag
+  const v = verdict?.trim()
+  if (v) return FROZEN_VERDICT_LABELS[v] ?? v
+  return '原结论'
+}
+
+function formatWindowSummary(d1?: ScorecardVerdictStatus, d3?: ScorecardVerdictStatus): string {
+  const parts: string[] = []
+  if (d1 && SCORECARD_STATUS_META[d1]) parts.push(`D+1 ${SCORECARD_STATUS_META[d1].label}`)
+  if (d3 && SCORECARD_STATUS_META[d3]) parts.push(`D+3 ${SCORECARD_STATUS_META[d3].label}`)
+  return parts.join(' / ')
+}
+
+function isScalarVerdictConsistent(
+  currentVerdict: string | null | undefined,
+  frozenVerdict: string | null | undefined,
+  currentTag: string | null | undefined,
+  frozenTag: string | null | undefined,
+): boolean {
+  const curV = currentVerdict?.trim() || null
+  const frzV = frozenVerdict?.trim() || null
+  if (curV && frzV) return curV === frzV
+  const curT = currentTag?.trim() || null
+  const frzT = frozenTag?.trim() || null
+  if (curT && frzT) return curT === frzT
+  return true
+}
+
+function normalizePolarity(polarity?: string | null): string {
+  return polarity?.trim() || 'negative_warning'
+}
+
+function findFrozenBranchEntry(
+  bv: BranchVerdict,
+  frozenItems: ScorecardBranchVerdict[],
+): ScorecardBranchVerdict | null {
+  const bvId = bv.sector_id?.trim() || ''
+  const bvName = bv.sector_name?.trim() || ''
+  if (bvId) {
+    const byId = frozenItems.find(item => (item.sector_id?.trim() || '') === bvId)
+    if (byId) return byId
+  }
+  if (bvName) {
+    const byName = frozenItems.find(item => (item.sector_name?.trim() || '') === bvName)
+    if (byName) return byName
+  }
+  return null
+}
+
+function findCurrentBranchForFrozen(
+  frozen: ScorecardBranchVerdict,
+  currentBranches: BranchVerdict[],
+): BranchVerdict | null {
+  const fId = frozen.sector_id?.trim() || ''
+  const fName = frozen.sector_name?.trim() || ''
+  if (fId) {
+    const byId = currentBranches.find(bv => (bv.sector_id?.trim() || '') === fId)
+    if (byId) return byId
+  }
+  if (fName) {
+    const byName = currentBranches.find(bv => (bv.sector_name?.trim() || '') === fName)
+    if (byName) return byName
+  }
+  return null
 }
 
 export function aggregateScorecardStatuses(statuses: ScorecardVerdictStatus[]): ScorecardVerdictStatus | null {
@@ -30,32 +141,89 @@ export function aggregateScorecardStatuses(statuses: ScorecardVerdictStatus[]): 
   return 'neutral'
 }
 
-export function resolveStageScorecardBadges(
+export function resolveStageScorecard(
   stage: StageId,
   scorecard?: RecapDayScorecard | null,
-): Array<{ window: 'D+1' | 'D+3'; status: ScorecardVerdictStatus; dueDate?: string; detail?: string }> {
-  if (!scorecard?.stages) return []
-  const badges: Array<{ window: 'D+1' | 'D+3'; status: ScorecardVerdictStatus; dueDate?: string; detail?: string }> = []
+  output?: StageOutputBase | null,
+): StageScorecardResolution {
+  if (!scorecard?.stages || !output) return { badges: [], mismatch: null }
+  const badges: StageScorecardBadge[] = []
+
   if (stage === 'index_style' || stage === 'abnormal_ecology') {
     const entry = scorecard.stages[stage]
-    if (!entry) return []
+    if (!entry) return { badges: [], mismatch: null }
+    const currentVerdict = stage === 'index_style' ? output.direction_bias : output.regime_preference
+    if (!isScalarVerdictConsistent(currentVerdict, entry.verdict, output.verdict_tag, entry.verdict_tag)) {
+      const frozenLabel = formatVerdictLabel(entry.verdict, entry.verdict_tag)
+      const windowSummary = formatWindowSummary(entry.d1, entry.d3)
+      const isSettled = (entry.d1 && entry.d1 !== 'pending') || (entry.d3 && entry.d3 !== 'pending')
+      const prefix = isSettled ? '原冻结' : '原记录'
+      const currentLabel = output.verdict_tag?.trim() || formatVerdictLabel(currentVerdict)
+      return {
+        badges: [],
+        mismatch: {
+          label: windowSummary
+            ? `${prefix}「${frozenLabel}」· ${windowSummary}（当前重跑已变更）`
+            : `${prefix}「${frozenLabel}」（当前重跑已变更）`,
+          title: `${isSettled ? '历史核销台账已按首次到期结论冻结' : '核销台账记录为先前结论'}，当前重跑结论「${currentLabel}」与原记录不一致，不沿用原核销标签`,
+        },
+      }
+    }
     if (entry.d1) badges.push({ window: 'D+1', status: entry.d1, dueDate: scorecard.d1_due_date })
     if (entry.d3) badges.push({ window: 'D+3', status: entry.d3, dueDate: scorecard.d3_due_date })
-    return badges
+    return { badges, mismatch: null }
   }
+
   if (stage === 'branch_verdict') {
     const items = scorecard.stages.branch_verdict ?? []
-    if (items.length === 0) return []
+    if (items.length === 0) return { badges: [], mismatch: null }
+    const currentBranches = output.branch_verdicts ?? []
+    let matchedCount = 0
+    for (const item of items) {
+      const cur = findCurrentBranchForFrozen(item, currentBranches)
+      if (cur && cur.tag.trim() === item.tag.trim()) matchedCount += 1
+    }
+    if (matchedCount < items.length) {
+      return {
+        badges: [],
+        mismatch: {
+          label: matchedCount === 0
+            ? '原冻结分支核销已变更（重跑结论与冻结记录不一致）'
+            : `部分原冻结分支核销已变更（${matchedCount}/${items.length} 项仍一致）`,
+          title: '当前重跑的分支定性标签与历史核销记录不一致，已隐藏整步汇总核销标签以避免误读',
+        },
+      }
+    }
     const d1 = aggregateScorecardStatuses(items.map(i => i.d1))
     const d3 = aggregateScorecardStatuses(items.map(i => i.d3))
     const summarize = (list: ScorecardVerdictStatus[]) =>
       `命中 ${list.filter(s => s === 'hit').length} / 证伪 ${list.filter(s => s === 'miss').length} / 中性 ${list.filter(s => s === 'neutral').length}`
     if (d1) badges.push({ window: 'D+1', status: d1, dueDate: scorecard.d1_due_date, detail: summarize(items.map(i => i.d1)) })
     if (d3) badges.push({ window: 'D+3', status: d3, dueDate: scorecard.d3_due_date, detail: summarize(items.map(i => i.d3)) })
-    return badges
+    return { badges, mismatch: null }
   }
+
   const coreItems = scorecard.stages.core_expectation ?? []
-  if (coreItems.length === 0) return []
+  if (coreItems.length === 0) return { badges: [], mismatch: null }
+  const currentBySymbol = new Map(
+    (output.stock_warnings ?? []).map(sw => [sw.symbol.trim().toUpperCase(), sw] as const),
+  )
+  let matchedCount = 0
+  for (const item of coreItems) {
+    const cur = currentBySymbol.get(item.symbol.trim().toUpperCase())
+    if (cur && normalizePolarity(cur.polarity) === normalizePolarity(item.polarity)) matchedCount += 1
+  }
+  if (matchedCount < coreItems.length) {
+    return {
+      badges: [],
+      mismatch: {
+        label: matchedCount === 0
+          ? '原冻结个股核销已变更（重跑极性与冻结记录不一致）'
+          : `部分原冻结个股核销已变更（${matchedCount}/${coreItems.length} 项仍一致）`,
+        title: '当前重跑的个股极性与历史核销记录不一致，已隐藏整步汇总核销标签以避免误读',
+      },
+    }
+  }
   const d1 = aggregateScorecardStatuses(coreItems.map(i => i.d1))
   if (d1) {
     const list = coreItems.map(i => i.d1)
@@ -66,7 +234,47 @@ export function resolveStageScorecardBadges(
       detail: `命中 ${list.filter(s => s === 'hit').length} / 证伪 ${list.filter(s => s === 'miss').length} / 中性 ${list.filter(s => s === 'neutral').length}`,
     })
   }
-  return badges
+  return { badges, mismatch: null }
+}
+
+export function resolveBranchItemScorecard(
+  bv: BranchVerdict,
+  frozenItems?: ScorecardBranchVerdict[] | null,
+): BranchItemScorecardResolution {
+  if (!frozenItems?.length) return { kind: 'none' }
+  const entry = findFrozenBranchEntry(bv, frozenItems)
+  if (!entry) return { kind: 'none' }
+  if (entry.tag.trim() === bv.tag.trim()) return { kind: 'matched', entry }
+  const frozenTag = entry.tag.trim() || '原结论'
+  const summary = formatWindowSummary(entry.d1, entry.d3)
+  return {
+    kind: 'mismatched',
+    entry,
+    label: `原冻结「${frozenTag}」已变更`,
+    title: `原冻结「${frozenTag}」${summary ? `（${summary}）` : ''}，当前重跑已变更为「${bv.tag}」，不再沿用原核销标签`,
+  }
+}
+
+export function resolveCoreItemScorecard(
+  sw: StockWarning,
+  frozenItems?: ScorecardCoreVerdict[] | null,
+): CoreItemScorecardResolution {
+  if (!frozenItems?.length) return { kind: 'none' }
+  const sym = sw.symbol.trim().toUpperCase()
+  const entry = frozenItems.find(item => item.symbol.trim().toUpperCase() === sym)
+  if (!entry) return { kind: 'none' }
+  if (normalizePolarity(sw.polarity) === normalizePolarity(entry.polarity)) {
+    return { kind: 'matched', entry }
+  }
+  const frozenPolarityLabel = formatVerdictLabel(normalizePolarity(entry.polarity))
+  const currentPolarityLabel = formatVerdictLabel(normalizePolarity(sw.polarity))
+  const summary = formatWindowSummary(entry.d1)
+  return {
+    kind: 'mismatched',
+    entry,
+    label: `原冻结「${frozenPolarityLabel}」已变更`,
+    title: `原冻结「${frozenPolarityLabel}」${summary ? `（${summary}）` : ''}，当前重跑已变更为「${currentPolarityLabel}」，不再沿用原核销标签`,
+  }
 }
 
 const CATALYST_CATEGORY_META: Record<string, { label: string; cls: string }> = {

@@ -9,7 +9,7 @@ from app.services.evening_report_store import EveningReportStore
 from app.services.trading_day import calendar_status
 from app.services.user_context import UserContext, user_scope
 from app.strategy import custom_signals, monitor_rules
-from app.strategy.intraday_features import confirm_intraday_dip_5m_entry
+from app.strategy.paper_auto import confirm_live_intraday_dip_5m_entry
 
 logger = logging.getLogger(__name__)
 MANAGED_BY = "evening_report"
@@ -38,11 +38,19 @@ def dip_5m_symbols(rules, root, today: str) -> set[str]:
     return syms
 
 
-def evaluate_dip_5m_rules(rules, feature_frames: dict, root, today: str) -> set[str]:
-    """按共享 confirm_intraday_dip_5m_entry 评估当日启用中的托管低吸提醒，返回命中标的集合。"""
+def evaluate_dip_5m_rules(
+    rules,
+    feature_frames: dict,
+    root,
+    today: str,
+    *,
+    prices: dict[str, float] | None = None,
+) -> set[str]:
+    """按共享实时最新完成 bar 口径评估当日启用中的托管低吸提醒，返回命中标的集合。"""
     hits: set[str] = set()
     if not feature_frames:
         return hits
+    live_prices = prices or {}
     for rule in rules:
         if (
             rule.get("managed_by") != MANAGED_BY
@@ -57,8 +65,18 @@ def evaluate_dip_5m_rules(rules, feature_frames: dict, root, today: str) -> set[
         if support is None or stop is None:
             continue
         for sym in rule.get("symbols") or []:
-            if confirm_intraday_dip_5m_entry(feature_frames.get(sym), support, stop) is not None:
-                hits.add(str(sym))
+            sym_str = str(sym)
+            live_px = live_prices.get(sym_str) if sym_str in live_prices else None
+            if (
+                confirm_live_intraday_dip_5m_entry(
+                    feature_frames.get(sym_str),
+                    support,
+                    stop,
+                    live_price=live_px,
+                )
+                is not None
+            ):
+                hits.add(sym_str)
     return hits
 
 

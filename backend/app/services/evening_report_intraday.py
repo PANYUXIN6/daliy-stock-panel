@@ -576,6 +576,43 @@ def _compute_recap_risk(row: dict, recap_ctx: dict, symbol_concepts: dict[str, l
     return {"branch_falsified": branch_falsified, "stock_warned": stock_warned, "tags": tags}
 
 
+def resolve_recap_risk_map(
+    data_dir: Path,
+    prev_day: str | None,
+    *,
+    report: dict | None = None,
+    extra_symbols: set[str] | None = None,
+) -> dict[str, dict]:
+    """只读从前一日复盘归档解析计划股与候选股的 recap_risk（不依赖 09:25 槽）。"""
+    recap_ctx = _load_prev_recap_risk_context(data_dir, prev_day)
+    if not (recap_ctx["neg_by_id"] or recap_ctx["neg_by_name"] or recap_ctx["warned_syms"]):
+        return {}
+    rows_by_sym: dict[str, dict] = {}
+    for rec in (report or {}).get("records") or []:
+        sym = str(rec.get("symbol") or "").strip().upper()
+        if sym:
+            rows_by_sym[sym] = rec
+    for raw_sym in extra_symbols or ():
+        sym = str(raw_sym or "").strip().upper()
+        if sym and sym not in rows_by_sym:
+            rows_by_sym[sym] = {"symbol": sym, "observation": {}}
+    if not rows_by_sym:
+        return {}
+    no_pb_syms = {
+        sym for sym, row in rows_by_sym.items()
+        if not ((row.get("observation") or {}).get("primary_branch"))
+    }
+    symbol_concepts = (
+        _load_symbol_concepts(data_dir, prev_day, no_pb_syms)
+        if (no_pb_syms and (recap_ctx["neg_by_id"] or recap_ctx["neg_by_name"]))
+        else {}
+    )
+    return {
+        sym: _compute_recap_risk(row, recap_ctx, symbol_concepts)
+        for sym, row in rows_by_sym.items()
+    }
+
+
 def _extract_index_gaps(auction_frame: pl.DataFrame, index_quotes: dict | None) -> tuple[float | None, float | None]:
     if isinstance(index_quotes, dict):
         sh = _finite(index_quotes.get("sh_gap", index_quotes.get("000001.SH")))
@@ -1276,7 +1313,7 @@ def build_1430_slot(
 
     st_symbols, name_map = _instrument_meta(repo, data_dir)
     prior_days = _prior_trade_dates(data_dir, day_str, limit=65)
-    previous = prior_days[-1] if prior_days else None
+    previous = prior_days[-1] if prior_days else ((report or {}).get("trade_date") or None)
     prev_eye = market_eye.load_snapshot(data_dir, previous, "close") if previous else None
     if report is None and previous:
         report = EveningReportStore(data_dir).get(previous, view=False)

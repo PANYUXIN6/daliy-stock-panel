@@ -1685,6 +1685,7 @@ class QuoteService:
         from app.services.evening_report_rules import is_tradable_record
         from app.services.evening_report_store import EveningReportStore
         from app.strategy.intraday_features import build_feature_frame
+        from app.strategy.paper_auto import is_tail_slot_window
 
         cached_round = round_data.get("evening_intraday_ctx")
         extra = set(extra_symbols or ())
@@ -1700,7 +1701,7 @@ class QuoteService:
         slot_0925 = evening_report_intraday.load_intraday_slot(data_dir, today_str, "0925")
         slot_1430 = (
             evening_report_intraday.load_intraday_slot(data_dir, today_str, "1430")
-            if now.time() >= dt_time(14, 30)
+            if is_tail_slot_window(now)
             else None
         )
         prev_day = (
@@ -1791,8 +1792,17 @@ class QuoteService:
         if not dip_syms:
             return enriched
         ctx = self._prepare_evening_intraday_context(enriched, round_data, extra_symbols=dip_syms)
+        if "prices" not in round_data and {"symbol", "raw_close"} <= set(enriched.columns):
+            round_data["prices"] = dict(zip(
+                enriched["symbol"].to_list(),
+                enriched["raw_close"].to_list(), strict=False,
+            ))
         hits = evening_report_monitor.evaluate_dip_5m_rules(
-            engine.rules.values(), ctx["feature_frames"], data_dir, today_str,
+            engine.rules.values(),
+            ctx["feature_frames"],
+            data_dir,
+            today_str,
+            prices=round_data.get("prices"),
         )
         field = evening_report_monitor.DIP_SIGNAL_FIELD
         base = enriched.drop(field) if field in enriched.columns else enriched

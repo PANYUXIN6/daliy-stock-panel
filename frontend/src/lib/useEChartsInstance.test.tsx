@@ -26,7 +26,7 @@ const mocks = vi.hoisted(() => {
   }
 })
 
-vi.mock('echarts', () => ({ init: () => mocks.chart }))
+vi.mock('echarts/core', () => ({ use: vi.fn(), init: () => mocks.chart }))
 
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })

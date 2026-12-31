@@ -1,6 +1,9 @@
 import { useEffect, useRef, type MutableRefObject, type RefObject } from 'react'
-import * as echarts from 'echarts'
-import type { ECharts } from 'echarts'
+import * as echarts from 'echarts/core'
+import { CanvasRenderer } from 'echarts/renderers'
+import type { ECharts } from 'echarts/core'
+
+echarts.use([CanvasRenderer])
 
 export interface UseEChartsInstanceOptions {
   /** 图表实例创建后回调，用于绑定自定义事件；返回值在卸载时自动执行清理。 */

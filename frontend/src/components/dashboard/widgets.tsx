@@ -17,6 +17,7 @@ import { useCustomSignalNames } from '@/lib/useCustomSignalNames'
 import { strategyEventMeta, strategyName } from '@/lib/strategyMonitorEvents'
 import { boardTag } from '@/components/stock-table/primitives'
 import { toNavItems, type NavItem } from '@/lib/listNav'
+import { useQuoteStatus } from '@/lib/useSharedQueries'
 import { fmtPrice, fmtIndexPct, fmtStockPct, pctClass, SectionTitle } from './shared'
 
 // 切股导航列表构建 (与列表展示行一致: StockList 只显示前 8)
@@ -318,10 +319,13 @@ export function MonitorWidget({ onStockClick, activeSymbol }: {
 }) {
   const navigate = useNavigate()
   const customNames = useCustomSignalNames()
+  const { data: quoteStatus } = useQuoteStatus()
+  const isTrading = quoteStatus?.is_trading_hours ?? false
   const alerts = useQuery({
     queryKey: ['alerts', ''],
     queryFn: () => api.alertsList({ days: 7, limit: 10 }),
-    refetchInterval: 10000,
+    // 实时告警由 SSE `strategy_alert` 立即失效刷新；仅在 A 股交易时段保留 60s 低频兜底
+    refetchInterval: isTrading ? 60_000 : false,
   })
   const events: AlertEvent[] = alerts.data?.alerts ?? []
   // 切股导航列表: 有 symbol 的触发记录

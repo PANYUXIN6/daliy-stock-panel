@@ -5,7 +5,6 @@ import { accountStorage } from '@/lib/sessionRuntime'
 import { useEffect, useMemo, useRef, useState, Suspense, type ReactNode } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { motion } from 'framer-motion'
 import { useQuoteStream, useQuoteStreamStatus } from '@/lib/useQuoteStream'
 import { ToastContainer } from '@/components/Toast'
 import { DataSyncIndicator } from '@/components/data/DataSyncIndicator'
@@ -803,12 +802,7 @@ export function Layout() {
         </div>
       </aside>
 
-      <motion.main
-        initial={{ opacity: 0, y: 8 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
-        className="h-full overflow-auto scrollbar-gutter-stable"
-      >
+      <main className="h-full overflow-auto scrollbar-gutter-stable">
         <AlertTotalPoller enabled={isAdmin} />
         <StreamReconnectBanner />
         <Suspense
@@ -821,7 +815,7 @@ export function Layout() {
           <StockPreviewHost />
           <Outlet />
         </Suspense>
-      </motion.main>
+      </main>
       <ToastContainer />
       <AlertToastContainer />
       <AiAnalysisHost />

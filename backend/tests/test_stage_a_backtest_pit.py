@@ -720,3 +720,196 @@ def test_stop_exit_limit_down_floor_uses_ex_adjusted_prev_close_on_split_day():
     )
     expected_ld_net = 9.00 * (1.0 - COMMISSION_PCT - STAMP_TAX_PCT) / (10.0 * buy_mult) - 1.0
     assert res_ld["windows"][0]["net"] == pytest.approx(expected_ld_net)
+
+
+def test_intraday_dip_5m_and_attack_5m_no_1500_close_lookahead():
+    """P1 #4 回归：固定前 239 根分钟K/复权因子/开盘/支撑，仅改 15:00 官方收盘价（10.20 vs 10.21），早盘执行与成交价必须 100% 一致。"""
+    days = ["2026-10-16", "2026-10-19", "2026-10-20", "2026-10-21", "2026-10-22", "2026-10-23", "2026-10-26"]
+    sym = "600001.SH"
+    rec_dip = {
+        "symbol": sym,
+        "observation": {
+            "pool": {"id": "B"},
+            "next_day_plan": {"support_price": 10.00, "stop_price": 9.50, "basis_close": 10.00},
+            "values": {},
+            "wave": {},
+        },
+    }
+    # 前 239 根分钟K（缺 15:00 尾根）：早盘刚好触及 support*1.01=10.100 后 5m 收阳于 10.110，14:59 收 10.20
+    # 旧实现用 buy_close/last_min_close，10.21/10.20 会把 support_m*1.01 压到 10.0901 导致早盘从成交翻转为未成交
+    dip_239 = [10.105, 10.102, 10.100, 10.100, 10.102, 10.110] + [10.20] * 233
+    m_dip = _make_minute_bars(days[1], dip_239, symbol=sym)
+
+    base_prices = {
+        (sym, d): {
+            "open": 10.105, "high": 10.30, "low": 10.10, "close": 10.20,
+            "raw_close": 10.20, "raw_high": 10.30, "raw_low": 10.10,
+            "signal_limit_up": False, "signal_limit_down": False,
+        }
+        for d in days
+    }
+    base_prices[(sym, days[0])].update(close=10.00, raw_close=10.00)
+
+    # 1) 无除权 (adj_ratio=1.0)：15:00 官方收盘 10.20 vs 10.21（raw_close 同步变动 0.01）
+    p_1020 = {k: dict(v) for k, v in base_prices.items()}
+    p_1021 = {k: dict(v) for k, v in base_prices.items()}
+    p_1021[(sym, days[1])].update(close=10.21, raw_close=10.21)
+    r_1020 = evaluate_sample(rec_dip, days, p_1020, set(), basis="auto", support="either",
+                             gap_min=-0.04, gap_max=0.02, as_of=days[-1], dip_entry="intraday_dip_5m",
+                             minute_frame=m_dip)
+    r_1021 = evaluate_sample(rec_dip, days, p_1021, set(), basis="auto", support="either",
+                             gap_min=-0.04, gap_max=0.02, as_of=days[-1], dip_entry="intraday_dip_5m",
+                             minute_frame=m_dip)
+    assert r_1020["status"] == "已成交" and r_1021["status"] == "已成交"
+    assert r_1020["entry"] == pytest.approx(10.11)
+    assert r_1021["entry"] == pytest.approx(r_1020["entry"])
+
+    # 2) 买日后发生 2x 除权 (adj_ratio=0.5)：原始分钟价 2x，15:00 官方收盘 10.20(raw=20.40) vs 10.21(raw=20.42)
+    m_dip_raw = _make_minute_bars(days[1], [x * 2.0 for x in dip_239], symbol=sym)
+    for minute_basis in ("raw", "auto"):
+        p_sp0 = {k: dict(v) for k, v in base_prices.items()}
+        p_sp0[(sym, days[1])].update(close=10.20, raw_close=20.40, raw_high=20.60, raw_low=20.20)
+        p_sp1 = {k: dict(v) for k, v in base_prices.items()}
+        p_sp1[(sym, days[1])].update(close=10.21, raw_close=20.42, raw_high=20.60, raw_low=20.20)
+        rs0 = evaluate_sample(rec_dip, days, p_sp0, set(), basis="auto", support="either",
+                              gap_min=-0.04, gap_max=0.02, as_of=days[-1], dip_entry="intraday_dip_5m",
+                              minute_frame=m_dip_raw, minute_basis=minute_basis)
+        rs1 = evaluate_sample(rec_dip, days, p_sp1, set(), basis="auto", support="either",
+                              gap_min=-0.04, gap_max=0.02, as_of=days[-1], dip_entry="intraday_dip_5m",
+                              minute_frame=m_dip_raw, minute_basis=minute_basis)
+        assert rs0["status"] == "已成交" and rs1["status"] == "已成交"
+        assert rs0["entry"] == pytest.approx(10.11)
+        assert rs1["entry"] == pytest.approx(rs0["entry"])
+
+    # 3) A 池 intraday_5m_confirm 同样消除 buy_close/last_min_close 前视
+    rec_a = {"symbol": sym, "observation": {"pool": {"id": "A"}, "values": {}, "wave": {}}}
+    atk_239 = [9.98] * 11 + [10.005] + [10.20] * 227
+    vols_239 = [100.0] * 11 + [600.0] + [100.0] * 227
+    m_atk = _make_minute_bars(days[1], atk_239, symbol=sym, volumes=vols_239)
+    p_a19 = {k: dict(v) for k, v in base_prices.items()}
+    p_a19[(sym, days[1])].update(open=9.98, close=10.19, raw_close=10.19)
+    p_a20 = {k: dict(v) for k, v in base_prices.items()}
+    p_a20[(sym, days[1])].update(open=9.98, close=10.20, raw_close=10.20)
+    p_a21 = {k: dict(v) for k, v in base_prices.items()}
+    p_a21[(sym, days[1])].update(open=9.98, close=10.21, raw_close=10.21)
+    ra_results = [
+        evaluate_sample(rec_a, days, p_x, set(), basis="auto", support="either",
+                        gap_min=-0.04, gap_max=0.02, as_of=days[-1], a_entry="intraday_5m_confirm",
+                        minute_frame=m_atk)
+        for p_x in (p_a19, p_a20, p_a21)
+    ]
+    assert all(r["status"] == "已成交" and r["entry"] == pytest.approx(10.005) for r in ra_results)
+
+
+def test_minute_scaling_fail_closed_and_analyze_raw_basis_end_to_end(private_owner, tmp_path: Path):
+    """缺复权因子/原始价基准或分钟口径无法确定时 fail-closed；端到端 analyze(.raw_basis) 零前视。"""
+    from app.services.minute_adjust import mark_minute_basis_raw
+
+    days = ["2026-10-16", "2026-10-19", "2026-10-20", "2026-10-21", "2026-10-22", "2026-10-23", "2026-10-26"]
+    sym = "600001.SH"
+    rec_dip = {
+        "symbol": sym,
+        "observation": {
+            "pool": {"id": "B"},
+            "next_day_plan": {"support_price": 10.00, "stop_price": 9.50, "basis_close": 10.00},
+            "values": {},
+            "wave": {},
+        },
+    }
+    rec_a = {"symbol": sym, "observation": {"pool": {"id": "A"}, "values": {}, "wave": {}}}
+    dip_239 = [10.105, 10.102, 10.100, 10.100, 10.102, 10.110] + [10.20] * 233
+    m_dip = _make_minute_bars(days[1], dip_239, symbol=sym)
+    base_prices = {
+        (sym, d): {
+            "open": 10.105, "high": 10.30, "low": 10.10, "close": 10.20,
+            "raw_close": 10.20, "raw_high": 10.30, "raw_low": 10.10,
+            "signal_limit_up": False, "signal_limit_down": False,
+        }
+        for d in days
+    }
+    base_prices[(sym, days[0])].update(close=10.00, raw_close=10.00)
+
+    # 1) 缺 raw_close / 非法 adj_ratio / 仅剩 raw_high&raw_low 而无 qfq high&low -> 全模式 fail-closed
+    bad_variants = [
+        {"raw_close": None},
+        {"raw_close": 0.0},
+        {"adj_ratio": None},
+        {"adj_ratio": -0.5},
+        {"adj_factor": 0.0},
+        {"high": None, "low": None},  # 同时删除 raw_close 见下方
+    ]
+    for idx, patch in enumerate(bad_variants):
+        p_bad = {k: dict(v) for k, v in base_prices.items()}
+        p_bad[(sym, days[1])].update(patch)
+        if idx == len(bad_variants) - 1:
+            p_bad[(sym, days[1])].pop("raw_close", None)
+        for rec_cur, kw in (
+            (rec_dip, {"dip_entry": "intraday_dip_5m"}),
+            (rec_dip, {"dip_entry": "tail_1430"}),
+            (rec_a, {"a_entry": "intraday_5m_confirm"}),
+        ):
+            r_bad = evaluate_sample(rec_cur, days, p_bad, set(), basis="auto", support="either",
+                                    gap_min=-0.04, gap_max=0.02, as_of=days[-1],
+                                    minute_frame=m_dip, **kw)
+            assert r_bad["entry"] is None and r_bad["status"] == "分钟价格基准未知"
+
+    # 2) auto 模式下存在除权(0.5)但分钟开盘价既不匹配 qfq(10.105) 也不匹配 raw(20.21) -> fail-closed
+    p_amb = {k: dict(v) for k, v in base_prices.items()}
+    p_amb[(sym, days[1])].update(adj_ratio=0.5, raw_close=20.40, raw_high=20.60, raw_low=20.20)
+    m_amb = _make_minute_bars(days[1], [15.0] * 239, symbol=sym)
+    r_amb = evaluate_sample(rec_dip, days, p_amb, set(), basis="auto", support="either",
+                            gap_min=-0.04, gap_max=0.02, as_of=days[-1],
+                            dip_entry="intraday_dip_5m", minute_frame=m_amb, minute_basis="auto")
+    assert r_amb["entry"] is None and r_amb["status"] == "分钟价格基准未知"
+
+    # 3) 端到端 analyze()：.raw_basis + 买日后 2x 除权 + 前 239 根原始分钟K，改 15:00 收盘(20.40 vs 20.42)结果完全一致
+    m_dip_raw = _make_minute_bars(days[1], [x * 2.0 for x in dip_239], symbol=sym)
+    rec_snap = {
+        "symbol": sym, "name": "股甲", "regime": "10%", "selected": True,
+        "observation": {
+            "board": "main", "track": "mainline", "pool": {"id": "B"},
+            "next_day_plan": {"support_price": 20.00, "stop_price": 19.00, "basis_close": 20.00},
+            "values": {}, "wave": {},
+        },
+    }
+    fills = []
+    for close_raw in (20.40, 20.42):
+        sub_root = tmp_path / f"run_{close_raw:.2f}"
+        mark_minute_basis_raw(sub_root)
+        atomic_json(sub_root / "calendar/trading_days.json", {"days": days})
+        for i, d in enumerate(days):
+            if i == 0:
+                o, h, lo, c = 20.0, 20.4, 19.6, 20.0
+            elif i == 1:
+                o, h, lo, c = 20.21, 20.60, 20.20, close_raw
+            else:
+                o, h, lo, c = 10.2, 10.5, 10.0, 10.3
+            p_daily = sub_root / "kline_daily" / f"date={d}" / "part.parquet"
+            p_daily.parent.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame({
+                "symbol": [sym], "date": [date.fromisoformat(d)],
+                "open": [o], "high": [h], "low": [lo], "close": [c],
+                "volume": [1000.0], "amount": [c * 1e5],
+            }).write_parquet(p_daily)
+        adj_p = sub_root / "adj_factor" / "all.parquet"
+        adj_p.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({"symbol": [sym], "trade_date": [date.fromisoformat(days[2])], "ex_factor": [2.0]}).write_parquet(adj_p)
+        min_p = sub_root / "kline_minute" / f"date={days[1]}" / "part.parquet"
+        min_p.parent.mkdir(parents=True, exist_ok=True)
+        m_dip_raw.write_parquet(min_p)
+        atomic_json(evening_report_sandbox.sandbox_path(sub_root, days[0]), {
+            "trade_date": days[0], "mode": "sandbox", "status": "complete",
+            "selection_policy_version": "mainline-track-v5", "concept_source": "point_in_time",
+            "concept_snapshot_date": days[0], "coverage": {"missing": 0},
+            "market": {"phase": "rally"}, "records": [rec_snap],
+        })
+        res = analyze(
+            sub_root, days[0], days[0], pool="sandbox", basis="auto", support="either",
+            gap_min=-0.04, gap_max=0.02, dimension="pool", benchmark="auto", mode="causal",
+            dip_entry="intraday_dip_5m",
+        )
+        assert len(res["samples"]) == 1
+        fills.append((res["samples"][0]["status"], res["samples"][0]["entry"]))
+    assert fills[0][0] == "已成交" and fills[1][0] == "已成交"
+    assert fills[0][1] == pytest.approx(10.11)
+    assert fills[1][1] == pytest.approx(fills[0][1])

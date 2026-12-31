@@ -30,7 +30,9 @@ _INCOME = {
 @pytest.fixture(autouse=True)
 def fast_financial_gate(monkeypatch):
     monkeypatch.setattr(fc, "_FINANCIAL_REQUEST_INTERVAL_S", 0)
-    monkeypatch.setattr(fc, "_next_financial_request_at", 0.)
+    monkeypatch.setattr(fc, "_next_financial_request_at", 0.0)
+    monkeypatch.setattr(fc, "_next_request_at", 0.0)
+    monkeypatch.setattr(fc, "_next_realtime_request_at", 0.0)
 
 
 def _http_client(handler):
@@ -57,7 +59,7 @@ def _install_financial_provider(monkeypatch, provider):
 
 def test_request_spacing_is_shared_across_concurrent_clients(monkeypatch):
     # 同账号多个客户端必须共用节流；慢响应可以重叠，发包不得集中突发。
-    interval = .02
+    interval = .04
     monkeypatch.setattr(fc, "_REQUEST_INTERVAL_S", interval, raising=False)
     lock = Lock()
     starts = []
@@ -69,7 +71,7 @@ def test_request_spacing_is_shared_across_concurrent_clients(monkeypatch):
             starts.append(time.monotonic())
             active += 1
             peak = max(peak, active)
-        time.sleep(.07)
+        time.sleep(.10)
         with lock:
             active -= 1
         return httpx.Response(200, json={"code": 0, "data": {"value": 1}})
@@ -92,21 +94,32 @@ def test_request_spacing_is_shared_across_concurrent_clients(monkeypatch):
 
 
 def test_financial_spacing_is_shared_without_slowing_other_endpoint_policy(monkeypatch):
+    interval = .04
     monkeypatch.setattr(fc, "_REQUEST_INTERVAL_S", 0)
-    monkeypatch.setattr(fc, "_FINANCIAL_REQUEST_INTERVAL_S", .02)
+    monkeypatch.setattr(fc, "_FINANCIAL_REQUEST_INTERVAL_S", interval)
     lock, starts = Lock(), []
+
     def respond(request):
-        with lock:
-            starts.append(time.monotonic())
+        if request.url.path.startswith("/api/a-share/financials/"):
+            with lock:
+                starts.append(time.monotonic())
         return httpx.Response(200, json={"code": 0, "data": {"item": []}})
+
     clients = [_http_client(respond), _http_client(respond)]
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
             list(executor.map(lambda i: clients[i % 2].financial_statements("income", _SYMBOLS[i]), range(4)))
+        # 财务刚推进完 _next_financial_request_at，普通端点仍按 _REQUEST_INTERVAL_S=0 立即放行。
+        monkeypatch.setattr(fc, "_FINANCIAL_REQUEST_INTERVAL_S", .25)
+        clients[0].financial_statements("income", _SYMBOLS[0])
+        other_start = time.monotonic()
+        clients[1]._get("/api/a-share/prices/historical", {})
+        other_elapsed = time.monotonic() - other_start
     finally:
         for client in clients:
             client.close()
-    assert all(b - a >= .015 for a, b in pairwise(sorted(starts)))
+    assert all(b - a >= interval * .75 for a, b in pairwise(sorted(starts)))
+    assert other_elapsed < .10
 
 
 @pytest.mark.parametrize("status,code", [(429, 0), (200, 4001), (200, "4001")])
@@ -270,7 +283,7 @@ def test_stop_during_request_gate_prevents_new_http(monkeypatch, stop):
             stopped.set()
             raise JobCancelledError("test")
 
-    monkeypatch.setattr(fc, "_wait_request_slot", wait_slot)
+    monkeypatch.setattr(fc, "_wait_financial_request_slot", wait_slot)
     client = _http_client(respond)
     _install_financial_provider(monkeypatch, _provider(monkeypatch, client))
     expected_error = JobCancelledError if stop == "cancel" else fc.FuyaoRateLimitError
@@ -371,3 +384,88 @@ def test_realtime_throttle_isolated_from_batch_and_cancel_reclaims_hole(monkeypa
         assert total_elapsed < interval * 1.6
     finally:
         client.close()
+
+
+def test_financial_spacing_survives_prior_request_gate_and_oversleep(monkeypatch):
+    """全局短间隔前置阻塞或单次定时过睡，均不得压缩相邻财务请求的发包间隔。"""
+    interval = 0.04
+    monkeypatch.setattr(fc, "_REQUEST_INTERVAL_S", 0)
+    monkeypatch.setattr(fc, "_FINANCIAL_REQUEST_INTERVAL_S", interval)
+    lock = Lock()
+    starts: list[float] = []
+
+    def respond(request):
+        with lock:
+            starts.append(time.monotonic())
+        return httpx.Response(200, json={"code": 0, "data": {"item": []}})
+
+    clients = [_http_client(respond), _http_client(respond)]
+    try:
+        # 1. 前置普通请求留下的未来 _next_request_at 不得让多笔财务请求在其到期后同毫秒齐发
+        monkeypatch.setattr(fc, "_next_request_at", time.monotonic() + interval * 2)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            list(executor.map(lambda i: clients[i % 2].financial_statements("income", _SYMBOLS[i]), range(3)))
+        assert all(b - a >= interval * 0.75 for a, b in pairwise(sorted(starts)))
+
+        # 2. 确定性注入首次等待过睡 +interval，后续财务请求仍须在过睡请求实际放行后隔满 interval
+        starts.clear()
+        monkeypatch.setattr(fc, "_next_request_at", 0.0)
+        monkeypatch.setattr(fc, "_next_financial_request_at", 0.0)
+        real_sleep = time.sleep
+        overslept = False
+        sleep_lock = Lock()
+
+        def oversleep_once(delay):
+            nonlocal overslept
+            extra = 0.0
+            with sleep_lock:
+                if not overslept:
+                    overslept = True
+                    extra = interval
+            real_sleep(delay + extra)
+
+        monkeypatch.setattr(fc.time, "sleep", oversleep_once)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            list(executor.map(lambda i: clients[i % 2].financial_statements("income", _SYMBOLS[i]), range(3)))
+        assert overslept is True
+        assert all(b - a >= interval * 0.75 for a, b in pairwise(sorted(starts)))
+    finally:
+        for client in clients:
+            client.close()
+
+
+def test_slow_financial_requests_release_still_enforces_spacing_without_burst(monkeypatch):
+    """两笔慢财务响应同时释放后，排队中的后续财务请求仍须遵守财务发包间隔，不得突发。"""
+    interval = 0.05
+    monkeypatch.setattr(fc, "_REQUEST_INTERVAL_S", 0)
+    monkeypatch.setattr(fc, "_FINANCIAL_REQUEST_INTERVAL_S", interval)
+    lock = Lock()
+    starts: list[float] = []
+    two_in_flight = Event()
+    release_slow = Event()
+
+    def respond(request):
+        with lock:
+            starts.append(time.monotonic())
+            idx = len(starts)
+            if idx == 2:
+                two_in_flight.set()
+        if idx <= 2:
+            assert release_slow.wait(2)
+        return httpx.Response(200, json={"code": 0, "data": {"item": []}})
+
+    client = _http_client(respond)
+    try:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futs = [executor.submit(client.financial_statements, "income", _SYMBOLS[i]) for i in range(4)]
+            assert two_in_flight.wait(2)
+            time.sleep(interval * 2.5)
+            release_slow.set()
+            results = [f.result(2) for f in futs]
+    finally:
+        client.close()
+
+    assert len(results) == 4
+    starts.sort()
+    assert starts[3] - starts[2] >= interval * 0.75
+    assert all(b - a >= interval * 0.75 for a, b in pairwise(starts))

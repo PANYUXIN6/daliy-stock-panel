@@ -37,8 +37,9 @@ _PAGE_INTERVAL_S = 0.15  # 页间隔, 降低触发限频 (code=4001) 的概率
 # 全市场长批次曾在 0.12 秒间隔下触发动态限流，降低持续请求频率。
 _REQUEST_INTERVAL_S = 0.5
 _REQUEST_SLOTS = threading.BoundedSemaphore(2)
-# 实时快照与长批次隔离槽位，避免财务/历史同步占满信号量卡死实时行情轮询。
+# 实时快照与财务长批次各自隔离槽位，避免财务 2s 降频或历史同步占满信号量阻塞其他端点。
 _REALTIME_SLOTS = threading.BoundedSemaphore(2)
+_FINANCIAL_SLOTS = threading.BoundedSemaphore(2)
 _REALTIME_PATHS = frozenset({
     "/api/a-share/prices/snapshot",
     "/api/a-share-index/prices/snapshot",
@@ -58,57 +59,62 @@ _next_financial_request_at = 0.0
 
 def _wait_request_slot(cancel_event: threading.Event | None = None) -> None:
     global _next_request_at
-    with _request_lock:
-        now = time.monotonic()
-        target = max(now, _next_request_at)
-        reserved = target + _REQUEST_INTERVAL_S
-        _next_request_at = reserved
-    delay = target - now
-    if delay > 0:
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError("扶摇取数已取消")
+        with _request_lock:
+            now = time.monotonic()
+            delay = _next_request_at - now
+            if delay <= 0:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CancelledError("扶摇取数已取消")
+                _next_request_at = now + _REQUEST_INTERVAL_S
+                return
         if cancel_event is None:
             time.sleep(delay)
         elif cancel_event.wait(delay):
-            with _request_lock:
-                if _next_request_at == reserved:
-                    _next_request_at = target
             raise CancelledError("扶摇取数已取消")
 
 
 def _wait_realtime_request_slot(cancel_event: threading.Event | None = None) -> None:
-    """实时快照独立节流预约，避免普通/长批次排队或取消空洞阻塞实时轮询。"""
+    """实时快照独立节流门控，避免普通/长批次排队或取消空洞阻塞实时轮询。"""
     global _next_realtime_request_at
-    with _realtime_request_lock:
-        now = time.monotonic()
-        target = max(now, _next_realtime_request_at)
-        reserved = target + _REQUEST_INTERVAL_S
-        _next_realtime_request_at = reserved
-    delay = target - now
-    if delay > 0:
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError("扶摇取数已取消")
+        with _realtime_request_lock:
+            now = time.monotonic()
+            delay = _next_realtime_request_at - now
+            if delay <= 0:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CancelledError("扶摇取数已取消")
+                _next_realtime_request_at = now + _REQUEST_INTERVAL_S
+                return
         if cancel_event is None:
             time.sleep(delay)
         elif cancel_event.wait(delay):
-            with _realtime_request_lock:
-                if _next_realtime_request_at == reserved:
-                    _next_realtime_request_at = target
             raise CancelledError("扶摇取数已取消")
 
 
 def _wait_financial_request_slot(cancel_event: threading.Event | None = None) -> None:
-    """财务长批次独立降频；其他行情请求仍沿用原共享间距。"""
-    global _next_financial_request_at
-    with _financial_request_lock:
-        now = time.monotonic()
-        target = max(now, _next_financial_request_at)
-        reserved = target + _FINANCIAL_REQUEST_INTERVAL_S
-        _next_financial_request_at = reserved
-    delay = target - now
-    if delay > 0:
+    """财务长批次独立降频；离开门控时同时对齐全局短间隔，不拖慢其他端点策略。"""
+    global _next_financial_request_at, _next_request_at
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError("扶摇财务取数已取消")
+        # 固定锁序 (_financial_request_lock -> _request_lock)，睡前释放锁，无死锁与取消空洞。
+        with _financial_request_lock, _request_lock:
+            now = time.monotonic()
+            delay = max(_next_financial_request_at - now, _next_request_at - now)
+            if delay <= 0:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CancelledError("扶摇财务取数已取消")
+                _next_financial_request_at = now + _FINANCIAL_REQUEST_INTERVAL_S
+                _next_request_at = now + _REQUEST_INTERVAL_S
+                return
         if cancel_event is None:
             time.sleep(delay)
         elif cancel_event.wait(delay):
-            with _financial_request_lock:
-                if _next_financial_request_at == reserved:
-                    _next_financial_request_at = target
             raise CancelledError("扶摇财务取数已取消")
 
 
@@ -182,24 +188,25 @@ class FuyaoClient:
     ) -> dict:
         """GET + 信封解包。code != 0 时抛 FuyaoError(含 code 与 message)。
 
-        短间隔节流预约置于槽位信号量之内，防止慢请求释放时多等待线程同时突发；
-        实时快照使用独立槽位与节流预约，不受长批次排队或取消空洞阻塞。
+        节流门控均置于各自槽位信号量之内且在离开门控时记录下一次放行时刻，
+        防止慢请求释放或定时抖动引发突发；实时快照与财务长批次各自独立槽位，
+        互不阻塞且不拖慢普通端点间隔策略。
         """
         is_realtime = (path in _REALTIME_PATHS) if realtime is None else realtime
-        slots = _REALTIME_SLOTS if is_realtime else _REQUEST_SLOTS
         is_financial = path.startswith("/api/a-share/financials/")
+        slots = _REALTIME_SLOTS if is_realtime else (_FINANCIAL_SLOTS if is_financial else _REQUEST_SLOTS)
         # 全市场逐股采集会遇到偶发断流；只重试幂等 GET 的传输错误，
         # 每次仍经过共享限速。HTTP/业务限流及数据错误直接传播。
         attempt = 0
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 raise CancelledError("扶摇取数已取消")
-            if is_financial:
-                _wait_financial_request_slot(cancel_event)
             try:
                 with slots:
                     if is_realtime:
                         _wait_realtime_request_slot(cancel_event)
+                    elif is_financial:
+                        _wait_financial_request_slot(cancel_event)
                     else:
                         _wait_request_slot(cancel_event)
                     if cancel_event is not None and cancel_event.is_set():

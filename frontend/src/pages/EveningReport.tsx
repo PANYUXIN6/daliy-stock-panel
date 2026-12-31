@@ -70,13 +70,21 @@ export function EveningReport() {
   const reportDay = chosenDate
     || (latest.data ? expectedReportDay : (isDefaultMode ? (defaultReport.data?.date ?? '') : ''))
     || ''
+  const expectedReportPublished = Boolean(
+    latest.data && (latest.data.status === 'published' || Boolean(fallbackPreviousDate)),
+  )
+  const defaultReportMatchesExpected = Boolean(
+    defaultReport.data
+    && defaultReport.data.date === expectedReportDay
+    && (!expectedReportPublished || 'records' in defaultReport.data || defaultReport.data.status === 'missing'),
+  )
   const defaultReportCoversDay = isDefaultMode && (
     !latest.data
     || !expectedReportDay
     || defaultReport.isLoading
     || defaultReport.isFetching
     || defaultReport.isError
-    || defaultReport.data?.date === expectedReportDay
+    || defaultReportMatchesExpected
   )
   const datedReport = useQuery({
     queryKey: QK.eveningReport(reportDay, version),

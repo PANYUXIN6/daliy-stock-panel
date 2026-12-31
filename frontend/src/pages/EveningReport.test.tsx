@@ -1051,3 +1051,28 @@ it('默认无 ?date 时并行请求 status 与 report，回填具体日期缓存
   expect(mocks.get).toHaveBeenCalledWith('2026-11-03', '', expect.any(AbortSignal))
   expect(host.textContent).toContain('新发布日股票')
 })
+
+it('同日默认报告返回 waiting 后状态转为 published 时，自动补拉该日定稿并展示正文', async () => {
+  mocks.personal.mockResolvedValue({ user_id: 'test', date: '2026-11-03', version: 'v2', ready: true, records: [] })
+  mocks.status.mockResolvedValue({ date: '2026-11-03', status: 'waiting', reason: '等待正式收盘数据' })
+  mocks.get.mockImplementation(async (date: string) => {
+    if (!date) return { date: '2026-11-03', status: 'waiting', reason: '等待正式收盘数据' }
+    const report = fixture('v2')
+    report.date = report.trade_date = date
+    report.records[0].name = '同日发布定稿股'
+    return report
+  })
+
+  await render()
+  expect(host.textContent).toContain('2026-11-03 · 等待数据')
+  expect(mocks.get).toHaveBeenCalledTimes(1)
+  expect(mocks.get).toHaveBeenCalledWith('', '', expect.any(AbortSignal))
+
+  // 同日状态轮询从 waiting 转为 published：defaultReport 仍是同日 waiting，不能跳过 datedReport
+  await act(async () => {
+    client.setQueryData(QK.eveningReportStatus(), { date: '2026-11-03', status: 'published' })
+  })
+  await settle(); await settle()
+  expect(mocks.get).toHaveBeenCalledWith('2026-11-03', '', expect.any(AbortSignal))
+  expect(host.textContent).toContain('同日发布定稿股')
+})

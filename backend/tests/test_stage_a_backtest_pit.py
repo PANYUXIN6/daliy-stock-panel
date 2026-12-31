@@ -913,3 +913,166 @@ def test_minute_scaling_fail_closed_and_analyze_raw_basis_end_to_end(private_own
     assert fills[0][0] == "已成交" and fills[1][0] == "已成交"
     assert fills[0][1] == pytest.approx(10.11)
     assert fills[1][1] == pytest.approx(fills[0][1])
+
+
+def _make_end_labeled_minute_bars(
+    day_str: str,
+    prices: list[float],
+    *,
+    symbol: str = "600001.SH",
+    volumes: list[float] | None = None,
+) -> pl.DataFrame:
+    base_am = datetime.fromisoformat(f"{day_str}T09:31:00")
+    base_pm = datetime.fromisoformat(f"{day_str}T13:01:00")
+    times = [
+        (base_am + timedelta(minutes=i)) if i < 120 else (base_pm + timedelta(minutes=i - 120))
+        for i in range(len(prices))
+    ]
+    vols = volumes or [100.0] * len(prices)
+    return pl.DataFrame({
+        "symbol": [symbol] * len(prices),
+        "datetime": times,
+        "open": [float(x) for x in prices],
+        "high": [float(x) for x in prices],
+        "low": [float(x) for x in prices],
+        "close": [float(x) for x in prices],
+        "volume": [float(v) for v in vols],
+        "amount": [float(p) * float(v) * 100.0 for p, v in zip(prices, vols, strict=True)],
+    })
+
+
+def test_auto_minute_basis_requires_verified_opening_bar_regression(private_owner, tmp_path: Path):
+    """P1-3 回归：缺开盘分钟（09:34 起 237 根，open=9.80，raw_open=10.0，adj_ratio=0.98）不得误判为 qfq。"""
+    from app.services.minute_adjust import mark_minute_basis_raw
+
+    days = ["2026-10-16", "2026-10-19", "2026-10-20", "2026-10-21", "2026-10-22", "2026-10-23", "2026-10-26"]
+    sym = "600001.SH"
+    raw_240 = [10.00, 9.95, 9.85, 9.80, 9.78, 9.76, 9.79, 9.85] + [9.90] * 232
+    m_end_full = _make_end_labeled_minute_bars(days[1], raw_240, symbol=sym)
+    m_start_full = _make_minute_bars(days[1], raw_240, symbol=sym)
+    m_missing_open_237 = m_end_full.slice(3)  # 09:34..11:30, 13:01..15:00 共 237 根，首根 open=9.80
+    assert len(m_missing_open_237) == 237
+    assert m_missing_open_237["datetime"][0] == datetime.fromisoformat(f"{days[1]}T09:34:00")
+    assert m_missing_open_237["open"][0] == pytest.approx(9.80)
+
+    rec = {
+        "symbol": sym, "name": "股甲", "regime": "10%", "selected": True,
+        "observation": {
+            "board": "main", "track": "mainline", "pool": {"id": "B"},
+            "next_day_plan": {"support_price": 9.95, "stop_price": 9.30, "basis_close": 10.00},
+            "values": {}, "wave": {},
+        },
+    }
+    expected_entry = 9.85 * 0.98  # 9.653
+    buy_mult = 1.0 + COMMISSION_PCT + NORMAL_SLIPPAGE_BPS / 10000.0
+    sell_mult = 1.0 - COMMISSION_PCT - STAMP_TAX_PCT - NORMAL_SLIPPAGE_BPS / 10000.0
+    expected_net = 9.70 * sell_mult / (expected_entry * buy_mult) - 1.0  # +0.286%
+
+    def _run_e2e(tag: str, minute_df: pl.DataFrame, *, raw_marker: bool) -> dict:
+        sub_root = tmp_path / tag
+        if raw_marker:
+            mark_minute_basis_raw(sub_root)
+        atomic_json(sub_root / "calendar/trading_days.json", {"days": days})
+        for i, d in enumerate(days):
+            if i == 0:
+                o, h, lo, c = 10.00, 10.10, 9.90, 10.00
+            elif i == 1:
+                o, h, lo, c = 10.00, 10.10, 9.70, 9.90
+            else:
+                o, h, lo, c = 9.70, 9.80, 9.60, 9.70
+            p_daily = sub_root / "kline_daily" / f"date={d}" / "part.parquet"
+            p_daily.parent.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame({
+                "symbol": [sym], "date": [date.fromisoformat(d)],
+                "open": [o], "high": [h], "low": [lo], "close": [c],
+                "volume": [1000.0], "amount": [c * 1e5],
+            }).write_parquet(p_daily)
+        adj_p = sub_root / "adj_factor" / "all.parquet"
+        adj_p.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({
+            "symbol": [sym], "trade_date": [date.fromisoformat(days[2])], "ex_factor": [1.0 / 0.98],
+        }).write_parquet(adj_p)
+        min_p = sub_root / "kline_minute" / f"date={days[1]}" / "part.parquet"
+        min_p.parent.mkdir(parents=True, exist_ok=True)
+        minute_df.write_parquet(min_p)
+        atomic_json(evening_report_sandbox.sandbox_path(sub_root, days[0]), {
+            "trade_date": days[0], "mode": "sandbox", "status": "complete",
+            "selection_policy_version": "mainline-track-v5", "concept_source": "point_in_time",
+            "concept_snapshot_date": days[0], "coverage": {"missing": 0},
+            "market": {"phase": "rally"}, "records": [rec],
+        })
+        res = analyze(
+            sub_root, days[0], days[0], pool="sandbox", basis="auto", support="either",
+            gap_min=-0.04, gap_max=0.02, dimension="pool", benchmark="auto", mode="causal",
+            dip_entry="intraday_dip_5m",
+        )
+        assert len(res["samples"]) == 1
+        return res["samples"][0]
+
+    # 1) 有 .raw_basis（minute_basis="raw"），缺前 3 根仍按 qfq_ratio=0.98 精确成交于 9.653 (+0.286%)
+    s_raw = _run_e2e("raw_237", m_missing_open_237, raw_marker=True)
+    assert s_raw["status"] == "已成交"
+    assert s_raw["entry"] == pytest.approx(expected_entry)
+    assert s_raw["windows"][0]["net"] == pytest.approx(expected_net) and s_raw["windows"][0]["net"] > 0
+
+    # 2) 无 .raw_basis（minute_basis="auto"），缺前 3 根（09:34 起）必须 fail-closed，绝不误判为 qfq 成交于 9.850 (-1.720%)
+    s_auto_missing = _run_e2e("auto_237", m_missing_open_237, raw_marker=False)
+    assert s_auto_missing["status"] == "分钟价格基准未知"
+    assert s_auto_missing["entry"] is None
+
+    # 3) 无 .raw_basis（minute_basis="auto"），开盘根完整（09:30 起点标签 / 09:31 终点标签均 @10.00）准确识别 raw 并成交于 9.653
+    for tag, m_intact in (("auto_start_0930", m_start_full), ("auto_end_0931", m_end_full)):
+        s_ok = _run_e2e(tag, m_intact, raw_marker=False)
+        assert s_ok["status"] == "已成交"
+        assert s_ok["entry"] == pytest.approx(expected_entry)
+        assert s_ok["windows"][0]["net"] == pytest.approx(expected_net)
+
+
+def test_auto_minute_basis_fail_closed_across_callers_and_edge_cases():
+    """校验全部调用入口、起点标签缺 09:30、adj_ratio==1.0 缺开盘根及缺 datetime 列均 fail-closed。"""
+    from app.services.evening_report_backtest import _resolve_minute_scale
+
+    days = ["2026-10-16", "2026-10-19", "2026-10-20", "2026-10-21", "2026-10-22", "2026-10-23", "2026-10-26"]
+    sym = "600001.SH"
+    rec_a = {"symbol": sym, "observation": {"pool": {"id": "A"}, "values": {}, "wave": {}}}
+    rec_b = {
+        "symbol": sym,
+        "observation": {
+            "pool": {"id": "B"},
+            "next_day_plan": {"support_price": 9.95, "stop_price": 9.30, "basis_close": 10.00},
+            "values": {}, "wave": {},
+        },
+    }
+    raw_240 = [10.00, 9.95, 9.85, 9.80, 9.78, 9.76, 9.79, 9.85] + [9.90] * 232
+    m_start_missing_0930 = _make_minute_bars(days[1], raw_240, symbol=sym).slice(1)  # 09:31..11:29, 13:00..14:59
+    m_missing_open_237 = _make_end_labeled_minute_bars(days[1], raw_240, symbol=sym).slice(3)
+
+    for adj_ratio in (0.98, 1.0):
+        buy_open = 10.00 * adj_ratio
+        prices = {
+            (sym, d): {
+                "open": buy_open, "high": 10.10 * adj_ratio, "low": 9.70 * adj_ratio, "close": 9.90 * adj_ratio,
+                "raw_open": 10.00, "raw_close": 9.90, "raw_high": 10.10, "raw_low": 9.70,
+                "adj_ratio": adj_ratio, "signal_limit_up": False, "signal_limit_down": False,
+            }
+            for d in days
+        }
+        prices[(sym, days[0])].update(close=10.00 * adj_ratio, raw_close=10.00)
+        for m_bad in (m_missing_open_237, m_start_missing_0930):
+            for rec_cur, kw in (
+                (rec_b, {"dip_entry": "intraday_dip_5m"}),
+                (rec_b, {"dip_entry": "tail_1430"}),
+                (rec_a, {"a_entry": "intraday_5m_confirm"}),
+            ):
+                res = evaluate_sample(
+                    rec_cur, days, prices, set(), basis="auto", support="either",
+                    gap_min=-0.04, gap_max=0.02, as_of=days[-1],
+                    minute_frame=m_bad, minute_basis="auto", **kw,
+                )
+                assert res["entry"] is None and res["status"] == "分钟价格基准未知"
+
+    # 直接调用 _resolve_minute_scale 缺 datetime 列时 fail-closed
+    no_dt = m_missing_open_237.drop("datetime")
+    bar = {"open": 9.80, "raw_open": 10.00, "adj_ratio": 0.98}
+    assert _resolve_minute_scale(no_dt, bar, "auto") is None
+    assert _resolve_minute_scale(no_dt, bar, "raw") == pytest.approx(0.98)

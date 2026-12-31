@@ -12,7 +12,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import CancelledError
+from contextlib import contextmanager
 from pathlib import Path
 from typing import ClassVar
 
@@ -55,6 +57,36 @@ _next_fund_nav_request_at = 0.0
 _FINANCIAL_REQUEST_INTERVAL_S = 2.0
 _financial_request_lock = threading.Lock()
 _next_financial_request_at = 0.0
+_SLOT_POLL_INTERVAL_S = 0.05
+
+
+def _check_cancelled(cancel_event: threading.Event | None, message: str = "扶摇取数已取消") -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise CancelledError(message)
+
+
+@contextmanager
+def _acquire_slot(
+    slots: threading.Semaphore,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[None]:
+    """在槽位等待期间响应取消，并保证每个已获许可都会精确释放一次。"""
+    if cancel_event is None:
+        slots.acquire()
+        try:
+            yield
+        finally:
+            slots.release()
+        return
+
+    _check_cancelled(cancel_event)
+    while not slots.acquire(timeout=_SLOT_POLL_INTERVAL_S):
+        _check_cancelled(cancel_event)
+    try:
+        _check_cancelled(cancel_event)
+        yield
+    finally:
+        slots.release()
 
 
 def _wait_request_slot(cancel_event: threading.Event | None = None) -> None:
@@ -199,18 +231,16 @@ class FuyaoClient:
         # 每次仍经过共享限速。HTTP/业务限流及数据错误直接传播。
         attempt = 0
         while True:
-            if cancel_event is not None and cancel_event.is_set():
-                raise CancelledError("扶摇取数已取消")
+            _check_cancelled(cancel_event)
             try:
-                with slots:
+                with _acquire_slot(slots, cancel_event):
                     if is_realtime:
                         _wait_realtime_request_slot(cancel_event)
                     elif is_financial:
                         _wait_financial_request_slot(cancel_event)
                     else:
                         _wait_request_slot(cancel_event)
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise CancelledError("扶摇取数已取消")
+                    _check_cancelled(cancel_event)
                     return self._request(path, params)
             except FuyaoError as exc:
                 if (attempt >= 2 or not isinstance(exc.__cause__, (

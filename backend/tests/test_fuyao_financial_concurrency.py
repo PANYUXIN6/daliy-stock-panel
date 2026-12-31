@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from itertools import pairwise
-from threading import Event, Lock, get_ident
+from threading import BoundedSemaphore, Event, Lock, get_ident
 
 import httpx
 import pytest
@@ -345,8 +345,6 @@ def test_slow_requests_release_still_enforces_spacing_without_burst(monkeypatch)
 
 def test_realtime_throttle_isolated_from_batch_and_cancel_reclaims_hole(monkeypatch):
     """实时快照使用独立节流预约，不受普通路径取消空洞阻塞；同组取消也不留额外空洞。"""
-    from concurrent.futures import CancelledError
-
     interval = 0.25
     monkeypatch.setattr(fc, "_REQUEST_INTERVAL_S", interval)
     monkeypatch.setattr(fc, "_next_request_at", 0.0)
@@ -469,3 +467,120 @@ def test_slow_financial_requests_release_still_enforces_spacing_without_burst(mo
     starts.sort()
     assert starts[3] - starts[2] >= interval * 0.75
     assert all(b - a >= interval * 0.75 for a, b in pairwise(starts))
+
+
+def test_financial_slot_wait_cancels_promptly_while_slots_held(monkeypatch):
+    """两笔慢财务请求占满 _FINANCIAL_SLOTS 时，第 3 笔排队请求在取消后应立即退出且不发包、不漏槽。"""
+    lock = Lock()
+    http_calls: list[str] = []
+    two_in_flight = Event()
+    release_slow = Event()
+    third_waiting_for_slot = Event()
+
+    class _ObservableSemaphore(BoundedSemaphore):
+        def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+            acquired = super().acquire(blocking=blocking, timeout=timeout)
+            if timeout is not None and not acquired:
+                third_waiting_for_slot.set()
+            return acquired
+
+    sem = _ObservableSemaphore(2)
+    monkeypatch.setattr(fc, "_FINANCIAL_SLOTS", sem)
+    monkeypatch.setattr(fc, "_REQUEST_INTERVAL_S", 0)
+    monkeypatch.setattr(fc, "_FINANCIAL_REQUEST_INTERVAL_S", 0)
+
+    def respond(request):
+        symbol = request.url.params["thscode"]
+        with lock:
+            http_calls.append(symbol)
+            if len(http_calls) == 2:
+                two_in_flight.set()
+        assert release_slow.wait(3)
+        return httpx.Response(200, json={"code": 0, "data": {"item": []}})
+
+    cancel_event = Event()
+    client = _http_client(respond)
+    try:
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            fut1 = executor.submit(client.financial_statements, "income", _SYMBOLS[0])
+            fut2 = executor.submit(client.financial_statements, "income", _SYMBOLS[1])
+            assert two_in_flight.wait(2), "两笔慢财务请求未能占满 _FINANCIAL_SLOTS"
+
+            fut3 = executor.submit(
+                client.financial_statements, "income", _SYMBOLS[2], cancel_event=cancel_event,
+            )
+            assert third_waiting_for_slot.wait(2), "第 3 笔请求未进入槽位等待"
+
+            # 释放慢请求之前先取消第 3 笔请求，必须迅速退出而非死等槽位
+            t_cancel = time.monotonic()
+            cancel_event.set()
+            with pytest.raises(CancelledError):
+                fut3.result(timeout=1.0)
+            elapsed = time.monotonic() - t_cancel
+
+            assert elapsed < 0.5
+            assert not release_slow.is_set()
+            assert not fut1.done() and not fut2.done()
+
+            release_slow.set()
+            assert fut1.result(timeout=2.0) == []
+            assert fut2.result(timeout=2.0) == []
+    finally:
+        release_slow.set()
+        client.close()
+
+    assert len(http_calls) == 2
+    assert set(http_calls) == set(_SYMBOLS[:2])
+    # 两个信号量许可均须完整归还，无泄漏、无多释放
+    assert sem.acquire(blocking=False)
+    assert sem.acquire(blocking=False)
+    assert not sem.acquire(blocking=False)
+    sem.release()
+    sem.release()
+
+
+def test_acquire_slot_pre_cancelled_and_post_acquire_race_never_leak_permits():
+    """进入前已取消或拿到槽位瞬间取消时，均须抛 CancelledError 且不获取/不泄漏任何许可。"""
+    # 1. 进入前已取消：即使槽位可用也绝不调用 acquire，即使槽位已满也不等待不漏槽
+    acquire_calls = 0
+
+    class _SpySemaphore(BoundedSemaphore):
+        def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+            nonlocal acquire_calls
+            acquire_calls += 1
+            return super().acquire(blocking=blocking, timeout=timeout)
+
+    already_cancelled = Event()
+    already_cancelled.set()
+    spy_sem = _SpySemaphore(1)
+    with pytest.raises(CancelledError), fc._acquire_slot(spy_sem, already_cancelled):
+        pytest.fail("已取消不应进入临界区")
+    assert acquire_calls == 0
+
+    # 槽位已耗尽时进入前已取消同样立即失败且不破坏已有占用
+    assert spy_sem.acquire(blocking=False)
+    try:
+        with pytest.raises(CancelledError), fc._acquire_slot(spy_sem, already_cancelled):
+            pytest.fail("已取消不应进入临界区")
+        assert acquire_calls == 1
+    finally:
+        spy_sem.release()
+    assert spy_sem.acquire(blocking=False)
+    spy_sem.release()
+
+    # 2. 拿到槽位瞬间取消竞态：finally 必须归还刚拿到的许可
+    race_cancel = Event()
+
+    class _RaceSemaphore(BoundedSemaphore):
+        def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+            acquired = super().acquire(blocking=blocking, timeout=timeout)
+            if acquired:
+                race_cancel.set()
+            return acquired
+
+    race_sem = _RaceSemaphore(1)
+    with pytest.raises(CancelledError), fc._acquire_slot(race_sem, race_cancel):
+        pytest.fail("拿到槽位瞬间已取消不应进入临界区")
+    assert race_sem.acquire(blocking=False)
+    assert not race_sem.acquire(blocking=False)
+    race_sem.release()

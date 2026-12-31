@@ -473,6 +473,10 @@ export interface OverviewMarket {
   sentiment?: SentimentObservations | null
   previous_sentiment_radar?: SentimentRadarSnapshot | null
   as_of: string | null
+  date_range?: {
+    earliest_date: string | null
+    latest_date: string | null
+  }
   quote_status: {
     enabled?: boolean
     running?: boolean

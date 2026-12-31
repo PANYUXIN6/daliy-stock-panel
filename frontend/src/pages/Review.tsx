@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -25,8 +25,6 @@ import { useAiFeature } from '@/lib/useAiCredits'
 import { AiCreditHint } from '@/components/AiCreditHint'
 import { useCurrentUser } from '@/lib/auth'
 import { PipelineStageCard } from '@/components/review/PipelineStageCard'
-import { MemoryPlaybookDrawer } from '@/components/review/MemoryPlaybookDrawer'
-import { DistillDraftModal } from '@/components/review/DistillDraftModal'
 import {
   DEFAULT_PIPELINE_RUN_KEY,
   STAGE_IDS,
@@ -43,6 +41,13 @@ import {
 import { useRecapPipelineStore } from '@/lib/useRecapPipelineStore'
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+const MemoryPlaybookDrawer = lazy(() =>
+  import('@/components/review/MemoryPlaybookDrawer').then(m => ({ default: m.MemoryPlaybookDrawer })),
+)
+const DistillDraftModal = lazy(() =>
+  import('@/components/review/DistillDraftModal').then(m => ({ default: m.DistillDraftModal })),
+)
 
 const archiveQueryInstanceIds = new WeakMap<object, number>()
 let nextArchiveQueryInstanceId = 1
@@ -167,30 +172,38 @@ export function Review() {
     }, { replace: true })
   }, [setSearchParams])
 
-  // 四步白盒复盘查询：严格区分「用户主动选择的日期 (manualDate)」与「后端确认的默认交易日 (confirmedDefaultDate)」
-  const [hasMounted, setHasMounted] = useState(false)
-  const pipelineDatesQuery = useQuery<{ dates: string[]; default_date?: string | null }>({
-    queryKey: QK.recapPipelineDates,
-    queryFn: () => api.recapPipelineDates(),
-    staleTime: 15_000,
+  // 四步白盒复盘查询：通过只读 /init 一次性拉取日期、市场摘要、归档与龙虎榜，严格区分「用户主动选择的日期 (manualDate)」与「后端确认的默认交易日 (confirmedDefaultDate)」
+  const initScopeKey = manualDate ?? '__default__'
+  const initQueryKey = useMemo(() => QK.recapInit(manualDate ?? undefined), [manualDate])
+  const [mountedInitScope, setMountedInitScope] = useState<string | null>(null)
+  const initQuery = useQuery({
+    queryKey: initQueryKey,
+    queryFn: async () => {
+      const res = await api.recapInit(manualDate ?? undefined)
+      if (res.resolved_date && ISO_DATE_RE.test(res.resolved_date) && res.dragon_tiger) {
+        qc.setQueryData(QK.dragonTiger(res.resolved_date), res.dragon_tiger)
+      }
+      return res
+    },
+    staleTime: 10_000,
     refetchOnMount: true,
   })
   useEffect(() => {
-    setHasMounted(true)
-  }, [])
+    setMountedInitScope(initScopeKey)
+  }, [initScopeKey])
   const defaultTradeDate = useMemo(() => {
-    const candidate = pipelineDatesQuery.data?.default_date
+    const candidate = initQuery.data?.default_date
     return candidate && ISO_DATE_RE.test(candidate) ? candidate : null
-  }, [pipelineDatesQuery.data])
+  }, [initQuery.data])
   const isConfirmingDefaultDate = !manualDate && (
-    pipelineDatesQuery.isPending
-    || pipelineDatesQuery.isFetching
-    || (!hasMounted && pipelineDatesQuery.isStale)
+    initQuery.isPending
+    || initQuery.isFetching
+    || (mountedInitScope !== initScopeKey && initQuery.isStale)
   )
   const isDefaultDateError = !manualDate
     && !isConfirmingDefaultDate
-    && (pipelineDatesQuery.isError || !defaultTradeDate)
-  const confirmedDefaultDate = (!isConfirmingDefaultDate && !pipelineDatesQuery.isError)
+    && (initQuery.isError || !defaultTradeDate)
+  const confirmedDefaultDate = (!isConfirmingDefaultDate && !initQuery.isError)
     ? defaultTradeDate
     : null
   const confirmedTargetDate = manualDate ?? confirmedDefaultDate
@@ -198,33 +211,17 @@ export function Review() {
   const viewDate = confirmedTargetDate
     ?? (
       !manualDate
-      && hasMounted
+      && mountedInitScope === initScopeKey
       && defaultTradeDate
       && Boolean(pipelineStore.runsByDate[defaultTradeDate])
         ? defaultTradeDate
         : null
     )
-  const [archiveMountedDate, setArchiveMountedDate] = useState<string | null>(null)
-  const pipelineArchiveQuery = useQuery({
-    queryKey: QK.recapPipelineArchive(viewDate ?? undefined),
-    queryFn: () => api.recapPipelineArchive(viewDate!),
-    enabled: Boolean(viewDate),
-    staleTime: 10_000,
-    refetchOnMount: true,
-  })
-  useEffect(() => {
-    setArchiveMountedDate(viewDate)
-  }, [viewDate])
   const pipelineRunKey = viewDate ?? DEFAULT_PIPELINE_RUN_KEY
-
   const publicationDate = viewDate ?? undefined
-  // 市场摘要与所选研判日期一致，不借用其他日期的快照。
-  const publication = useQuery({
-    queryKey: QK.reviewPublication(publicationDate),
-    queryFn: () => api.reviewPublication(publicationDate),
-    enabled: Boolean(viewDate),
-    staleTime: 5_000,
-  })
+  const matchedInit = viewDate && initQuery.data && initQuery.data.resolved_date === viewDate
+    ? initQuery.data
+    : null
 
   const directPipelineRun = pipelineStore.runsByDate[pipelineRunKey] ?? null
   const defaultKeyRun = pipelineRunKey !== DEFAULT_PIPELINE_RUN_KEY
@@ -252,31 +249,32 @@ export function Review() {
       .map(([, r]) => r.asOf),
     [pipelineStore.runsByDate, activePipelineRunKey, pipelineRunKey, viewDate],
   )
-  const pipelineArchive = viewDate && pipelineArchiveQuery.data?.status === 'ok'
-    ? pipelineArchiveQuery.data.archive
+  const pipelineArchiveData = matchedInit?.archive
+  const pipelineArchive = pipelineArchiveData?.status === 'ok'
+    ? pipelineArchiveData.archive
     : null
-  const pipelineScorecard = viewDate && pipelineArchiveQuery.data?.status === 'ok'
-    ? (pipelineArchiveQuery.data.scorecard ?? null)
+  const pipelineScorecard = pipelineArchiveData?.status === 'ok'
+    ? (pipelineArchiveData.scorecard ?? null)
     : null
   const isPipelineRunning = livePipelineRun?.phase === 'running'
   const archiveQuery = viewDate
-    ? qc.getQueryCache().find({ queryKey: QK.recapPipelineArchive(viewDate), exact: true })
+    ? qc.getQueryCache().find({ queryKey: initQueryKey, exact: true })
     : undefined
   const archiveQueryState = archiveQuery?.state
   const isArchiveConfirming = Boolean(confirmedTargetDate) && (
-    pipelineArchiveQuery.isPending
-    || pipelineArchiveQuery.isFetching
-    || (archiveMountedDate !== confirmedTargetDate && pipelineArchiveQuery.isStale)
+    initQuery.isPending
+    || initQuery.isFetching
+    || (mountedInitScope !== initScopeKey && initQuery.isStale)
   )
   const isArchiveBaselineError = Boolean(confirmedTargetDate)
     && !isArchiveConfirming
-    && pipelineArchiveQuery.isError
+    && initQuery.isError
   const isArchiveBaselineReady = Boolean(confirmedTargetDate)
     && !isArchiveConfirming
-    && pipelineArchiveQuery.isSuccess
-    && !pipelineArchiveQuery.isError
+    && initQuery.isSuccess
+    && !initQuery.isError
     && !archiveQueryState?.isInvalidated
-    && pipelineArchiveQuery.data != null
+    && pipelineArchiveData != null
   const startBlockedReason = isConfirmingDefaultDate
     ? '正在确认最新可用交易日…'
     : isDefaultDateError
@@ -294,9 +292,9 @@ export function Review() {
 
   const archiveRefreshedAfterRun = Boolean(
     pipelineArchive
-    && pipelineArchiveQuery.isSuccess
-    && !pipelineArchiveQuery.isError
-    && !pipelineArchiveQuery.isFetching
+    && initQuery.isSuccess
+    && !initQuery.isError
+    && !initQuery.isFetching
     && livePipelineRun
     && livePipelineRun.phase !== 'running'
     && livePipelineRun.streamClosed
@@ -419,14 +417,12 @@ export function Review() {
     runKey: string,
     resolvedAsOf: string,
     status: 'completed' | 'partial' | 'failed' | null,
+    sourceInitKey: readonly unknown[],
   ) => {
     const targetDate = (resolvedAsOf && ISO_DATE_RE.test(resolvedAsOf))
       ? resolvedAsOf
       : (runKey && ISO_DATE_RE.test(runKey) ? runKey : null)
-    const targetArchiveKey = targetDate ? QK.recapPipelineArchive(targetDate) : null
-    const preRefreshQuery = targetArchiveKey
-      ? qc.getQueryCache().find({ queryKey: targetArchiveKey, exact: true })
-      : undefined
+    const preRefreshQuery = qc.getQueryCache().find({ queryKey: sourceInitKey, exact: true })
     const preRefreshQueryId = getArchiveQueryInstanceId(preRefreshQuery)
     const preRefreshUpdateCount = preRefreshQuery?.state.dataUpdateCount ?? 0
     if (status === 'completed' || status === 'partial' || status === 'failed') {
@@ -436,10 +432,11 @@ export function Review() {
       }
     }
     const invalidations: Promise<unknown>[] = [
+      qc.invalidateQueries({ queryKey: QK.recapInitRoot }),
       qc.invalidateQueries({ queryKey: QK.recapPipelineDates }),
     ]
-    if (targetArchiveKey) {
-      invalidations.push(qc.invalidateQueries({ queryKey: targetArchiveKey }))
+    if (targetDate) {
+      invalidations.push(qc.invalidateQueries({ queryKey: QK.recapPipelineArchive(targetDate) }))
     }
     if (resolvedAsOf && ISO_DATE_RE.test(resolvedAsOf)) {
       invalidations.push(qc.invalidateQueries({ queryKey: QK.recapPipelineSummary(resolvedAsOf) }))
@@ -449,9 +446,7 @@ export function Review() {
     }
     await Promise.all(invalidations)
     if (status === 'completed' || status === 'partial' || status === 'failed') {
-      const targetQueryAfter = targetArchiveKey
-        ? qc.getQueryCache().find({ queryKey: targetArchiveKey, exact: true })
-        : undefined
+      const targetQueryAfter = qc.getQueryCache().find({ queryKey: sourceInitKey, exact: true })
       const archiveRefreshed = hasPostTerminalArchiveRefresh(
         targetQueryAfter,
         preRefreshQueryId,
@@ -470,14 +465,15 @@ export function Review() {
     if (!isAdmin || isPipelineRunning || !canStartNewPipelineTask || !confirmedTargetDate || !quota.available) return
     const targetDate = confirmedTargetDate
     const runKey = targetDate
+    const sourceInitKey = initQueryKey
     const onDone = (resolvedAsOf: string, status: 'completed' | 'partial' | 'failed' | null) => {
-      syncPipelineQueries(runKey, resolvedAsOf, status).catch(() => { /* 静默 */ })
+      syncPipelineQueries(runKey, resolvedAsOf, status, sourceInitKey).catch(() => { /* 静默 */ })
     }
     void startRecapPipelineRun(targetDate, pipelineFocus, onDone, {
       baselineKnown: true,
       baselineArchive: pipelineArchive,
-      baselineArchiveData: pipelineArchiveQuery.data,
-      baselineArchiveUpdatedAt: pipelineArchiveQuery.dataUpdatedAt,
+      baselineArchiveData: pipelineArchiveData,
+      baselineArchiveUpdatedAt: initQuery.dataUpdatedAt,
     })
   }, [
     isAdmin,
@@ -487,22 +483,24 @@ export function Review() {
     quota.available,
     pipelineFocus,
     pipelineArchive,
-    pipelineArchiveQuery.data,
-    pipelineArchiveQuery.dataUpdatedAt,
+    pipelineArchiveData,
+    initQuery.dataUpdatedAt,
+    initQueryKey,
     syncPipelineQueries,
   ])
 
   const handleRerunStage = useCallback((stage: StageId) => {
     if (!isAdmin || isPipelineRunning || !canStartNewPipelineTask || !confirmedTargetDate || !quota.available) return
     const targetDate = confirmedTargetDate
+    const sourceInitKey = initQueryKey
     void startRecapPipelineRerun(targetDate, stage, {
       focus: pipelineFocus,
       seedArchive: pipelineArchive,
       baselineKnown: true,
-      baselineArchiveData: pipelineArchiveQuery.data,
-      baselineArchiveUpdatedAt: pipelineArchiveQuery.dataUpdatedAt,
+      baselineArchiveData: pipelineArchiveData,
+      baselineArchiveUpdatedAt: initQuery.dataUpdatedAt,
       onDone: (resolvedAsOf, status) => {
-        syncPipelineQueries(targetDate, resolvedAsOf, status).catch(() => { /* 静默 */ })
+        syncPipelineQueries(targetDate, resolvedAsOf, status, sourceInitKey).catch(() => { /* 静默 */ })
       },
     })
   }, [
@@ -512,14 +510,15 @@ export function Review() {
     confirmedTargetDate,
     quota.available,
     pipelineArchive,
-    pipelineArchiveQuery.data,
-    pipelineArchiveQuery.dataUpdatedAt,
+    pipelineArchiveData,
+    initQuery.dataUpdatedAt,
+    initQueryKey,
     pipelineFocus,
     syncPipelineQueries,
   ])
 
   const displayDate = viewDate ?? '最新交易日'
-  const data = viewDate && publication.data?.published ? publication.data.overview : null
+  const data = matchedInit?.publication?.published ? matchedInit.publication.overview : null
   const [previewSymbol, setPreviewSymbol] = useState<string | null>(null)
 
   return (
@@ -577,17 +576,13 @@ export function Review() {
             <button
               type="button"
               onClick={() => {
-                void pipelineDatesQuery.refetch()
-                if (viewDate) {
-                  void publication.refetch()
-                  void pipelineArchiveQuery.refetch()
-                }
+                void initQuery.refetch()
               }}
-              disabled={publication.isFetching || pipelineArchiveQuery.isFetching || pipelineDatesQuery.isFetching}
+              disabled={initQuery.isFetching}
               className="inline-flex items-center gap-1 rounded-btn border border-border bg-elevated px-2 py-1 text-[11px] text-secondary transition-colors hover:text-foreground disabled:opacity-50"
               title="刷新市场与归档数据"
             >
-              <RefreshCw className={cn('h-3 w-3', (publication.isFetching || pipelineArchiveQuery.isFetching || pipelineDatesQuery.isFetching) && 'animate-spin')} />
+              <RefreshCw className={cn('h-3 w-3', initQuery.isFetching && 'animate-spin')} />
               刷新
             </button>
             {isAdmin && (
@@ -618,9 +613,9 @@ export function Review() {
         <div className="mx-auto max-w-[1280px] space-y-3">
           {isAdmin && <AiCreditHint feature="market_recap" />}
 
-          {viewDate && (publication.isLoading ? (
+          {viewDate && (initQuery.isLoading ? (
             <div className="flex h-24 items-center justify-center text-sm text-muted">加载市场摘要…</div>
-          ) : publication.isError ? (
+          ) : initQuery.isError ? (
             <div className="rounded-card border border-border bg-surface p-6 text-sm text-danger">市场摘要加载失败，请重试</div>
           ) : !data ? (
             <div className="rounded-card border border-border bg-surface p-6 text-center text-sm text-muted">该日市场摘要尚未发布</div>
@@ -646,18 +641,18 @@ export function Review() {
             />
             <select
               aria-label="已归档日期快捷选择"
-              value={viewDate && (pipelineDatesQuery.data?.dates ?? []).includes(viewDate) ? viewDate : ''}
+              value={viewDate && (initQuery.data?.dates ?? []).includes(viewDate) ? viewDate : ''}
               onChange={e => {
                 if (e.target.value) selectPipelineDate(e.target.value)
               }}
               className="rounded-btn border border-border bg-base px-2.5 py-1 text-xs text-foreground focus:border-accent/50 focus:outline-none"
             >
               <option value="">
-                {(pipelineDatesQuery.data?.dates?.length ?? 0) > 0
-                  ? `已归档日期 (${pipelineDatesQuery.data!.dates.length})`
+                {(initQuery.data?.dates?.length ?? 0) > 0
+                  ? `已归档日期 (${initQuery.data!.dates.length})`
                   : '暂无历史归档（可直接选日运行）'}
               </option>
-              {(pipelineDatesQuery.data?.dates ?? []).map(d => (
+              {(initQuery.data?.dates ?? []).map(d => (
                 <option key={d} value={d}>{d}</option>
               ))}
             </select>
@@ -671,6 +666,7 @@ export function Review() {
                 type="button"
                 onClick={() => {
                   cancelRecapPipelineRun(activePipelineRunKey)
+                  void qc.invalidateQueries({ queryKey: QK.recapInitRoot })
                   if (viewDate) {
                     void qc.invalidateQueries({ queryKey: QK.recapPipelineArchive(viewDate) })
                   }
@@ -764,23 +760,23 @@ export function Review() {
               解析最新可用交易日失败，请重试或手动选择日期
               <button
                 type="button"
-                onClick={() => void pipelineDatesQuery.refetch()}
+                onClick={() => void initQuery.refetch()}
                 className="ml-2 text-accent underline"
               >
                 重试
               </button>
             </div>
-          ) : pipelineArchiveQuery.isLoading && !livePipelineRun ? (
+          ) : initQuery.isLoading && !livePipelineRun ? (
             <div className="flex h-36 items-center justify-center gap-2 rounded-card border border-border bg-surface/80 text-xs text-muted">
               <RefreshCw className="h-4 w-4 animate-spin text-accent" />
               加载 {confirmedTargetDate ?? '最新交易日'} 四步白盒研判归档…
             </div>
-          ) : pipelineArchiveQuery.isError && !livePipelineRun ? (
+          ) : initQuery.isError && !livePipelineRun ? (
             <div className="rounded-card border border-danger/30 bg-surface/80 p-6 text-center text-xs text-danger">
               加载四步白盒研判归档失败，请重试
               <button
                 type="button"
-                onClick={() => void pipelineArchiveQuery.refetch()}
+                onClick={() => void initQuery.refetch()}
                 className="ml-2 text-accent underline"
               >
                 重试
@@ -908,23 +904,29 @@ export function Review() {
         </div>
       </div>
 
-      <MemoryPlaybookDrawer
-        open={showMemoryDrawer}
-        isAdmin={isAdmin}
-        aiAvailable={quota.available}
-        aiDisabledReason={quota.reason}
-        onOpenDistill={() => setShowDistillModal(true)}
-        onClose={() => setShowMemoryDrawer(false)}
-      />
+      {showMemoryDrawer && (
+        <Suspense fallback={<div role="status" className="fixed inset-0 z-50 flex items-center justify-center bg-black/30"><div className="rounded-card border border-border bg-surface px-4 py-2 text-xs text-muted">加载记忆卡库…</div></div>}>
+          <MemoryPlaybookDrawer
+            open={showMemoryDrawer}
+            isAdmin={isAdmin}
+            aiAvailable={quota.available}
+            aiDisabledReason={quota.reason}
+            onOpenDistill={() => setShowDistillModal(true)}
+            onClose={() => setShowMemoryDrawer(false)}
+          />
+        </Suspense>
+      )}
 
-      {isAdmin && (
-        <DistillDraftModal
-          open={showDistillModal}
-          isAdmin={isAdmin}
-          aiAvailable={quota.available}
-          aiDisabledReason={quota.reason}
-          onClose={() => setShowDistillModal(false)}
-        />
+      {isAdmin && showDistillModal && (
+        <Suspense fallback={<div role="status" className="fixed inset-0 z-50 flex items-center justify-center bg-black/30"><div className="rounded-card border border-border bg-surface px-4 py-2 text-xs text-muted">加载蒸馏弹窗…</div></div>}>
+          <DistillDraftModal
+            open={showDistillModal}
+            isAdmin={isAdmin}
+            aiAvailable={quota.available}
+            aiDisabledReason={quota.reason}
+            onClose={() => setShowDistillModal(false)}
+          />
+        </Suspense>
       )}
 
       {/* 个股日 K 详情 (龙虎榜单点击打开) */}

@@ -9,6 +9,15 @@ export interface ReviewPublication {
   overview: OverviewMarket | null
 }
 
+export interface ReviewInitResponse {
+  dates: string[]
+  default_date: string
+  resolved_date: string
+  publication: ReviewPublication
+  archive: RecapPipelineArchiveResponse
+  dragon_tiger: DragonTigerPayload
+}
+
 // ===== 龙虎榜 (fuyao 专有, 复盘页) =====
 export interface DragonTigerStockItem {
   thscode: string

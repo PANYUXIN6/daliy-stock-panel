@@ -53,7 +53,9 @@ export function useBoxOscillation(symbol: string, range: KlineDateRange, startOv
   const isTrading = quoteStatus?.is_trading_hours ?? isCnTradingHours()
   const query = useQuery({
     queryKey: QK.klineBoxes(symbol, period, requestRange.start, requestRange.end),
-    queryFn: ({ signal }) => api.klineBoxes(symbol, period, requestRange, signal),
+    queryFn: ({ signal }) => period === 'daily'
+      ? api.klineBoxes(symbol, period, requestRange, signal, { include_rows: false })
+      : api.klineBoxes(symbol, period, requestRange, signal),
     enabled: !!symbol && !rangeError && (enabled || period !== 'daily'),
     staleTime: 30_000,
     refetchInterval: () => {

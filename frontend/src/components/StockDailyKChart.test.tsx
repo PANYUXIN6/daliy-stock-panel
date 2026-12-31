@@ -241,7 +241,7 @@ it('收盘同时在多个已形成箱体内时只画较窄的箱体，详情选�
       { ...base, id: 'small', level: 'short', parent_id: 'large', lower_zone: [9.6, 10.4], upper_zone: [11.6, 12.4] }] })
   await render()
   expect([...host.querySelectorAll('button')].find(button => button.textContent === '箱体')?.getAttribute('aria-pressed')).toBe('true')
-  expect(mocks.boxes).toHaveBeenCalledWith('600000.SH', 'daily', range, expect.any(AbortSignal))
+  expect(mocks.boxes).toHaveBeenCalledWith('600000.SH', 'daily', range, expect.any(AbortSignal), { include_rows: false })
   expect(host.querySelector('[data-boxes]')?.textContent).toBe('small')
   expect(host.textContent).toContain('活跃箱体 · 小箱体')
   await clickPill('箱体详情（2）')

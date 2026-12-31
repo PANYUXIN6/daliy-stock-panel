@@ -144,6 +144,8 @@ export const QK = {
   alertsTotal:          ['alerts-total'] as const,
 
   // AI 大盘复盘
+  recapInitRoot:        ['recap-init'] as const,
+  recapInit:            (date?: string) => ['recap-init', date ?? 'default'] as const,
   reviewPublication:    (date?: string) => ['review-publication', date ?? 'today'] as const,
   dragonTiger:          (date?: string) => ['dragon-tiger', date ?? 'latest'] as const,
   recapPipelineSummary: (date?: string) => ['recap-pipeline-summary', date ?? 'latest'] as const,
@@ -220,8 +222,8 @@ export const DATASET_QUERY_PREFIXES: Record<string, readonly string[]> = {
   regime: ['overview-market', 'regime-history', 'regime-observations', 'regime-latest', 'regime-states', 'regime-coverage', 'regime-phases', 'regime-mainline'],
   mainline: ['regime-mainline', 'regime-phases'],
   ext_data: ['ext-series', 'sector-review', 'ext-data', 'ext-data-rows', 'ext-data-schema-all', 'dimension-members', 'dimension-intraday', 'market-snapshot', 'watchlist-enriched', 'kline', 'kline-latest', 'kline-batch', 'screener-kline-batch', 'screener-cached', 'rps-rotation', 'sector-rotation'],
-  review: ['review-publication', 'recap-pipeline-summary', 'recap-pipeline-archive', 'recap-pipeline-dates', 'recap-memories'],
-  dragon_tiger: ['dragon-tiger'],
+  review: ['recap-init', 'review-publication', 'recap-pipeline-summary', 'recap-pipeline-archive', 'recap-pipeline-dates', 'recap-memories'],
+  dragon_tiger: ['recap-init', 'dragon-tiger'],
   auction_snapshot: ['auction-board'],
   auction_benchmark: ['auction-benchmark', 'auction-board'],
   calendar: ['index-waves', 'evening-backtest', 'sector-review', 'kline-boxes', 'etf-flow', 'evening-report'],

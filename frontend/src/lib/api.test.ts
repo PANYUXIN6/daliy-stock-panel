@@ -105,3 +105,24 @@ it('assistantChatStream delegates to streamNdjson quietly with custom fallback e
   expect(mocks.toast).not.toHaveBeenCalled()
   expect(mocks.sessionFetch.mock.calls[0][1]?.signal).toBe(ac.signal)
 })
+
+it('serializes eveningReport empty date, klineBoxes include_rows, and recapInit URLs cleanly', async () => {
+  mocks.sessionFetch.mockImplementation(async () => new Response(JSON.stringify({}), { status: 200 }))
+
+  await api.eveningReport('')
+  await api.eveningReport('2026-11-02', 'v1')
+  await api.klineBoxes('600000.SH', 'daily', { start: '2026-01-01', end: '2026-06-01' }, undefined, { include_rows: false })
+  await api.klineBoxes('600000.SH', 'weekly', { start: '2021-01-01', end: '2026-06-01' })
+  await api.recapInit()
+  await api.recapInit('2026-10-08')
+
+  const urls = mocks.sessionFetch.mock.calls.map(([url]) => url)
+  expect(urls).toEqual([
+    '/api/evening-report?mode=live',
+    '/api/evening-report?date=2026-11-02&mode=live&version=v1',
+    '/api/kline/boxes?symbol=600000.SH&period=daily&start_date=2026-01-01&end_date=2026-06-01&include_rows=false',
+    '/api/kline/boxes?symbol=600000.SH&period=weekly&start_date=2021-01-01&end_date=2026-06-01',
+    '/api/market-recap/init',
+    '/api/market-recap/init?date=2026-10-08',
+  ])
+})

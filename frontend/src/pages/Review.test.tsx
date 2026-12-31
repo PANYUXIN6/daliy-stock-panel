@@ -11,6 +11,8 @@ import { AuthContext } from '@/lib/auth'
 import { creditsFixture, guestUser } from '@/test/aiCredits'
 
 const mocks = vi.hoisted(() => ({
+  recapInit: vi.fn(),
+  dragonTiger: vi.fn(),
   publication: vi.fn(),
   updatePush: vi.fn(),
   credits: vi.fn(),
@@ -31,9 +33,10 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@/lib/api', () => ({
   api: {
+    recapInit: mocks.recapInit,
     reviewPublication: mocks.publication,
     updateReviewPush: mocks.updatePush,
-    dragonTiger: async () => ({ state: 'no_data', stocks: [] }),
+    dragonTiger: mocks.dragonTiger,
     aiCredits: mocks.credits,
     recapPipelineArchive: mocks.pipelineArchive,
     recapPipelineDates: mocks.pipelineDates,
@@ -159,6 +162,34 @@ beforeEach(() => {
     status: 'not_run',
     date: date ?? '2026-10-09',
   }))
+  mocks.dragonTiger.mockResolvedValue({ state: 'no_data', stocks: [] })
+  mocks.recapInit.mockImplementation(async (date?: string) => {
+    const datesRes = await mocks.pipelineDates()
+    const defaultDate = datesRes.default_date ?? ''
+    const resolvedDate = date ?? defaultDate
+    if (!resolvedDate) {
+      return {
+        dates: datesRes.dates,
+        default_date: defaultDate,
+        resolved_date: '',
+        publication: { as_of: '', published: false, published_at: null, overview: null },
+        archive: { status: 'not_run' as const, date: '' },
+        dragon_tiger: { state: 'no_data' as const },
+      }
+    }
+    const [publication, archive] = await Promise.all([
+      mocks.publication(resolvedDate),
+      mocks.pipelineArchive(resolvedDate),
+    ])
+    return {
+      dates: datesRes.dates,
+      default_date: defaultDate,
+      resolved_date: resolvedDate,
+      publication,
+      archive,
+      dragon_tiger: { state: 'no_data' as const },
+    }
+  })
   mocks.memoriesList.mockResolvedValue({ seeded: true, cards: [] })
   mocks.pipelinePush.mockResolvedValue({ pushed: true, channels: [{ channel: 'feishu', status: 'sent' }] })
   mocks.updateAutoRun.mockResolvedValue({ enabled: true, owner_id: 'admin-test' })
@@ -170,6 +201,18 @@ async function settle() {
     if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(1)
     else await new Promise(r => setTimeout(r, 0))
   })
+}
+
+async function waitForSelector(rootEl: HTMLElement, selector: string, maxTries = 40): Promise<HTMLElement> {
+  for (let i = 0; i < maxTries; i++) {
+    const found = rootEl.querySelector<HTMLElement>(selector)
+    if (found) return found
+    await act(async () => {
+      if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(5)
+      else await new Promise(r => setTimeout(r, 10))
+    })
+  }
+  throw new Error(`Timed out waiting for selector: ${selector}`)
 }
 
 it('opens the four-stage pipeline and auto-expands the stage from ?date=&stage=', async () => {
@@ -540,7 +583,7 @@ it('P2-8: isolates DistillDraftModal async callbacks by session, clears stale dr
     // 1. 打开蒸馏弹窗，输入 A 发起提炼
     const openDistillBtn = () => [...host.querySelectorAll('button')].find(b => b.textContent?.includes('复盘蒸馏'))!
     await act(async () => openDistillBtn().click())
-    await settle()
+    await waitForSelector(host, '[role="dialog"][aria-label="复盘思路蒸馏"]')
 
     const dialog = () => host.querySelector('[role="dialog"][aria-label="复盘思路蒸馏"]')!
     const getTextarea = () => dialog().querySelector('#distill-source-text') as HTMLTextAreaElement
@@ -923,7 +966,9 @@ it('P2-7 regression 2: blocks archive fallback on /pipeline/dates failure and al
   // 场景 B：持续失败时用户手动选日 2026-11-26 立即恢复查询与运行
   mocks.pipelineArchive.mockClear()
   mocks.runPipeline.mockClear()
-  mocks.pipelineDates.mockRejectedValue(new Error('network still down'))
+  mocks.pipelineDates
+    .mockRejectedValueOnce(new Error('network still down'))
+    .mockResolvedValue({ dates: [], default_date: '2026-11-27' })
   const qc2 = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const host2 = document.createElement('div'); const root2 = createRoot(host2)
   try {
@@ -1900,13 +1945,12 @@ it('opens DistillDraftModal from MemoryPlaybookDrawer while keeping Review heade
     // 抽屉内「AI 蒸馏」入口打开 DistillDraftModal
     const drawerBtn = [...host.querySelectorAll('button')].find(b => b.textContent?.includes('长期记忆卡'))!
     await act(async () => drawerBtn.click())
-    await settle()
-    const drawerDialog = host.querySelector('[role="dialog"][aria-label="长期记忆卡库"]')!
+    const drawerDialog = await waitForSelector(host, '[role="dialog"][aria-label="长期记忆卡库"]')
     expect(drawerDialog).toBeTruthy()
     const drawerDistillBtn = [...drawerDialog.querySelectorAll('button')].find(b => b.textContent?.includes('AI 蒸馏'))!
     await act(async () => drawerDistillBtn.click())
-    await settle()
-    expect(host.querySelector('[role="dialog"][aria-label="复盘思路蒸馏"]')).toBeTruthy()
+    const distillDialog = await waitForSelector(host, '[role="dialog"][aria-label="复盘思路蒸馏"]')
+    expect(distillDialog).toBeTruthy()
   } finally { await act(async () => root.unmount()); qc.clear() }
 })
 
@@ -1938,5 +1982,70 @@ it('passes archive scorecard down to PipelineStageCard to render D+1/D+3 badges'
     await settle()
     expect(host.querySelector('[data-scorecard-badge="index_style-D+1"]')?.textContent).toContain('已验证命中')
     expect(host.querySelector('[data-scorecard-badge="index_style-D+3"]')?.textContent).toContain('待到期')
+  } finally { await act(async () => root.unmount()); qc.clear() }
+})
+
+it('F8: flattens Review init into a single /api/market-recap/init request and hydrates dragon_tiger cache', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  mocks.recapInit.mockReset().mockResolvedValue({
+    dates: ['2026-10-08'],
+    default_date: '2026-10-08',
+    resolved_date: '2026-10-08',
+    publication: {
+      as_of: '2026-10-08',
+      published: true,
+      published_at: '2026-10-08T16:10:00+08:00',
+      overview: {
+        as_of: '2026-10-08',
+        quote_status: {},
+        indices: [{ symbol: '000001.SH', name: '上证指数', change_pct: 1.25 }],
+        breadth: { total: 5000, up: 3200, down: 1600, flat: 200, up_pct: 64, down_pct: 32 },
+        amount: { total: 1.2e12, avg: 2.4e8 },
+        boards: [],
+        limit: { limit_up: 80, broken: 10, failed: 5, limit_down: 3, max_boards: 5, seal_rate: 88, tiers: [] },
+        distribution: [],
+        trend: { above_ma5: 0, above_ma20: 0, above_ma60: 0, above_ma5_pct: null, above_ma20_pct: null, above_ma60_pct: null, new_high: 0, new_low: 0 },
+        activity: { avg_turnover: 0, high_turnover: 0, high_vol_ratio: 0, vol_ratio: 0 },
+        radar: [],
+        emotion: { score: 68, label: '偏强' },
+        top_gainers: [],
+        top_losers: [],
+        turnover_leaders: [],
+        active_leaders: [],
+        concept_rank: { leading: [], lagging: [] },
+        industry_rank: { leading: [], lagging: [] },
+      },
+    },
+    archive: { status: 'ok', archive: sampleArchive('2026-10-08') },
+    dragon_tiger: {
+      state: 'ok',
+      trade_date: '2026-10-08',
+      all: { stock_count: 1, stock_items: [{ thscode: '000001.SZ', name: '平安银行', net_value: 1e8 }] },
+      org: { stock_count: 0, stock_items: [] },
+      hot_money: { count: 0, hot_money_items: [] },
+    },
+  })
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  try {
+    await act(async () => root.render(
+      <AuthContext.Provider value={guestUser}>
+        <MemoryRouter initialEntries={['/review']}>
+          <QueryClientProvider client={qc}><Review /></QueryClientProvider>
+        </MemoryRouter>
+      </AuthContext.Provider>,
+    ))
+    await settle()
+
+    expect(mocks.recapInit).toHaveBeenCalledTimes(1)
+    expect(mocks.recapInit).toHaveBeenCalledWith(undefined)
+    expect(mocks.pipelineDates).not.toHaveBeenCalled()
+    expect(mocks.pipelineArchive).not.toHaveBeenCalled()
+    expect(mocks.publication).not.toHaveBeenCalled()
+    expect(mocks.dragonTiger).not.toHaveBeenCalled()
+    expect(host.textContent).toContain('偏强')
+    expect(host.textContent).toContain('平安银行')
+    expect(host.textContent).toContain('主线证伪降级轮动')
   } finally { await act(async () => root.unmount()); qc.clear() }
 })

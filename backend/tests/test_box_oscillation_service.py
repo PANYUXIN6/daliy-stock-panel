@@ -283,3 +283,117 @@ def test_active_display_uses_last_completed_price_and_open_segment(monkeypatch, 
                                          now=datetime(2026, 11, 4, tzinfo=CN_TZ))
     assert report["config"]["min_display_bars"] == 15
     assert report["active_box_ids"] == ["recent", "old", "wide"]
+
+
+def test_include_rows_false_skips_indicators_and_preserves_other_fields(tmp_path, monkeypatch):
+    closes = [105., 110., 100., 110., 100., 105., 110., 100., 110., 100.,
+              105., 108., 102., 106., 104., 105., 107., 103., 105., 106.]
+    days = [date(2026, 1, 1) + timedelta(days=index) for index in range(len(closes))]
+    repo, _ = repository(prices(days, closes=closes), tmp_path)
+    now = datetime(2026, 3, 1, tzinfo=CN_TZ)
+    with_rows = service.get_box_oscillation(repo, "600000.SH", days[0], days[-1], "daily", now=now, include_rows=True)
+    assert len(with_rows["rows"]) == len(closes)
+
+    monkeypatch.setattr(service, "compute_indicators", lambda *a, **k: pytest.fail("include_rows=False 不应调用 compute_indicators"))
+    without_rows = service.get_box_oscillation(repo, "600000.SH", days[0], days[-1], "daily", now=now, include_rows=False)
+    assert without_rows["rows"] == []
+    assert {k: v for k, v in without_rows.items() if k != "rows"} == {
+        k: v for k, v in with_rows.items() if k != "rows"
+    }
+
+    app = FastAPI()
+    app.include_router(kline.router)
+    app.state.repo = repo
+    client = TestClient(app)
+    resp = client.get(
+        "/api/kline/boxes",
+        params={
+            "symbol": "600000.SH",
+            "start_date": days[0].isoformat(),
+            "end_date": days[-1].isoformat(),
+            "period": "daily",
+            "include_rows": "false",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["rows"] == []
+    assert body["boxes"] == without_rows["boxes"]
+    assert body["active_box_ids"] == without_rows["active_box_ids"]
+
+
+def test_boxes_derived_cache_respects_calendar_mtime_today_and_1530_threshold(tmp_path, monkeypatch):
+    import json
+    import os
+
+    from app.tickflow.repository import DataStore, KlineRepository
+
+    repo = KlineRepository(DataStore(tmp_path))
+    try:
+        day = date(2026, 10, 26)
+        hist_days = [day - timedelta(days=i) for i in range(20, 0, -1)]
+        hist = prices(hist_days, closes=[100. + (i % 5) for i in range(len(hist_days))])
+        repo.append_enriched(hist)
+        close_ts = int(datetime(2026, 10, 26, 15, 0, tzinfo=CN_TZ).timestamp() * 1000)
+        intraday_ts = int(datetime(2026, 10, 26, 14, 0, tzinfo=CN_TZ).timestamp() * 1000)
+
+        cal_path = tmp_path / "calendar" / "trading_days.json"
+        cal_path.parent.mkdir(parents=True, exist_ok=True)
+        cal_payload = {
+            "start": hist_days[0].isoformat(),
+            "end": day.isoformat(),
+            "days": [d.isoformat() for d in [*hist_days, day]],
+        }
+        cal_path.write_text(json.dumps(cal_payload), encoding="utf-8")
+
+        compute_calls = 0
+        real_compute = service.compute_box_oscillation
+
+        def counting_compute(chunk, period="daily"):
+            nonlocal compute_calls
+            compute_calls += 1
+            return real_compute(chunk, period)
+
+        monkeypatch.setattr(service, "compute_box_oscillation", counting_compute)
+
+        # 15:29 盘中快照：连续两次调用且实时价变动仍命中派生箱体缓存
+        live_1 = prices([day], closes=[102.]).with_columns(pl.lit(intraday_ts).alias("quote_ts"))
+        repo.install_shared_snapshot({"_enriched_cache": live_1}, {"_enriched_cache_date": day.isoformat()})
+        before_1530 = datetime(2026, 10, 26, 15, 29, tzinfo=CN_TZ)
+        first = service.get_box_oscillation(repo, "600000.SH", hist_days[0], day, "daily", now=before_1530, include_rows=False)
+        assert first["as_of"] == hist_days[-1].isoformat()
+        assert compute_calls == 1
+
+        live_2 = prices([day], closes=[103.5]).with_columns(pl.lit(intraday_ts + 60_000).alias("quote_ts"))
+        repo.install_shared_snapshot({"_enriched_cache": live_2}, {"_enriched_cache_date": day.isoformat()})
+        second = service.get_box_oscillation(repo, "600000.SH", hist_days[0], day, "daily", now=before_1530, include_rows=False)
+        assert compute_calls == 1
+        assert second == first
+        # 修改返回值不得污染缓存
+        second["diagnostics"].append("mutated")
+        third = service.get_box_oscillation(repo, "600000.SH", hist_days[0], day, "daily", now=before_1530, include_rows=False)
+        assert "mutated" not in third["diagnostics"]
+
+        # 越过 15:30 阈值且收盘快照到达后，缓存失效并确认当日 K
+        live_final = prices([day], closes=[104.]).with_columns(pl.lit(close_ts).alias("quote_ts"))
+        repo.install_shared_snapshot({"_enriched_cache": live_final}, {"_enriched_cache_date": day.isoformat()})
+        at_1530 = datetime(2026, 10, 26, 15, 30, tzinfo=CN_TZ)
+        final = service.get_box_oscillation(repo, "600000.SH", hist_days[0], day, "daily", now=at_1530, include_rows=False)
+        assert compute_calls == 2
+        assert final["as_of"] == day.isoformat()
+
+        # 更新交易日历文件（mtime_ns 改变）后，派生箱体缓存失效
+        cal_payload["days"].append("2026-10-27")
+        cal_payload["end"] = "2026-10-27"
+        cal_path.write_text(json.dumps(cal_payload), encoding="utf-8")
+        st = cal_path.stat()
+        os.utime(cal_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        service.get_box_oscillation(repo, "600000.SH", hist_days[0], day, "daily", now=at_1530, include_rows=False)
+        assert compute_calls == 3
+
+        # 跨日 (cn_today 变化) 同样使缓存键变化
+        next_day = datetime(2026, 10, 27, 10, 0, tzinfo=CN_TZ)
+        service.get_box_oscillation(repo, "600000.SH", hist_days[0], day, "daily", now=next_day, include_rows=False)
+        assert compute_calls == 4
+    finally:
+        repo.db.close()

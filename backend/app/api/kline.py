@@ -388,18 +388,20 @@ def _maybe_inject_live_candle(
     if live_row is None or not start <= date.fromisoformat(live_row["date"]) <= end:
         return rows
 
-    # 如果已有今天的 enriched 行, 覆盖; 否则追加
+    # 总是构造新列表与新行字典，避免原地修改任何可能被复用的缓存对象。
+    result: list[dict] = []
     found = False
     for r in rows:
         if str(r.get("date")) == live_row["date"]:
-            r.update(live_row)
+            result.append({**r, **live_row})
             found = True
-            break
+        else:
+            result.append(r)
 
     if not found:
-        rows.append(live_row)
+        result.append(dict(live_row))
 
-    return rows
+    return result
 
 
 @router.get("/boxes")
@@ -409,6 +411,7 @@ def get_boxes(
     start_date: date,
     end_date: date,
     period: Literal["daily", "weekly", "monthly"] = "daily",
+    include_rows: bool = True,
 ):
     """读取日／周／月 K 及独立箱体结构，所有资产共用本地前复权数据。"""
     import polars as pl
@@ -418,7 +421,14 @@ def get_boxes(
     if start_date > end_date:
         raise HTTPException(400, "起始日期不能晚于截止日期")
     try:
-        return get_box_oscillation(request.app.state.repo, symbol, start_date, end_date, period)
+        return get_box_oscillation(
+            request.app.state.repo,
+            symbol,
+            start_date,
+            end_date,
+            period,
+            include_rows=include_rows,
+        )
     except (OSError, pl.exceptions.PolarsError, ValueError) as exc:
         logger.warning("箱体结构本地数据读取失败: %s", symbol, exc_info=True)
         raise HTTPException(503, "箱体结构读取失败，请检查本地日线及交易日历") from exc

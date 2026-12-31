@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import datetime
+import inspect
 import json
 import logging
 import math
@@ -38,6 +39,10 @@ _KLINE_WINDOW = 250
 _KLINE_PROMPT_ROWS = 30
 # 注入财务表的最近期数
 _MAX_PERIODS = 4
+# 箱体/缺口/业绩断层共用的全量基础行情列
+_STRUCTURE_BASE_COLUMNS = [
+    "symbol", "date", "open", "high", "low", "close", "volume", "amount", "quote_ts",
+]
 
 
 def _round_opt(value: Any, digits: int = 4) -> float | None:
@@ -154,11 +159,21 @@ def _load_financials(data_dir: Path, symbol: str) -> dict[str, list[dict]]:
 # 五大确定性结构计算 (Polars / 服务层预计算, 单模块异常局部隔离)
 # ================================================================
 
-def _struct_box_oscillation(repo, symbol: str, start_day: date, end_day: date) -> dict[str, Any]:
+def _struct_box_oscillation(
+    repo,
+    symbol: str,
+    start_day: date,
+    end_day: date,
+    *,
+    bars: pl.DataFrame | None = None,
+) -> dict[str, Any]:
     """经服务层提取当前活跃或最近已确认日线箱体。"""
     from app.services.box_oscillation import get_box_oscillation
 
-    report = get_box_oscillation(repo, symbol, start_day, end_day, period="daily")
+    kwargs: dict[str, Any] = {"include_rows": False}
+    if bars is not None:
+        kwargs["bars"] = bars
+    report = get_box_oscillation(repo, symbol, start_day, end_day, period="daily", **kwargs)
     boxes = report.get("boxes") or []
     active_ids = list(report.get("active_box_ids") or [])
     active_set = set(active_ids)
@@ -220,11 +235,21 @@ def _struct_price_gaps(df: pl.DataFrame) -> list[dict[str, Any]]:
     ]
 
 
-def _struct_earnings_breakout(repo, symbol: str, start_day: date, end_day: date) -> dict[str, Any]:
+def _struct_earnings_breakout(
+    repo,
+    symbol: str,
+    start_day: date,
+    end_day: date,
+    *,
+    bars: pl.DataFrame | None = None,
+) -> dict[str, Any]:
     """经服务层提取最近一次业绩断层锚点、缺口状态及 9/42 回踩触发记录。"""
     from app.services.earnings_breakout import get_earnings_breakout
 
-    res = get_earnings_breakout(repo, symbol, start_day, end_day, include_latest=True)
+    kwargs: dict[str, Any] = {"include_latest": True}
+    if bars is not None and "bars" in inspect.signature(get_earnings_breakout).parameters:
+        kwargs["bars"] = bars
+    res = get_earnings_breakout(repo, symbol, start_day, end_day, **kwargs)
     latest = res.get("latest_event")
     if not isinstance(latest, dict):
         return {
@@ -424,6 +449,8 @@ def _build_deterministic_structures(
     data_dir: Path,
     symbol: str,
     df: pl.DataFrame,
+    *,
+    full_bars: pl.DataFrame | None = None,
 ) -> dict[str, Any]:
     """构建五大确定性结构摘要 (普通股票五项, ETF/指数仅箱体与缺口, 单模块异常局部跳过)。"""
     if df.is_empty() or "date" not in df.columns:
@@ -436,7 +463,9 @@ def _build_deterministic_structures(
 
     structures: dict[str, Any] = {}
     try:
-        structures["box_oscillation"] = _struct_box_oscillation(repo, symbol, start_day, end_day)
+        structures["box_oscillation"] = _struct_box_oscillation(
+            repo, symbol, start_day, end_day, bars=full_bars,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.warning("计算箱体结构失败(%s, 已局部跳过): %s", symbol, exc)
 
@@ -451,7 +480,9 @@ def _build_deterministic_structures(
     meta = _load_instrument_meta(data_dir, symbol)
 
     try:
-        structures["earnings_breakout"] = _struct_earnings_breakout(repo, symbol, start_day, end_day)
+        structures["earnings_breakout"] = _struct_earnings_breakout(
+            repo, symbol, start_day, end_day, bars=full_bars,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.warning("计算业绩断层结构失败(%s, 已局部跳过): %s", symbol, exc)
 
@@ -811,8 +842,12 @@ async def analyze_stock_stream(
       {"type":"error","message":"..."}
       {"type":"done"}
     """
-    # 1. 加载 K 线
-    df = _load_kline(repo, symbol)
+    # 1. 先按全量基础列读取一次单股历史（命中/预热单股 LRU），再复用同一帧计算 250 日指标与结构
+    asset_type = repo.resolve_asset_type(symbol)
+    full_bars = repo.get_daily_asset(
+        asset_type, symbol, date(1990, 1, 1), cn_today(), columns=_STRUCTURE_BASE_COLUMNS,
+    )
+    df = pl.DataFrame() if full_bars.is_empty() else _load_kline(repo, symbol)
     if df.is_empty():
         yield json.dumps({
             "type": "error",
@@ -825,7 +860,6 @@ async def analyze_stock_stream(
     close = float(df.tail(1)["close"][0]) if "close" in df.columns else None
 
     # 3. 财务(辅助)。ETF/指数无公司报表, 跳过扫描, 由提示词走对应常态文案。
-    asset_type = repo.resolve_asset_type(symbol)
     fins = {} if asset_type in {"etf", "index"} else _load_financials(data_dir, symbol)
 
     # 4. meta
@@ -842,7 +876,9 @@ async def analyze_stock_stream(
         from app.services.ai_provider import stream_ai_text
 
         # 五大确定性结构 (普通股五项, ETF/指数仅箱体与缺口; 单模块异常局部隔离)
-        structures = _build_deterministic_structures(repo, data_dir, symbol, df)
+        structures = _build_deterministic_structures(
+            repo, data_dir, symbol, df, full_bars=full_bars,
+        )
 
         # 虚拟持仓客观上下文: 逐账户现算 T+1 可卖股数 (经 paper.sell_capacity, 不读静态 positions.json)
         paper_positions: list[dict] = []

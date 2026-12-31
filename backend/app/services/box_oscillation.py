@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import calendar as month_calendar
+import math
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
+from pathlib import Path
 from typing import Literal
 
 import polars as pl
@@ -12,7 +14,7 @@ from app.indicators.box_activity import end_box_activity_at_gap
 from app.indicators.box_oscillation import PERIOD_CONFIG, compute_box_oscillation
 from app.indicators.pipeline import compute_indicators, filter_halt_days
 from app.market_time import CN_TZ, cn_now
-from app.services.trading_day import calendar_status
+from app.services.trading_day import calendar_fingerprint, calendar_status
 
 BoxPeriod = Literal["daily", "weekly", "monthly"]
 _PRICE_COLUMNS = ["symbol", "date", "open", "high", "low", "close", "volume", "amount", "quote_ts"]
@@ -147,12 +149,80 @@ def _active_box_ids(report: dict, start: date, end: date) -> list[str]:
     return [box["id"] for box in active]
 
 
-def get_box_oscillation(repo, symbol: str, start: date, end: date, period: BoxPeriod = "daily", *, now: datetime | None = None) -> dict:
+def _boxes_live_cache_token(live_fp: tuple | None, now: datetime, include_rows: bool) -> tuple | None:
+    if live_fp is None:
+        return None
+    live_date, open_, high, low, close, volume, amount, quote_ts = live_fp
+    if include_rows or live_date < now.date() or now.time() >= dt_time(15, 30):
+        return tuple(
+            "__nan__" if isinstance(v, float) and math.isnan(v) else v
+            for v in live_fp
+        )
+    # 15:30 前且 include_rows=False 时，当日未收盘行不参与箱体确认，
+    # 仅其停牌/价格有效性/快照时间戳完整状态影响诊断文案。
+    is_halt = (open_ == 0 and high == 0) or (volume == 0 and (amount == 0 or amount is None))
+    ohlc = (open_, high, low, close)
+    valid_price = (
+        all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0 for v in ohlc)
+        and high >= max(open_, close)
+        and low <= min(open_, close)
+    )
+    if quote_ts is None:
+        quote_complete = True
+    elif isinstance(quote_ts, (int, float)) and not isinstance(quote_ts, bool) and math.isfinite(quote_ts):
+        day_ms = int(datetime.combine(live_date, dt_time.min, tzinfo=CN_TZ).timestamp() * 1000)
+        quote_complete = (day_ms + 15 * 3_600_000) <= quote_ts < (day_ms + 86_400_000)
+    else:
+        quote_complete = False
+    return ("intraday", live_date, is_halt, valid_price, quote_complete)
+
+
+def get_box_oscillation(
+    repo,
+    symbol: str,
+    start: date,
+    end: date,
+    period: BoxPeriod = "daily",
+    *,
+    now: datetime | None = None,
+    include_rows: bool = True,
+    bars: pl.DataFrame | None = None,
+) -> dict:
     """全量已存历史确定结构；图表裁剪不丢弃历史箱体及其后续回访。"""
     now = now or cn_now()
     now = now.astimezone(CN_TZ) if now.tzinfo else now.replace(tzinfo=CN_TZ)
     end = min(end, now.date())
     asset = repo.resolve_asset_type(symbol)
+
+    cache_key: tuple | None = None
+    cache_epoch = 0
+    disk_fp = None
+    cal_fp = None
+    if bars is None and hasattr(repo, "single_stock_disk_fingerprint"):
+        disk_fp = repo.single_stock_disk_fingerprint(asset)
+        if disk_fp is not None:
+            cal_fp = calendar_fingerprint(repo.store.data_dir)
+            after_1530 = now.time() >= dt_time(15, 30)
+            live_fp = _boxes_live_cache_token(repo.live_row_fingerprint(asset, symbol, end), now, include_rows)
+            cache_key = (
+                str(Path(repo.store.data_dir).resolve()),
+                asset,
+                symbol,
+                period,
+                start,
+                end,
+                include_rows,
+                disk_fp,
+                cal_fp,
+                now.date(),
+                after_1530,
+                live_fp,
+            )
+            cache_epoch = repo.boxes_cache_epoch()
+            cached = repo.get_cached_boxes(cache_key)
+            if cached is not None:
+                return cached
+
     config = PERIOD_CONFIG[period]
     report = {
         "symbol": symbol, "asset_type": asset, "period": period, "status": "no_prices",
@@ -173,21 +243,26 @@ def get_box_oscillation(repo, symbol: str, start: date, end: date, period: BoxPe
                    "touch_atr_cap": config.touch_atr_cap, "release_atr_cap": config.release_atr_cap,
                    "breakout_atr_cap": config.breakout_atr_cap},
     }
-    raw = repo.get_daily_asset(asset, symbol, date(1990, 1, 1), end, columns=_PRICE_COLUMNS)
-    bars, diagnostics, interruptions = _prepare_daily(raw, symbol, end, now)
+    if bars is not None:
+        raw = bars.select([c for c in _PRICE_COLUMNS if c in bars.columns]) if not bars.is_empty() else bars
+    else:
+        raw = repo.get_daily_asset(asset, symbol, date(1990, 1, 1), end, columns=_PRICE_COLUMNS)
+    prepared, diagnostics, interruptions = _prepare_daily(raw, symbol, end, now)
     report["diagnostics"] = diagnostics
-    if bars.is_empty():
+    if prepared.is_empty():
+        if cache_key is not None and repo.single_stock_disk_fingerprint(asset) == disk_fp and calendar_fingerprint(repo.store.data_dir) == cal_fp:
+            repo.set_cached_boxes(cache_key, report, epoch=cache_epoch)
         return report
     calendar = calendar_status(repo.store.data_dir)
-    report["history_start"] = bars["date"][0].isoformat()
-    if not calendar or calendar.get("start", "9999") > bars["date"][0].isoformat():
+    report["history_start"] = prepared["date"][0].isoformat()
+    if not calendar or calendar.get("start", "9999") > prepared["date"][0].isoformat():
         diagnostics.append("本地交易日历未覆盖全部历史，按已存有效交易记录计数，不补齐缺失 K 线。")
     else:
-        saved = set(bars["date"].to_list())
-        missing = sum(1 for day in calendar["days"] if bars["date"][0].isoformat() <= day <= end.isoformat() and date.fromisoformat(day) not in saved)
+        saved = set(prepared["date"].to_list())
+        missing = sum(1 for day in calendar["days"] if prepared["date"][0].isoformat() <= day <= end.isoformat() and date.fromisoformat(day) not in saved)
         if missing:
             diagnostics.append(f"日历范围内有 {missing} 个交易日无有效记录（可能停牌或缺采），不补点；请核对本地数据完整性。")
-    periods = _aggregate(bars, period, end, now, calendar)
+    periods = _aggregate(prepared, period, end, now, calendar)
     if periods.filter(~pl.col("is_complete")).height:
         diagnostics.append("未完成的日／周／月 K 线仅供展示，不参与触点、箱体或突破确认。")
     complete = periods.filter(pl.col("is_complete"))
@@ -211,9 +286,12 @@ def get_box_oscillation(repo, symbol: str, start: date, end: date, period: BoxPe
     report["boxes"] = [box for box in boxes if box["confirmed_date"] is not None
                        or box["end_date"] >= start.isoformat()]
     report["active_box_ids"] = _active_box_ids(report, start, end)
-    chart = compute_indicators(periods.with_columns(pl.col("volume").fill_nan(None).fill_null(0)), needed=_CHART_INDICATORS)
-    chart = chart.filter(pl.col("date") >= start).select("date", "open", "high", "low", "close", "volume", "amount", "is_complete", *_CHART_INDICATORS)
-    float_columns = [column for column, dtype in chart.schema.items() if dtype.is_float()]
-    chart = chart.with_columns(pl.when(pl.col(column).is_finite()).then(pl.col(column)).otherwise(None).alias(column) for column in float_columns)
-    report["rows"] = chart.to_dicts()
+    if include_rows:
+        chart = compute_indicators(periods.with_columns(pl.col("volume").fill_nan(None).fill_null(0)), needed=_CHART_INDICATORS)
+        chart = chart.filter(pl.col("date") >= start).select("date", "open", "high", "low", "close", "volume", "amount", "is_complete", *_CHART_INDICATORS)
+        float_columns = [column for column, dtype in chart.schema.items() if dtype.is_float()]
+        chart = chart.with_columns(pl.when(pl.col(column).is_finite()).then(pl.col(column)).otherwise(None).alias(column) for column in float_columns)
+        report["rows"] = chart.to_dicts()
+    if cache_key is not None and repo.single_stock_disk_fingerprint(asset) == disk_fp and calendar_fingerprint(repo.store.data_dir) == cal_fp:
+        repo.set_cached_boxes(cache_key, report, epoch=cache_epoch)
     return report

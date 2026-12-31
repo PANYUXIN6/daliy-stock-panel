@@ -484,7 +484,7 @@ def test_down_pct_percent_unit_no_heuristic_conversion(tmp_path, monkeypatch):
 
 
 def test_resolve_ecology_groups_matches_real_evening_report_abnormal_move_schema(tmp_path):
-    """回归：严格适配真实晚报 abnormal_move 结构（severe_triggered / 正向监控 / headroom_tight / prev_day_badges）。"""
+    """回归：严格适配真实晚报 abnormal_move 结构（severe_triggered / 正向监控 / headroom_tight / 当日 badges），不混入 prev_day_badges。"""
     from app.services.evening_report_rules import SELECTION_POLICY_VERSION
 
     days = ["2026-10-19", "2026-10-20"]
@@ -534,12 +534,18 @@ def test_resolve_ecology_groups_matches_real_evening_report_abnormal_move_schema
                 "status": "edge",
                 "next_day_headroom": {"status": "known", "d1_limit_triggers_severe": False, "severe_headroom_pct": 0.03},
             }, 85.0),
-            # 300001.SZ: prev_day_badges 含 dodge_ordinary -> 入 bypass_group
+            # 300001.SZ: 当日 badges 含 dodge_ordinary -> 入 bypass_group
             _rec("300001.SZ", "chinext", {
+                "status": "normal",
+                "badges": [{"code": "dodge_ordinary"}],
+                "next_day_headroom": {"status": "known", "d1_limit_triggers_severe": False, "severe_headroom_pct": 0.25},
+            }, 80.0),
+            # 300002.SZ: 仅 prev_day_badges 含 dodge_ordinary（D 日无绕异动且空间充裕）-> 不得混入 D 日 bypass_group
+            _rec("300002.SZ", "chinext", {
                 "status": "normal",
                 "prev_day_badges": [{"code": "dodge_ordinary"}],
                 "next_day_headroom": {"status": "known", "d1_limit_triggers_severe": False, "severe_headroom_pct": 0.25},
-            }, 80.0),
+            }, 82.0),
             # 000004.SZ: 空间充裕普通股 -> 不入任何异动组
             _rec("000004.SZ", "main", {
                 "status": "normal",
@@ -549,12 +555,13 @@ def test_resolve_ecology_groups_matches_real_evening_report_abnormal_move_schema
         "audit": {},
     }, {"stock_generation": "g1", "cutoff": "16:00"})
 
-    # D0->D1: severe_group (000001) -2%; bypass_group (000003 +5%, 300001 +5% -> +5%) > 全A (+1.4%) 且 > severe (-2%) -> hit
+    # D0->D1: severe_group (000001) -2%; bypass_group (000003 +5%, 300001 +5% -> +5%) > 全A 且 > severe (-2%) -> hit
     _write_enriched_day(tmp_path, d0, [
         {"symbol": "000001.SZ", "close": 10.0, "boards": 1},
         {"symbol": "000002.SZ", "close": 10.0, "boards": 0},
         {"symbol": "000003.SZ", "close": 10.0, "boards": 1},
         {"symbol": "300001.SZ", "close": 10.0, "boards": 0},
+        {"symbol": "300002.SZ", "close": 10.0, "boards": 0},
         {"symbol": "000004.SZ", "close": 10.0, "boards": 0},
     ])
     _write_enriched_day(tmp_path, d1, [
@@ -562,11 +569,12 @@ def test_resolve_ecology_groups_matches_real_evening_report_abnormal_move_schema
         {"symbol": "000002.SZ", "close": 9.9, "boards": 0},
         {"symbol": "000003.SZ", "close": 10.5, "boards": 0},
         {"symbol": "300001.SZ", "close": 10.5, "boards": 0},
+        {"symbol": "300002.SZ", "close": 9.1, "boards": 0},
         {"symbol": "000004.SZ", "close": 10.0, "boards": 0},
     ])
 
     bars_d0 = {s: {"close": 10.0, "amount": 5e8, "consecutive_limit_ups": 1 if s in ("000001.SZ", "000003.SZ") else 0}
-               for s in ("000001.SZ", "000002.SZ", "000003.SZ", "300001.SZ", "000004.SZ")}
+               for s in ("000001.SZ", "000002.SZ", "000003.SZ", "300001.SZ", "300002.SZ", "000004.SZ")}
     _hb, sev_g, byp_g = recap_scorecard._resolve_ecology_groups(tmp_path, d0, {"stages": {}}, bars_d0)
     assert sev_g == {"000001.SZ"}
     assert byp_g == {"000003.SZ", "300001.SZ"}
@@ -583,3 +591,135 @@ def test_resolve_ecology_groups_matches_real_evening_report_abnormal_move_schema
     })
     sc = recap_scorecard.sync_scorecard(tmp_path, d1)
     assert sc["days"][d0]["stages"]["abnormal_ecology"]["d1"] == "hit"
+
+
+def test_previous_scorecard_causal_projection_masks_unsettled_d3_and_keeps_disk_frozen(tmp_path):
+    """P1 #5 回归：重跑 10-20 读取 10-19（已在 10-22 结清 d3=hit）时，d1 可见、全环节 d3 必须掩码为 pending，且磁盘冻结值不变。"""
+    days = ["2026-10-19", "2026-10-20", "2026-10-21", "2026-10-22"]
+    d0, d1, d2, d3 = days
+    sc_path = recap_scorecard.scorecard_path(tmp_path)
+    atomic_json(sc_path, {
+        "version": recap_scorecard.SCORECARD_VERSION,
+        "updated_at": f"{d3}T16:10:00+08:00",
+        "days": {
+            d0: {
+                "d1_due_date": d1,
+                "d3_due_date": d3,
+                "cited_memories": {},
+                "stages": {
+                    "index_style": {"verdict": "bullish", "verdict_tag": "偏多", "d1": "hit", "d3": "hit"},
+                    "abnormal_ecology": {"verdict": "multi_wave", "verdict_tag": "多波", "d1": "hit", "d3": "hit"},
+                    "branch_verdict": [{"sector_id": "S1", "sector_name": "算力", "tag": "真主线扩张", "d1": "hit", "d3": "hit"}],
+                    "core_expectation": [{"symbol": "000001.SZ", "polarity": "positive_karwei", "d1": "hit"}],
+                },
+            },
+            # d1_due_date 未到期日（2026-10-16 -> d1_due=2026-10-19，在 2026-10-17 视角不可见）
+            "2026-10-16": {
+                "d1_due_date": d0,
+                "d3_due_date": d2,
+                "cited_memories": {},
+                "stages": {
+                    "index_style": {"verdict": "bullish", "verdict_tag": "节前", "d1": "hit", "d3": "hit"},
+                    "abnormal_ecology": None,
+                    "branch_verdict": [],
+                    "core_expectation": [],
+                },
+            },
+        },
+        "memory_stats": {},
+    })
+    raw_before = sc_path.read_text(encoding="utf-8")
+
+    # 2026-10-17 视角：2026-10-16 的 d1_due_date=2026-10-19 > 2026-10-17 -> 不可见
+    prev_gap = recap_scorecard.get_previous_scorecard(tmp_path, "2026-10-17")
+    assert prev_gap == {"available": False, "recent_days": []}
+
+    # 2026-10-20 视角：10-19 的 d1 已到期可见，d3 到期日 10-22 > 10-20 -> 全环节 d3 必须掩码为 pending
+    prev_d1 = recap_scorecard.get_previous_scorecard(tmp_path, d1)
+    assert prev_d1["available"] is True
+    rec_19 = next(r for r in prev_d1["recent_days"] if r["recap_date"] == d0)
+    assert rec_19["index_style"]["d1"] == "hit"
+    assert rec_19["index_style"]["d3"] == "pending"
+    assert rec_19["abnormal_ecology"]["d1"] == "hit"
+    assert rec_19["abnormal_ecology"]["d3"] == "pending"
+    assert rec_19["branch_verdict"][0]["d1"] == "hit"
+    assert rec_19["branch_verdict"][0]["d3"] == "pending"
+    assert rec_19["core_expectation"][0]["d1"] == "hit"
+
+    # 2026-10-21 视角：10-19 的 d3 仍未到期 -> 仍为 pending
+    prev_d2 = recap_scorecard.get_previous_scorecard(tmp_path, d2)
+    rec_19_d2 = next(r for r in prev_d2["recent_days"] if r["recap_date"] == d0)
+    assert rec_19_d2["index_style"]["d3"] == "pending"
+    assert rec_19_d2["branch_verdict"][0]["d3"] == "pending"
+
+    # 2026-10-22 视角：10-19 的 d3 到期 -> 完整可见
+    prev_d3 = recap_scorecard.get_previous_scorecard(tmp_path, d3)
+    rec_19_d3 = next(r for r in prev_d3["recent_days"] if r["recap_date"] == d0)
+    assert rec_19_d3["index_style"]["d3"] == "hit"
+    assert rec_19_d3["abnormal_ecology"]["d3"] == "hit"
+    assert rec_19_d3["branch_verdict"][0]["d3"] == "hit"
+
+    # 磁盘 scorecard.json 严格冻结未被任何只读投影改写
+    assert sc_path.read_text(encoding="utf-8") == raw_before
+    on_disk = json.loads(sc_path.read_text(encoding="utf-8"))
+    assert on_disk["days"][d0]["stages"]["index_style"]["d3"] == "hit"
+
+
+def test_bypass_ecology_group_excludes_historical_d3_dodge_events(tmp_path):
+    """P1 #7 回归：绕异动客观组仅纳 D 日样本；混入的 D-3 历史绕异动暴跌股不得污染 D+1/D+3 核销。"""
+    days = ["2026-10-14", "2026-10-15", "2026-10-16", "2026-10-19", "2026-10-20", "2026-10-21", "2026-10-22"]
+    d_minus3 = days[0]
+    d0, d1, d2, d3 = days[3], days[4], days[5], days[6]
+    _setup_cal(tmp_path, days)
+    for ds in (d0, d1, d2, d3):
+        _write_index_day(tmp_path, ds, 3000.0, 2990.0, 2000.0)
+
+    # D 日：000001.SZ 严异高标 (0%)，000002.SZ D 日绕异动 (+3%)，000003.SZ 仅 D-3 绕异动 (-9%)，000004.SZ 基准股 (0%)
+    _write_enriched_day(tmp_path, d0, [
+        {"symbol": "000001.SZ", "close": 10.0, "boards": 3},
+        {"symbol": "000002.SZ", "close": 10.0, "boards": 0},
+        {"symbol": "000003.SZ", "close": 10.0, "boards": 0},
+        {"symbol": "000004.SZ", "close": 10.0, "boards": 0},
+    ])
+    for ds, byp_c, old_c in ((d1, 10.3, 9.1), (d2, 10.3, 9.1), (d3, 10.3, 9.1)):
+        _write_enriched_day(tmp_path, ds, [
+            {"symbol": "000001.SZ", "close": 10.0, "boards": 0},
+            {"symbol": "000002.SZ", "close": byp_c, "boards": 0},
+            {"symbol": "000003.SZ", "close": old_c, "boards": 0},
+            {"symbol": "000004.SZ", "close": 10.0, "boards": 0},
+        ])
+
+    _write_archive(tmp_path, d0, {
+        "abnormal_ecology": {
+            "status": "done",
+            "data_slice": {
+                "samples": [
+                    {"symbol": "000001.SZ", "kind": "severe", "event_date": d0},
+                    {"symbol": "000002.SZ", "kind": "dodge_abnormal", "event_date": d0},
+                    {"symbol": "000003.SZ", "kind": "dodge_abnormal", "event_date": d_minus3},
+                ]
+            },
+            "output": {
+                "stage": "abnormal_ecology",
+                "regime_preference": "bypass_group",
+                "benchmark_symbols": ["000002.SZ", "000003.SZ"],
+                "verdict_tag": "绕异动占优",
+                "summary_80c": "绕异动占优",
+                "cited_memory_ids": [],
+            },
+        },
+    })
+
+    arch = recap_pipeline.get_archive(tmp_path, d0)
+    assert arch is not None
+    bars_d0 = {
+        s: {"close": 10.0, "amount": 5e8, "consecutive_limit_ups": 3 if s == "000001.SZ" else 0}
+        for s in ("000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ")
+    }
+    _hb, sev_g, byp_g = recap_scorecard._resolve_ecology_groups(tmp_path, d0, arch, bars_d0)
+    assert sev_g == {"000001.SZ"}
+    assert byp_g == {"000002.SZ"}
+
+    sc = recap_scorecard.sync_scorecard(tmp_path, d3)
+    assert sc["days"][d0]["stages"]["abnormal_ecology"]["d1"] == "hit"
+    assert sc["days"][d0]["stages"]["abnormal_ecology"]["d3"] == "hit"

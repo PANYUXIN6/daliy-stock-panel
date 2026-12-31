@@ -430,12 +430,23 @@ def _check_core_5d_trajectory_ready(data_slice: dict[str, Any]) -> bool:
     stocks = data_slice.get("stocks")
     if not isinstance(stocks, list) or not stocks:
         return False
-    return all(
-        isinstance(s, dict)
-        and isinstance(s.get("recent_5d"), list)
-        and len(s["recent_5d"]) > 0
-        for s in stocks
-    )
+    for stock in stocks:
+        if not isinstance(stock, dict):
+            return False
+        recent = stock.get("recent_5d")
+        if not isinstance(recent, list) or len(recent) < 5:
+            return False
+        valid_dates: set[str] = set()
+        for row in recent:
+            if not isinstance(row, (list, tuple)) or len(row) < 5:
+                return False
+            ds = row[0]
+            if not isinstance(ds, str) or len(ds) != 10:
+                return False
+            valid_dates.add(ds)
+        if len(valid_dates) < 5:
+            return False
+    return True
 
 
 _INDEX_ONLY: tuple[StageId, ...] = ("index_style",)

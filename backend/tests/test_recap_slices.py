@@ -682,9 +682,9 @@ def test_stage4_formal_report_never_polluted_by_current_ext_gn_ths_after_readine
     # 模拟 30 天过期清理 readiness 文件
     (store.root / "ready" / f"{as_of}.json").unlink()
     assert store.readiness(as_of) is None
-    # 确认默认回退开关确实会读到实时 ext_gn_ths 中的跨分支污染标签
-    fb_by_branch, _ = recap_slices._load_concept_memberships(tmp_path, as_of, allow_current_fallback=True)
-    assert x_syms[0] in fb_by_branch.get("分支Y", set())
+    # 严格点时读取绝不回退顶层最新 ext_gn_ths 快照
+    pit_by_branch, _ = recap_slices._load_concept_memberships(tmp_path, as_of)
+    assert pit_by_branch == {}
 
     # 正式晚报第四步禁用实时回退：X0 绝不挤掉 Y 第 5 名，名单与就绪记录存在时完全一致（均为 10 只）
     s4_after_expiry, _ = recap_slices.build_stage_slice(tmp_path, as_of, "core_expectation")
@@ -828,3 +828,130 @@ def test_stage3_seal_sequence_and_previous_scorecard_cold_start_and_settled(tmp_
     prev_sc = s3_with_sc["previous_scorecard"]
     assert prev_sc["available"] is True
     assert [d["recap_date"] for d in prev_sc["recent_days"]] == [days[3], days[2], days[1]]
+
+
+def test_stage3_pit_seal_sequences_never_leak_future_or_latest_constituents(tmp_path):
+    """P1 #6 回归：无 readiness 时严格按 PIT(date<=D / date<=D-1) 读成分，绝不泄最新快照或以 D 代 D-1。"""
+    from app.services import limit_up_micro
+
+    days = ["2026-10-16", "2026-10-19", "2026-10-20"]
+    d_pre, d19, d20 = days
+    _setup_calendar(tmp_path, days)
+
+    # 写入 mainline_history 使三日均可构建 Stage 3 切片（无 readiness 文件）
+    _write_parquet(
+        mainline_path(tmp_path),
+        pl.DataFrame([
+            {"date": date.fromisoformat(ds), "kind": "concept", "member": "AI算力", "rank": 1, "score": 90.0}
+            for ds in days
+        ]),
+    )
+    # 仅写 10-19 PIT(600001.SH) 与 10-20 PIT(600001.SH + 600002.SH)，以及顶层最新快照(多出 600003.SH)
+    _write_parquet(
+        tmp_path / "ext_data" / "ext_gn_ths" / "timeseries" / f"date={d19}" / "part.parquet",
+        pl.DataFrame({"symbol": ["600001.SH"], "所属概念": ["AI算力"]}),
+    )
+    _write_parquet(
+        tmp_path / "ext_data" / "ext_gn_ths" / "timeseries" / f"date={d20}" / "part.parquet",
+        pl.DataFrame({"symbol": ["600001.SH", "600002.SH"], "所属概念": ["AI算力", "AI算力"]}),
+    )
+    _write_parquet(
+        tmp_path / "ext_data" / "ext_gn_ths" / "snapshot.parquet",
+        pl.DataFrame({"symbol": ["600001.SH", "600002.SH", "600003.SH"], "所属概念": ["AI算力", "AI算力", "AI算力"]}),
+    )
+
+    for ds in days:
+        _write_parquet(
+            limit_up_micro.micro_path(tmp_path, ds),
+            pl.DataFrame([
+                {"symbol": "600001.SH", "trade_date": ds, "first_seal_time": "09:35", "open_board_count": 0},
+                {"symbol": "600002.SH", "trade_date": ds, "first_seal_time": "10:00", "open_board_count": 0},
+                {"symbol": "600003.SH", "trade_date": ds, "first_seal_time": "09:30", "open_board_count": 0},
+            ]),
+        )
+
+    # 重跑 10-19：seal_sequence 仅含 10-19 PIT 的 600001.SH；10-16 无 PIT -> prev_seal_sequence 必为 None
+    s3_19, _ = recap_slices.build_stage_slice(tmp_path, d19, "branch_verdict")
+    b19 = s3_19["top_branches"][0]
+    assert [x["symbol"] for x in b19["seal_sequence"]] == ["600001.SH"]
+    assert b19["prev_seal_sequence"] is None
+
+    # 重跑 10-20：seal_sequence 含 10-20 PIT 的 600001+600002（无顶层 600003）；prev_seal_sequence 严格仅含 10-19 PIT 的 600001
+    s3_20, _ = recap_slices.build_stage_slice(tmp_path, d20, "branch_verdict")
+    b20 = s3_20["top_branches"][0]
+    assert [x["symbol"] for x in b20["seal_sequence"]] == ["600001.SH", "600002.SH"]
+    assert [x["symbol"] for x in b20["prev_seal_sequence"]] == ["600001.SH"]
+
+    # 重跑 10-16（无 <=10-16 的 PIT，即使顶层 snapshot 与 micro 均存在）：显式降级为 None
+    s3_pre, _ = recap_slices.build_stage_slice(tmp_path, d_pre, "branch_verdict")
+    b_pre = s3_pre["top_branches"][0]
+    assert b_pre["seal_sequence"] is None
+    assert b_pre["prev_seal_sequence"] is None
+
+
+def test_stage4_halted_stock_produces_4_day_trajectory_and_degrades_m06(tmp_path):
+    """P2 #11 端到端回归：核心股 5 日内停牌 1 日（含 trading_status 停牌记录）-> recent_5d 仅 4 行 -> M06 降级。"""
+    from app.services import recap_memories
+
+    days = _make_weekdays(date(2026, 10, 20), 6)
+    as_of = days[-1]
+    halted_day = days[-3]
+    _setup_calendar(tmp_path, days)
+
+    store = EveningReportStore(tmp_path)
+    store.save_readiness(as_of, {
+        "complete": True,
+        "classifications": [{
+            "kind": "concept",
+            "memberships": [{"symbol": "000001.SZ", "sector_id": "S1", "sector_name": "AI算力"}],
+        }],
+    })
+    store.save(as_of, {
+        "trade_date": as_of,
+        "selection_policy_version": SELECTION_POLICY_VERSION,
+        "branches": [{"id": "S1", "name": "AI算力", "rank": 1, "score": 90.0}],
+        "selected": ["000001.SZ"],
+        "records": [{
+            "symbol": "000001.SZ",
+            "name": "算力龙",
+            "selected": True,
+            "observation": {
+                "primary_branch": {"id": "S1", "name": "AI算力"},
+                "pool": {"id": "A", "reason_code": None},
+                "niche": {"id": "dragon"},
+                "decision": {"comparison_eligible": True, "comparison_group": "S1:dragon", "rank_within_niche": 1, "steps": []},
+                "eligibility": {"inputs": {}},
+                "data_completeness": {"missing_fields": []},
+                "values": {"effective_identity_score": 90.0, "amount": 5e8, "beta_pos": 1.2, "beta_neg": 0.7},
+                "abnormal_move": {"next_day_headroom": {"status": "known", "severe_headroom_pct": 0.15}},
+            },
+        }],
+        "audit": {},
+    }, {"stock_generation": "g1", "cutoff": "16:00"})
+
+    # 写入全部 6 日 enriched，但在 halted_day 标记确认停牌
+    atomic_json(tmp_path / "trading_status" / f"{halted_day}.json", [{"symbol": "000001.SZ", "date": halted_day, "confirmed": True}])
+    for ds in days:
+        _write_parquet(
+            tmp_path / "kline_daily_enriched" / f"date={ds}" / "part.parquet",
+            pl.DataFrame({
+                "symbol": ["000001.SZ"],
+                "date": [date.fromisoformat(ds)],
+                "open": [10.0], "high": [10.5], "low": [9.8], "close": [10.2],
+                "volume": [1e6], "amount": [5e8], "change_pct": [0.02],
+                "consecutive_limit_ups": [0], "quote_ts": [None],
+            }, schema={
+                "symbol": pl.String, "date": pl.Date,
+                "open": pl.Float64, "high": pl.Float64, "low": pl.Float64, "close": pl.Float64,
+                "volume": pl.Float64, "amount": pl.Float64, "change_pct": pl.Float64,
+                "consecutive_limit_ups": pl.UInt32, "quote_ts": pl.Int64,
+            }),
+        )
+
+    s4, _ = recap_slices.build_stage_slice(tmp_path, as_of, "core_expectation")
+    assert len(s4["stocks"][0]["recent_5d"]) == 4
+    assert recap_memories.DATA_FACT_REGISTRY["core_5d_trajectory_ready"].check(s4) is False
+    inj, _ = recap_memories.select_stage_memories("core_expectation", s4, data_dir=tmp_path)
+    m06 = next(c for c in inj if c["id"] == "M06")
+    assert m06["injection_status"] == "degraded"
+    assert "核心股近5日量价轨迹" in m06["missing_data"]

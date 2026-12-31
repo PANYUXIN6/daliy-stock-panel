@@ -755,3 +755,96 @@ async def test_v2_upstream_context_whitelists_polarity_badges_and_legacy_default
     assert loaded["stages"]["core_expectation"]["output"]["stock_warnings"][0]["polarity"] == "negative_warning"
     legacy_sum = recap_pipeline.build_summary(tmp_path, "2026-10-14")
     assert legacy_sum["stock_badges"]["000001.SZ"]["tone"] == "danger"
+
+
+async def test_empty_top_branches_rejects_fabricated_branch_verdicts(tmp_path, monkeypatch):
+    """P2 #8 回归：top_branches 为空时仍须强制白名单校验，拒绝 LLM 编造的分支定性。"""
+    empty_slice = {"as_of": "2026-10-20", "top_branches": []}
+    fabricated_raw = json.dumps({
+        "stage": "branch_verdict",
+        "verdict_tag": "编造主线",
+        "summary_80c": "无热门分支却输出 A",
+        "key_points": [],
+        "cited_memory_ids": [],
+        "branch_verdicts": [
+            {"sector_id": "A", "sector_name": "编造分支", "tag": "真主线扩张", "reason": "捏造"},
+        ],
+    }, ensure_ascii=False)
+    with pytest.raises(ValueError, match="branch_verdicts"):
+        recap_pipeline._validate_stage_output("branch_verdict", fabricated_raw, set(), empty_slice)
+
+    valid_empty_raw = json.dumps({
+        "stage": "branch_verdict",
+        "verdict_tag": "无明显主线",
+        "summary_80c": "当日无热门分支",
+        "key_points": [],
+        "cited_memory_ids": [],
+        "branch_verdicts": [],
+    }, ensure_ascii=False)
+    ok = recap_pipeline._validate_stage_output("branch_verdict", valid_empty_raw, set(), empty_slice)
+    assert ok["branch_verdicts"] == []
+
+    # 流水线中连续 2 次编造分支 -> STAGE_SCHEMA_INVALID，绝不入库第 4 步
+    monkeypatch.setattr(recap_pipeline, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(recap_memories, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        recap_slices,
+        "check_slice_availability",
+        lambda _dir, _day: {"evening_report_available": True, "degraded_without_evening_report": False},
+    )
+    monkeypatch.setattr(
+        recap_slices,
+        "build_stage_slice",
+        lambda _dir, day, stage: (
+            empty_slice if stage == "branch_verdict" else _mock_stage_slice(day, stage),
+            {"evening_report_available": True, "degraded_without_evening_report": False},
+        ),
+    )
+    monkeypatch.setattr(recap_pipeline.recap_catalysts, "prefetch_recap_announcements", lambda *_a, **_kw: {})
+
+    responses = [
+        _valid_stage_json("index_style"),
+        _valid_stage_json("abnormal_ecology"),
+        fabricated_raw,
+        fabricated_raw,
+    ]
+
+    async def fake_llm(_msgs, **_kw):
+        return responses.pop(0)
+
+    monkeypatch.setattr(recap_pipeline.ai_provider, "generate_ai_text", fake_llm)
+    events = [json.loads(line) async for line in recap_pipeline.stream_pipeline_run(tmp_path, "2026-10-20")]
+    err = next(e for e in events if e["type"] == "error")
+    assert err["stage"] == "branch_verdict"
+    assert err["code"] == "STAGE_SCHEMA_INVALID"
+    assert events[-1]["status"] == "partial"
+
+
+async def test_pipeline_prefetch_wait_is_bounded_by_budget(tmp_path, monkeypatch):
+    """P2 #10 回归：流水线调用公告预取受 asyncio.wait_for 总预算封顶，不阻塞第 3 步执行。"""
+    import time
+
+    _patch_slices(monkeypatch)
+    monkeypatch.setattr(recap_pipeline, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(recap_memories, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(recap_pipeline, "_PREFETCH_BUDGET_S", 0.20)
+    monkeypatch.setattr(
+        recap_pipeline.recap_catalysts,
+        "prefetch_recap_announcements",
+        lambda *_a, **_kw: time.sleep(2.0),
+    )
+
+    counter = {"i": 0}
+
+    async def fake_llm(_msgs, **_kw):
+        stage = STAGE_IDS[counter["i"]]
+        counter["i"] += 1
+        return _valid_stage_json(stage)
+
+    monkeypatch.setattr(recap_pipeline.ai_provider, "generate_ai_text", fake_llm)
+
+    t0 = time.monotonic()
+    events = [json.loads(line) async for line in recap_pipeline.stream_pipeline_run(tmp_path, "2026-10-20")]
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0
+    assert events[-1] == {"type": "done", "as_of": "2026-10-20", "status": "completed"}

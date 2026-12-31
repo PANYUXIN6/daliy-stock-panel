@@ -8,10 +8,13 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -20,7 +23,7 @@ import polars as pl
 
 from app.data_providers import cninfo_announcements as cninfo
 from app.market_time import cn_now, cn_today
-from app.services import market_eye, regulatory_stance, stock_announcements
+from app.services import market_eye, recap_scorecard, regulatory_stance, stock_announcements
 from app.services.evening_report_store import EveningReportStore
 from app.services.fs_utils import atomic_write_text
 from app.services.market_mainline import load_mainline_history
@@ -321,7 +324,7 @@ def resolve_branch_leaders(
 
 def _resolve_prefetch_targets(data_dir: Path, as_of: str) -> list[str]:
     """按优先级收集预取目标股：Top 5 分支前 3 领涨股（至多 15 只）+ 第 2 步异动样本（去重上限 20 只）。"""
-    from app.services.recap_slices import _fallback_top5_branches, _load_concept_memberships
+    from app.services.recap_slices import _fallback_top5_branches
 
     root = Path(data_dir)
     iso = date.fromisoformat(as_of).isoformat()
@@ -338,7 +341,7 @@ def _resolve_prefetch_targets(data_dir: Path, as_of: str) -> list[str]:
         if evening_report is not None
         else _fallback_top5_branches(eye_snap, ml_today)
     )
-    by_branch, _ = _load_concept_memberships(root, iso)
+    by_branch, _ = recap_scorecard.load_pit_concept_memberships(root, iso)
     branch_leaders, _ = resolve_branch_leaders(
         root, iso, raw_branches, by_branch=by_branch, evening_report=evening_report,
     )
@@ -408,6 +411,17 @@ def _save_history_snapshot(
     return payload
 
 
+def _call_with_optional_timeout(fn: Any, *args: Any, timeout: float) -> Any:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args)
+    params = sig.parameters
+    if "timeout" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, timeout=timeout)
+    return fn(*args)
+
+
 def prefetch_recap_announcements(
     data_dir: Path,
     as_of: str,
@@ -433,44 +447,68 @@ def prefetch_recap_announcements(
     org_map_broken = False
     ann_root = root / "announcements"
 
-    for sym in targets:
-        if is_today:
-            snap = stock_announcements.read_snapshot(root, sym)
-            if _is_fresh_today_snapshot(snap, now=cn_now(), start_s=start_s, end_s=end_s):
-                cached += 1
-                continue
-        else:
-            hist = _read_json_safe(_history_cache_path(root, iso, sym))
-            if hist is not None and _window_covers(hist, start_s, end_s):
-                cached += 1
-                continue
-
+    def _guard_deadline() -> None:
         if time.monotonic() >= deadline:
-            timed_out += 1
-            continue
-        if org_map_broken:
-            failed += 1
-            continue
+            raise cninfo.AnnouncementTimeoutError("复盘公告预取预算已耗尽")
 
-        try:
+    def _fetch_one(sym: str, rem: float) -> None:
+        if is_today:
+            _call_with_optional_timeout(
+                stock_announcements.refresh, root, sym, _guard_deadline, timeout=rem,
+            )
+            return
+        org_id = _call_with_optional_timeout(
+            stock_announcements._org_id, ann_root, sym[:6], _guard_deadline, timeout=rem,
+        )
+        rem_items = deadline - time.monotonic()
+        if rem_items <= 0:
+            raise cninfo.AnnouncementTimeoutError("复盘公告预取预算已耗尽")
+        items = _call_with_optional_timeout(
+            cninfo.fetch_items, sym, org_id, window_start, window_end, timeout=rem_items,
+        )
+        _guard_deadline()
+        _save_history_snapshot(root, iso, sym, window_start, window_end, items)
+
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recap-cninfo")
+    try:
+        for sym in targets:
             if is_today:
-                stock_announcements.refresh(root, sym, lambda: None)
-            else:
-                org_id = stock_announcements._org_id(ann_root, sym[:6], lambda: None)
-                if time.monotonic() >= deadline:
-                    timed_out += 1
+                snap = stock_announcements.read_snapshot(root, sym)
+                if _is_fresh_today_snapshot(snap, now=cn_now(), start_s=start_s, end_s=end_s):
+                    cached += 1
                     continue
-                items = cninfo.fetch_items(sym, org_id, window_start, window_end)
-                _save_history_snapshot(root, iso, sym, window_start, window_end, items)
-            fetched += 1
-        except cninfo.AnnouncementSourceError as exc:
-            failed += 1
-            if "证券映射获取失败" in str(exc) and not (ann_root / "org_map.json").exists():
-                org_map_broken = True
-            logger.warning("复盘公告预取失败(%s %s): %s", iso, sym, exc)
-        except Exception:  # noqa: BLE001 - 单股网络/解析异常不阻断其他标的与流水线
-            failed += 1
-            logger.warning("复盘公告预取异常(%s %s)", iso, sym, exc_info=True)
+            else:
+                hist = _read_json_safe(_history_cache_path(root, iso, sym))
+                if hist is not None and _window_covers(hist, start_s, end_s):
+                    cached += 1
+                    continue
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out += 1
+                continue
+            if org_map_broken:
+                failed += 1
+                continue
+
+            fut = executor.submit(_fetch_one, sym, remaining)
+            try:
+                fut.result(timeout=remaining)
+                fetched += 1
+            except (FuturesTimeoutError, TimeoutError):
+                fut.cancel()
+                timed_out += 1
+                logger.warning("复盘公告预取超时(%s %s, 剩余预算耗尽)", iso, sym)
+            except cninfo.AnnouncementSourceError as exc:
+                failed += 1
+                if "证券映射获取失败" in str(exc) and not (ann_root / "org_map.json").exists():
+                    org_map_broken = True
+                logger.warning("复盘公告预取失败(%s %s): %s", iso, sym, exc)
+            except Exception:  # noqa: BLE001 - 单股网络/解析异常不阻断其他标的与流水线
+                failed += 1
+                logger.warning("复盘公告预取异常(%s %s)", iso, sym, exc_info=True)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
     covered = fetched + cached
     if not targets or covered == len(targets):
@@ -586,8 +624,13 @@ def build_branch_news_catalyst(
     as_of_d = date.fromisoformat(iso)
     window_start = as_of_d - timedelta(days=_CAUSAL_WINDOW_DAYS)
 
+    pit_by_branch = (
+        by_branch
+        if by_branch is not None
+        else recap_scorecard.load_pit_concept_memberships(root, iso)[0]
+    )
     branch_leaders, report_names = resolve_branch_leaders(
-        root, iso, top_branches, by_branch=by_branch, evening_report=evening_report,
+        root, iso, top_branches, by_branch=pit_by_branch, evening_report=evening_report,
     )
     names_map = {**report_names, **(symbol_names or {})}
     ext_enabled, ext_items = _read_ext_news_catalyst(root, iso, window_start)
@@ -639,8 +682,8 @@ def build_branch_news_catalyst(
                 })
 
         members = set(leaders)
-        if by_branch:
-            members |= (by_branch.get(sid) or set()) | (by_branch.get(sname) or set())
+        if pit_by_branch:
+            members |= (pit_by_branch.get(sid) or set()) | (pit_by_branch.get(sname) or set())
         for ext in ext_items:
             matched_sym = next((s for s in ext["symbols"] if s in members), None)
             matched_concept = bool(
@@ -666,7 +709,7 @@ def build_branch_news_catalyst(
         items.sort(key=lambda x: (x["published_date"], x.get("published_at") or "", x["title"]), reverse=True)
         if items:
             status: BranchCatalystStatus = "has_items"
-        elif covered_leaders == total_leaders:
+        elif total_leaders > 0 and covered_leaders == total_leaders:
             status = "no_recent_material_announcement"
         else:
             status = "fetch_unavailable"
@@ -679,8 +722,10 @@ def build_branch_news_catalyst(
         }
 
     covered_all = sum(1 for s in all_leaders if sym_cache.get(s, (False, []))[0])
-    if not all_leaders or covered_all == len(all_leaders):
-        coverage_status: CoverageStatus = "complete"
+    if not all_leaders:
+        coverage_status: CoverageStatus = "cached_only" if top_branches else "complete"
+    elif covered_all == len(all_leaders):
+        coverage_status = "complete"
     elif covered_all > 0:
         coverage_status = "partial"
     else:

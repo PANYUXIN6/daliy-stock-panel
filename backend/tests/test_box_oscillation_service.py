@@ -397,3 +397,40 @@ def test_boxes_derived_cache_respects_calendar_mtime_today_and_1530_threshold(tm
         assert compute_calls == 4
     finally:
         repo.db.close()
+
+
+def test_boxes_intraday_cache_token_distinguishes_unknown_amount_from_zero_halt(tmp_path):
+    from app.tickflow.repository import DataStore, KlineRepository
+
+    repo = KlineRepository(DataStore(tmp_path))
+    try:
+        day = date(2026, 10, 26)
+        hist_days = [day - timedelta(days=i) for i in range(20, 0, -1)]
+        hist = prices(hist_days, closes=[100. + (i % 5) for i in range(len(hist_days))])
+        repo.append_enriched(hist)
+        intraday_ts = int(datetime(2026, 10, 26, 14, 0, tzinfo=CN_TZ).timestamp() * 1000)
+        before_1530 = datetime(2026, 10, 26, 15, 29, tzinfo=CN_TZ)
+
+        # 有效 OHLC + volume=0 + amount=None：未知量额不是零成交停牌，保留未收盘日线并产出相应诊断
+        live_unknown_amt = prices([day], closes=[102.]).with_columns(
+            pl.lit(0.0).alias("volume"),
+            pl.lit(None, dtype=pl.Float64).alias("amount"),
+            pl.lit(intraday_ts).alias("quote_ts"),
+        )
+        repo.install_shared_snapshot({"_enriched_cache": live_unknown_amt}, {"_enriched_cache_date": day.isoformat()})
+        first = service.get_box_oscillation(repo, "600000.SH", hist_days[0], day, "daily", now=before_1530, include_rows=False)
+        assert any("未收盘快照" in msg for msg in first["diagnostics"])
+        assert any("仅供展示" in msg for msg in first["diagnostics"])
+
+        # 同日快照变为 volume=0 + amount=0：触发 filter_halt_days 停牌过滤，缓存键必须区分并重算
+        live_zero_halt = prices([day], closes=[102.]).with_columns(
+            pl.lit(0.0).alias("volume"),
+            pl.lit(0.0).alias("amount"),
+            pl.lit(intraday_ts).alias("quote_ts"),
+        )
+        repo.install_shared_snapshot({"_enriched_cache": live_zero_halt}, {"_enriched_cache_date": day.isoformat()})
+        second = service.get_box_oscillation(repo, "600000.SH", hist_days[0], day, "daily", now=before_1530, include_rows=False)
+        assert not any("未收盘快照" in msg for msg in second["diagnostics"])
+        assert not any("仅供展示" in msg for msg in second["diagnostics"])
+    finally:
+        repo.db.close()

@@ -159,8 +159,8 @@ def _boxes_live_cache_token(live_fp: tuple | None, now: datetime, include_rows: 
             for v in live_fp
         )
     # 15:30 前且 include_rows=False 时，当日未收盘行不参与箱体确认，
-    # 仅其停牌/价格有效性/快照时间戳完整状态影响诊断文案。
-    is_halt = (open_ == 0 and high == 0) or (volume == 0 and (amount == 0 or amount is None))
+    # 仅其停牌/价格有效性/快照时间戳完整状态影响诊断文案；停牌判据须与 filter_halt_days 完全一致。
+    is_halt = (open_ == 0 and high == 0) or (volume == 0 and amount == 0)
     ohlc = (open_, high, low, close)
     valid_price = (
         all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0 for v in ohlc)

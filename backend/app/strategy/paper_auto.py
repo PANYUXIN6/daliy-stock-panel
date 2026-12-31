@@ -37,28 +37,71 @@ logger = logging.getLogger(__name__)
 _STOP_LOCK_GUARD = threading.Lock()
 _STOP_LOCKED_TODAY: set[tuple[str, str, str, str]] = set()
 _BUY_REJECTED_TODAY: set[tuple[str, str, str, str]] = set()
-_ACCOUNT_EXEC_LOCKS_GUARD = threading.Lock()
-_ACCOUNT_EXEC_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 
 TAIL_SLOT_WINDOW_START = _time(14, 30)
 TAIL_SLOT_WINDOW_END = _time(14, 35)
+_MORNING_SESSION_START = _time(9, 30)
+_MORNING_SESSION_END = _time(11, 30)
+_AFTERNOON_SESSION_START = _time(13, 0)
+_AFTERNOON_SESSION_END = _time(15, 0)
+LIVE_MINUTE_BAR_MAX_LAG_SECONDS = 180.0
+LIVE_MINUTE_BAR_MAX_FUTURE_SKEW_SECONDS = 60.0
+
+
+def _naive_cn_dt(value: datetime | str | None) -> datetime | None:
+    """将时间统一为北京时间墙钟 naive datetime（与分钟 K 存储契约一致）。"""
+    dt: datetime | None
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            dt = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(CN_TZ).replace(tzinfo=None)
+    return dt
+
+
+def _trading_half_session(t: _time) -> int | None:
+    if _MORNING_SESSION_START <= t <= _MORNING_SESSION_END:
+        return 0
+    if _AFTERNOON_SESSION_START <= t <= _AFTERNOON_SESSION_END:
+        return 1
+    return None
+
+
+def is_live_minute_bar_fresh(
+    bar_dt: datetime | str | None,
+    now_dt: datetime | str | None,
+    *,
+    max_lag_seconds: float = LIVE_MINUTE_BAR_MAX_LAG_SECONDS,
+    max_future_skew_seconds: float = LIVE_MINUTE_BAR_MAX_FUTURE_SKEW_SECONDS,
+) -> bool:
+    """校验最新 1m bar 对实时评估时刻是否新鲜：同日、同半场交易时段、且采集滞后有界。"""
+    bar_naive = _naive_cn_dt(bar_dt)
+    now_naive = _naive_cn_dt(now_dt)
+    if bar_naive is None or now_naive is None:
+        return False
+    if bar_naive.date() != now_naive.date():
+        return False
+    bar_sess = _trading_half_session(bar_naive.time())
+    now_sess = _trading_half_session(now_naive.time())
+    if bar_sess is None or now_sess is None or bar_sess != now_sess:
+        return False
+    lag_seconds = (now_naive - bar_naive).total_seconds()
+    return -float(max_future_skew_seconds) <= lag_seconds <= float(max_lag_seconds)
 
 
 def is_tail_slot_window(now: datetime | _time) -> bool:
     """14:30 尾盘先手槽仅在 14:30..14:35 有界窗口内消费，禁止盘尾迟到重放。"""
-    t = now.time() if isinstance(now, datetime) else now
+    if isinstance(now, datetime):
+        t = now.astimezone(CN_TZ).time() if now.tzinfo is not None else now.time()
+    else:
+        t = now
     return TAIL_SLOT_WINDOW_START <= t <= TAIL_SLOT_WINDOW_END
-
-
-def _account_exec_lock(data_dir: Path, account_id: str) -> threading.Lock:
-    """按 (scope_root, account_id) 隔离的账户级执行临界区锁，串行化检查与下单。"""
-    key = (str(paper._root(data_dir, account_id).resolve()), account_id)
-    with _ACCOUNT_EXEC_LOCKS_GUARD:
-        lock = _ACCOUNT_EXEC_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _ACCOUNT_EXEC_LOCKS[key] = lock
-        return lock
 
 
 def _dir(data_dir: Path, account_id: str) -> Path:
@@ -499,7 +542,7 @@ def _pending_buy_notional(orders: list[dict], prices: dict[str, float], *, symbo
             continue
         if symbol is not None and order.get("symbol") != symbol:
             continue
-        px = float(prices.get(order["symbol"]) or order.get("ref_price") or 0.0)
+        px = _positive_finite(prices.get(order["symbol"])) or _positive_finite(order.get("ref_price")) or 0.0
         total += max(0.0, px * int(order.get("qty") or 0))
     return total
 
@@ -639,15 +682,20 @@ def confirm_live_evening_attack_5m_entry(
     *,
     stop_price: float | None = None,
     live_price: float | None = None,
+    now: datetime | None = None,
+    max_lag_seconds: float = LIVE_MINUTE_BAR_MAX_LAG_SECONDS,
     eps: float = 1e-10,
 ) -> dict | None:
-    """盘中实时 A 池 5m 弱转强确认：仅检查最新一根已完成 bar 并以现价复核止损/VWAP。"""
+    """盘中实时 A 池 5m 弱转强确认：仅检查同半场新鲜最新 bar 并以现价复核止损/VWAP。"""
     feats = _prepare_live_feature_frame(
-        feature_frame, {"price", "vwap", "vol_ratio_5m_today", "pct_vs_prev_close"},
+        feature_frame, {"datetime", "price", "vwap", "vol_ratio_5m_today", "pct_vs_prev_close"},
     )
     if feats is None or feats.height < 5:
         return None
     row = feats.row(-1, named=True)
+    now_dt = now if now is not None else cn_now()
+    if not is_live_minute_bar_fresh(row.get("datetime"), now_dt, max_lag_seconds=max_lag_seconds):
+        return None
     bar_px = _positive_finite(row.get("price"))
     vwap = _positive_finite(row.get("vwap"))
     vol_ratio = _finite_num(row.get("vol_ratio_5m_today"))
@@ -685,19 +733,24 @@ def confirm_live_intraday_dip_5m_entry(
     stop_price: float,
     *,
     live_price: float | None = None,
+    now: datetime | None = None,
+    max_lag_seconds: float = LIVE_MINUTE_BAR_MAX_LAG_SECONDS,
     eps: float = 1e-10,
 ) -> dict | None:
-    """盘中实时低吸 5m 右侧企稳确认：仅检查最新一根已完成 bar 并以现价复核止损与支撑。"""
+    """盘中实时低吸 5m 右侧企稳确认：仅检查同半场新鲜最新 bar 并以现价复核止损与支撑。"""
     support = _positive_finite(support_price)
     stop = _positive_finite(stop_price)
     if support is None or stop is None:
         return None
     feats = _prepare_live_feature_frame(
-        feature_frame, {"price", "vwap", "day_low", "ret_5m"},
+        feature_frame, {"datetime", "price", "vwap", "day_low", "ret_5m"},
     )
     if feats is None or feats.height < 5:
         return None
     row = feats.row(-1, named=True)
+    now_dt = now if now is not None else cn_now()
+    if not is_live_minute_bar_fresh(row.get("datetime"), now_dt, max_lag_seconds=max_lag_seconds):
+        return None
     bar_px = _positive_finite(row.get("price"))
     vwap = _positive_finite(row.get("vwap"))
     day_low = _positive_finite(row.get("day_low"))
@@ -726,10 +779,19 @@ def confirm_live_intraday_dip_5m_entry(
     }
 
 
-def _latest_frame_vwap(feature_frame: pl.DataFrame | None) -> float | None:
+def _latest_frame_vwap(
+    feature_frame: pl.DataFrame | None,
+    *,
+    now: datetime | None = None,
+) -> float | None:
     if feature_frame is None or feature_frame.is_empty() or "vwap" not in feature_frame.columns:
         return None
     frame = feature_frame.sort("datetime") if "datetime" in feature_frame.columns else feature_frame
+    if now is not None and (
+        "datetime" not in frame.columns
+        or not is_live_minute_bar_fresh(frame["datetime"][-1], now)
+    ):
+        return None
     return _positive_finite(frame["vwap"][-1])
 
 
@@ -739,19 +801,20 @@ def _validate_tail_1430_live_candidate(
     prices: dict[str, float],
     feature_frames: dict[str, pl.DataFrame],
     is_pullback: bool,
+    now: datetime | None = None,
     eps: float = 1e-10,
 ) -> tuple[float, float | None] | None:
-    """14:30 尾盘买单下单前按当前实时价复核止损、VWAP 与（回踩轨）支撑上界。"""
+    """14:30 尾盘买单下单前强制要求有效实时原始价并复核止损、VWAP 与（回踩轨）支撑上界。"""
     sym = str(cand.get("symbol") or "")
     if not sym:
         return None
-    px = _positive_finite(prices.get(sym)) if sym in prices else _positive_finite(cand.get("price"))
+    px = _positive_finite(prices.get(sym))
     if px is None:
         return None
     stop_px = _positive_finite(cand.get("stop_price"))
     if stop_px is not None and px < stop_px - eps:
         return None
-    vwap = _latest_frame_vwap(feature_frames.get(sym)) or _positive_finite(cand.get("vwap"))
+    vwap = _latest_frame_vwap(feature_frames.get(sym), now=now) or _positive_finite(cand.get("vwap"))
     if vwap is not None and px < vwap * 0.99 - eps:
         return None
     if is_pullback:
@@ -775,9 +838,11 @@ def _evaluate_account_evening_stops(
         return []
     stop_rule_id = str(auto_stop_rules[0]["id"])
     events: list[dict] = []
-    # 锁外预筛并预热前收盘价，避免在账户临界区锁内扫描日线 Parquet。
+    # 锁外预筛并预热前收盘价，避免在 PAPER_LOCK 内扫描日线 Parquet。
+    with paper.PAPER_LOCK:
+        pre_positions = paper.load_positions(data_dir, account_id)
     candidates: list[tuple[str, float, str, float | None]] = []
-    for sym, pos in sorted(paper.load_positions(data_dir, account_id).items()):
+    for sym, pos in sorted(pre_positions.items()):
         if (pos.get("qty") or 0) <= 0:
             continue
         stop_px = _positive_finite(pos.get("evening_stop_price"))
@@ -790,10 +855,9 @@ def _evaluate_account_evening_stops(
             prev_c = paper._prev_close(data_dir, sym, asset_type, day_str)
         candidates.append((sym, raw_px, asset_type, prev_c))
 
-    exec_lock = _account_exec_lock(data_dir, account_id)
     for sym, raw_px, asset_type, prev_c in candidates:
         created_order: dict | None = None
-        with exec_lock:
+        with paper.PAPER_LOCK:
             pos = paper.load_positions(data_dir, account_id).get(sym) or {}
             if (pos.get("qty") or 0) <= 0:
                 continue
@@ -873,16 +937,38 @@ def _try_create_evening_buy_order(
     position_cap: float,
     n_eligible: int,
 ) -> tuple[dict | None, bool]:
-    """在账户级临界区锁内重读订单/持仓、复核全部去重与仓位上限并创建买单（撮合留在锁外）。"""
+    """在 paper.PAPER_LOCK 临界区内原子读取账户/持仓/订单快照、复核去重与仓位上限并创建买单（撮合留在锁外）。"""
     max_positions = int(rule.get("max_positions", 0))
-    with _account_exec_lock(data_dir, account_id):
-        ov = paper.overview(data_dir, prices, account_id=account_id)
-        equity = float(ov.get("total") or acc.get("cash") or 0.0)
-        if equity <= 0:
+    # 锁外预热未在实时快照中的持仓估值价，避免在 PAPER_LOCK 内扫描历史日线 Parquet。
+    valuation_prices = dict(prices)
+    with paper.PAPER_LOCK:
+        pre_positions = paper.load_positions(data_dir, account_id)
+    unpriced_positions = {
+        p_sym: pos
+        for p_sym, pos in pre_positions.items()
+        if (pos.get("qty") or 0) > 0 and _positive_finite(valuation_prices.get(p_sym)) is None
+    }
+    if unpriced_positions:
+        valuation_prices.update(paper._last_daily_closes(data_dir, unpriced_positions, day_str))
+
+    with paper.PAPER_LOCK:
+        acc_snap = paper.get_account(data_dir, account_id)
+        if acc_snap is None or acc_snap.get("status") != "active":
             return None, True
         orders_snap = paper.load_orders(data_dir, account_id)
         positions_snap = paper.load_positions(data_dir, account_id)
-        used_notional = float(ov.get("market_value") or 0.0) + _pending_buy_notional(orders_snap, prices)
+        held_total_mv = 0.0
+        for p_sym, pos in positions_snap.items():
+            p_qty = float(pos.get("qty") or 0.0)
+            if p_qty <= 0:
+                continue
+            p_px = _positive_finite(valuation_prices.get(p_sym))
+            last_px = p_px if p_px is not None else float(pos.get("avg_cost") or 0.0)
+            held_total_mv += p_qty * last_px
+        equity = round(float(acc_snap.get("cash") or 0.0) + held_total_mv, 2)
+        if equity <= 0:
+            return None, True
+        used_notional = round(held_total_mv, 2) + _pending_buy_notional(orders_snap, valuation_prices)
         remaining = max(0.0, equity * position_cap - used_notional)
         if remaining <= 0:
             return None, True
@@ -912,7 +998,7 @@ def _try_create_evening_buy_order(
                 return None, False
         per_stock_cap = min(equity * 0.15, equity * position_cap / max(n_eligible, 2))
         held_mv = max(0.0, float((positions_snap.get(sym) or {}).get("qty") or 0) * px)
-        pending_sym = _pending_buy_notional(orders_snap, prices, symbol=sym)
+        pending_sym = _pending_buy_notional(orders_snap, valuation_prices, symbol=sym)
         cap_left = max(0.0, per_stock_cap - held_mv - pending_sym)
         budget = min(cap_left, remaining)
         if rule["size_mode"] == "fixed_amount":
@@ -951,6 +1037,7 @@ def _evaluate_account_evening_buys(
     buy_rules: list[dict],
     evening_sources: set[str],
     *,
+    now_dt: datetime,
     is_tail_slot: bool,
     feature_frames: dict[str, pl.DataFrame],
     slot_0925: dict | None,
@@ -1056,7 +1143,7 @@ def _evaluate_account_evening_buys(
                 *((c, True) for c in tail_pb),
             ):
                 validated = _validate_tail_1430_live_candidate(
-                    cand, prices=prices, feature_frames=feature_frames, is_pullback=is_pb,
+                    cand, prices=prices, feature_frames=feature_frames, is_pullback=is_pb, now=now_dt,
                 )
                 if validated is not None:
                     px, stop_px = validated
@@ -1070,24 +1157,23 @@ def _evaluate_account_evening_buys(
                 plan = obs.get("next_day_plan") or {}
                 sup = plan.get("support_price")
                 stp = plan.get("stop_price")
-                live_px = _positive_finite(prices.get(sym)) if sym in prices else None
-                if sym in prices and live_px is None:
+                live_px = _positive_finite(prices.get(sym))
+                if live_px is None:
                     continue
                 hit = (
                     confirm_live_evening_attack_5m_entry(
-                        feature_frames.get(sym), stop_price=stp, live_price=live_px,
+                        feature_frames.get(sym), stop_price=stp, live_price=live_px, now=now_dt,
                     )
                     if pool_id == "A"
                     else confirm_live_intraday_dip_5m_entry(
-                        feature_frames.get(sym), sup, stp, live_price=live_px,
+                        feature_frames.get(sym), sup, stp, live_price=live_px, now=now_dt,
                     )
                 )
                 if hit is None:
                     continue
-                px = live_px if live_px is not None else _positive_finite(hit.get("price"))
                 stp_val = _positive_finite(stp)
-                if px is not None and (stp_val is None or px >= stp_val - 1e-10):
-                    triggered.append((sym, px, stp_val))
+                if stp_val is None or live_px >= stp_val - 1e-10:
+                    triggered.append((sym, live_px, stp_val))
 
         if not triggered:
             continue
@@ -1140,7 +1226,8 @@ def evaluate_evening_intraday_for_user(
     day_date = day if isinstance(day, _date) else _date.fromisoformat(str(day))
     day_str = day_date.isoformat()
     now_dt = now or cn_now()
-    now_time = now_dt.time()
+    now_naive = _naive_cn_dt(now_dt) or cn_now().replace(tzinfo=None)
+    now_time = now_naive.time()
     is_morning_buy = now_time < TAIL_SLOT_WINDOW_START
     is_tail_buy = is_tail_slot_window(now_time)
     frames = feature_frames or {}
@@ -1200,6 +1287,7 @@ def evaluate_evening_intraday_for_user(
                     acc,
                     ev_rules,
                     evening_sources,
+                    now_dt=now_dt,
                     is_tail_slot=is_tail_buy,
                     feature_frames=frames,
                     slot_0925=slot_0925,

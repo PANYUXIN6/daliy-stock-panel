@@ -355,9 +355,11 @@ def test_monitor_0925_single_stock_filter_and_5m_right_side_dip_alert(tmp_path: 
                    for k in ("000001_sz", "000002_sz", "000003_sz", "300001_sz"))
 
         # 2) 5m 右侧低吸提醒：瀑布连跌不触发，5m 阳线站回 min(vwap, support) 才触发
+        now_0936 = datetime(2026, 11, 3, 9, 36, tzinfo=CN_TZ)
         waterfall = _make_minute_bars("300001.SZ", "2026-11-03", [30.5, 30.2, 29.9, 29.6, 29.3, 29.1])
         assert evening_report_monitor.evaluate_dip_5m_rules(
             rules.values(), {"300001.SZ": waterfall}, tmp_path, "2026-11-03",
+            prices={"300001.SZ": 29.1}, now=now_0936,
         ) == set()
         rebound = _make_minute_bars(
             "300001.SZ", "2026-11-03",
@@ -367,6 +369,7 @@ def test_monitor_0925_single_stock_filter_and_5m_right_side_dip_alert(tmp_path: 
         )
         assert evening_report_monitor.evaluate_dip_5m_rules(
             rules.values(), {"300001.SZ": rebound}, tmp_path, "2026-11-03",
+            prices={"300001.SZ": 30.2}, now=now_0936,
         ) == {"300001.SZ"}
 
 
@@ -495,7 +498,7 @@ def test_paper_auto_non_admin_end_to_end_locked_limit_down_and_recap_isolation(
             "cooldown_days": 1, "respect_recap_warnings": False,
         }, account_id="normal_acc")
 
-    # 准备 2026-11-03 1m 分钟线：000001.SZ 放量突破 + 000002.SZ 5m 右侧企稳
+    # 准备 2026-11-03 1m 分钟线（09:30..09:39，均对 09:40 新鲜）：000001.SZ 放量突破 + 000002.SZ 5m 右侧企稳
     m_a = _make_minute_bars(
         "000001.SZ", "2026-11-03",
         closes=[10.0, 10.0, 10.0, 10.0, 10.0, 10.05, 10.08, 10.10, 10.12, 10.20],
@@ -503,9 +506,9 @@ def test_paper_auto_non_admin_end_to_end_locked_limit_down_and_recap_isolation(
     )
     m_b = _make_minute_bars(
         "000002.SZ", "2026-11-03",
-        closes=[20.0, 19.7, 19.6, 19.7, 19.9, 20.2],
-        opens=[20.0, 19.9, 19.7, 19.6, 19.7, 19.9],
-        lows=[19.8, 19.6, 19.5, 19.55, 19.65, 19.85],
+        closes=[20.0, 20.0, 20.0, 20.0, 20.0, 19.7, 19.6, 19.7, 19.9, 20.2],
+        opens=[20.0, 20.0, 20.0, 20.0, 20.0, 19.9, 19.7, 19.6, 19.7, 19.9],
+        lows=[19.9, 19.9, 19.9, 19.9, 19.8, 19.6, 19.5, 19.55, 19.65, 19.85],
     )
     minute_all = pl.concat([m_a, m_b])
 
@@ -527,8 +530,8 @@ def test_paper_auto_non_admin_end_to_end_locked_limit_down_and_recap_isolation(
     qs = QuoteService()
     qs.set_repo(fake_repo)
     qs.set_app_state(app_state)
-    now_1005 = datetime(2026, 11, 3, 10, 5, tzinfo=CN_TZ)
-    monkeypatch.setattr("app.services.quote_service.cn_now", lambda: now_1005)
+    now_0940 = datetime(2026, 11, 3, 9, 40, tzinfo=CN_TZ)
+    monkeypatch.setattr("app.services.quote_service.cn_now", lambda: now_0940)
     monkeypatch.setattr("app.services.quote_service.cn_today", lambda: date(2026, 11, 3))
     monkeypatch.setattr(qs, "_is_continuous_trading", lambda: True)
     monkeypatch.setattr(qs, "_broadcast_alerts", lambda _alerts: None)
@@ -957,12 +960,8 @@ def test_p1_1_concurrent_1430_slot_and_quote_poll_no_double_buy_over_cap(
         return orig_create(*args, **kwargs)
 
     def tracked_eval(*args, **kwargs):
-        # _account_exec_lock 为不可重入 Lock：若当前线程在持锁期间调用 evaluate_intraday，此处必然无法再次获取。
-        lock = paper_auto._account_exec_lock(tmp_path, "race_acc")
-        acquired = lock.acquire(timeout=2.0)
-        if acquired:
-            lock.release()
-        eval_lock_states.append(acquired)
+        # PAPER_LOCK 为 RLock：另一线程在超时内能拿到锁，即可严格证明当前线程调用 evaluate_intraday 时未持锁。
+        eval_lock_states.append(_paper_lock_not_owned_by_current_thread())
         return orig_eval(*args, **kwargs)
 
     monkeypatch.setattr(paper, "create_order", slow_create)
@@ -1074,28 +1073,32 @@ def test_p1_2_no_stale_0935_signal_replay_or_below_stop_buy_and_monitor_alert(tm
         rules = monitor_rules.load_all(tmp_path)
 
         # 1) 09:41 破位后：paper_auto 不买单，托管低吸监控也不告警
+        now_0942 = datetime(2026, 11, 3, 9, 42, tzinfo=CN_TZ)
+        now_0936 = datetime(2026, 11, 3, 9, 36, tzinfo=CN_TZ)
         assert evening_report_monitor.evaluate_dip_5m_rules(
-            rules, {"000002.SZ": dip_bars_0941}, tmp_path, "2026-11-03",
+            rules, {"000002.SZ": dip_bars_0941}, tmp_path, "2026-11-03", now=now_0942,
         ) == set()
         assert evening_report_monitor.evaluate_dip_5m_rules(
-            rules, {"000002.SZ": dip_bars_0941}, tmp_path, "2026-11-03", prices={"000002.SZ": 11.2056},
+            rules, {"000002.SZ": dip_bars_0941}, tmp_path, "2026-11-03",
+            prices={"000002.SZ": 11.2056}, now=now_0942,
         ) == set()
         evs_stale = paper_auto.evaluate_evening_intraday_for_user(
             tmp_path, date(2026, 11, 3), {"000001.SZ": 11.2056, "000002.SZ": 11.2056},
             feature_frames={"000001.SZ": attack_0941, "000002.SZ": dip_bars_0941},
-            now=datetime(2026, 11, 3, 9, 42, tzinfo=CN_TZ),
+            now=now_0942,
             slot_0925=slot_0925, report=report, account_ids=["live_acc"],
         )
         assert evs_stale == []
 
         # 2) 即便最新完成 bar 仍是 09:35 确认，但现价已破止损 11.2056 < 11.40：不买且不告警
         assert evening_report_monitor.evaluate_dip_5m_rules(
-            rules, {"000002.SZ": dip_bars_0935}, tmp_path, "2026-11-03", prices={"000002.SZ": 11.2056},
+            rules, {"000002.SZ": dip_bars_0935}, tmp_path, "2026-11-03",
+            prices={"000002.SZ": 11.2056}, now=now_0936,
         ) == set()
         evs_live_break = paper_auto.evaluate_evening_intraday_for_user(
             tmp_path, date(2026, 11, 3), {"000002.SZ": 11.2056},
             feature_frames={"000002.SZ": dip_bars_0935},
-            now=datetime(2026, 11, 3, 9, 36, tzinfo=CN_TZ),
+            now=now_0936,
             slot_0925=slot_0925, report=report, account_ids=["live_acc"],
         )
         assert evs_live_break == []
@@ -1103,12 +1106,13 @@ def test_p1_2_no_stale_0935_signal_replay_or_below_stop_buy_and_monitor_alert(tm
 
         # 3) 正向用例：09:35 最新 bar 确认且现价 12.05 >= stop(11.40) -> 托管告警与买单均成功
         assert evening_report_monitor.evaluate_dip_5m_rules(
-            rules, {"000002.SZ": dip_bars_0935}, tmp_path, "2026-11-03", prices={"000002.SZ": 12.05},
+            rules, {"000002.SZ": dip_bars_0935}, tmp_path, "2026-11-03",
+            prices={"000002.SZ": 12.05}, now=now_0936,
         ) == {"000002.SZ"}
         evs_ok = paper_auto.evaluate_evening_intraday_for_user(
             tmp_path, date(2026, 11, 3), {"000002.SZ": 12.05},
             feature_frames={"000002.SZ": dip_bars_0935},
-            now=datetime(2026, 11, 3, 9, 36, tzinfo=CN_TZ),
+            now=now_0936,
             slot_0925=slot_0925, report=report, account_ids=["live_acc"],
         )
         assert any(e["type"] == "fill" and e["symbol"] == "000002.SZ" for e in evs_ok)
@@ -1338,3 +1342,435 @@ def test_p1_3_missing_0925_slot_fail_closed_morning_keeps_stop_and_1430_recap_ga
             report=report, account_ids=["strict_acc"],
         )
         assert evs_w == []
+
+
+def _paper_lock_not_owned_by_current_thread() -> bool:
+    """若当前线程正持有 PAPER_LOCK（RLock），子线程在当前线程 join 等待期间必然无法获取锁。"""
+    import threading
+
+    acquired = False
+
+    def _probe():
+        nonlocal acquired
+        if paper.PAPER_LOCK.acquire(timeout=2.0):
+            acquired = True
+            paper.PAPER_LOCK.release()
+
+    t = threading.Thread(target=_probe)
+    t.start()
+    t.join(timeout=3.0)
+    return acquired
+
+
+def _seed_100k_account_with_20k_holding(tmp_path: Path, account_id: str) -> None:
+    paper.create_account(tmp_path, 100_000.0, account_id=account_id)
+    paper._append_fill(tmp_path, {
+        "seq": 1, "ts": "2026-11-02T10:00:00+08:00", "date": "2026-11-02",
+        "order_id": "o_base", "symbol": "600001.SH", "asset_type": "stock",
+        "side": "buy", "qty": 1000, "price": 20.0, "fee": 0.0, "kind": "fill",
+    }, account_id=account_id)
+    positions, cash = paper.replay_positions(tmp_path, account_id=account_id)
+    acc = paper.get_account(tmp_path, account_id)
+    acc["cash"] = cash
+    paper.save_account(tmp_path, acc, account_id)
+    paper._write_positions(tmp_path, positions, account_id)
+    paper_auto.create_auto_rule(tmp_path, {
+        "name": "双W并发总仓位上限", "match_kind": "evening_plan", "match_id": "all",
+        "side": "auto", "size_mode": "evening_cap", "order_type": "market", "cooldown_days": 0,
+    }, account_id=account_id)
+
+
+def test_p1_1_concurrent_match_and_order_creation_respects_account_position_cap(
+    tmp_path: Path, monkeypatch,
+):
+    """回归 P1-1（确定性交错 + 真实多线程并发）：Stock 1 撮合与 Stock 2 建单共享 PAPER_LOCK，总仓位不破 40% 上限且撮合在锁外。"""
+    import threading
+
+    _seed_calendar(tmp_path, ["2026-11-02", "2026-11-03"])
+    store = auth.AuthStore(tmp_path)
+    admin = store.bootstrap("adm_cap_race", "password12345")
+    user = UserContext(admin["id"], "admin", tmp_path)
+
+    prices = {"600001.SH": 20.0, "300010.SZ": 12.0, "300011.SZ": 12.0}
+    slot_0925 = {
+        "previous_trade_date": "2026-11-02",
+        "decision": {"pre_ok": True, "no_open": False, "position_cap": 0.40},
+        "payload": {"items": []},
+    }
+    slot_1430 = {
+        "previous_trade_date": "2026-11-02",
+        "decision": {"pre_ok": True, "no_open": False, "position_cap": 0.40},
+        "payload": {
+            "open_allowed": True,
+            "gem_washout_candidates": [
+                {"symbol": "300010.SZ", "price": 12.0, "vwap": 12.0, "support_price": 11.9, "stop_price": 11.4},
+                {"symbol": "300011.SZ", "price": 12.0, "vwap": 12.0, "support_price": 11.9, "stop_price": 11.4},
+            ],
+            "pullback_candidates": [],
+        },
+    }
+
+    # --- 1) 确定性交错：Stock 1 已把 order 标为 filled 但尚未写 positions.json 时，Stock 2 尝试建单必须被 PAPER_LOCK 阻塞 ---
+    with user_scope(user):
+        _seed_100k_account_with_20k_holding(tmp_path, "det_cap")
+        rule = paper_auto.load_auto_rules(tmp_path, "det_cap", enabled_only=True)[0]
+        acc = paper.get_account(tmp_path, "det_cap")
+        ev_sources = {f"auto:{rule['id']}"}
+        order1, exhausted1 = paper_auto._try_create_evening_buy_order(
+            tmp_path, date(2026, 11, 3), "2026-11-03", prices, "det_cap", acc, rule, ev_sources,
+            sym="300010.SZ", px=12.0, stop_price=11.4, position_cap=0.40, n_eligible=2,
+        )
+        assert not exhausted1 and order1 is not None and order1["qty"] == 1200
+
+    in_fill_window = threading.Event()
+    release_fill = threading.Event()
+    stock2_finished = threading.Event()
+    orig_save_order = paper.save_order
+    orig_eval = paper.evaluate_intraday
+    det_eval_free: list[bool] = []
+    det_errors: list[BaseException] = []
+    stock2_result: list[dict | None] = []
+
+    def hooked_save_order(data_dir, order, account_id=paper.DEFAULT_ACCOUNT_ID):
+        orig_save_order(data_dir, order, account_id)
+        if account_id == "det_cap" and order.get("symbol") == "300010.SZ" and order.get("status") == "filled":
+            in_fill_window.set()
+            assert release_fill.wait(timeout=5.0)
+
+    def tracked_det_eval(*args, **kwargs):
+        det_eval_free.append(_paper_lock_not_owned_by_current_thread())
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(paper, "save_order", hooked_save_order)
+    monkeypatch.setattr(paper, "evaluate_intraday", tracked_det_eval)
+
+    def t_match_stock1():
+        try:
+            with user_scope(user):
+                paper.evaluate_intraday(tmp_path, {"300010.SZ": 12.0}, account_id="det_cap", today="2026-11-03")
+        except BaseException as exc:  # noqa: BLE001
+            det_errors.append(exc)
+
+    def t_create_stock2():
+        try:
+            assert in_fill_window.wait(timeout=5.0)
+            with user_scope(user):
+                o2, _ = paper_auto._try_create_evening_buy_order(
+                    tmp_path, date(2026, 11, 3), "2026-11-03", prices, "det_cap", acc, rule, ev_sources,
+                    sym="300011.SZ", px=12.0, stop_price=11.4, position_cap=0.40, n_eligible=2,
+                )
+                stock2_result.append(o2)
+                stock2_finished.set()
+        except BaseException as exc:  # noqa: BLE001
+            det_errors.append(exc)
+
+    tm = threading.Thread(target=t_match_stock1)
+    tc = threading.Thread(target=t_create_stock2)
+    tm.start()
+    tc.start()
+    assert in_fill_window.wait(timeout=5.0)
+    # Stock 1 持 PAPER_LOCK 期间，Stock 2 绝不能越过锁完成建单
+    assert not stock2_finished.wait(timeout=0.05)
+    release_fill.set()
+    tm.join(timeout=5.0)
+    tc.join(timeout=5.0)
+    assert det_errors == []
+    assert det_eval_free == [True]
+    assert len(stock2_result) == 1 and stock2_result[0] is not None and stock2_result[0]["qty"] == 400
+    with user_scope(user):
+        paper.evaluate_intraday(tmp_path, {"300011.SZ": 12.0}, account_id="det_cap", today="2026-11-03")
+        pos_det = paper.load_positions(tmp_path, "det_cap")
+        assert pos_det["300010.SZ"]["qty"] == 1200
+        assert pos_det["300011.SZ"]["qty"] == 400
+        held_mv = sum(p["qty"] * prices[s] for s, p in pos_det.items() if p["qty"] > 0)
+        pending_mv = paper_auto._pending_buy_notional(paper.load_orders(tmp_path, "det_cap"), prices)
+        assert held_mv + pending_mv == pytest.approx(39_200.0)
+        assert held_mv + pending_mv <= 40_000.0
+
+    # --- 2) 真实多线程并发：两条线程同时竞跑两个 W 候选 ---
+    monkeypatch.setattr(paper, "save_order", orig_save_order)
+    mt_eval_free: list[bool] = []
+
+    def tracked_mt_eval(*args, **kwargs):
+        mt_eval_free.append(_paper_lock_not_owned_by_current_thread())
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(paper, "evaluate_intraday", tracked_mt_eval)
+
+    with user_scope(user):
+        _seed_100k_account_with_20k_holding(tmp_path, "mt_cap")
+
+    barrier = threading.Barrier(2)
+    mt_errors: list[BaseException] = []
+
+    def worker_a():
+        try:
+            barrier.wait(timeout=5.0)
+            paper_auto.execute_evening_1430_for_all_accounts(
+                tmp_path, date(2026, 11, 3), prices,
+                slot_1430=slot_1430, slot_0925=slot_0925, report={"records": []},
+            )
+        except BaseException as exc:  # noqa: BLE001
+            mt_errors.append(exc)
+
+    def worker_b():
+        try:
+            with user_scope(user):
+                barrier.wait(timeout=5.0)
+                paper_auto.evaluate_evening_intraday_for_user(
+                    tmp_path, date(2026, 11, 3), prices,
+                    now=datetime(2026, 11, 3, 14, 30, 5, tzinfo=CN_TZ),
+                    slot_0925=slot_0925, slot_1430=slot_1430,
+                    report={"records": []}, account_ids=["mt_cap"],
+                )
+        except BaseException as exc:  # noqa: BLE001
+            mt_errors.append(exc)
+
+    ta = threading.Thread(target=worker_a)
+    tb = threading.Thread(target=worker_b)
+    ta.start()
+    tb.start()
+    ta.join(timeout=10.0)
+    tb.join(timeout=10.0)
+    assert mt_errors == []
+    assert mt_eval_free and all(mt_eval_free)
+
+    with user_scope(user):
+        orders_mt = paper.load_orders(tmp_path, "mt_cap")
+        pos_mt = paper.load_positions(tmp_path, "mt_cap")
+        assert len(orders_mt) == 2
+        assert pos_mt["300010.SZ"]["qty"] == 1200
+        assert pos_mt["300011.SZ"]["qty"] == 400
+        held_mv_mt = sum(p["qty"] * prices[s] for s, p in pos_mt.items() if p["qty"] > 0)
+        pending_mv_mt = paper_auto._pending_buy_notional(orders_mt, prices)
+        assert held_mv_mt + pending_mv_mt == pytest.approx(39_200.0)
+        assert held_mv_mt + pending_mv_mt <= 40_000.0
+
+
+def _make_minute_bars_from(
+    symbol: str,
+    start_dt: datetime,
+    closes: list[float],
+    *,
+    opens: list[float] | None = None,
+    lows: list[float] | None = None,
+    vols: list[float] | None = None,
+) -> pl.DataFrame:
+    n = len(closes)
+    o = opens or closes
+    lo = lows or [min(oi, ci) for oi, ci in zip(o, closes, strict=True)]
+    hi = [max(oi, ci) for oi, ci in zip(o, closes, strict=True)]
+    v = vols or [100.0] * n
+    return pl.DataFrame({
+        "symbol": [symbol] * n,
+        "datetime": [start_dt + timedelta(minutes=i) for i in range(n)],
+        "open": [float(x) for x in o],
+        "high": [float(x) for x in hi],
+        "low": [float(x) for x in lo],
+        "close": [float(x) for x in closes],
+        "volume": [float(x) for x in v],
+        "amount": [float(ci * vi * 100.0) for ci, vi in zip(closes, v, strict=True)],
+    })
+
+
+def test_p1_2_live_bar_freshness_half_session_and_strict_live_quote_required(tmp_path: Path):
+    """回归 P1-2：过期/跨半场分钟 bar 零买单零告警；缺失目标实时价不回退分钟/尾盘价且不烧当日额度；新鲜同半场+有效实时价正常成交。"""
+    _seed_calendar(tmp_path, ["2026-11-02", "2026-11-03"])
+    store = auth.AuthStore(tmp_path)
+    admin = store.bootstrap("adm_p12_fresh", "password12345")
+    report = {
+        "trade_date": "2026-11-02",
+        "next_trade_date": "2026-11-03",
+        "version": "d" * 32,
+        "records": [
+            _report_record("000002.SZ", "B", next_day_plan={"support_price": 12.0, "stop_price": 11.40}),
+            _report_record("300010.SZ", "W", next_day_plan={"support_price": 12.0, "stop_price": 11.40}),
+        ],
+    }
+    assert evening_report_monitor.sync_after_publication(tmp_path, report)
+
+    dip_0935 = _make_minute_bars_from(
+        "000002.SZ", datetime(2026, 11, 3, 9, 30),
+        closes=[12.00, 11.90, 11.80, 11.85, 11.95, 12.05],
+        opens=[12.00, 11.95, 11.90, 11.80, 11.85, 11.95],
+        lows=[11.92, 11.85, 11.75, 11.78, 11.84, 11.94],
+    )
+    dip_1129 = _make_minute_bars_from(
+        "000002.SZ", datetime(2026, 11, 3, 11, 24),
+        closes=[12.00, 11.90, 11.80, 11.85, 11.95, 12.05],
+        opens=[12.00, 11.95, 11.90, 11.80, 11.85, 11.95],
+        lows=[11.92, 11.85, 11.75, 11.78, 11.84, 11.94],
+    )
+    dip_1305 = _make_minute_bars_from(
+        "300010.SZ", datetime(2026, 11, 3, 13, 0),
+        closes=[12.00, 11.90, 11.80, 11.85, 11.95, 12.05],
+        opens=[12.00, 11.95, 11.90, 11.80, 11.85, 11.95],
+        lows=[11.92, 11.85, 11.75, 11.78, 11.84, 11.94],
+    )
+    slot_0925 = {
+        "previous_trade_date": "2026-11-02",
+        "decision": {"pre_ok": True, "no_open": False, "position_cap": 0.60},
+        "payload": {"items": []},
+    }
+    slot_1430 = {
+        "previous_trade_date": "2026-11-02",
+        "decision": {"pre_ok": True, "no_open": False, "position_cap": 0.60},
+        "payload": {
+            "open_allowed": True,
+            "gem_washout_candidates": [
+                {"symbol": "300010.SZ", "price": 12.00, "vwap": 12.00, "support_price": 11.9, "stop_price": 11.40},
+            ],
+            "pullback_candidates": [],
+        },
+    }
+
+    user = UserContext(admin["id"], "admin", tmp_path)
+    with user_scope(user):
+        paper.create_account(tmp_path, 100_000.0, account_id="fresh_acc")
+        paper_auto.create_auto_rule(tmp_path, {
+            "name": "实时新鲜度与报价门控", "match_kind": "evening_plan", "match_id": "all",
+            "side": "auto", "size_mode": "evening_cap", "order_type": "market", "cooldown_days": 0,
+        }, account_id="fresh_acc")
+        rules = monitor_rules.load_all(tmp_path)
+
+        # 1) 09:35 确认后分钟采集停止，13:10 启用评估 -> 0 买单 & 0 监控告警
+        now_1310 = datetime(2026, 11, 3, 13, 10, tzinfo=CN_TZ)
+        assert evening_report_monitor.evaluate_dip_5m_rules(
+            rules, {"000002.SZ": dip_0935}, tmp_path, "2026-11-03",
+            prices={"000002.SZ": 12.05}, now=now_1310,
+        ) == set()
+        assert paper_auto.evaluate_evening_intraday_for_user(
+            tmp_path, date(2026, 11, 3), {"000002.SZ": 12.05},
+            feature_frames={"000002.SZ": dip_0935}, now=now_1310,
+            slot_0925=slot_0925, report=report, account_ids=["fresh_acc"],
+        ) == []
+
+        # 2) 13:00 午盘开盘仅剩早盘 11:29 确认 -> 0 买单 & 0 监控告警
+        now_1300 = datetime(2026, 11, 3, 13, 0, tzinfo=CN_TZ)
+        assert evening_report_monitor.evaluate_dip_5m_rules(
+            rules, {"000002.SZ": dip_1129}, tmp_path, "2026-11-03",
+            prices={"000002.SZ": 12.05}, now=now_1300,
+        ) == set()
+        assert paper_auto.evaluate_evening_intraday_for_user(
+            tmp_path, date(2026, 11, 3), {"000002.SZ": 12.05},
+            feature_frames={"000002.SZ": dip_1129}, now=now_1300,
+            slot_0925=slot_0925, report=report, account_ids=["fresh_acc"],
+        ) == []
+
+        # 3) 09:36 仅其他股票有实时报价、目标股 000002.SZ 缺席 prices -> 0 买单 & 0 告警，且不烧当日额度（09:37 补齐实时价后成交）
+        now_0936 = datetime(2026, 11, 3, 9, 36, tzinfo=CN_TZ)
+        assert evening_report_monitor.evaluate_dip_5m_rules(
+            rules, {"000002.SZ": dip_0935}, tmp_path, "2026-11-03",
+            prices={"600000.SH": 10.0}, now=now_0936,
+        ) == set()
+        assert paper_auto.evaluate_evening_intraday_for_user(
+            tmp_path, date(2026, 11, 3), {"600000.SH": 10.0},
+            feature_frames={"000002.SZ": dip_0935}, now=now_0936,
+            slot_0925=slot_0925, report=report, account_ids=["fresh_acc"],
+        ) == []
+        assert paper.load_orders(tmp_path, "fresh_acc") == []
+
+        now_0937 = datetime(2026, 11, 3, 9, 37, tzinfo=CN_TZ)
+        assert evening_report_monitor.evaluate_dip_5m_rules(
+            rules, {"000002.SZ": dip_0935}, tmp_path, "2026-11-03",
+            prices={"000002.SZ": 12.05}, now=now_0937,
+        ) == {"000002.SZ"}
+        evs_am_ok = paper_auto.evaluate_evening_intraday_for_user(
+            tmp_path, date(2026, 11, 3), {"000002.SZ": 12.05},
+            feature_frames={"000002.SZ": dip_0935}, now=now_0937,
+            slot_0925=slot_0925, report=report, account_ids=["fresh_acc"],
+        )
+        assert any(e["type"] == "fill" and e["symbol"] == "000002.SZ" for e in evs_am_ok)
+
+        # 4) 14:31 目标股 300010.SZ 缺席 prices -> 0 买单（不回退尾盘槽价 12.00），不烧当日额度（14:32 补齐实时价后成交）
+        assert paper_auto.evaluate_evening_intraday_for_user(
+            tmp_path, date(2026, 11, 3), {"600000.SH": 10.0},
+            now=datetime(2026, 11, 3, 14, 31, tzinfo=CN_TZ),
+            slot_0925=slot_0925, slot_1430=slot_1430, report=report, account_ids=["fresh_acc"],
+        ) == []
+        assert [o for o in paper.load_orders(tmp_path, "fresh_acc") if o["symbol"] == "300010.SZ"] == []
+
+        evs_tail_ok = paper_auto.evaluate_evening_intraday_for_user(
+            tmp_path, date(2026, 11, 3), {"600000.SH": 10.0, "300010.SZ": 12.00},
+            now=datetime(2026, 11, 3, 14, 32, tzinfo=CN_TZ),
+            slot_0925=slot_0925, slot_1430=slot_1430, report=report, account_ids=["fresh_acc"],
+        )
+        assert any(e["type"] == "fill" and e["symbol"] == "300010.SZ" for e in evs_tail_ok)
+
+        # 5) 午盘同半场新鲜 bar（13:05 对 13:06）+ 有效实时价 -> 监控告警与新鲜度校验正常通过
+        now_1306 = datetime(2026, 11, 3, 13, 6, tzinfo=CN_TZ)
+        assert paper_auto.is_live_minute_bar_fresh(datetime(2026, 11, 3, 13, 5), now_1306) is True
+        assert paper_auto.is_live_minute_bar_fresh(datetime(2026, 11, 3, 11, 29), now_1300) is False
+        assert paper_auto.is_live_minute_bar_fresh(datetime(2026, 11, 3, 9, 35), now_1310) is False
+        assert evening_report_monitor.evaluate_dip_5m_rules(
+            rules, {"300010.SZ": dip_1305}, tmp_path, "2026-11-03",
+            prices={"300010.SZ": 12.05}, now=now_1306,
+        ) == {"300010.SZ"}
+
+
+def test_p1_2_quote_service_inject_evening_dip_passes_now_and_prices(
+    tmp_path: Path, monkeypatch,
+):
+    """回归 P1-2：quote_service._inject_evening_dip_signals 透传 now 与 prices，拦下过期 bar 与缺实时价标的。"""
+    from app.services.quote_service import QuoteService
+
+    _seed_calendar(tmp_path, ["2026-11-02", "2026-11-03"])
+    store = auth.AuthStore(tmp_path)
+    admin = store.bootstrap("adm_qs_dip", "password12345")
+    report = {
+        "trade_date": "2026-11-02",
+        "next_trade_date": "2026-11-03",
+        "version": "e" * 32,
+        "records": [
+            _report_record("000002.SZ", "B", next_day_plan={"support_price": 12.0, "stop_price": 11.40}),
+        ],
+    }
+    assert evening_report_monitor.sync_after_publication(tmp_path, report)
+
+    dip_0935 = _make_minute_bars_from(
+        "000002.SZ", datetime(2026, 11, 3, 9, 30),
+        closes=[12.00, 11.90, 11.80, 11.85, 11.95, 12.05],
+        opens=[12.00, 11.95, 11.90, 11.80, 11.85, 11.95],
+        lows=[11.92, 11.85, 11.75, 11.78, 11.84, 11.94],
+    )
+
+    class FakeRepo:
+        def __init__(self, root: Path):
+            self.store = SimpleNamespace(data_dir=root)
+
+        def get_minute_batch(self, symbols, trade_date, asset_type="stock", *, adjust=True):
+            return dip_0935.filter(pl.col("symbol").is_in(symbols))
+
+    fake_repo = FakeRepo(tmp_path)
+    qs = QuoteService()
+    qs.set_repo(fake_repo)
+    qs.set_app_state(SimpleNamespace(repo=fake_repo))
+    monkeypatch.setattr("app.services.quote_service.cn_today", lambda: date(2026, 11, 3))
+
+    with user_scope(UserContext(admin["id"], "admin", tmp_path)):
+        engine = SimpleNamespace(rules={r["id"]: r for r in monitor_rules.load_all(tmp_path)})
+        field = evening_report_monitor.DIP_SIGNAL_FIELD
+
+        # 1) 13:10 面对 09:35 过期 bar -> False
+        monkeypatch.setattr(
+            "app.services.quote_service.cn_now",
+            lambda: datetime(2026, 11, 3, 13, 10, tzinfo=CN_TZ),
+        )
+        enr_quoted = pl.DataFrame([{"symbol": "000002.SZ", "raw_close": 12.05, "prev_close": 12.0}])
+        out_stale = qs._inject_evening_dip_signals(enr_quoted, engine, {})
+        assert out_stale[field].to_list() == [False]
+
+        # 2) 09:36 但 000002.SZ 无有效实时价（raw_close=None） -> False
+        monkeypatch.setattr(
+            "app.services.quote_service.cn_now",
+            lambda: datetime(2026, 11, 3, 9, 36, tzinfo=CN_TZ),
+        )
+        enr_missing = pl.DataFrame(
+            {"symbol": ["000002.SZ", "600000.SH"], "raw_close": [None, 10.0], "prev_close": [12.0, 10.0]},
+        )
+        out_missing = qs._inject_evening_dip_signals(enr_missing, engine, {})
+        assert out_missing.filter(pl.col("symbol") == "000002.SZ")[field].to_list() == [False]
+
+        # 3) 09:36 + 有效实时价 12.05 -> True
+        out_fresh = qs._inject_evening_dip_signals(enr_quoted, engine, {})
+        assert out_fresh[field].to_list() == [True]

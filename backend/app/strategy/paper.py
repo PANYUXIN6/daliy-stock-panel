@@ -1295,10 +1295,11 @@ def _last_daily_closes(data_dir: Path, positions: dict, as_of: str) -> dict[str,
 
 def overview(data_dir: Path, price_map: dict[str, float] | None = None, account_id: str = DEFAULT_ACCOUNT_ID) -> dict:
     """总览 (盘中实时估算): 现金 + 持仓市值 + 估算净值。"""
-    acc = get_account(data_dir, account_id)
-    if acc is None:
-        return {"initialized": False}
-    positions = load_positions(data_dir, account_id)
+    with PAPER_LOCK:
+        acc = get_account(data_dir, account_id)
+        if acc is None:
+            return {"initialized": False}
+        positions = load_positions(data_dir, account_id)
     today = cn_today().isoformat()
     prices = dict(price_map or {})
     unpriced = {s: p for s, p in positions.items() if prices.get(s) is None}

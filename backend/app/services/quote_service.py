@@ -1801,8 +1801,9 @@ class QuoteService:
             engine.rules.values(),
             ctx["feature_frames"],
             data_dir,
-            today_str,
-            prices=round_data.get("prices"),
+            ctx["today_str"],
+            prices=round_data.get("prices", {}),
+            now=ctx["now"],
         )
         field = evening_report_monitor.DIP_SIGNAL_FIELD
         base = enriched.drop(field) if field in enriched.columns else enriched

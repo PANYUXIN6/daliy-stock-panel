@@ -320,7 +320,7 @@ def test_paper_auto_evening_plan_cap_and_pre_ok_gate(tmp_path: Path):
             "price": [30.0] * 6, "vwap": [29.9] * 6, "day_low": [29.8] * 6, "ret_5m": [0.004] * 6,
         })
         frames = {"000001.SZ": attack_feats, "000002.SZ": dip_b_feats, "300001.SZ": dip_s_feats}
-        morning_now = datetime(2026, 11, 3, 10, 5, tzinfo=CN_TZ)
+        morning_now = datetime(2026, 11, 3, 9, 36, tzinfo=CN_TZ)
 
         # 1. pre_ok=False 熔断时必须 0 下单
         blocked = paper_auto.evaluate_evening_intraday_for_user(

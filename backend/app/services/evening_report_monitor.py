@@ -1,15 +1,17 @@
 """定稿的次交易日盘中提醒，按管理员账号维护。"""
 import logging
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from threading import RLock
 
+from app.market_time import cn_now
 from app.services import auth
 from app.services.evening_report_store import EveningReportStore
 from app.services.trading_day import calendar_status
 from app.services.user_context import UserContext, user_scope
 from app.strategy import custom_signals, monitor_rules
-from app.strategy.paper_auto import confirm_live_intraday_dip_5m_entry
+from app.strategy.paper_auto import _positive_finite, confirm_live_intraday_dip_5m_entry
 
 logger = logging.getLogger(__name__)
 MANAGED_BY = "evening_report"
@@ -45,12 +47,13 @@ def evaluate_dip_5m_rules(
     today: str,
     *,
     prices: dict[str, float] | None = None,
+    now: datetime | None = None,
 ) -> set[str]:
     """按共享实时最新完成 bar 口径评估当日启用中的托管低吸提醒，返回命中标的集合。"""
     hits: set[str] = set()
     if not feature_frames:
         return hits
-    live_prices = prices or {}
+    now_dt = now if now is not None else cn_now()
     for rule in rules:
         if (
             rule.get("managed_by") != MANAGED_BY
@@ -66,13 +69,19 @@ def evaluate_dip_5m_rules(
             continue
         for sym in rule.get("symbols") or []:
             sym_str = str(sym)
-            live_px = live_prices.get(sym_str) if sym_str in live_prices else None
+            if prices is not None:
+                live_px = _positive_finite(prices.get(sym_str))
+                if live_px is None:
+                    continue
+            else:
+                live_px = None
             if (
                 confirm_live_intraday_dip_5m_entry(
                     feature_frames.get(sym_str),
                     support,
                     stop,
                     live_price=live_px,
+                    now=now_dt,
                 )
                 is not None
             ):

@@ -12,12 +12,16 @@
 """
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import Future
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
@@ -45,6 +49,20 @@ logger = logging.getLogger(__name__)
 # 为空, K 线接口逐请求现算指标。仅 warmup 线程用, 同步/懒加载路径单次。
 _ENRICHED_WARMUP_MAX_ATTEMPTS = 3
 _ENRICHED_WARMUP_PUBLISH_WAIT_SECONDS = 5.0
+
+_SINGLE_STOCK_BASE_CACHE_MAXSIZE = 128
+_SINGLE_STOCK_ENRICHED_CACHE_MAXSIZE = 64
+_BOXES_CACHE_MAXSIZE = 64
+
+
+@dataclass(frozen=True)
+class _SingleStockBaseEntry:
+    """单标的磁盘基础历史缓存项（不含内存实时行覆盖）。"""
+
+    fingerprint: tuple
+    scan_start: date
+    scan_end: date
+    frame: pl.DataFrame
 
 
 _LEGACY_FLAT_CACHE_LOCK = threading.Lock()
@@ -459,6 +477,14 @@ class KlineRepository:
         self._name_map_cache: dict[str, str] | None = None
         self._index_enriched_cache: pl.DataFrame | None = None
         self._index_enriched_cache_date: date | None = None
+        self._instruments_version: int = 0
+        # 单标的磁盘基础历史 / 指标计算 / 派生箱体有界 LRU 缓存（均不含当日实时覆盖）
+        self._single_stock_cache_lock = threading.Lock()
+        self._single_stock_cache_epoch: int = 0
+        self._single_stock_base_cache: OrderedDict[tuple[str, str], _SingleStockBaseEntry] = OrderedDict()
+        self._single_stock_base_flights: dict[tuple, Future] = {}
+        self._single_stock_enriched_cache: OrderedDict[tuple, pl.DataFrame] = OrderedDict()
+        self._boxes_cache: OrderedDict[tuple, dict] = OrderedDict()
 
         # ---- enriched 后台预热 ----
         # 启动时 compute_indicators (107万行, 低配机 50s+) 移出 lifespan 关键路径,
@@ -485,6 +511,7 @@ class KlineRepository:
 
     def install_shared_snapshot(self, frames: dict[str, pl.DataFrame], dates: dict) -> None:
         """网页安装采集侧已计算的最新日和聚合，热路径不扫描历史或写数据。"""
+        instruments_updated = False
         with self._lock:
             for name, frame in frames.items():
                 setattr(self, name, frame)
@@ -499,6 +526,10 @@ class KlineRepository:
                 '_instruments_cache', '_index_instruments_cache', '_etf_instruments_cache',
             )):
                 self._name_map_cache = None
+                self._instruments_version += 1
+                instruments_updated = True
+        if instruments_updated:
+            self._invalidate_single_stock_enriched_cache("stock")
 
     def execute_all(self, sql: str, params: list | None = None) -> list[tuple]:
         """每次查询独占 cursor；仅创建连接时持锁，慢查询不阻塞其它读取。"""
@@ -654,6 +685,8 @@ class KlineRepository:
         self._name_map_cache = None
         self._index_enriched_cache = None
         self._index_enriched_cache_date = None
+        self._instruments_version += 1
+        self.invalidate_single_stock_cache()
 
     def _refresh_enriched(self) -> bool:
         """刷新 enriched 内存缓存。返回 True 表示因数据换代被丢弃、可重试。
@@ -1196,6 +1229,7 @@ class KlineRepository:
             self._etf_enriched_cache_date = None
             self._etf_live_agg_cache = None
             self._etf_live_agg_cache_date = None
+        self.invalidate_single_stock_cache("etf")
 
     def _refresh_etf_enriched(self) -> None:
         """从 ETF enriched parquet 加载最新日到内存缓存。"""
@@ -1290,6 +1324,8 @@ class KlineRepository:
             if not df.is_empty():
                 self._instruments_cache = df
                 self._name_map_cache = None
+                self._instruments_version += 1
+                self._invalidate_single_stock_enriched_cache("stock")
                 logger.info("instruments 缓存已加载: %d 只", len(df))
         except Exception as e:  # noqa: BLE001
             logger.warning("instruments 缓存刷新失败: %s", e)
@@ -1302,6 +1338,7 @@ class KlineRepository:
                 self._index_instruments_cache = df
                 self._index_symbol_set_cache = None
                 self._name_map_cache = None
+                self._instruments_version += 1
                 logger.info("index instruments 缓存已加载: %d 只", len(df))
         except Exception as e:  # noqa: BLE001
             logger.debug("index instruments 缓存刷新跳过: %s", e)
@@ -1328,6 +1365,7 @@ class KlineRepository:
             self._etf_instruments_cache = df_all
             self._etf_symbol_set_cache = None
             self._name_map_cache = None
+            self._instruments_version += 1
             logger.info("ETF instruments 缓存已加载: %d 只", len(df_all))
 
     def _assert_daily_usable(self, asset_type="stock", *, symbols=None, end=None) -> None:
@@ -1629,6 +1667,278 @@ class KlineRepository:
         """返回缓存中的 enriched 最新日期。"""
         return self._enriched_cache_date
 
+    def _enriched_dir_fingerprint(self, asset_type: str) -> tuple | None:
+        """返回 enriched 目录的轻量指纹（目录 mtime/ctime + 平铺文件 + 最新日期分区文件）。"""
+        root = self.store.data_dir / enriched_dirname(asset_type)
+        try:
+            st = root.stat()
+        except OSError:
+            return None
+        latest_name = ""
+        dated_count = 0
+        flat_files: list[tuple[str, int, int]] = []
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name.startswith("date=") and entry.is_dir(follow_symlinks=False):
+                        dated_count += 1
+                        if name > latest_name:
+                            latest_name = name
+                    elif name.endswith(".parquet") and entry.is_file():
+                        try:
+                            fst = entry.stat()
+                            flat_files.append((name, fst.st_mtime_ns, fst.st_size))
+                        except OSError:
+                            continue
+        except OSError:
+            return None
+        flat_files.sort()
+        latest_fp: tuple | None = None
+        if latest_name:
+            latest_dir = root / latest_name
+            try:
+                lst = latest_dir.stat()
+                parts: list[tuple[str, int, int]] = []
+                with os.scandir(latest_dir) as p_entries:
+                    for p in p_entries:
+                        if p.name.endswith(".parquet") and p.is_file():
+                            try:
+                                pst = p.stat()
+                                parts.append((p.name, pst.st_mtime_ns, pst.st_size))
+                            except OSError:
+                                continue
+                parts.sort()
+                latest_fp = (latest_name, lst.st_mtime_ns, tuple(parts))
+            except OSError:
+                latest_fp = (latest_name, None, ())
+        return (st.st_mtime_ns, st.st_ctime_ns, dated_count, tuple(flat_files), latest_fp)
+
+    def single_stock_disk_fingerprint(self, asset_type: str) -> tuple | None:
+        """单标的磁盘缓存版本键：stock/etf 走 matrix_generation，index 走目录与最新分区指纹。"""
+        if asset_type == "stock":
+            try:
+                return ("stock", self.get_matrix_data_generation("stock"))
+            except EnrichedGenerationUnavailableError:
+                return None
+        if asset_type == "etf":
+            try:
+                gen = self.get_matrix_data_generation("etf")
+            except EnrichedGenerationUnavailableError:
+                return None
+            return ("etf", gen, self._enriched_dir_fingerprint("index"))
+        if asset_type == "index":
+            dir_fp = self._enriched_dir_fingerprint("index")
+            return ("index", dir_fp) if dir_fp is not None else None
+        return None
+
+    def live_row_fingerprint(self, asset_type: str, symbol: str, end: date) -> tuple | None:
+        """提取内存当日实时行轻量指纹，供箱体等派生缓存判定实时变化。"""
+        if asset_type != "stock":
+            return None
+        cached = self._enriched_cache
+        cache_date = self._enriched_cache_date
+        if cached is None or cached.is_empty() or cache_date is None or cache_date > end:
+            return None
+        hit = cached.filter(pl.col("symbol") == symbol).head(1)
+        if hit.is_empty():
+            return None
+        row = hit.row(0, named=True)
+        return (
+            cache_date,
+            row.get("open"),
+            row.get("high"),
+            row.get("low"),
+            row.get("close"),
+            row.get("volume"),
+            row.get("amount"),
+            row.get("quote_ts"),
+        )
+
+    def invalidate_single_stock_cache(self, asset_type: str | None = None) -> None:
+        """同步失效单标的磁盘基础历史、计算指标及派生箱体 LRU 缓存。"""
+        with self._single_stock_cache_lock:
+            self._single_stock_cache_epoch += 1
+            if asset_type is None:
+                self._single_stock_base_cache.clear()
+                self._single_stock_enriched_cache.clear()
+                self._boxes_cache.clear()
+                return
+            for key in [k for k in self._single_stock_base_cache if k[0] == asset_type]:
+                self._single_stock_base_cache.pop(key, None)
+            for key in [k for k in self._single_stock_enriched_cache if k[0] == asset_type]:
+                self._single_stock_enriched_cache.pop(key, None)
+            for key in [k for k in self._boxes_cache if k[1] == asset_type]:
+                self._boxes_cache.pop(key, None)
+
+    def _invalidate_single_stock_enriched_cache(self, asset_type: str | None = None) -> None:
+        with self._single_stock_cache_lock:
+            self._single_stock_cache_epoch += 1
+            if asset_type is None:
+                self._single_stock_enriched_cache.clear()
+                return
+            for key in [k for k in self._single_stock_enriched_cache if k[0] == asset_type]:
+                self._single_stock_enriched_cache.pop(key, None)
+
+    def invalidate_boxes_cache(self, asset_type: str | None = None) -> None:
+        with self._single_stock_cache_lock:
+            self._single_stock_cache_epoch += 1
+            if asset_type is None:
+                self._boxes_cache.clear()
+                return
+            for key in [k for k in self._boxes_cache if k[1] == asset_type]:
+                self._boxes_cache.pop(key, None)
+
+    def boxes_cache_epoch(self) -> int:
+        with self._single_stock_cache_lock:
+            return self._single_stock_cache_epoch
+
+    def get_cached_boxes(self, key: tuple) -> dict | None:
+        with self._single_stock_cache_lock:
+            cached = self._boxes_cache.get(key)
+            if cached is None:
+                return None
+            self._boxes_cache.move_to_end(key)
+            return copy.deepcopy(cached)
+
+    def set_cached_boxes(self, key: tuple, value: dict, *, epoch: int) -> None:
+        snapshot = copy.deepcopy(value)
+        with self._single_stock_cache_lock:
+            if self._single_stock_cache_epoch != epoch:
+                return
+            self._boxes_cache[key] = snapshot
+            self._boxes_cache.move_to_end(key)
+            while len(self._boxes_cache) > _BOXES_CACHE_MAXSIZE:
+                self._boxes_cache.popitem(last=False)
+
+    def _scan_single_stock_base_uncached(
+        self,
+        asset_type: str,
+        symbol: str,
+        start: date,
+        end: date,
+    ) -> pl.DataFrame:
+        if asset_type == "stock":
+            return self._scan_daily_symbol(symbol, start, end, None)
+        if asset_type == "index":
+            return self._scan_index_daily_symbol(symbol, start, end, None)
+        if asset_type == "etf":
+            df = self._scan_etf_daily_symbol(symbol, start, end, None)
+            if df.is_empty():
+                # 旧版 ETF 曾存入 kline_index_enriched；没有独立数据时回退读取。
+                df = self._scan_index_daily_symbol(symbol, start, end, None)
+            return df
+        return pl.DataFrame()
+
+    def _get_single_stock_base_frame(
+        self,
+        asset_type: str,
+        symbol: str,
+        start: date,
+        end: date,
+    ) -> pl.DataFrame:
+        """读取单标的磁盘基础历史帧（不含内存实时覆盖），带锁外扫描和有界 LRU。"""
+        fp = self.single_stock_disk_fingerprint(asset_type)
+        if fp is None:
+            return self._scan_single_stock_base_uncached(asset_type, symbol, start, end)
+
+        cache_key = (asset_type, symbol)
+        with self._single_stock_cache_lock:
+            entry = self._single_stock_base_cache.get(cache_key)
+            if (
+                entry is not None
+                and entry.fingerprint == fp
+                and entry.scan_start <= start
+                and entry.scan_end >= end
+            ):
+                self._single_stock_base_cache.move_to_end(cache_key)
+                hit = entry.frame
+            else:
+                hit = None
+                flight_key = (self._single_stock_cache_epoch, asset_type, symbol, fp, start, end)
+                future = self._single_stock_base_flights.get(flight_key)
+                leader = future is None
+                if leader:
+                    future = self._single_stock_base_flights[flight_key] = Future()
+
+        if hit is not None:
+            return hit.clone() if hit.is_empty() else hit.filter(pl.col("date").is_between(start, end))
+
+        if not leader:
+            return future.result().clone()
+
+        try:
+            scanned = self._scan_single_stock_base_uncached(asset_type, symbol, start, end)
+            fp_after = self.single_stock_disk_fingerprint(asset_type)
+            with self._single_stock_cache_lock:
+                if self._single_stock_cache_epoch == flight_key[0] and fp_after == fp:
+                    existing = self._single_stock_base_cache.get(cache_key)
+                    if (
+                        existing is None
+                        or existing.fingerprint != fp
+                        or not (existing.scan_start <= start and existing.scan_end >= end)
+                    ):
+                        self._single_stock_base_cache[cache_key] = _SingleStockBaseEntry(
+                            fingerprint=fp,
+                            scan_start=start,
+                            scan_end=end,
+                            frame=scanned,
+                        )
+                    self._single_stock_base_cache.move_to_end(cache_key)
+                    while len(self._single_stock_base_cache) > _SINGLE_STOCK_BASE_CACHE_MAXSIZE:
+                        self._single_stock_base_cache.popitem(last=False)
+            future.set_result(scanned)
+            return scanned.clone()
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        finally:
+            with self._single_stock_cache_lock:
+                self._single_stock_base_flights.pop(flight_key, None)
+
+    def _get_single_stock_enriched_frame(
+        self,
+        asset_type: str,
+        symbol: str,
+        start: date,
+        end: date,
+    ) -> pl.DataFrame:
+        """基于单标的磁盘基础缓存即时计算指标并缓存（不含内存实时覆盖）。"""
+        warmup_start = start - timedelta(days=150)
+        fp = self.single_stock_disk_fingerprint(asset_type)
+        extra_sig: tuple = ()
+        if asset_type == "stock":
+            self.get_instruments()
+            self.get_historical_shares()
+            extra_sig = (self._instruments_version, self._historical_shares_mtime_ns)
+
+        cache_key = (asset_type, symbol, fp, warmup_start, end, extra_sig)
+        epoch = 0
+        if fp is not None:
+            with self._single_stock_cache_lock:
+                epoch = self._single_stock_cache_epoch
+                cached = self._single_stock_enriched_cache.get(cache_key)
+                if cached is not None:
+                    self._single_stock_enriched_cache.move_to_end(cache_key)
+                    return cached.clone() if cached.is_empty() else cached.filter(pl.col("date").is_between(start, end))
+
+        base = self._get_single_stock_base_frame(asset_type, symbol, warmup_start, end)
+        if base.is_empty():
+            return base
+        computed = (
+            self._compute_enriched_range(base)
+            if asset_type == "stock"
+            else self._compute_index_enriched_range(base)
+        )
+        if fp is not None and self.single_stock_disk_fingerprint(asset_type) == fp:
+            with self._single_stock_cache_lock:
+                if self._single_stock_cache_epoch == epoch:
+                    self._single_stock_enriched_cache[cache_key] = computed
+                    self._single_stock_enriched_cache.move_to_end(cache_key)
+                    while len(self._single_stock_enriched_cache) > _SINGLE_STOCK_ENRICHED_CACHE_MAXSIZE:
+                        self._single_stock_enriched_cache.popitem(last=False)
+        return computed.filter(pl.col("date").is_between(start, end))
+
     # ================================================================
     # 热路径: Polars 查询 (Chart / Screener / Signals / Intraday)
     # ================================================================
@@ -1667,16 +1977,14 @@ class KlineRepository:
             df = hist
         elif columns and set(columns).issubset(ENRICHED_STORAGE_SCHEMA):
             # 即使调用者不取日期，实时覆盖仍要用日期对齐。
-            df = self._scan_daily_symbol(symbol, start, end, list(dict.fromkeys(["date", *columns])))
+            df = self._get_single_stock_base_frame("stock", symbol, start, end)
         else:
-            df = self._scan_daily_symbol(symbol, warmup_start, end, None)
-            if not df.is_empty():
-                df = self._compute_enriched_range(df).filter(pl.col("date").is_between(start, end))
+            df = self._get_single_stock_enriched_frame("stock", symbol, start, end)
 
         # 图表只消费已发布的实时快照；web 未预热时，避免单股请求触发全市场重算。
         if latest is not None and not latest.is_empty():
             if df.is_empty():
-                df = latest
+                df = latest.clone()
             else:
                 # 历史和实时帧的可选指标列可能不同；保留历史列，最新行缺值为 null。
                 latest = latest.select([c for c in df.columns if c in latest.columns])
@@ -1769,21 +2077,17 @@ class KlineRepository:
     ) -> pl.DataFrame:
         """指数日K查询 — 从独立指数 enriched parquet 读取后即时计算通用指标。"""
         self._assert_daily_usable("index", symbols=[symbol], end=end)
-        from datetime import timedelta
 
-        # 快路径: 若请求的列全部是 parquet 直接存储的列 (如迷你蜡烛图只要 OHLCV),
-        # 直接 scan + 列下推返回, 跳过 warmup(150天) 与 _compute_index_enriched_range 全套指标计算。
-        # 试探 scan 仅读请求的列, 缺列时回退到下方完整计算路径 (代价仅一次轻量 scan)。
-        if columns:
-            df = self._scan_index_daily_symbol(symbol, start, end, columns)
+        # 快路径: 若请求的列全部是 parquet 直接存储的列 (如迷你蜡烛图/箱体/缺口),
+        # 直接复用单标的磁盘基础历史 LRU, 跳过 warmup 与指标计算。
+        if columns and set(columns).issubset(ENRICHED_STORAGE_SCHEMA):
+            df = self._get_single_stock_base_frame("index", symbol, start, end)
             if not df.is_empty() and all(c in df.columns for c in columns):
+                return df.select(columns)
+            if df.is_empty():
                 return df
 
-        warmup_start = start - timedelta(days=150)
-        df = self._scan_index_daily_symbol(symbol, warmup_start, end, None)
-        if not df.is_empty():
-            df = self._compute_index_enriched_range(df)
-            df = df.filter((pl.col("date") >= start) & (pl.col("date") <= end))
+        df = self._get_single_stock_enriched_frame("index", symbol, start, end)
         if columns and not df.is_empty():
             existing = [c for c in columns if c in df.columns]
             df = df.select(existing)
@@ -1798,23 +2102,16 @@ class KlineRepository:
     ) -> pl.DataFrame:
         """ETF 日K查询 — 优先读独立 ETF enriched，兼容旧版 index enriched 中的 ETF。"""
         self._assert_daily_usable("etf", symbols=[symbol], end=end)
-        from datetime import timedelta
 
-        # 快路径: 独立 ETF 数据 + 请求列全是 parquet 存储列 → 直接 scan 列下推, 跳过 warmup + compute。
-        # 无独立 ETF 数据 (旧版存入 index enriched) 时 df 为空, 自然回退到下方完整路径。
-        if columns:
-            df = self._scan_etf_daily_symbol(symbol, start, end, columns)
+        # 快路径: 请求列全是 parquet 存储列 → 直接复用单标的磁盘基础历史 LRU。
+        if columns and set(columns).issubset(ENRICHED_STORAGE_SCHEMA):
+            df = self._get_single_stock_base_frame("etf", symbol, start, end)
             if not df.is_empty() and all(c in df.columns for c in columns):
+                return df.select(columns)
+            if df.is_empty():
                 return df
 
-        warmup_start = start - timedelta(days=150)
-        df = self._scan_etf_daily_symbol(symbol, warmup_start, end, None)
-        if df.is_empty():
-            # 旧版 ETF 曾存入 kline_index_enriched；没有独立数据时回退读取。
-            df = self._scan_index_daily_symbol(symbol, warmup_start, end, None)
-        if not df.is_empty():
-            df = self._compute_index_enriched_range(df)
-            df = df.filter((pl.col("date") >= start) & (pl.col("date") <= end))
+        df = self._get_single_stock_enriched_frame("etf", symbol, start, end)
         if columns and not df.is_empty():
             existing = [c for c in columns if c in df.columns]
             df = df.select(existing)
@@ -2287,6 +2584,7 @@ class KlineRepository:
         storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
         df_storage = df.select(storage_cols)
         self._write_daily_partition(df_storage, "kline_daily_enriched")
+        self.invalidate_single_stock_cache("stock")
 
     def append_index_daily(self, df: pl.DataFrame) -> None:
         """按日分区写入指数日K数据 (merge-upsert)。"""
@@ -2303,6 +2601,8 @@ class KlineRepository:
         storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
         df_storage = df.select(storage_cols)
         self._write_daily_partition(df_storage, "kline_index_enriched")
+        os.utime(self.store.data_dir / "kline_index_enriched", None)
+        self.invalidate_single_stock_cache("index")
 
     def append_etf_daily(self, df: pl.DataFrame) -> None:
         """按日分区写入 ETF 日K数据 (merge-upsert)。"""
@@ -2318,6 +2618,7 @@ class KlineRepository:
         storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
         df_storage = df.select(storage_cols)
         self._write_daily_partition(df_storage, "kline_etf_enriched")
+        self.invalidate_single_stock_cache("etf")
 
     def append_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
         """按资产类型写入日K；stock/index 保持旧目录兼容。"""
@@ -2523,6 +2824,9 @@ class KlineRepository:
                     if path.name != "part.parquet":
                         path.unlink()
             written += incoming.height
+        if asset_type == "index" and base.is_dir():
+            os.utime(base, None)
+        self.invalidate_single_stock_cache(asset_type)
         return written
 
     def invalidate_enriched_asset(self, asset_type: str) -> None:
@@ -2535,6 +2839,7 @@ class KlineRepository:
         elif asset_type in {"etf", "index"}:
             for suffix in ("enriched_cache", "enriched_cache_date", "live_agg_cache", "live_agg_cache_date"):
                 setattr(self, f"_{asset_type}_{suffix}", None)
+        self.invalidate_single_stock_cache(asset_type)
 
     def append_enriched_asset(self, asset_type: str, df: pl.DataFrame) -> None:
         """按资产类型写入 enriched；stock/index 保持旧目录兼容。"""
@@ -2816,6 +3121,8 @@ class KlineRepository:
         elif asset_type == "index":
             self._index_enriched_cache = merged_cache
             self._index_enriched_cache_date = dt
+            os.utime(base, None)
+        self.invalidate_single_stock_cache(asset_type)
 
     def flush_live_daily(self, df: pl.DataFrame) -> None:
         """覆写当天 kline_daily 分区 (实时行情落盘, 非merge)。"""
@@ -2894,3 +3201,5 @@ class KlineRepository:
         elif asset_type == "index":
             self._index_enriched_cache = cache_df
             self._index_enriched_cache_date = dt
+            os.utime(base, None)
+        self.invalidate_single_stock_cache(asset_type)

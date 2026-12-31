@@ -846,3 +846,99 @@ def test_memories_attach_current_revision_stats_and_archive_exposes_scorecard(pi
     assert m01_v2["revision"] == 2
     assert m01_v2["memory_stats"]["revision"] == 2
     assert m01_v2["memory_stats"]["hit_rate"] == 0.0
+
+
+def test_publication_strips_strategy_inputs_and_init_uses_resolve_default_as_of(
+    pipeline_api_client, monkeypatch
+):
+    from datetime import date as date_cls
+
+    from app.services import review_publication
+
+    client, tmp_path, _admin_token, guest_token = pipeline_api_client
+    resolved_day = "2026-10-18"
+    other_day = "2026-10-19"
+    monkeypatch.setattr(recap_slices, "resolve_default_as_of", lambda _d: resolved_day)
+
+    # Write published snapshots containing bulky strategy_inputs
+    for day_str in (resolved_day, other_day):
+        atomic_json(
+            tmp_path / "market_recap" / f"date={day_str}.json",
+            {
+                "as_of": day_str,
+                "published": True,
+                "published_at": f"{day_str}T16:05:00+08:00",
+                "overview": {"as_of": day_str, "emotion": {"score": 66, "label": "偏暖"}},
+                "strategy_inputs": {"stock": [["kline_daily/part.parquet", 123, 456]]},
+            },
+        )
+
+    # Write archive and dragon_tiger cache for resolved_day
+    atomic_json(
+        tmp_path / "recap_pipeline" / f"{resolved_day}.json",
+        {
+            "version": recap_pipeline.PIPELINE_VERSION,
+            "as_of": resolved_day,
+            "status": "completed",
+            "updated_at": f"{resolved_day}T17:00:00+08:00",
+            "evening_report_available": True,
+            "degraded_without_evening_report": False,
+            "stages": {},
+        },
+    )
+    atomic_json(
+        tmp_path / "dragon_tiger" / f"date={resolved_day}.json",
+        {"state": "ok", "requested_date": resolved_day, "trade_date": resolved_day},
+    )
+
+    # 1. Service-level get_publication() is NOT mutated (still carries strategy_inputs)
+    raw_pub = review_publication.get_publication(tmp_path, date_cls.fromisoformat(resolved_day))
+    assert "strategy_inputs" in raw_pub
+
+    # 2. HTTP /publication projects strictly {as_of, published, published_at, overview}
+    client.cookies.set("tf_session", guest_token)
+    pub_resp = client.get("/api/market-recap/publication", params={"date": resolved_day})
+    assert pub_resp.status_code == 200
+    pub_body = pub_resp.json()
+    assert set(pub_body) == {"as_of", "published", "published_at", "overview"}
+    assert "strategy_inputs" not in pub_body
+    assert pub_body["as_of"] == resolved_day
+
+    # 3. HTTP /init without date resolves via resolve_default_as_of (never parameterless cn_today)
+    seen_days: list = []
+    real_get_pub = review_publication.get_publication
+
+    def _spy_get_pub(data_dir, day=None):
+        assert day is not None, "init must never call parameterless get_publication()"
+        seen_days.append(day)
+        return real_get_pub(data_dir, day)
+
+    monkeypatch.setattr(review_publication, "get_publication", _spy_get_pub)
+
+    init_resp = client.get("/api/market-recap/init")
+    assert init_resp.status_code == 200
+    init_body = init_resp.json()
+    assert seen_days == [date_cls.fromisoformat(resolved_day)]
+    assert init_body["default_date"] == resolved_day
+    assert init_body["resolved_date"] == resolved_day
+    assert init_body["dates"] == [resolved_day]
+    assert set(init_body["publication"]) == {"as_of", "published", "published_at", "overview"}
+    assert "strategy_inputs" not in init_body["publication"]
+    assert init_body["archive"]["status"] == "ok"
+    assert init_body["archive"]["archive"]["as_of"] == resolved_day
+    assert init_body["dragon_tiger"]["state"] == "ok"
+    assert init_body["dragon_tiger"]["requested_date"] == resolved_day
+
+    # 4. HTTP /init with explicit date honors date while keeping default_date == resolve_default_as_of
+    explicit_resp = client.get("/api/market-recap/init", params={"date": other_day})
+    assert explicit_resp.status_code == 200
+    explicit_body = explicit_resp.json()
+    assert explicit_body["default_date"] == resolved_day
+    assert explicit_body["resolved_date"] == other_day
+    assert explicit_body["publication"]["as_of"] == other_day
+    assert "strategy_inputs" not in explicit_body["publication"]
+    assert explicit_body["archive"] == {"status": "not_run", "date": other_day}
+    assert explicit_body["dragon_tiger"] == {"state": "no_data", "requested_date": other_day}
+
+    # 5. Invalid date format returns 400
+    assert client.get("/api/market-recap/init", params={"date": "bad-date"}).status_code == 400

@@ -6,7 +6,7 @@ import type { EtfReference } from '@/lib/api'
 import EtfReferenceChart from './EtfReferenceChart'
 
 const mocks = vi.hoisted(() => ({ setOption: vi.fn(), dispose: vi.fn() }))
-vi.mock('echarts', () => ({ init: (container: HTMLElement) => ({ setOption: mocks.setOption, dispose: () => { mocks.dispose(); container.innerHTML = '' }, resize: vi.fn() }) }))
+vi.mock('echarts/core', () => ({ use: vi.fn(), init: (container: HTMLElement) => ({ setOption: mocks.setOption, dispose: () => { mocks.dispose(); container.innerHTML = '' }, resize: vi.fn() }) }))
 vi.mock('@/lib/theme', () => ({ useChartTheme: () => ({}) }))
 let host: HTMLDivElement
 let root: Root

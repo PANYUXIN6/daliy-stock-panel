@@ -180,7 +180,9 @@ def inspect_stock_structure(args, ctx):
     if "lines" in sections:
         result["lines"] = _lines(rows, window)
     if "boxes" in sections:
-        boxes = box_oscillation.get_box_oscillation(ctx.repo, symbol, start, end, period)
+        boxes = box_oscillation.get_box_oscillation(
+            ctx.repo, symbol, start, end, period, include_rows=False
+        )
         confirmed = sorted(
             (b for b in boxes["boxes"] if b.get("confirmed_date")),
             key=lambda b: b["confirmed_date"],

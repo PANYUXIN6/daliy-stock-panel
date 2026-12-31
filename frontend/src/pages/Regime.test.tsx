@@ -17,7 +17,7 @@ vi.mock('@/lib/api', async importOriginal => ({
   ...await importOriginal<object>(), api: mocks,
 }))
 vi.mock('@/components/Toast', () => ({ toast: vi.fn() }))
-vi.mock('echarts', () => ({ init: () => ({
+vi.mock('echarts/core', () => ({ use: vi.fn(), init: () => ({
   setOption: vi.fn(), resize: vi.fn(), dispose: vi.fn(),
   getZr: () => ({ on: vi.fn(), off: vi.fn() }),
 }) }))

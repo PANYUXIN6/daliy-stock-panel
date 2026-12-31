@@ -40,10 +40,61 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/market-recap", tags=["market-recap"])
 
 
+_PUBLICATION_FIELDS = ("as_of", "published", "published_at", "overview")
+
+
+def _project_publication(payload: dict) -> dict:
+    return {field: payload.get(field) for field in _PUBLICATION_FIELDS}
+
+
 @router.get("/publication")
 def publication(request: Request, date: date_cls | None = None):
     from app.services.review_publication import get_publication
-    return get_publication(request.app.state.repo.store.data_dir, date)
+    return _project_publication(get_publication(request.app.state.repo.store.data_dir, date))
+
+
+@router.get("/init")
+def get_recap_init(
+    request: Request,
+    date: str | None = Query(
+        default=None,
+        description="复盘目标日 YYYY-MM-DD；缺省按 resolve_default_as_of 确定",
+    ),
+):
+    """复盘页只读初始化聚合：单次返回日期列表、默认日、发布摘要、归档核销与龙虎榜。"""
+    from app.services.review_publication import get_publication
+
+    data_dir = request.app.state.repo.store.data_dir
+    target_iso = _parse_iso_date(date, field_name="date") if date else None
+    default_date = recap_slices.resolve_default_as_of(data_dir)
+    resolved_date = target_iso or default_date
+    resolved_day = date_cls.fromisoformat(resolved_date)
+
+    dates = recap_pipeline.list_dates(data_dir)
+    pub = _project_publication(get_publication(data_dir, resolved_day))
+
+    archive = recap_pipeline.get_archive(data_dir, resolved_date)
+    if archive is None:
+        archive_payload: dict = {"status": "not_run", "date": resolved_date}
+    else:
+        archive_date = str(archive.get("as_of") or resolved_date)
+        day_scorecard = (
+            recap_scorecard.get_day_scorecard(data_dir, archive_date)
+            if archive_date
+            else None
+        )
+        archive_payload = {"status": "ok", "archive": archive, "scorecard": day_scorecard}
+
+    dt_payload = dragon_tiger.get_dragon_tiger(data_dir, resolved_day)
+
+    return {
+        "dates": dates,
+        "default_date": default_date,
+        "resolved_date": resolved_date,
+        "publication": pub,
+        "archive": archive_payload,
+        "dragon_tiger": dt_payload,
+    }
 
 
 @router.get("/dragon-tiger")

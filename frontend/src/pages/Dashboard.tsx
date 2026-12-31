@@ -6,7 +6,7 @@ import { DatePicker } from '@/components/DatePicker'
 import { api, type AlertEvent } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { DimensionMembersDialog, type DimensionMembersTarget } from '@/components/DimensionMembersDialog'
-import { useDataStatus, useCapabilityMatrix } from '@/lib/useSharedQueries'
+import { useCapabilityMatrix } from '@/lib/useSharedQueries'
 import { routeCapUsable } from '@/lib/capability-labels'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import type { NavItem } from '@/lib/listNav'
@@ -54,7 +54,6 @@ export function Dashboard() {
     const id = t === 'ext-link' ? `ext-link-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}` : t
     setDashItems([...dashItems, { i: id, t, x: 0, y: maxY, w: Math.min(def.defW, GRID_COLS), h: def.defH, p: props }])
   }, [dashItems, setDashItems])
-  const dataStatus = useDataStatus({ staleTime: 60_000 })
   const overview = useQuery({
     queryKey: QK.overviewMarket(selectedDate),
     queryFn: () => api.overviewMarket(selectedDate),
@@ -93,7 +92,8 @@ export function Dashboard() {
   }
 
   const score = data.emotion?.score ?? null
-  const latestDate = dataStatus.data?.enriched?.latest_date ?? null
+  const earliestDate = data.date_range?.earliest_date ?? null
+  const latestDate = data.date_range?.latest_date ?? null
   const currentDate = selectedDate ?? data.as_of ?? ''
   const quoteRunning = (!selectedDate || selectedDate === latestDate) && data.quote_status?.running
   // 实时模式: none / watchlist / full_market。
@@ -131,7 +131,7 @@ export function Dashboard() {
             <DatePicker
               value={currentDate}
               onChange={setSelectedDate}
-              min={dataStatus.data?.enriched?.earliest_date ?? undefined}
+              min={earliestDate ?? undefined}
               max={latestDate ?? undefined}
               className="w-32"
             />

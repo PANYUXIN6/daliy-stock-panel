@@ -241,3 +241,49 @@ def test_benign_pullback_helper_5wave_3wave_and_boundaries():
     # retrace > 50% relative to p0=100 (124.0 -> 52%) -> False
     seq3_deep = pivots([100, 140, 135, 150, 124.0])
     assert _is_benign_pullback(seq3_deep, ("下杀", "C", "锯齿"), close=136.0, ma20=135.0) is False
+
+
+def test_index_wave_hot_hit_skips_full_glob_stat_and_invalidates(tmp_path, monkeypatch):
+    from app.services import index_wave_regime as iwr
+    from app.tickflow.sector_review_reader import SectorReviewReader
+
+    iwr.invalidate_index_wave_cache()
+    frame = bars()
+    days = frame["date"].cast(pl.String).to_list()
+    atomic_json(tmp_path / "calendar/trading_days.json", {"days": days})
+    quotes = frame.with_columns(
+        pl.lit("000001.SH").alias("symbol"), pl.lit(None, dtype=pl.Int64).alias("quote_ts")
+    )
+    for (session,), part in quotes.partition_by("date", as_dict=True).items():
+        path = tmp_path / "kline_index_daily" / f"date={session}" / "bars.parquet"
+        path.parent.mkdir(parents=True)
+        part.write_parquet(path)
+
+    files_calls = 0
+    real_files = SectorReviewReader.files
+
+    def _spy_files(self, *args, **kwargs):
+        nonlocal files_calls
+        files_calls += 1
+        return real_files(self, *args, **kwargs)
+
+    monkeypatch.setattr(SectorReviewReader, "files", _spy_files)
+
+    first = index_history(tmp_path, days[0], days[-1])
+    assert files_calls == 1
+
+    # Hot hit must skip SectorReviewReader.files (no 710-partition glob+stat)
+    second = index_history(tmp_path, days[0], days[-1])
+    assert files_calls == 1
+    assert second == first
+
+    # Real-time SQLite manual override is immediately visible on cached timeline
+    save_adjustment(tmp_path, "000001.SH", days[-3], days[-1], "横盘", "B", "平台")
+    with_override = index_history(tmp_path, days[-3], days[-1])
+    assert files_calls == 1
+    assert all(r["retrospective"]["manual"] for r in with_override["000001.SH"])
+
+    # Explicit invalidation clears cache so next call recomputes
+    iwr.invalidate_index_wave_cache()
+    index_history(tmp_path, days[0], days[-1])
+    assert files_calls == 2

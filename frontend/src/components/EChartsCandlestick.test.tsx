@@ -19,8 +19,8 @@ const chart = vi.hoisted(() => ({
   convertFromPixel: () => [0, 0],
 }))
 
-vi.mock('echarts', async importOriginal => ({
-  ...await importOriginal<typeof import('echarts')>(), init: () => chart,
+vi.mock('echarts/core', async importOriginal => ({
+  ...await importOriginal<typeof import('echarts/core')>(), init: () => chart,
 }))
 
 // 超过 COMPACT_THRESHOLD(60): 切标的后 dataZoom 一响就会走紧凑态转换, 进而重写 markPoint

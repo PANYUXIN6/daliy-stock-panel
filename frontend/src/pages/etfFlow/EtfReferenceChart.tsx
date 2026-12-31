@@ -1,5 +1,11 @@
 import { useEffect, useMemo, useRef } from 'react'
-import * as echarts from 'echarts'
+import * as echarts from 'echarts/core'
+import { LineChart as EChartsLineChart } from 'echarts/charts'
+import { GridComponent, TooltipComponent, DataZoomComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+import type { EChartsOption } from 'echarts'
+
+echarts.use([EChartsLineChart, GridComponent, TooltipComponent, DataZoomComponent, CanvasRenderer])
 import { LineChart, Loader2 } from 'lucide-react'
 import type { EtfReference } from '@/lib/api'
 import { useChartTheme } from '@/lib/theme'
@@ -14,7 +20,7 @@ export default function EtfReferenceChart({ data, loading, error, onRetry }: {
   const theme = useChartTheme()
   const rows = data?.rows
   const hasRows = !!rows?.length
-  const option = useMemo<echarts.EChartsOption>(() => ({
+  const option = useMemo<EChartsOption>(() => ({
     animation: false,
     grid: { left: 12, right: 18, top: 15, bottom: 42, containLabel: true },
     tooltip: {

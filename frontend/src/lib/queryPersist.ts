@@ -30,13 +30,42 @@ const PERSISTABLE_KEY_ROOTS = new Set([
   'custom-signals-options',
 ])
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
 function isPersistableQueryKey(key: readonly unknown[]): boolean {
   return typeof key[0] === 'string' && PERSISTABLE_KEY_ROOTS.has(key[0])
 }
 
-/** dehydrate 过滤: 只落地白名单族的成功查询 (默认规则已排除 pending/error) */
-export function shouldPersistQuery(query: { queryKey: readonly unknown[]; state: { status: string } }): boolean {
-  return query.state.status === 'success' && isPersistableQueryKey(query.queryKey)
+/** 仅允许落地已定稿且带明确交易日的 live 晚报（排除 status、默认无日期、未发布/草稿态） */
+function isPersistableEveningReport(key: readonly unknown[], data: unknown): boolean {
+  if (
+    key[0] !== 'evening-report'
+    || key[1] !== 'report'
+    || key[2] !== 'live'
+    || typeof key[3] !== 'string'
+    || !ISO_DATE_RE.test(key[3])
+  ) {
+    return false
+  }
+  if (!data || typeof data !== 'object') return false
+  const report = data as Record<string, unknown>
+  return (
+    report.status === 'published'
+    && report.mode === 'live'
+    && report.kind === 'original'
+    && report.date === key[3]
+    && Array.isArray(report.records)
+  )
+}
+
+/** dehydrate 过滤: 只落地白名单族及已定稿晚报的成功查询 (默认规则已排除 pending/error) */
+export function shouldPersistQuery(query: {
+  queryKey: readonly unknown[]
+  state: { status: string; data?: unknown }
+}): boolean {
+  if (query.state.status !== 'success') return false
+  return isPersistableQueryKey(query.queryKey)
+    || isPersistableEveningReport(query.queryKey, query.state.data)
 }
 
 /** localStorage 同步 persister (throttle 2s 合并高频写) */

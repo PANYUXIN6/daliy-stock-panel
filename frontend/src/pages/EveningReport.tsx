@@ -43,6 +43,7 @@ export function EveningReport() {
     if (st.status === 'waiting' || st.status === 'ready') return 30_000
     return false
   }
+  const isDefaultMode = !chosenDate && !version
   const latest = useQuery({
     queryKey: QK.eveningReportStatus(),
     queryFn: ({ signal }) => api.eveningReportStatus('', signal),
@@ -52,10 +53,46 @@ export function EveningReport() {
       return pollIntervalForStatus(st)
     },
   })
+  const defaultReport = useQuery({
+    queryKey: QK.eveningReport('', ''),
+    queryFn: async ({ signal }) => {
+      const result = await api.eveningReport('', '', signal)
+      if (result && 'records' in result && result.date) {
+        qc.setQueryData(QK.eveningReport(result.date, ''), result)
+      }
+      return result
+    },
+    enabled: isDefaultMode,
+  })
   const statusDay = chosenDate || latest.data?.date || ''
   const fallbackPreviousDate = !chosenDate && latest.data && latest.data.status !== 'published' ? (latest.data.latest_published_date ?? '') : ''
-  const reportDay = chosenDate || (latest.data?.status === 'published' ? latest.data.date : fallbackPreviousDate || latest.data?.date) || ''
-  const report = useQuery({ queryKey: QK.eveningReport(reportDay, version), queryFn: ({ signal }) => api.eveningReport(reportDay, version, signal), enabled: !!reportDay })
+  const expectedReportDay = chosenDate || (latest.data?.status === 'published' ? latest.data.date : fallbackPreviousDate || latest.data?.date) || ''
+  const reportDay = chosenDate
+    || (latest.data ? expectedReportDay : (isDefaultMode ? (defaultReport.data?.date ?? '') : ''))
+    || ''
+  const expectedReportPublished = Boolean(
+    latest.data && (latest.data.status === 'published' || Boolean(fallbackPreviousDate)),
+  )
+  const defaultReportMatchesExpected = Boolean(
+    defaultReport.data
+    && defaultReport.data.date === expectedReportDay
+    && (!expectedReportPublished || 'records' in defaultReport.data || defaultReport.data.status === 'missing'),
+  )
+  const defaultReportCoversDay = isDefaultMode && (
+    !latest.data
+    || !expectedReportDay
+    || defaultReport.isLoading
+    || defaultReport.isFetching
+    || defaultReport.isError
+    || defaultReportMatchesExpected
+  )
+  const datedReport = useQuery({
+    queryKey: QK.eveningReport(reportDay, version),
+    queryFn: ({ signal }) => api.eveningReport(reportDay, version, signal),
+    enabled: Boolean(reportDay) && !defaultReportCoversDay,
+  })
+  const report = defaultReportCoversDay ? defaultReport : datedReport
+  const reportPayload = report.data ?? (isDefaultMode && expectedReportDay ? datedReport.data : undefined)
   const recapSummary = useQuery({
     queryKey: QK.recapPipelineSummary(reportDay),
     queryFn: () => api.recapPipelineSummary(reportDay),
@@ -69,8 +106,10 @@ export function EveningReport() {
     refetchInterval: query => pollIntervalForStatus(query.state.data),
   })
   const status = !chosenDate || chosenDate === latest.data?.date ? latest : selectedStatus
-  const data = report.data && 'records' in report.data ? report.data : undefined
-  const displayStatus = report.data?.status === 'missing' ? report.data as EveningReportStatus : status.data ?? (report.data && !data ? report.data as EveningReportStatus : undefined)
+  const data = reportDay && reportPayload && 'records' in reportPayload ? reportPayload : undefined
+  const displayStatus = reportDay && reportPayload?.status === 'missing'
+    ? reportPayload as EveningReportStatus
+    : status.data ?? (reportDay && reportPayload && !data ? reportPayload as EveningReportStatus : undefined)
   const refresh = () => { void qc.invalidateQueries({ queryKey: QK.eveningReportRoot }); void qc.invalidateQueries({ queryKey: QK.indexWaveRoot }); if (reportDay) void qc.invalidateQueries({ queryKey: QK.recapPipelineSummary(reportDay) }); if (user) void qc.invalidateQueries({ queryKey: QK.eveningPersonalRoot(user.id) }) }
   const job = useCollectorJob((submittedJob?.date === statusDay ? submittedJob.id : null) ?? (user?.role === 'admin' ? status.data?.job_id ?? null : null), refresh)
   const rebuild = useMutation({
@@ -81,7 +120,7 @@ export function EveningReport() {
       refresh()
     },
   })
-  const canRegenerate = user?.role === 'admin' && (Boolean(data) || report.data?.status === 'missing') && !version && !fallbackPreviousDate && status.data?.can_regenerate === true
+  const canRegenerate = user?.role === 'admin' && (Boolean(data) || (Boolean(reportDay) && reportPayload?.status === 'missing')) && !version && !fallbackPreviousDate && status.data?.can_regenerate === true
   const regenBusy = rebuild.isPending || job.running || status.data?.status === 'generating' || status.data?.regenerating === true
   const needsForceOverwrite = status.data?.needs_force_overwrite === true
   function changeDate(value: string) {
@@ -95,9 +134,9 @@ export function EveningReport() {
     rebuild.reset()
   }
 
-  const loading = (!chosenDate && latest.isLoading) || (Boolean(reportDay) && report.isLoading)
+  const loading = (!chosenDate && latest.isLoading && !data) || (Boolean(reportDay) && report.isLoading && !data)
   const showingPrevious = Boolean(fallbackPreviousDate && data && displayStatus && displayStatus.status !== 'published')
-  const showPublishedJobBanner = user?.role === 'admin' && (Boolean(data) || report.data?.status === 'missing') && !fallbackPreviousDate && (
+  const showPublishedJobBanner = user?.role === 'admin' && (Boolean(data) || (Boolean(reportDay) && reportPayload?.status === 'missing')) && !fallbackPreviousDate && (
     rebuild.isError || job.running || status.data?.regenerating === true || job.isError || job.cancel.isError ||
     (submittedJob?.date === statusDay && Boolean(job.data) && job.data?.status !== 'succeeded')
   )

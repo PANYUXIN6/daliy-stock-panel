@@ -18,7 +18,8 @@ vi.mock('@/lib/api', () => ({ api: {
   indexMinute: async () => ({ rows: [] }),
 } }))
 vi.mock('@/components/Layout', () => ({ CORE_INDEXES: [{ symbol: '000001.SH', name: '上证指数' }] }))
-vi.mock('echarts', () => ({
+vi.mock('echarts/core', () => ({
+  use: vi.fn(),
   init: (dom: HTMLDivElement) => ({
     getDom: () => dom,
     isDisposed: () => false,

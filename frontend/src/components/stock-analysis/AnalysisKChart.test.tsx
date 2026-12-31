@@ -9,7 +9,7 @@ const chart = vi.hoisted(() => ({
   handlers: {} as Record<string, (event?: unknown) => void>,
   setOption: vi.fn(), resize: vi.fn(), dispose: vi.fn(), on: vi.fn(),
 }))
-vi.mock('echarts', () => ({ init: () => chart }))
+vi.mock('echarts/core', () => ({ use: vi.fn(), init: () => chart }))
 
 interface SeriesOption {
   name: string

@@ -8,10 +8,10 @@ import type { User } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { Dashboard } from './Dashboard'
 
-const mocks = vi.hoisted(() => ({ overview: vi.fn(), refreshCache: vi.fn(), matrix: { data: undefined as unknown } }))
-vi.mock('@/components/DatePicker', () => ({ DatePicker: ({ value, onChange }: { value: string; onChange: (date: string) => void }) => <button onClick={() => onChange('2026-10-18')}>日期 {value}</button> }))
+const mocks = vi.hoisted(() => ({ overview: vi.fn(), refreshCache: vi.fn(), dataStatus: vi.fn(), matrix: { data: undefined as unknown } }))
+vi.mock('@/components/DatePicker', () => ({ DatePicker: ({ value, min, max, onChange }: { value: string; min?: string; max?: string; onChange: (date: string) => void }) => <button data-min={min ?? ''} data-max={max ?? ''} onClick={() => onChange('2026-10-18')}>日期 {value}</button> }))
 vi.mock('@/lib/api', () => ({ api: { overviewMarket: mocks.overview, refreshCache: mocks.refreshCache } }))
-vi.mock('@/lib/useSharedQueries', () => ({ useDataStatus: () => ({ data: {} }), useCapabilityMatrix: () => mocks.matrix }))
+vi.mock('@/lib/useSharedQueries', () => ({ useDataStatus: mocks.dataStatus, useCapabilityMatrix: () => mocks.matrix }))
 vi.mock('@/components/dashboard/useDashboardLayout', () => ({ useDashboardLayout: () => ({ items: [{ i: 'monitor', t: 'monitor' }, { i: 'trend', t: 'trend' }], setItems: vi.fn() }) }))
 vi.mock('@/components/dashboard/registry', () => ({ DEFAULT_LAYOUT: [], widgetDef: vi.fn() }))
 vi.mock('@/components/dashboard/DashboardGrid', () => ({ DashboardGrid: ({ ctx, items }: { ctx: { score: number; hasDepth?: boolean; isSealedDegrade?: boolean }; items: { i: string; t: string }[] }) => <div data-has-depth={String(ctx.hasDepth)} data-degraded={String(ctx.isSealedDegrade)}>市场分数 {ctx.score}{items.map(item => <span key={item.i} data-widget={item.t} />)}</div> }))
@@ -101,6 +101,31 @@ it('看板五档盘口门控以能力路由矩阵 depth5.usable 为准', async (
     expect(grid.getAttribute('data-degraded')).toBe('false')
   } finally {
     mocks.matrix.data = undefined
+    await act(async () => root.unmount())
+    qc.clear()
+  }
+})
+
+it('从 overview.date_range 读取日期边界且不调用 /api/data/status', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  mocks.dataStatus.mockReset()
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+  qc.setQueryData(QK.overviewMarket(undefined), {
+    as_of: '2026-10-19',
+    date_range: { earliest_date: '2024-01-02', latest_date: '2026-10-19' },
+    emotion: { score: 55 },
+    limit: {},
+    quote_status: { running: true },
+  })
+  const host = document.createElement('div'); const root = createRoot(host)
+  try {
+    await act(async () => root.render(<QueryClientProvider client={qc}><Dashboard /></QueryClientProvider>))
+    const dateBtn = [...host.querySelectorAll('button')].find(b => b.textContent === '日期 2026-10-19')!
+    expect(dateBtn.getAttribute('data-min')).toBe('2024-01-02')
+    expect(dateBtn.getAttribute('data-max')).toBe('2026-10-19')
+    expect(host.textContent).toContain('实时')
+    expect(mocks.dataStatus).not.toHaveBeenCalled()
+  } finally {
     await act(async () => root.unmount())
     qc.clear()
   }

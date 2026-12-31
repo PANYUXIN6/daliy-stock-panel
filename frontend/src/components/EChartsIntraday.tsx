@@ -1,6 +1,12 @@
 import { fmtBigNum, pricePrecision } from '@/lib/format'
 import { useEffect, useMemo, useRef, useState } from 'react'
+import * as echarts from 'echarts/core'
+import { LineChart, BarChart } from 'echarts/charts'
+import { GridComponent, TooltipComponent, AxisPointerComponent, MarkLineComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
 import type { EChartsOption } from 'echarts'
+
+echarts.use([LineChart, BarChart, GridComponent, TooltipComponent, AxisPointerComponent, MarkLineComponent, CanvasRenderer])
 import type { MinuteKlineRow, PriceLimitInfo } from '@/lib/api'
 import { useEChartsInstance } from '@/lib/useEChartsInstance'
 import { getLimitPrices, computeIntradayAverage, formatMinuteTime, FULL_DAY_TIMES, summarizeMinutes, type DailySummary } from '@/lib/intraday-chart'

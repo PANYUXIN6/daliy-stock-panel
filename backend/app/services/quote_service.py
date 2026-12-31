@@ -498,10 +498,13 @@ class QuoteService:
                 sub.notify_strategy_results()
 
     def notify_depth_updated(self) -> None:
-        """五档盘口修正完成后调用: 通知 SSE 推送 depth_updated, 触发连板梯队刷新。
+        """五档盘口修正完成后调用: 清空总览缓存并通知 SSE 推送 depth_updated, 触发连板梯队刷新。
 
-        与行情/告警通道独立 — 只刷新连板梯队, 不连带刷新 watchlist 等。
+        与行情/告警通道独立 — 只刷新连板梯队与总览聚合, 不连带刷新 watchlist 等。
         """
+        from app.api.overview import invalidate_overview_cache
+
+        invalidate_overview_cache()
         for sub in self._snapshot_subscribers():
             sub.notify_depth()
 
@@ -1041,6 +1044,11 @@ class QuoteService:
             if not index_daily_df.is_empty():
                 try:
                     self._repo.merge_live_daily_asset("index", index_daily_df)
+                    from app.services.index_quotes_fallback import invalidate_index_fallback_cache
+                    from app.services.index_wave_regime import invalidate_index_wave_cache
+
+                    invalidate_index_fallback_cache()
+                    invalidate_index_wave_cache()
                 except Exception as e:  # noqa: BLE001
                     logger.warning("指数日K写盘失败: %s", e)
                 self._flush_live_enriched(index_daily_df, self._build_quote_extra(index_df), asset_type="index", merge=True)

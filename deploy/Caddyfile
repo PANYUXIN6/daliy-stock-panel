@@ -1,3 +1,22 @@
 {$SITE_DOMAIN} {
+    @compressible {
+        not path /api/intraday/stream
+    }
+    encode @compressible zstd gzip {
+        # Explicit Content-Type whitelist omits text/event-stream and
+        # application/x-ndjson so SSE and AI NDJSON streams are never buffered.
+        match {
+            header Content-Type text/html*
+            header Content-Type text/plain*
+            header Content-Type text/css*
+            header Content-Type text/javascript*
+            header Content-Type application/json*
+            header Content-Type application/javascript*
+            header Content-Type application/xml*
+            header Content-Type image/svg+xml*
+            header Content-Type font/*
+            header Content-Type application/wasm*
+        }
+    }
     reverse_proxy web:3018
 }

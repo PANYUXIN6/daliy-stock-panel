@@ -57,3 +57,15 @@ def test_spa_routes_and_bundled_assets_still_work(frontend_client):
     response = client.get("/assets/app-test.js")
     assert response.status_code == 200
     assert response.text == "console.log('workbench')"
+    assert response.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+    # Conditional 304 preserves immutable Cache-Control; missing assets return 404 without it.
+    etag = response.headers.get("etag")
+    if etag:
+        not_modified = client.get("/assets/app-test.js", headers={"If-None-Match": etag})
+        assert not_modified.status_code == 304
+        assert not_modified.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+    missing = client.get("/assets/does-not-exist.js")
+    assert missing.status_code == 404
+    assert "immutable" not in missing.headers.get("cache-control", "")

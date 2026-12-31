@@ -371,6 +371,16 @@ async def lifespan(app: FastAPI):
         owner_lock.release()
 
 
+class _ImmutableAssetsStaticFiles(StaticFiles):
+    """Vite 打包产物带内容哈希，允许浏览器与代理长期不可变缓存。"""
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 206, 304):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
 def create_app(role: str | None = None) -> FastAPI:
     """显式构建运行角色，测试可独立创建 web 和 collector。"""
     role = role or settings.service_role
@@ -494,7 +504,11 @@ def create_app(role: str | None = None) -> FastAPI:
     _static = Path(settings.static_dir)
     if _static.exists():
         if (_static / "assets").exists():
-            app.mount("/assets", StaticFiles(directory=_static / "assets"), name="assets")
+            app.mount(
+                "/assets",
+                _ImmutableAssetsStaticFiles(directory=_static / "assets"),
+                name="assets",
+            )
 
         @app.get("/favicon.svg", include_in_schema=False)
         def favicon():

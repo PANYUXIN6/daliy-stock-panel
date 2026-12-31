@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import date
 from pathlib import Path
 
@@ -32,22 +33,87 @@ def fingerprint(paths: list[Path], root: Path) -> str:
     return hashlib.sha256(json.dumps(entries).encode()).hexdigest()[:24]
 
 
+def _scandir_files(
+    directory: Path, *, suffix: str = ".parquet", recursive: bool = False
+) -> list[Path]:
+    result: list[Path] = []
+    stack = [directory]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        if recursive:
+                            stack.append(Path(entry.path))
+                    elif entry.name.endswith(suffix) and entry.is_file():
+                        result.append(Path(entry.path))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return sorted(result)
+
+
 class SectorReviewReader:
     def __init__(self, data_dir: Path):
         self.data_dir = Path(data_dir)
 
     def files(self, table: str, start: date | None = None, end: date | None = None) -> list[Path]:
-        files = []
-        for path in (self.data_dir / table).glob("date=*/*.parquet"):
+        table_dir = self.data_dir / table
+        try:
+            with os.scandir(table_dir) as entries:
+                day_entries = list(entries)
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        files: list[Path] = []
+        for entry in day_entries:
+            name = entry.name
+            if not name.startswith("date=") or not entry.is_dir():
+                continue
             try:
-                day = date.fromisoformat(path.parent.name[5:])
+                day = date.fromisoformat(name[5:])
             except ValueError:
                 continue
-            if (start is None or day >= start) and (end is None or day <= end):
-                files.append(path)
+            if (start is not None and day < start) or (end is not None and day > end):
+                continue
+            try:
+                with os.scandir(entry.path) as part_entries:
+                    for part in part_entries:
+                        if part.name.endswith(".parquet") and part.is_file():
+                            files.append(Path(part.path))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
         return sorted(files)
 
-    def versions(self, start: date | None = None, end: date | None = None) -> dict:
+    def _ext_data_fingerprint_paths(self) -> list[Path]:
+        ext_dir = self.data_dir / "ext_data"
+        paths: list[Path] = []
+        stack: list[Path] = []
+        try:
+            with os.scandir(ext_dir) as top_entries:
+                for entry in top_entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        cfg = Path(entry.path) / "config.json"
+                        if cfg.is_file():
+                            paths.append(cfg)
+                        stack.append(Path(entry.path))
+                    elif entry.name.endswith(".parquet") and entry.is_file():
+                        paths.append(Path(entry.path))
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.name.endswith(".parquet") and entry.is_file():
+                            paths.append(Path(entry.path))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+        return paths
+
+    def metadata_versions(self) -> dict:
         versions = {}
         for asset in ("stock", "etf"):
             marker = self.data_dir / f".matrix_generation_{asset}.json"
@@ -70,6 +136,19 @@ class SectorReviewReader:
                     continue
                 raise ReviewDataUnavailableError("股票指标正在发布，请稍后刷新")
             versions[asset] = payload.get("generation") if payload else "legacy_file_signature"
+        versions["calendar"] = fingerprint(
+            [self.data_dir / "calendar/trading_days.json"], self.data_dir
+        )
+        # Includes config changes and additions/deletions, not only parquet mtimes.
+        versions["classification"] = fingerprint(
+            self._ext_data_fingerprint_paths(),
+            self.data_dir,
+        )
+        versions["etf_basket"] = "unconfigured-v1"
+        return versions
+
+    def versions(self, start: date | None = None, end: date | None = None) -> dict:
+        versions = self.metadata_versions()
         for name, tables in {
             "stock_files": ("kline_daily", "kline_daily_enriched", "instruments"),
             "index_files": ("kline_index_daily",),
@@ -80,24 +159,14 @@ class SectorReviewReader:
                 paths.extend(
                     self.files(table, start, end)
                     if table.startswith("kline")
-                    else (self.data_dir / table).glob("*.parquet")
+                    else _scandir_files(self.data_dir / table)
                 )
             versions[name] = fingerprint(paths, self.data_dir)
-        versions["calendar"] = fingerprint(
-            [self.data_dir / "calendar/trading_days.json"], self.data_dir
-        )
-        # Includes config changes and additions/deletions, not only parquet mtimes.
-        versions["classification"] = fingerprint(
-            list((self.data_dir / "ext_data").glob("*/config.json"))
-            + list((self.data_dir / "ext_data").rglob("*.parquet")),
-            self.data_dir,
-        )
-        versions["etf_basket"] = "unconfigured-v1"
         return versions
 
     def instruments(self) -> pl.DataFrame:
         """Keep historical instruments and their current-membership evidence separately."""
-        files = sorted((self.data_dir / "instruments").glob("*.parquet"))
+        files = _scandir_files(self.data_dir / "instruments")
         if not files:
             return pl.DataFrame(
                 schema={
@@ -252,9 +321,9 @@ class SectorReviewReader:
         """读取分类表，timeseries 模式下同步返回实际命中的快照日期。"""
         base = self.data_dir / "ext_data" / config.id
         files = (
-            sorted((base / "timeseries").rglob("*.parquet"))
+            _scandir_files(base / "timeseries", recursive=True)
             if config.mode == "timeseries"
-            else sorted(base.glob("*.parquet"))
+            else _scandir_files(base)
         )
         if not files:
             return pl.DataFrame(), None

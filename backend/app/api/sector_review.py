@@ -6,7 +6,7 @@ from datetime import date
 from typing import Annotated, Literal
 
 import polars as pl
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.services import sector_review
@@ -48,9 +48,10 @@ class ReviewResponse(BaseModel):
 
 def _summary(request, query, mode):
     try:
-        return sector_review.get_snapshot(
+        snapshot = sector_review.get_snapshot(
             request.app.state.repo, mode=mode, **query.model_dump()
-        ).payload
+        )
+        return Response(content=snapshot.json_bytes, media_type="application/json")
     except sector_review.ReviewParameterError as exc:
         raise HTTPException(422, str(exc)) from exc
     except (ReviewDataUnavailableError, OSError, pl.exceptions.PolarsError) as exc:

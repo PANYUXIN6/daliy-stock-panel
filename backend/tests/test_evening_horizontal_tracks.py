@@ -58,13 +58,14 @@ def _build_fixture(market: dict):
         for i, d in enumerate(days):
             t = max(0, i - 50)
             c = 10.0 * math.exp(slope * t)
-            ma10 = c / (1.0 + dist10) if i == 69 else c * 0.98
-            ma20 = c * 0.94 if i >= 59 else c * 0.90
+            ma10 = c / (1.0 + dist10) if i == 69 else c * 0.96
+            ma5 = max(ma10 * 1.005, c * 0.995) if i == 69 else c * 0.985
+            ma20 = min(ma10 * 0.96, c * 0.90)
             vol = 1_000_000.0 * (vratio if i == 69 else 1.0)
             prices.append({
                 "symbol": sym, "date": d, "close": c, "open": c * 0.995, "high": c * 1.005, "low": c * 0.99,
                 "raw_close": c, "raw_open": c * 0.995, "raw_high": c * 1.005, "raw_low": c * 0.99,
-                "ma5": c * 0.99, "ma10": ma10, "ma20": ma20, "bull_bear_line": ma10,
+                "ma5": ma5, "ma10": ma10, "ma20": ma20, "bull_bear_line": ma10,
                 "atr_14": c * 0.01, "high_60d": c * 1.01, "amount": 4e8, "volume": vol, "formal": True,
                 "signal_limit_up": False, "signal_limit_down": False, "consecutive_limit_ups": 0,
             })
@@ -89,7 +90,7 @@ def test_active_rotation_selects_gem_washout_and_slow_climb_and_wires_downstream
     assert [r["symbol"] for r in w_rows] == ["300103.SZ", "300102.SZ", "300101.SZ"]
     assert w_rows[0]["observation"]["track"] == "gem_washout"
     assert w_rows[0]["observation"]["next_day_plan"]["support_price"] == pytest.approx(11.5)
-    assert w_rows[0]["observation"]["next_day_plan"]["stop_price"] == pytest.approx(11.5 * 0.93)
+    assert w_rows[0]["observation"]["next_day_plan"]["stop_price"] == pytest.approx(11.45 * 0.99)
 
     # 趋势慢爬同时选出 T0/T1/T2，但只有 T0 生成次日预案
     s_by_sym = {r["symbol"]: r for r in s_rows}
@@ -120,11 +121,18 @@ def test_mindset_gate_controls_horizontal_tracks_across_tiers():
     assert td["statistics"]["pool_counts"]["W"] == 0
     assert td["statistics"]["pool_counts"]["S"] == 3
 
-    # defensive_converge + expanding：关闭 gem_washout，slow_climb 仅放行 T0
-    dc = build_report(_build_fixture({"phase": "climax", "state": "range", "loss_effect_trend": "expanding"}))
-    assert dc["mindset_decision"]["tier"] == "defensive_converge"
-    assert dc["statistics"]["pool_counts"]["W"] == 0
-    assert [r["symbol"] for r in dc["records"] if r["observation"]["pool"]["id"] == "S"] == ["600200.SH"]
+    # defensive_converge (neutral, cap=0.30 >= 0.15)：slow_climb 仅放行 T0
+    dc_ok = build_report(_build_fixture({"phase": "climax", "state": "range", "loss_effect_trend": "neutral"}))
+    assert dc_ok["mindset_decision"]["tier"] == "defensive_converge"
+    assert [r["symbol"] for r in dc_ok["records"] if r["observation"]["pool"]["id"] == "S"] == ["600200.SH"]
+
+    # defensive_converge + expanding：0.30 - 0.20 = 0.10 < 0.15 -> 防碎仓截断至 no_open（保留 pre_ok 原值）
+    dc_dust = build_report(_build_fixture({"phase": "climax", "state": "range", "loss_effect_trend": "expanding"}))
+    assert dc_dust["mindset_decision"]["tier"] == "no_open"
+    assert dc_dust["mindset_decision"]["position_cap"] == 0.0
+    assert dc_dust["mindset_decision"]["pre_ok"] is None
+    assert dc_dust["statistics"]["pool_counts"]["W"] == 0
+    assert dc_dust["statistics"]["pool_counts"]["S"] == 0
 
     # no_open (ice)：全部关闭
     ice = build_report(_build_fixture({"phase": "ice", "state": "weak"}))
@@ -206,6 +214,7 @@ def _consolidation_rows(
     anchor_return: float = 0.08,
     breakout_today: bool = False,
     missing_ma5_today: bool = False,
+    limit_up_count: int = 0,
 ) -> list[dict]:
     """生成从 D-anchor_offset 启动阳线后缩量横盘（可选当日放量突破）的完整日线。"""
     n = len(days)
@@ -213,6 +222,7 @@ def _consolidation_rows(
     base_price = 10.0
     anchor_close = base_price * (1.0 + anchor_return)
     amt_base = 5.0e8 if board == "chinext" else 3.5e8
+    lu_indices = {n - 15 + k for k in range(limit_up_count)} if limit_up_count > 0 else set()
     rows = []
     for i, d in enumerate(days):
         if i < a_idx:
@@ -236,12 +246,13 @@ def _consolidation_rows(
             bbl, ma5 = anchor_close * 0.95, anchor_close * 0.98
         if missing_ma5_today and i == n - 1:
             ma5 = None
+        is_lu = i in lu_indices
         rows.append({
             "symbol": symbol, "date": d, "close": c, "open": o, "high": h, "low": lo,
             "raw_close": c, "raw_open": o, "raw_high": h, "raw_low": lo,
             "ma5": ma5, "ma10": bbl, "ma20": base_price * 0.95, "bull_bear_line": bbl,
             "atr_14": 0.2, "high_60d": max(c, anchor_close) * 1.05, "amount": amt, "volume": vol,
-            "formal": True, "signal_limit_up": False, "signal_limit_down": False, "consecutive_limit_ups": 0,
+            "formal": True, "signal_limit_up": is_lu, "signal_limit_down": False, "consecutive_limit_ups": 1 if is_lu else 0,
         })
     return rows
 
@@ -249,18 +260,23 @@ def _consolidation_rows(
 def test_consolidation_watch_independent_when_five_pools_empty_and_no_open():
     days = [(date(2026, 6, 1) + timedelta(days=i)).isoformat() for i in range(40)]
     prices = [
-        *_consolidation_rows(days, "600888.SH", board="main", anchor_offset=5, anchor_return=0.08),
-        *_consolidation_rows(days, "300888.SZ", board="chinext", anchor_offset=6, anchor_return=0.12, breakout_today=True),
+        *_consolidation_rows(days, "600888.SH", board="main", anchor_offset=5, anchor_return=0.08, limit_up_count=2),
+        *_consolidation_rows(days, "300888.SZ", board="chinext", anchor_offset=6, anchor_return=0.12, breakout_today=True, limit_up_count=2),
+        # 冷门股（无热门概念且辨识度=0 < 27）在 consolidation-v2 下必须被剔除
+        *_consolidation_rows(days, "600889.SH", board="main", anchor_offset=5, anchor_return=0.08, limit_up_count=0),
     ]
     meta = [
         {"symbol": "600888.SH", "name": "整理主板", "board": "main", "in_scope": True,
          "trading_normal": True, "regime": "10%", "qualification_pause": False},
         {"symbol": "300888.SZ", "name": "突破创业", "board": "chinext", "in_scope": True,
          "trading_normal": True, "regime": "20%", "qualification_pause": False},
+        {"symbol": "600889.SH", "name": "冷门横盘", "board": "main", "in_scope": True,
+         "trading_normal": True, "regime": "10%", "qualification_pause": False},
     ]
     memberships = [
         {"symbol": "600888.SH", "source": "concept", "sector_id": "minor_1", "sector_name": "边缘概念1"},
         {"symbol": "300888.SZ", "source": "concept", "sector_id": "minor_2", "sector_name": "边缘概念2"},
+        {"symbol": "600889.SH", "source": "concept", "sector_id": "minor_3", "sector_name": "边缘概念3"},
     ]
     inputs = EveningInputs(
         trade_date=days[-1],
@@ -279,7 +295,7 @@ def test_consolidation_watch_independent_when_five_pools_empty_and_no_open():
     assert all(count == 0 for count in report["statistics"]["pool_counts"].values())
 
     watch = report["consolidation_watch"]
-    assert watch["rule_version"] == "consolidation-v1"
+    assert watch["rule_version"] == "consolidation-v2"
     assert watch["summary"] == {
         "total_count": 2,
         "watch_count": 1,
@@ -349,8 +365,8 @@ def test_consolidation_watch_overlap_with_mainline_c_pool_and_five_pools_unchang
     baseline = build_report(base_inputs)
     days = base_inputs.calendar
 
-    # 1) 新增一只跨题材 P 池股票，五池 selected / records / statistics 逐项不变（仅 scope_count/eligible_count 因新增证券+1）
-    extra_prices = _consolidation_rows(days, "600888.SH", board="main", anchor_offset=5, anchor_return=0.08)
+    # 1) 新增一只跨题材高辨识度 P 池股票，五池 selected / records / statistics 逐项不变（仅 scope_count/eligible_count 因新增证券+1）
+    extra_prices = _consolidation_rows(days, "600888.SH", board="main", anchor_offset=5, anchor_return=0.08, limit_up_count=2)
     extra_meta = pl.DataFrame([{
         "symbol": "600888.SH", "name": "跨题材整理", "board": "main", "in_scope": True,
         "trading_normal": True, "regime": "10%", "qualification_pause": False,
@@ -451,9 +467,9 @@ def test_consolidation_watch_overlap_with_mainline_c_pool_and_five_pools_unchang
 def test_consolidation_watch_financial_risk_screen_and_missing_ma5_and_dump_seats():
     days = [(date(2026, 6, 1) + timedelta(days=i)).isoformat() for i in range(40)]
     prices = [
-        *_consolidation_rows(days, "600801.SH", board="main", anchor_offset=5, anchor_return=0.08),
-        *_consolidation_rows(days, "600802.SH", board="main", anchor_offset=5, anchor_return=0.08, missing_ma5_today=True),
-        *_consolidation_rows(days, "600803.SH", board="main", anchor_offset=5, anchor_return=0.08),
+        *_consolidation_rows(days, "600801.SH", board="main", anchor_offset=5, anchor_return=0.08, limit_up_count=2),
+        *_consolidation_rows(days, "600802.SH", board="main", anchor_offset=5, anchor_return=0.08, missing_ma5_today=True, limit_up_count=2),
+        *_consolidation_rows(days, "600803.SH", board="main", anchor_offset=5, anchor_return=0.08, limit_up_count=2),
     ]
     meta = [
         {"symbol": sym, "name": f"标的{sym[:6]}", "board": "main", "in_scope": True,
@@ -537,3 +553,176 @@ def test_abnormal_risk_notes_include_severe_and_bool_guard():
         "next_day_headroom": {"status": "known", "d1_limit_triggers_severe": False, "severe_headroom_pct": False},
     }
     assert abnormal_risk_notes(bool_hd_move, "main", include_severe=False) == ["一般异动"]
+
+
+def test_slow_climb_v2_dual_amount_max_ret_ma_alignment_and_5pct_floor():
+    from app.services.evening_report_slow_climb import VERSION as SLOW_VER
+    from app.services.evening_report_slow_climb import _slow_climb_plan
+
+    assert SLOW_VER == "slow-climb-v2"
+
+    # 1) T0 stop_price uses 5% floor when MA20 and bull*0.97 are below support*0.95
+    plan = _slow_climb_plan({
+        "close": 10.0, "raw_close": 10.0, "ma10": 10.0,
+        "ma20": 9.0, "bull_bear_line": 9.2,
+    })
+    assert plan is not None
+    assert plan["stop_price"] == pytest.approx(10.0 * 0.95)
+    assert plan["stop_basis"] == "5%兜底" and plan["floor_applied"] is True
+
+    # 2) Filter checks:
+    #    - 600200.SH: amount_5d = 3.5e8 >= 2.5e8, but amount_20d = 2.6e8 < 3.0e8 -> REJECTED
+    #    - 600201.SH: single-day return +13% in last 20d (>= 12%) -> REJECTED
+    #    - 600202.SH: ma5 <= ma10 on day D -> REJECTED
+    inputs = _build_fixture({"phase": "rally", "state": "strong"})
+    days = inputs.calendar
+    day = days[-1]
+    win5 = set(days[-5:])
+    rows = []
+    for r in inputs.prices.to_dicts():
+        sym, d = r["symbol"], r["date"]
+        if sym == "600200.SH":
+            r["amount"] = 3.5e8 if d in win5 else 2.3e8  # mean_20d = (5*3.5 + 15*2.3)/20 = 2.6e8 < 3.0e8
+        elif sym == "600201.SH" and d == days[-12]:
+            # Spike close by +13% on one day (keep smooth trend after? even simpler: bump day -12 close down before)
+            r["close"] = r["raw_close"] = r["close"] * 0.87  # makes next day jump +14.9% >= 12%
+        elif sym == "600202.SH" and d == day:
+            r["ma5"] = r["ma10"] * 0.99  # breaks MA5 > MA10
+        rows.append(r)
+    inputs.prices = pl.DataFrame(rows)
+    report = build_report(inputs)
+    s_syms = [r["symbol"] for r in report["records"] if r["observation"]["pool"]["id"] == "S"]
+    assert s_syms == []
+
+
+def test_gem_washout_v2_unconditional_d1_ratio_even_with_micro_and_stop_candidates():
+    from app.services.evening_report_gem_washout import VERSION as WASH_VER
+    from app.services.evening_report_gem_washout import score_washout_history, washout_plan
+
+    assert WASH_VER == "gem-washout-v2"
+    pure_micro = {"first_seal_time": "09:40", "open_board_count": 0}
+    common = dict(
+        d1_amt=1.6e9, amts_5=[4e8] * 5, prior_20_amts=[2e8] * 20,  # d1_ratio = 8.0 > 6.0
+        vol_ratio_d1=0.70, cpos=0.60, c_d2=10.5, c_d22=10.0, c_d62=9.5,
+        close_qfq=11.7, ma5=11.5,
+    )
+    # Must be REJECTED even when pure limit_up_micro is provided!
+    assert score_washout_history(**common, micro_row=pure_micro) is None
+    # Below 0.8 also rejected with micro
+    assert score_washout_history(**{**common, "d1_amt": 3e8, "prior_20_amts": [4.5e8] * 20}, micro_row=pure_micro) is None
+    # Within [0.8, 6.0] passes with micro
+    ok = score_washout_history(**{**common, "d1_amt": 5e8, "prior_20_amts": [2e8] * 20}, micro_row=pure_micro)
+    assert ok is not None and ok["micro_available"] is True
+
+    # Stop price includes MA5*0.97, D-1 low, and D low*0.99
+    plan = washout_plan({"close": 12.0, "raw_close": 12.0, "ma5": 11.5, "raw_low": 11.4}, prev_low=10.5)
+    assert plan["stop_price"] == pytest.approx(11.4 * 0.99)
+    assert plan["stop_basis"] == "D日最低价下方1%"
+    plan_ma5 = washout_plan({"close": 12.0, "raw_close": 12.0, "ma5": 11.5, "raw_low": 11.2}, prev_low=10.5)
+    assert plan_ma5["stop_price"] == pytest.approx(11.5 * 0.97)
+    assert plan_ma5["stop_basis"] == "MA5下方3%"
+
+
+def test_consolidation_v2_main_branch_effective_identity_vs_non_main_branch_identity():
+    """Verify Filter ①: Top-5 main-branch stock uses effective_identity_score (>=27),
+    non-main-branch stock uses pure limit-up identity_score (ignoring big-yang bonus)."""
+    days = [(date(2026, 6, 1) + timedelta(days=i)).isoformat() for i in range(40)]
+    n = len(days)
+
+    # Create 11 concepts with 4 members each so we can have Top-5 main branch outside W top-10?
+    # Simpler: create 12 concepts on day D where concepts C01..C10 have higher W on day D,
+    # while concept MAIN has W=1.5 (rank 11 in W on day D, NOT in W top-10!) yet enters Top-5 by P6/H/V score!
+    # Actually even cleaner: verify via direct hot concept vs non-hot concept AND main-branch effective_identity_score!
+    # Setup:
+    # - 11 concepts B01..B11 (each 4 members): B01..B10 each have 2 limit-ups today (W=2.0 -> W top-10),
+    #   while B11 has 1 limit-up today (W=1.0 -> W rank 11, NOT in W top-10 on any day in [D-10..D])
+    #   Wait: B11 has high H + V + persistence? To guarantee B11 is in Top-5 while NOT in W top-10,
+    #   even simpler: B11 member 600900.SH has 1 limit-up (18) + 1 big-yang top3 (+9 -> effective_identity_score=27!),
+    #   and B11 is in Top-5; NON_MAIN member 600999.SH has 1 limit-up (18) + 1 big-yang (no main-branch bonus -> identity_score=18 < 27).
+    #   And HOT_MEM member 600910.SH is in B01 (W top-10) with 0 limit-ups -> PASSES via hot concept!
+    prices: list[dict] = []
+    meta: list[dict] = []
+    memberships: list[dict] = []
+
+    def _flat_stock(sym: str, lu_days: set[int] = frozenset(), amt: float = 1e8):
+        out = []
+        for i, d in enumerate(days):
+            is_lu = i in lu_days
+            c = 11.0 if is_lu else 10.0
+            out.append({
+                "symbol": sym, "date": d, "close": c, "open": 10.0, "high": c, "low": 9.9,
+                "raw_close": c, "raw_open": 10.0, "raw_high": c, "raw_low": 9.9,
+                "ma5": 10.0, "ma10": 10.0, "ma20": 10.0, "bull_bear_line": 9.9,
+                "atr_14": 0.2, "high_60d": 11.0, "amount": amt, "volume": 1e6,
+                "formal": True, "signal_limit_up": is_lu, "signal_limit_down": False,
+                "consecutive_limit_ups": 1 if is_lu else 0,
+            })
+        return out
+
+    # B01: hot concept (W=2.0 on day D -> W top-10), includes 600910.SH (consolidation, 0 limit-ups -> passes via hot concept!)
+    for idx, sym in enumerate(("600910.SH", "600911.SH", "600912.SH", "600913.SH")):
+        meta.append({"symbol": sym, "name": sym, "board": "main", "in_scope": True,
+                     "trading_normal": True, "regime": "10%", "qualification_pause": False})
+        memberships.append({"symbol": sym, "source": "concept", "sector_id": "B01", "sector_name": "热门概念"})
+        if sym == "600910.SH":
+            prices.extend(_consolidation_rows(days, sym, board="main", anchor_offset=5, anchor_return=0.08, limit_up_count=0))
+        else:
+            prices.extend(_flat_stock(sym, lu_days={n - 1} if idx <= 2 else frozenset()))
+
+    # Cold non-mainline concept (1 member -> excluded from concept_members -> not hot, not in Top-5):
+    # 600999.SH has 1 limit-up (identity_score=18) + anchor +8% big yang (not counted for non-main-branch!) -> REJECTED
+    # 600998.SH has 2 limit-ups (identity_score=36 >= 27) -> PASSES
+    for sym, lu_cnt in (("600999.SH", 1), ("600998.SH", 2)):
+        meta.append({"symbol": sym, "name": sym, "board": "main", "in_scope": True,
+                     "trading_normal": True, "regime": "10%", "qualification_pause": False})
+        memberships.append({"symbol": sym, "source": "concept", "sector_id": f"cold_{sym}", "sector_name": "冷门"})
+        prices.extend(_consolidation_rows(days, sym, board="main", anchor_offset=5, anchor_return=0.08, limit_up_count=lu_cnt))
+
+    inputs = EveningInputs(
+        trade_date=days[-1], next_trade_date="2026-07-13", calendar=days,
+        prices=pl.DataFrame(prices), metadata=pl.DataFrame(meta), memberships=pl.DataFrame(memberships),
+        market={"phase": "rally", "state": "strong"},
+    )
+    report = build_report(inputs)
+    p_syms = {it["symbol"] for it in report["consolidation_watch"]["items"]}
+    assert "600910.SH" in p_syms   # hot concept W top-10 with 0 limit-ups -> PASS
+    assert "600998.SH" in p_syms   # non-mainline pure identity_score=36 >= 27 -> PASS
+    assert "600999.SH" not in p_syms  # non-mainline pure identity_score=18 < 27 -> REJECTED
+
+    # Directly verify main-branch effective_identity_score (27.0) vs non-main-branch identity_score (18.0) with no hot concepts
+    from app.services.evening_report_observation import _build_consolidation_watch
+
+    str_prices = pl.DataFrame([
+        *_consolidation_rows(days, "600950.SH", board="main", anchor_offset=5, anchor_return=0.08),
+        *_consolidation_rows(days, "600951.SH", board="main", anchor_offset=5, anchor_return=0.08),
+    ])
+    meta_pair = pl.DataFrame([
+        {"symbol": s, "name": s, "board": "main", "in_scope": True, "trading_normal": True, "regime": "10%", "qualification_pause": False}
+        for s in ("600950.SH", "600951.SH")
+    ])
+    mini_inputs = EveningInputs(
+        trade_date=days[-1], next_trade_date="2026-07-13", calendar=days,
+        prices=str_prices, metadata=meta_pair, memberships=pl.DataFrame(schema={"symbol": pl.String, "sector_id": pl.String, "sector_name": pl.String, "source": pl.String}),
+    )
+    mock_branches = {
+        "facts": pl.DataFrame(schema={"sector_id": pl.String, "date": pl.String, "W": pl.Float64}),
+        "members": pl.DataFrame(schema={"sector_id": pl.String, "sector_name": pl.String, "symbol": pl.String}),
+        "history": pl.DataFrame([
+            {"symbol": "600950.SH", "date": days[-1], "identity_score": 18.0},
+            {"symbol": "600951.SH", "date": days[-1], "identity_score": 18.0},
+        ]),
+    }
+    mock_records = {
+        "600950.SH": {
+            "symbol": "600950.SH", "selected": False,
+            "observation": {"primary_branch": {"id": "M1", "name": "主线"}, "values": {"effective_identity_score": 27.0, "identity_score": 18.0}},
+        },
+    }
+    from collections import defaultdict
+    watch_direct = _build_consolidation_watch(
+        mini_inputs, str_prices, days, defaultdict(set),
+        branches=mock_branches, groups=str_prices.partition_by("symbol", as_dict=True),
+        records=mock_records, all_rows=list(mock_records.values()),
+        indices={}, listings={}, fin_risks={}, dump_today={}, cancel=lambda: None,
+    )
+    assert [it["symbol"] for it in watch_direct["items"]] == ["600950.SH"]

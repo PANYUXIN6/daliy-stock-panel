@@ -143,6 +143,19 @@ def availability(repo) -> dict:
         }
 
 
+def _progressive_batches(items: list[date]) -> list[list[date]]:
+    batches: list[list[date]] = []
+    offset = 0
+    sizes = (5, 15, 60)
+    step = 0
+    while offset < len(items):
+        size = sizes[min(step, len(sizes) - 1)]
+        batches.append(items[offset : offset + size])
+        offset += size
+        step += 1
+    return batches
+
+
 def _availability(reader, versions) -> dict:
     calendar, days = _calendar(reader)
     files = reader.files("kline_daily", end=cn_today())
@@ -157,8 +170,7 @@ def _availability(reader, versions) -> dict:
     # silently lost merely because recent partitions contain snapshots.
     if recent and not instruments.is_empty():
         descending = list(reversed(recent))
-        for offset in range(0, len(descending), 60):
-            batch = descending[offset : offset + 60]
+        for batch in _progressive_batches(descending):
             prices = reader.prices(batch[-1], batch[0], instruments)
             indices = reader.raw("kline_index_daily", batch[-1], batch[0])
             for day in batch:
@@ -256,6 +268,7 @@ class ReviewSnapshot:
     mapping: pl.DataFrame
     eligibility: pl.DataFrame
     period: list[date]
+    json_bytes: bytes = b""
 
 
 def get_snapshot(
@@ -280,7 +293,7 @@ def get_snapshot(
     ):
         raise ReviewParameterError("不支持的基准、分类、层级或窗口")
     reader = repo.sector_review_reader()
-    metadata_versions = reader.versions()
+    metadata_versions = reader.metadata_versions()
     calendar, days = _calendar(reader)
     target = event_date if mode == "event" else as_of
     if target is None:
@@ -662,8 +675,14 @@ def _build(
         }
     if reader.versions(needed[0], end) != versions:
         raise ReviewSnapshotConflictError("数据已更新，请刷新")
+    json_bytes = json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
     # Keep only the member evidence needed for lazy, paginated drilldown.
-    return ReviewSnapshot(payload, focus_grid, member_rows, eligible, period)
+    return ReviewSnapshot(payload, focus_grid, member_rows, eligible, period, json_bytes)
 
 
 def _empty_period(window):

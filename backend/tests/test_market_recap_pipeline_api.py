@@ -23,22 +23,60 @@ from app.services.recap_memories import STAGE_IDS
 
 
 def _stage_json(stage: str, *, suffix: str = "") -> str:
-    payload = {
+    payload: dict = {
         "stage": stage,
         "verdict_tag": f"{stage[:6]}结论{suffix}"[:24],
         "summary_80c": f"{stage} 摘要{suffix}"[:80],
         "key_points": ["要点 1"],
         "cited_memory_ids": ["M01", "M04", "M05", "M06"],
     }
-    if stage == "branch_verdict":
+    if stage == "index_style":
+        payload["direction_bias"] = "bullish"
+    elif stage == "abnormal_ecology":
+        payload["regime_preference"] = "multi_wave"
+        payload["benchmark_symbols"] = ["000001.SZ"]
+    elif stage == "branch_verdict":
         payload["branch_verdicts"] = [
             {"sector_id": "S1", "sector_name": "算力", "tag": "真主线扩张", "reason": "强势扩张"}
         ]
     elif stage == "core_expectation":
         payload["stock_warnings"] = [
-            {"symbol": "000001.SZ", "name": "算力龙", "tag": "卡位强势", "reason": "主动走强"}
+            {"symbol": "000001.SZ", "name": "算力龙", "polarity": "positive_karwei", "tag": "卡位强势", "reason": "主动走强"}
         ]
     return json.dumps(payload, ensure_ascii=False)
+
+
+def _api_mock_slice(day: str, stage: str) -> dict:
+    if stage == "index_style":
+        return {
+            "as_of": day,
+            "stage": stage,
+            "market_amount": {"today": None, "prev": None, "percentile": {"60": None}},
+            "indices": {
+                "000001.SH": {
+                    "continuous_days": 5,
+                    "daily": [["2026-10-19", 3000.0, 3010.0, 2990.0, 3005.0, 0.002], [day, 3005.0, 3020.0, 3000.0, 3015.0, 0.003]],
+                },
+                "399006.SZ": {
+                    "continuous_days": 5,
+                    "daily": [["2026-10-19", 2000.0, 2010.0, 1990.0, 2005.0, 0.002], [day, 2005.0, 2020.0, 2000.0, 2015.0, 0.005]],
+                },
+            },
+        }
+    if stage == "abnormal_ecology":
+        return {"as_of": day, "stage": stage, "samples": [{"symbol": "000001.SZ", "name": "算力龙"}]}
+    if stage == "branch_verdict":
+        return {
+            "as_of": day,
+            "stage": stage,
+            "top_branches": [{"sector_id": "S1", "sector_name": "算力", "mid_health": {"mid_big_loss_rate": 0.1}, "seal_sequence": []}],
+        }
+    return {
+        "as_of": day,
+        "stage": stage,
+        "evening_report_available": True,
+        "stocks": [{"symbol": "000001.SZ", "name": "算力龙", "remaining_abnormal_headroom": {"status": "known"}, "beta_pos": 1.2, "beta_neg": 0.8}],
+    }
 
 
 def _count_credit_tasks(tmp_path) -> int:
@@ -160,7 +198,7 @@ def test_admin_pipeline_run_rerun_push_and_guest_shared_read(pipeline_api_client
         recap_slices,
         "build_stage_slice",
         lambda _dir, day, stage: (
-            {"as_of": day, "stage": stage},
+            _api_mock_slice(day, stage),
             {"evening_report_available": True, "degraded_without_evening_report": False},
         ),
     )
@@ -367,7 +405,7 @@ async def test_asgi_abc_lock_handoff_prevents_concurrent_entry(tmp_path, monkeyp
         recap_slices,
         "build_stage_slice",
         lambda _dir, day, stage: (
-            {"as_of": day, "stage": stage},
+            _api_mock_slice(day, stage),
             {"evening_report_available": True, "degraded_without_evening_report": False},
         ),
     )
@@ -613,7 +651,7 @@ def test_memory_lifecycle_validation_and_pipeline_skipped_http_contracts(pipelin
         recap_slices,
         "build_stage_slice",
         lambda _dir, day, stage: (
-            {"as_of": day, "stage": stage, "market_amount": {"today": None, "prev": None, "percentile": {"60": None}}},
+            _api_mock_slice(day, stage),
             {"evening_report_available": True, "degraded_without_evening_report": False},
         ),
     )
@@ -720,3 +758,187 @@ def test_reordering_data_requirements_preserves_verified_status_and_revision(pip
     assert noop_empty.json()["revision"] == 1
     assert noop_empty.json()["verification_status"] == "verified"
     assert noop_empty.json()["enabled"] is True
+
+
+def test_memories_attach_current_revision_stats_and_archive_exposes_scorecard(pipeline_api_client):
+    from app.services import recap_scorecard
+
+    client, tmp_path, admin_token, guest_token = pipeline_api_client
+    atomic_json(
+        recap_pipeline.archive_path(tmp_path, "2026-10-20"),
+        {
+            "version": recap_pipeline.PIPELINE_VERSION,
+            "as_of": "2026-10-20",
+            "status": "completed",
+            "updated_at": "2026-10-20T16:10:00+08:00",
+            "evening_report_available": True,
+            "degraded_without_evening_report": False,
+            "stages": {},
+        },
+    )
+    day_verdict = {
+        "d1_due_date": "2026-10-21",
+        "d3_due_date": "2026-10-23",
+        "cited_memories": {"index_style": [{"card_id": "M01", "revision": 1}]},
+        "stages": {
+            "index_style": {"verdict": "bullish", "verdict_tag": "偏多", "d1": "hit", "d3": "hit"},
+            "abnormal_ecology": None,
+            "branch_verdict": [],
+            "core_expectation": [],
+        },
+    }
+    atomic_json(
+        recap_scorecard.scorecard_path(tmp_path),
+        {
+            "version": recap_scorecard.SCORECARD_VERSION,
+            "updated_at": "2026-10-23T16:15:00+08:00",
+            "days": {"2026-10-20": day_verdict},
+            "memory_stats": {
+                "M01@r1": {
+                    "card_id": "M01",
+                    "revision": 1,
+                    "evaluated_days": 12,
+                    "decided_days": 10,
+                    "hits": 7,
+                    "misses": 3,
+                    "neutrals": 2,
+                    "hit_rate": 0.7,
+                },
+                "M01@r2": {
+                    "card_id": "M01",
+                    "revision": 2,
+                    "evaluated_days": 1,
+                    "decided_days": 1,
+                    "hits": 0,
+                    "misses": 1,
+                    "neutrals": 0,
+                    "hit_rate": 0.0,
+                },
+            },
+        },
+    )
+
+    client.cookies.set("tf_session", guest_token)
+    mems = client.get("/api/market-recap/memories").json()["cards"]
+    m01 = next(c for c in mems if c["id"] == "M01")
+    m02 = next(c for c in mems if c["id"] == "M02")
+    assert m01["memory_stats"]["revision"] == 1
+    assert m01["memory_stats"]["hit_rate"] == 0.7
+    assert m01["memory_stats"]["decided_days"] == 10
+    assert m02["memory_stats"] is None
+
+    arch_resp = client.get("/api/market-recap/pipeline/archive", params={"date": "2026-10-20"}).json()
+    assert arch_resp["status"] == "ok"
+    assert arch_resp["scorecard"] == day_verdict
+
+    sc_day = client.get("/api/market-recap/pipeline/scorecard", params={"date": "2026-10-20"}).json()
+    assert sc_day == {"status": "ok", "date": "2026-10-20", "scorecard": day_verdict}
+
+    sc_full = client.get("/api/market-recap/pipeline/scorecard").json()
+    assert sc_full["version"] == recap_scorecard.SCORECARD_VERSION
+    assert "M01@r1" in sc_full["memory_stats"]
+
+    # 改版 M01 至 revision=2 后，GET /memories 仅附带 revision=2 的统计
+    client.cookies.set("tf_session", admin_token)
+    client.put("/api/market-recap/memories/M01", json={"principle": "改版后原则"})
+    mems_v2 = client.get("/api/market-recap/memories").json()["cards"]
+    m01_v2 = next(c for c in mems_v2 if c["id"] == "M01")
+    assert m01_v2["revision"] == 2
+    assert m01_v2["memory_stats"]["revision"] == 2
+    assert m01_v2["memory_stats"]["hit_rate"] == 0.0
+
+
+def test_publication_strips_strategy_inputs_and_init_uses_resolve_default_as_of(
+    pipeline_api_client, monkeypatch
+):
+    from datetime import date as date_cls
+
+    from app.services import review_publication
+
+    client, tmp_path, _admin_token, guest_token = pipeline_api_client
+    resolved_day = "2026-10-18"
+    other_day = "2026-10-19"
+    monkeypatch.setattr(recap_slices, "resolve_default_as_of", lambda _d: resolved_day)
+
+    # Write published snapshots containing bulky strategy_inputs
+    for day_str in (resolved_day, other_day):
+        atomic_json(
+            tmp_path / "market_recap" / f"date={day_str}.json",
+            {
+                "as_of": day_str,
+                "published": True,
+                "published_at": f"{day_str}T16:05:00+08:00",
+                "overview": {"as_of": day_str, "emotion": {"score": 66, "label": "偏暖"}},
+                "strategy_inputs": {"stock": [["kline_daily/part.parquet", 123, 456]]},
+            },
+        )
+
+    # Write archive and dragon_tiger cache for resolved_day
+    atomic_json(
+        tmp_path / "recap_pipeline" / f"{resolved_day}.json",
+        {
+            "version": recap_pipeline.PIPELINE_VERSION,
+            "as_of": resolved_day,
+            "status": "completed",
+            "updated_at": f"{resolved_day}T17:00:00+08:00",
+            "evening_report_available": True,
+            "degraded_without_evening_report": False,
+            "stages": {},
+        },
+    )
+    atomic_json(
+        tmp_path / "dragon_tiger" / f"date={resolved_day}.json",
+        {"state": "ok", "requested_date": resolved_day, "trade_date": resolved_day},
+    )
+
+    # 1. Service-level get_publication() is NOT mutated (still carries strategy_inputs)
+    raw_pub = review_publication.get_publication(tmp_path, date_cls.fromisoformat(resolved_day))
+    assert "strategy_inputs" in raw_pub
+
+    # 2. HTTP /publication projects strictly {as_of, published, published_at, overview}
+    client.cookies.set("tf_session", guest_token)
+    pub_resp = client.get("/api/market-recap/publication", params={"date": resolved_day})
+    assert pub_resp.status_code == 200
+    pub_body = pub_resp.json()
+    assert set(pub_body) == {"as_of", "published", "published_at", "overview"}
+    assert "strategy_inputs" not in pub_body
+    assert pub_body["as_of"] == resolved_day
+
+    # 3. HTTP /init without date resolves via resolve_default_as_of (never parameterless cn_today)
+    seen_days: list = []
+    real_get_pub = review_publication.get_publication
+
+    def _spy_get_pub(data_dir, day=None):
+        assert day is not None, "init must never call parameterless get_publication()"
+        seen_days.append(day)
+        return real_get_pub(data_dir, day)
+
+    monkeypatch.setattr(review_publication, "get_publication", _spy_get_pub)
+
+    init_resp = client.get("/api/market-recap/init")
+    assert init_resp.status_code == 200
+    init_body = init_resp.json()
+    assert seen_days == [date_cls.fromisoformat(resolved_day)]
+    assert init_body["default_date"] == resolved_day
+    assert init_body["resolved_date"] == resolved_day
+    assert init_body["dates"] == [resolved_day]
+    assert set(init_body["publication"]) == {"as_of", "published", "published_at", "overview"}
+    assert "strategy_inputs" not in init_body["publication"]
+    assert init_body["archive"]["status"] == "ok"
+    assert init_body["archive"]["archive"]["as_of"] == resolved_day
+    assert init_body["dragon_tiger"]["state"] == "ok"
+    assert init_body["dragon_tiger"]["requested_date"] == resolved_day
+
+    # 4. HTTP /init with explicit date honors date while keeping default_date == resolve_default_as_of
+    explicit_resp = client.get("/api/market-recap/init", params={"date": other_day})
+    assert explicit_resp.status_code == 200
+    explicit_body = explicit_resp.json()
+    assert explicit_body["default_date"] == resolved_day
+    assert explicit_body["resolved_date"] == other_day
+    assert explicit_body["publication"]["as_of"] == other_day
+    assert "strategy_inputs" not in explicit_body["publication"]
+    assert explicit_body["archive"] == {"status": "not_run", "date": other_day}
+    assert explicit_body["dragon_tiger"] == {"state": "no_data", "requested_date": other_day}
+
+    # 5. Invalid date format returns 400
+    assert client.get("/api/market-recap/init", params={"date": "bad-date"}).status_code == 400

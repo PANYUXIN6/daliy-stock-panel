@@ -9,6 +9,15 @@ export interface ReviewPublication {
   overview: OverviewMarket | null
 }
 
+export interface ReviewInitResponse {
+  dates: string[]
+  default_date: string
+  resolved_date: string
+  publication: ReviewPublication
+  archive: RecapPipelineArchiveResponse
+  dragon_tiger: DragonTigerPayload
+}
+
 // ===== 龙虎榜 (fuyao 专有, 复盘页) =====
 export interface DragonTigerStockItem {
   thscode: string
@@ -165,6 +174,17 @@ export interface MemoryCardUpdate {
   data_requirements?: CardDataRequirements | null
 }
 
+export interface MemoryStats {
+  card_id: string
+  revision: number
+  evaluated_days: number
+  decided_days: number
+  hits: number
+  misses: number
+  neutrals: number
+  hit_rate: number | null
+}
+
 export interface MemoryCard {
   id: string
   stage: StageId
@@ -175,6 +195,7 @@ export interface MemoryCard {
   verification_status?: VerificationStatus
   revision?: number
   data_requirements?: CardDataRequirements | null
+  memory_stats?: MemoryStats | null
   enabled: boolean
   source_note: string
   updated_at: string
@@ -212,10 +233,21 @@ export interface MemoryListResponse {
   cards: MemoryCard[]
 }
 
+export type DirectionBias = 'bullish' | 'range_structural' | 'defensive_bearish'
+export type RegimePreference = 'multi_wave' | 'bypass_group' | 'contracting'
+export type StockWarningPolarity = 'positive_karwei' | 'negative_warning'
+export type ScorecardVerdictStatus = 'hit' | 'miss' | 'neutral' | 'pending'
+
 export interface UpstreamTag {
   stage: StageId
   verdict_tag: string
   summary_80c: string
+  direction_bias?: DirectionBias | null
+  invalidation?: string | null
+  degraded_constraints?: string[] | null
+  regime_preference?: RegimePreference | null
+  benchmark_symbols?: string[] | null
+  branch_verdicts?: Array<{ sector_id: string; sector_name: string; tag: string }> | null
 }
 
 export type BranchVerdictTag = '真主线扩张' | '主线证伪降级轮动' | '一波流套利'
@@ -230,6 +262,7 @@ export interface BranchVerdict {
 export interface StockWarning {
   symbol: string
   name: string
+  polarity?: StockWarningPolarity
   tag: string
   reason: string
 }
@@ -240,9 +273,100 @@ export interface StageOutputBase {
   summary_80c: string
   key_points: string[]
   cited_memory_ids: string[]
+  direction_bias?: DirectionBias | null
   invalidation?: string | null
+  regime_preference?: RegimePreference | null
+  benchmark_symbols?: string[]
   branch_verdicts?: BranchVerdict[]
   stock_warnings?: StockWarning[]
+}
+
+export type BranchCatalystStatus = 'has_items' | 'no_recent_material_announcement' | 'fetch_unavailable'
+export type CatalystCoverageStatus = 'complete' | 'partial' | 'cached_only'
+
+export interface BranchCatalystItem {
+  symbol?: string | null
+  name?: string | null
+  title: string
+  category: string
+  published_date: string
+  published_at?: string | null
+  source: string
+  pdf_url?: string | null
+}
+
+export interface BranchCatalystEntry {
+  status: BranchCatalystStatus
+  covered_leaders: number
+  total_leaders: number
+  items: BranchCatalystItem[]
+}
+
+export interface Stage3NewsCatalyst {
+  coverage_status: CatalystCoverageStatus
+  ext_news_enabled: boolean
+  branches: Record<string, BranchCatalystEntry>
+}
+
+export interface SealSequenceItem {
+  symbol: string
+  name: string
+  first_seal_time: string
+  open_board_count: number | null
+  is_broken: boolean
+}
+
+export type CoreRecent5dRow = [string, number | null, number | null, number | null, number]
+
+export interface ScorecardStageVerdict {
+  verdict: string | null
+  verdict_tag: string
+  d1: ScorecardVerdictStatus
+  d3: ScorecardVerdictStatus
+}
+
+export interface ScorecardBranchVerdict {
+  sector_id: string
+  sector_name: string
+  tag: string
+  d1: ScorecardVerdictStatus
+  d3: ScorecardVerdictStatus
+}
+
+export interface ScorecardCoreVerdict {
+  symbol: string
+  polarity: StockWarningPolarity | string
+  d1: ScorecardVerdictStatus
+}
+
+export interface ScorecardCitedMemory {
+  card_id: string
+  revision: number
+}
+
+export interface RecapDayScorecard {
+  d1_due_date: string
+  d3_due_date: string
+  cited_memories?: Partial<Record<StageId, ScorecardCitedMemory[]>>
+  stages: {
+    index_style?: ScorecardStageVerdict | null
+    abnormal_ecology?: ScorecardStageVerdict | null
+    branch_verdict?: ScorecardBranchVerdict[]
+    core_expectation?: ScorecardCoreVerdict[]
+  }
+}
+
+export interface PreviousScorecardDay {
+  recap_date: string
+  index_style?: ScorecardStageVerdict | null
+  abnormal_ecology?: ScorecardStageVerdict | null
+  branch_verdict?: ScorecardBranchVerdict[]
+  core_expectation?: ScorecardCoreVerdict[]
+}
+
+export interface PreviousScorecardSlice {
+  available: boolean
+  recent_days: PreviousScorecardDay[]
 }
 
 export interface RecapStageResult {
@@ -267,7 +391,7 @@ export interface RecapPipelineArchive {
 }
 
 export type RecapPipelineArchiveResponse =
-  | { status: 'ok'; archive: RecapPipelineArchive }
+  | { status: 'ok'; archive: RecapPipelineArchive; scorecard?: RecapDayScorecard | null }
   | { status: 'not_run'; date: string }
 
 export type RecapPipelineBadgeTone = 'positive' | 'warning' | 'danger' | 'neutral'
@@ -276,6 +400,9 @@ export interface RecapPipelineBadge {
   tag: string
   reason: string
   tone: RecapPipelineBadgeTone
+  polarity?: StockWarningPolarity
+  sector_id?: string
+  sector_name?: string
   stage: StageId
   stale_upstream: boolean
 }

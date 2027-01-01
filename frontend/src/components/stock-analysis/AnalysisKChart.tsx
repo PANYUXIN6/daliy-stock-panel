@@ -1,7 +1,32 @@
 import { useEffect, useRef, useMemo, useState } from 'react'
 import { chartTheme, getTheme, useTheme } from '@/lib/theme'
-import * as echarts from 'echarts'
-import type { ECharts, EChartsOption } from 'echarts'
+import * as echarts from 'echarts/core'
+import { CandlestickChart, BarChart, LineChart, CustomChart } from 'echarts/charts'
+import {
+  GridComponent,
+  TooltipComponent,
+  AxisPointerComponent,
+  DataZoomComponent,
+  MarkPointComponent,
+  MarkAreaComponent,
+} from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+import type { ECharts } from 'echarts/core'
+import type { EChartsOption } from 'echarts'
+
+echarts.use([
+  CandlestickChart,
+  BarChart,
+  LineChart,
+  CustomChart,
+  GridComponent,
+  TooltipComponent,
+  AxisPointerComponent,
+  DataZoomComponent,
+  MarkPointComponent,
+  MarkAreaComponent,
+  CanvasRenderer,
+])
 import type { KlineRow, LevelSeries } from '@/lib/api'
 import { buildBullBearLineSeries, BULL_BEAR_UP, BULL_BEAR_DOWN } from '@/lib/bullBearLine'
 

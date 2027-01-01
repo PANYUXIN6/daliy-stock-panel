@@ -55,8 +55,19 @@ export const marketEndpoints = {
     request<EarningsBreakoutResponse>(`/api/kline/earnings-breakout?symbol=${encodeURIComponent(symbol)}&start_date=${range.start}&end_date=${range.end}`, { signal, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS }),
   klineGaps: (symbol: string, end: string, signal?: AbortSignal) =>
     request<PriceGapsResponse>(`/api/kline/gaps?symbol=${encodeURIComponent(symbol)}&end_date=${end}`, { signal, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS }),
-  klineBoxes: (symbol: string, period: KlinePeriod, range: { start: string; end: string }, signal?: AbortSignal) =>
-    request<BoxOscillationResponse>(`/api/kline/boxes?symbol=${encodeURIComponent(symbol)}&period=${period}&start_date=${range.start}&end_date=${range.end}`, { signal, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS }),
+  klineBoxes: (
+    symbol: string,
+    period: KlinePeriod,
+    range: { start: string; end: string },
+    signal?: AbortSignal,
+    options?: { include_rows?: boolean },
+  ) => {
+    const includeRows = options?.include_rows != null ? `&include_rows=${options.include_rows}` : ''
+    return request<BoxOscillationResponse>(
+      `/api/kline/boxes?symbol=${encodeURIComponent(symbol)}&period=${period}&start_date=${range.start}&end_date=${range.end}${includeRows}`,
+      { signal, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS },
+    )
+  },
   klineDailyLatest: (symbol: string, signal?: AbortSignal) =>
     request<KlineDailyLatestResponse>(
       `/api/kline/daily/latest?symbol=${encodeURIComponent(symbol)}`,

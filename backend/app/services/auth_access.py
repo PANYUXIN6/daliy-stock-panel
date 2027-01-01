@@ -105,7 +105,18 @@ class AuthMiddleware:
             if message["type"] == "http.response.start":
                 response_started = True
                 headers = MutableHeaders(scope=message)
-                headers["Cache-Control"] = "no-store"
+                existing = headers.get("Cache-Control", "")
+                directives = {
+                    part.strip().lower() for part in existing.split(",") if part.strip()
+                }
+                if "no-transform" in directives:
+                    parts = ["no-store"]
+                    if "no-cache" in directives:
+                        parts.append("no-cache")
+                    parts.append("no-transform")
+                    headers["Cache-Control"] = ", ".join(parts)
+                else:
+                    headers["Cache-Control"] = "no-store"
             await original_send(message)
 
         request = Request(scope, receive)

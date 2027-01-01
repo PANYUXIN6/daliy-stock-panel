@@ -190,8 +190,16 @@ def _refresh_repair_dependents(repo, entries: list[dict], assets: set[str], emit
         repo.invalidate_enriched_asset("stock")
         repo.invalidate_enriched_asset("etf")
         ScreenerService.clear_history_cache()
+        from app.services.index_quotes_fallback import invalidate_index_fallback_cache
+        from app.services.index_wave_regime import invalidate_index_wave_cache
+
+        invalidate_index_fallback_cache()
+        invalidate_index_wave_cache()
     market_assets = assets & {"stock", "index"}
     if market_assets:
+        from app.api.overview import invalidate_overview_cache
+
+        invalidate_overview_cache()
         start = min(date.fromisoformat(e["day"]) for e in entries if e["asset_type"] in market_assets)
         _refresh_market_statistics(repo, start, emit, with_mainline="stock" in assets)
 

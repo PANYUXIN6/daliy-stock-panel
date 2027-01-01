@@ -147,7 +147,8 @@ def closing(tmp_path, monkeypatch):
             "complete": True, "symbols": list(controls.symbols), "memberships": [],
         })
 
-    def commit_classification(prepared, data_dir):
+    def commit_classification(prepared, data_dir, **kwargs):
+        assert kwargs.get("target_day") == DAY
         if prepared.config.id == "ext_gn_ths":
             steps.append("classifications")
         return 2
@@ -731,7 +732,12 @@ async def test_evening_after_job_triggers_admin_recap_pipeline_idempotently(tmp_
             "key_points": ["要点"],
             "cited_memory_ids": [],
         }
-        if stage == "branch_verdict":
+        if stage == "index_style":
+            payload["direction_bias"] = "bullish"
+        elif stage == "abnormal_ecology":
+            payload["regime_preference"] = "multi_wave"
+            payload["benchmark_symbols"] = []
+        elif stage == "branch_verdict":
             payload["branch_verdicts"] = []
         elif stage == "core_expectation":
             payload["stock_warnings"] = []

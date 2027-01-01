@@ -6,7 +6,7 @@ import math
 import os
 import sqlite3
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -50,16 +50,25 @@ def _prepare_tracking(path):
     with _database(path) as db:
         if db is not None:
             return
-    # Collector 的唯一写入槽串行迁移。已有保留文件时拒绝覆盖。
+    # Collector 的唯一写入槽串行迁移。保留符号链接防护，清理伴生 WAL/SHM 后原子覆盖旧备份。
     legacy = path.with_name("tracking.legacy.sqlite3")
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as previous:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as previous:
         if previous.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
             policy = previous.execute("SELECT value FROM meta WHERE key='selection_policy'").fetchone()
             if policy and isinstance(policy[0], str) and policy[0].startswith("mainline-track-"):
                 legacy = path.with_name(f"tracking.{policy[0]}.sqlite3")
-    if legacy.exists() or legacy.is_symlink():
-        raise ValueError("历史跟踪库已存在，保留两份文件")
-    os.rename(path, legacy)
+    if legacy.is_symlink():
+        raise ValueError("历史跟踪库路径不能是符号链接")
+    for companion in (
+        Path(f"{path}-wal"),
+        Path(f"{path}-shm"),
+        Path(f"{legacy}-wal"),
+        Path(f"{legacy}-shm"),
+    ):
+        if companion.is_symlink():
+            raise ValueError("跟踪库伴生文件不能是符号链接")
+        companion.unlink(missing_ok=True)
+    os.replace(path, legacy)
 
 
 @contextmanager

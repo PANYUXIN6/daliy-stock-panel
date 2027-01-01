@@ -1,5 +1,6 @@
 """与正式归档物理隔离的晚报历史回放。"""
 
+from contextlib import suppress
 from datetime import date
 from statistics import median
 
@@ -21,7 +22,8 @@ from app.services.evening_report_replay_coverage import (
 from app.services.evening_report_rules import SELECTION_POLICY_VERSION, finite
 from app.services.evening_report_store import EveningReportStore, atomic_json, read_json
 from app.services.evening_report_wave import WINDOW
-from app.services.ext_presets import get_preset
+from app.services.ext_data import clone_ext_config
+from app.services.ext_presets import backfill_timeseries_from_readiness, get_preset
 from app.services.limit_up_micro import attach_limit_up_signals
 from app.services.market_sentiment import cohort_performance
 from app.services.postmarket import read_suspensions
@@ -64,6 +66,15 @@ def sandbox_path(root, day):
     return path
 
 
+def _memberships_from_frame(frame: pl.DataFrame, field: str, kind: str) -> list[dict]:
+    return [
+        {"symbol": symbol, "sector_id": label, "sector_name": label, "source": kind}
+        for symbol, labels in frame.select("symbol", field).iter_rows()
+        for label in (labels or "").split(";")
+        if label
+    ]
+
+
 def _classifications(reader):
     result = []
     for kind, preset, field in [
@@ -75,14 +86,78 @@ def _classifications(reader):
             if kind == "concept":
                 raise DailyCoverageError("缺少当前概念快照，无法回放")
             continue
-        memberships = [
-            {"symbol": symbol, "sector_id": label, "sector_name": label, "source": kind}
-            for symbol, labels in frame.select("symbol", field).iter_rows()
-            for label in (labels or "").split(";")
-            if label
-        ]
-        result.append({"kind": kind, "source": kind, "memberships": memberships})
+        result.append({"kind": kind, "source": kind, "memberships": _memberships_from_frame(frame, field, kind)})
     return result
+
+
+def _industry_for_day(reader, target_day: date, readiness: dict | None) -> dict | None:
+    preset = get_preset("ext_hy_ths")
+    if preset is not None:
+        ts_frame, _ = reader.classification_with_date(
+            clone_ext_config(preset, mode="timeseries"), "所属同花顺行业", target_day,
+        )
+        if not ts_frame.is_empty():
+            return {"kind": "industry", "source": "industry", "memberships": _memberships_from_frame(ts_frame, "所属同花顺行业", "industry")}
+    if isinstance(readiness, dict) and readiness.get("complete") is True:
+        for item in readiness.get("classifications") or ():
+            if isinstance(item, dict) and item.get("kind") == "industry" and isinstance(item.get("memberships"), list):
+                return item
+    if preset is not None:
+        snap_frame = reader.classification(preset, "所属同花顺行业", cn_today())
+        if not snap_frame.is_empty():
+            return {"kind": "industry", "source": "industry", "memberships": _memberships_from_frame(snap_frame, "所属同花顺行业", "industry")}
+    return None
+
+
+def _classifications_for_day(
+    reader,
+    target_day: date,
+    *,
+    readiness: dict | None = None,
+) -> tuple[list[dict], str, str | None]:
+    """按严格三层优先级解析目标交易日点时概念：
+    ① 当日精确 timeseries 分区或 complete==True readiness -> point_in_time
+    ② 早于当日的历史 timeseries 分区 -> point_in_time_lagged
+    ③ 无历史分区回退顶层快照 -> current_fallback
+    """
+    concept_preset = get_preset("ext_gn_ths")
+    ts_frame = pl.DataFrame()
+    ts_date: date | None = None
+    if concept_preset is not None:
+        ts_frame, ts_date = reader.classification_with_date(
+            clone_ext_config(concept_preset, mode="timeseries"), "所属概念", target_day,
+        )
+    if not ts_frame.is_empty() and ts_date == target_day:
+        result = [{"kind": "concept", "source": "concept", "memberships": _memberships_from_frame(ts_frame, "所属概念", "concept")}]
+        ind = _industry_for_day(reader, target_day, readiness)
+        if ind is not None:
+            result.append(ind)
+        return result, "point_in_time", target_day.isoformat()
+
+    ready = readiness
+    if ready is None:
+        ready = EveningReportStore(reader.data_dir).readiness(target_day.isoformat())
+    if isinstance(ready, dict) and ready.get("complete") is True:
+        ready_cls = [
+            item for item in (ready.get("classifications") or ())
+            if isinstance(item, dict) and isinstance(item.get("memberships"), list)
+        ]
+        concept_item = next((c for c in ready_cls if c.get("kind") == "concept"), None)
+        if concept_item is not None:
+            result = [concept_item]
+            ind_item = next((c for c in ready_cls if c.get("kind") == "industry"), None) or _industry_for_day(reader, target_day, ready)
+            if ind_item is not None:
+                result.append(ind_item)
+            return result, "point_in_time", target_day.isoformat()
+
+    if not ts_frame.is_empty() and ts_date is not None and ts_date < target_day:
+        result = [{"kind": "concept", "source": "concept", "memberships": _memberships_from_frame(ts_frame, "所属概念", "concept")}]
+        ind = _industry_for_day(reader, target_day, ready)
+        if ind is not None:
+            result.append(ind)
+        return result, "point_in_time_lagged", ts_date.isoformat()
+
+    return _classifications(reader), "current_fallback", None
 
 
 def _day_coverage(root, reader, target, metadata, original):
@@ -455,13 +530,14 @@ def _backfill_high_low_switch_fields(
 
 def replay(repo, start: date, end: date, progress):
     root = repo.store.data_dir
+    with suppress(Exception):  # 近端回填失败不阻断回放
+        backfill_timeseries_from_readiness(root)
     reader = SectorReviewReader(root)
     calendar = calendar_status(root)
     days = calendar.get("days", [])
     selected = [d for d in days if start.isoformat() <= d <= end.isoformat()]
     if not selected:
         raise ValueError("区间内没有已确认交易日")
-    classifications = _classifications(reader)
     instruments = root / "instruments" / "instruments.parquet"
     metadata = pl.read_parquet(instruments).to_dicts() if instruments.is_file() else []
     markets = {str(r["date"]): r for r in regime_builder.load_regime_history(root).to_dicts()}
@@ -491,6 +567,8 @@ def replay(repo, start: date, end: date, progress):
             except DailyCoverageError:
                 rechecked[day] = None
     completed = 0
+    exact_pit_days = lagged_pit_days = fallback_days = 0
+    pit_dates: list[str] = []
     for i, day in enumerate(selected):
         pos = first + i
 
@@ -504,6 +582,9 @@ def replay(repo, start: date, end: date, progress):
             if pos < 26:
                 raise DailyCoverageError("题材强度所需市场交易日历不足 27 日")
             original = store.readiness(day) or {}
+            classifications, concept_source, concept_snapshot_date = _classifications_for_day(
+                reader, target, readiness=original,
+            )
             members = original.get("metadata") or metadata
             active, halted, coverage, proofs = _day_coverage(root, reader, target, members, original)
             lu_median_20d = _causal_limit_up_median_20d(
@@ -553,6 +634,8 @@ def replay(repo, start: date, end: date, progress):
             coverage["theme_members"] = report["audit"]["branch_coverage"]
             snapshot.update(
                 status="complete",
+                concept_source=concept_source,
+                concept_snapshot_date=concept_snapshot_date,
                 coverage=coverage,
                 history_gaps=history_gaps,
                 price_gaps=price_gaps,
@@ -569,6 +652,14 @@ def replay(repo, start: date, end: date, progress):
                 ],
                 records=[compact_sample(r) for r in report["records"] if r["selected"]],
             )
+            if concept_source == "point_in_time":
+                exact_pit_days += 1
+                pit_dates.append(concept_snapshot_date or day)
+            elif concept_source == "point_in_time_lagged":
+                lagged_pit_days += 1
+                pit_dates.append(concept_snapshot_date or day)
+            else:
+                fallback_days += 1
             completed += 1
             del report, inputs
         except DailyCoverageError as exc:
@@ -582,6 +673,12 @@ def replay(repo, start: date, end: date, progress):
         "start": selected[0],
         "end": selected[-1],
         "notice": NOTICE,
+        "concept_coverage": {
+            "exact_pit_days": exact_pit_days,
+            "lagged_pit_days": lagged_pit_days,
+            "fallback_days": fallback_days,
+            "first_pit_date": min(pit_dates) if pit_dates else None,
+        },
         "unavailable": {d: reason for d, reason in issues.items() if d >= selected[0]},
         "warmup_unavailable": {d: reason for d, reason in issues.items() if d < selected[0]},
     }

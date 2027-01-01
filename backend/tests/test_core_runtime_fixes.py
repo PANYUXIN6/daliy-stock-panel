@@ -404,13 +404,14 @@ def test_job_store_max_jobs_eviction_protects_today_and_outcome_cancelled(tmp_pa
     default_store = JobStore(store_dir=tmp_path / "default", recover=False)
     assert default_store._max_jobs == 200
 
-    # 按 created_at_ns 淘汰且保护当日记录
+    # 按 created_at_ns 淘汰且保护当日记录（固定北京时间当日，避免 UTC runner 跨 16:00Z 漂移）
+    monkeypatch.setattr("app.market_time.cn_today", lambda: date(2026, 8, 14))
     store = JobStore(max_jobs=3, store_dir=tmp_path / "evict", recover=False)
     old_a = tmp_path / "evict" / "old_a.json"
     old_b = tmp_path / "evict" / "old_b.json"
     today_c = tmp_path / "evict" / "today_c.json"
-    yesterday_iso = (datetime.now().astimezone() - timedelta(days=2)).strftime("%Y-%m-%dT08:00:00Z")
-    today_iso = datetime.now().astimezone().strftime("%Y-%m-%dT08:00:00Z")
+    yesterday_iso = "2026-08-12T08:00:00Z"
+    today_iso = "2026-08-14T08:00:00Z"
     old_a.write_text(json.dumps({"id": "old_a", "created_at_ns": 100, "started_at": yesterday_iso, "status": "succeeded"}))
     old_b.write_text(json.dumps({"id": "old_b", "created_at_ns": 200, "started_at": yesterday_iso, "status": "succeeded"}))
     today_c.write_text(json.dumps({"id": "today_c", "created_at_ns": 50, "started_at": today_iso, "status": "succeeded"}))

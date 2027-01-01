@@ -273,6 +273,528 @@ describe('PipelineStageCard', () => {
       await act(async () => root.unmount())
     }
   })
+
+  it('renders D+1/D+3 scorecard badges and Stage 3 three-state news_catalyst & seal_sequence', async () => {
+    const stage3Data: PipelineStageRuntime = {
+      ...sampleStageData,
+      data_slice: {
+        top_branches: [
+          {
+            sector_id: 's1',
+            sector_name: '商业航天',
+            seal_sequence: [
+              { symbol: '000001.SZ', name: '航天一哥', first_seal_time: '09:31:00', open_board_count: 0, is_broken: false },
+            ],
+            prev_seal_sequence: [
+              { symbol: '000002.SZ', name: '旧龙', first_seal_time: '09:40:00', open_board_count: 2, is_broken: true },
+            ],
+          },
+          {
+            sector_id: 's2',
+            sector_name: '人形机器人',
+            seal_sequence: [],
+            prev_seal_sequence: null,
+          },
+          {
+            sector_id: 's3',
+            sector_name: '固态电池',
+            seal_sequence: [],
+            prev_seal_sequence: [],
+          },
+        ],
+        news_catalyst: {
+          coverage_status: 'partial',
+          ext_news_enabled: true,
+          branches: {
+            s1: {
+              status: 'has_items',
+              covered_leaders: 3,
+              total_leaders: 3,
+              items: [{
+                symbol: '000001.SZ',
+                name: '航天一哥',
+                title: '签订重大火箭发射合同',
+                category: 'business_catalyst',
+                published_date: '2026-10-08',
+                source: 'cninfo',
+              }],
+            },
+            s2: {
+              status: 'no_recent_material_announcement',
+              covered_leaders: 3,
+              total_leaders: 3,
+              items: [],
+            },
+            s3: {
+              status: 'fetch_unavailable',
+              covered_leaders: 1,
+              total_leaders: 3,
+              items: [],
+            },
+          },
+        },
+      },
+    }
+    const scorecard = {
+      d1_due_date: '2026-10-09',
+      d3_due_date: '2026-10-13',
+      stages: {
+        index_style: { verdict: 'bullish', verdict_tag: '看多', d1: 'hit' as const, d3: 'pending' as const },
+        branch_verdict: [
+          { sector_id: 's1', sector_name: '商业航天', tag: '主线证伪降级轮动', d1: 'hit' as const, d3: 'miss' as const },
+        ],
+      },
+    }
+
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="branch_verdict"
+          data={stage3Data}
+          scorecard={scorecard}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={false}
+          isRunningAny={false}
+          auditExpanded={true}
+        />,
+      ))
+      expect(host.querySelector('[data-scorecard-badge="branch_verdict-D+1"]')?.textContent).toContain('已验证命中')
+      expect(host.querySelector('[data-scorecard-badge="branch_verdict-D+3"]')?.textContent).toContain('事后证伪')
+      // 三态公告催化明确区分
+      const catEl = host.querySelector('[data-stage3-catalysts]')!
+      expect(catEl.textContent).toContain('签订重大火箭发射合同')
+      expect(catEl.textContent).toContain('近5日无重要公告')
+      expect(catEl.textContent).toContain('公告抓取不可用（1/3 · 非无公告）')
+      expect(catEl.textContent).toContain('含扩展快讯')
+      // 当日 vs 前日首封时序
+      const sealEl = host.querySelector('[data-stage3-seal-sequence]')!
+      expect(sealEl.textContent).toContain('09:31:00')
+      expect(sealEl.textContent).toContain('航天一哥')
+      expect(sealEl.textContent).toContain('旧龙')
+      expect(sealEl.textContent).toContain('炸板')
+      expect(sealEl.textContent).toContain('封板时序缺失')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+
+  it('attributes frozen scorecard to original verdict instead of mismatched Stage 1 & Stage 2 reruns', async () => {
+    const scorecard = {
+      d1_due_date: '2026-10-09',
+      d3_due_date: '2026-10-13',
+      stages: {
+        index_style: { verdict: 'bullish', verdict_tag: '偏多', d1: 'hit' as const, d3: 'pending' as const },
+        abnormal_ecology: { verdict: 'multi_wave', verdict_tag: '进异动多波', d1: 'hit' as const, d3: 'hit' as const },
+      },
+    }
+    const stage1Rerun: PipelineStageRuntime = {
+      ...sampleStageData,
+      stale_upstream: false,
+      output: {
+        stage: 'index_style',
+        direction_bias: 'defensive_bearish',
+        verdict_tag: '偏空',
+        summary_80c: '重跑后指数转弱，采取防御策略',
+        key_points: ['收缩仓位'],
+        cited_memory_ids: [],
+      },
+    }
+    const stage2Rerun: PipelineStageRuntime = {
+      ...sampleStageData,
+      stale_upstream: false,
+      output: {
+        stage: 'abnormal_ecology',
+        regime_preference: 'contracting',
+        verdict_tag: '生态收缩退潮',
+        summary_80c: '重跑后异动生态确认退潮',
+        key_points: ['规避高位接力'],
+        cited_memory_ids: [],
+      },
+    }
+
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="index_style"
+          data={stage1Rerun}
+          scorecard={scorecard}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={false}
+          isRunningAny={false}
+        />,
+      ))
+      expect(host.textContent).toContain('偏空')
+      expect(host.querySelector('[data-scorecard-badge]')).toBeNull()
+      const s1Mismatch = host.querySelector('[data-scorecard-mismatch="index_style"]')
+      expect(s1Mismatch?.textContent).toContain('原冻结「偏多」')
+      expect(s1Mismatch?.textContent).toContain('D+1 已验证命中')
+      expect(s1Mismatch?.textContent).toContain('当前重跑已变更')
+
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="abnormal_ecology"
+          data={stage2Rerun}
+          scorecard={scorecard}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={false}
+          isRunningAny={false}
+        />,
+      ))
+      expect(host.textContent).toContain('生态收缩退潮')
+      expect(host.querySelector('[data-scorecard-badge]')).toBeNull()
+      const s2Mismatch = host.querySelector('[data-scorecard-mismatch="abnormal_ecology"]')
+      expect(s2Mismatch?.textContent).toContain('原冻结「进异动多波」')
+      expect(s2Mismatch?.textContent).toContain('D+1 已验证命中')
+      expect(s2Mismatch?.textContent).toContain('当前重跑已变更')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+
+  it('hides stale hit badges when Stage 3 branch tag or Stage 4 stock polarity flips on rerun', async () => {
+    const scorecard = {
+      d1_due_date: '2026-10-09',
+      d3_due_date: '2026-10-13',
+      stages: {
+        branch_verdict: [
+          { sector_id: 's1', sector_name: '商业航天', tag: '真主线扩张', d1: 'hit' as const, d3: 'hit' as const },
+          { sector_id: 's2', sector_name: '算力租赁', tag: '一波流套利', d1: 'miss' as const, d3: 'neutral' as const },
+        ],
+        core_expectation: [
+          { symbol: '000001.SZ', polarity: 'positive_karwei' as const, d1: 'hit' as const },
+          { symbol: '000002.SZ', polarity: 'negative_warning' as const, d1: 'miss' as const },
+        ],
+      },
+    }
+    const stage3Rerun: PipelineStageRuntime = {
+      ...sampleStageData,
+      stale_upstream: false,
+      output: {
+        stage: 'branch_verdict',
+        verdict_tag: '轮动套利为主',
+        summary_80c: '商业航天重跑后改判一波流套利',
+        key_points: ['控制追高节奏'],
+        cited_memory_ids: [],
+        branch_verdicts: [
+          { sector_id: 's1', sector_name: '商业航天', tag: '一波流套利', reason: '承接不足改判一波流' },
+          { sector_id: 's2', sector_name: '算力租赁', tag: '一波流套利', reason: '维持原判断' },
+        ],
+      },
+    }
+    const stage4Rerun: PipelineStageRuntime = {
+      ...sampleStageData,
+      stale_upstream: false,
+      output: {
+        stage: 'core_expectation',
+        verdict_tag: '核心分歧转预警',
+        summary_80c: '000001.SZ 重跑后由正向卡位转为负向预警',
+        key_points: ['高位兑现压力上升'],
+        cited_memory_ids: [],
+        stock_warnings: [
+          { symbol: '000001.SZ', name: '航天一哥', polarity: 'negative_warning', tag: '高位分歧预警', reason: '尾盘炸板转弱' },
+          { symbol: '000002.SZ', name: '旧龙二号', polarity: 'negative_warning', tag: '弱转弱预警', reason: '维持负向预警' },
+        ],
+      },
+    }
+
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="branch_verdict"
+          data={stage3Rerun}
+          scorecard={scorecard}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={false}
+          isRunningAny={false}
+        />,
+      ))
+      expect(host.querySelector('[data-scorecard-badge]')).toBeNull()
+      expect(host.querySelector('[data-scorecard-mismatch="branch_verdict"]')?.textContent).toContain('1/2 项仍一致')
+      const s1Card = host.querySelector('[data-branch-verdict="s1"]')!
+      expect(s1Card.querySelector('[data-branch-scorecard-badge]')).toBeNull()
+      expect(s1Card.textContent).not.toContain('已验证命中')
+      expect(s1Card.querySelector('[data-branch-scorecard-mismatch="s1"]')?.textContent).toContain('原冻结「真主线扩张」已变更')
+      const s2Card = host.querySelector('[data-branch-verdict="s2"]')!
+      expect(s2Card.querySelector('[data-branch-scorecard-badge="s2-D+1"]')?.textContent).toContain('事后证伪')
+
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="core_expectation"
+          data={stage4Rerun}
+          scorecard={scorecard}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={false}
+          isRunningAny={false}
+        />,
+      ))
+      expect(host.querySelector('[data-scorecard-badge]')).toBeNull()
+      expect(host.querySelector('[data-scorecard-mismatch="core_expectation"]')?.textContent).toContain('1/2 项仍一致')
+      const st1Card = host.querySelector('[data-core-warning="000001.SZ"]')!
+      expect(st1Card.querySelector('[data-core-scorecard-badge]')).toBeNull()
+      expect(st1Card.textContent).not.toContain('已验证命中')
+      expect(st1Card.querySelector('[data-core-scorecard-mismatch="000001.SZ"]')?.textContent).toContain('原冻结「正向卡位」已变更')
+      const st2Card = host.querySelector('[data-core-warning="000002.SZ"]')!
+      expect(st2Card.querySelector('[data-core-scorecard-badge="000002.SZ-D+1"]')?.textContent).toContain('事后证伪')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+
+  it('renders normal D+1/D+3 badges when all 4 stages match frozen scorecard and handles legacy null enums gracefully', async () => {
+    const scorecard = {
+      d1_due_date: '2026-10-09',
+      d3_due_date: '2026-10-13',
+      stages: {
+        index_style: { verdict: 'bullish', verdict_tag: '偏多', d1: 'hit' as const, d3: 'pending' as const },
+        abnormal_ecology: { verdict: 'multi_wave', verdict_tag: '进异动多波', d1: 'hit' as const, d3: 'miss' as const },
+        branch_verdict: [
+          { sector_id: 's1', sector_name: '商业航天', tag: '真主线扩张', d1: 'hit' as const, d3: 'hit' as const },
+        ],
+        core_expectation: [
+          { symbol: '000001.SZ', polarity: 'positive_karwei' as const, d1: 'hit' as const },
+        ],
+      },
+    }
+    const cases: Array<{ stage: 'index_style' | 'abnormal_ecology' | 'branch_verdict' | 'core_expectation'; output: PipelineStageRuntime['output']; expectD3?: string }> = [
+      {
+        stage: 'index_style',
+        output: { stage: 'index_style', direction_bias: 'bullish', verdict_tag: '偏多', summary_80c: 'ok', key_points: [], cited_memory_ids: [] },
+        expectD3: '待到期',
+      },
+      {
+        stage: 'abnormal_ecology',
+        output: { stage: 'abnormal_ecology', regime_preference: 'multi_wave', verdict_tag: '进异动多波', summary_80c: 'ok', key_points: [], cited_memory_ids: [] },
+        expectD3: '事后证伪',
+      },
+      {
+        stage: 'branch_verdict',
+        output: {
+          stage: 'branch_verdict',
+          verdict_tag: '真主线扩张',
+          summary_80c: 'ok',
+          key_points: [],
+          cited_memory_ids: [],
+          branch_verdicts: [{ sector_id: 's1', sector_name: '商业航天', tag: '真主线扩张', reason: '一致' }],
+        },
+        expectD3: '已验证命中',
+      },
+      {
+        stage: 'core_expectation',
+        output: {
+          stage: 'core_expectation',
+          verdict_tag: '核心卡位',
+          summary_80c: 'ok',
+          key_points: [],
+          cited_memory_ids: [],
+          stock_warnings: [{ symbol: '000001.SZ', name: '航天一哥', polarity: 'positive_karwei', tag: '核心卡位', reason: '一致' }],
+        },
+      },
+    ]
+
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      for (const tc of cases) {
+        await act(async () => root.render(
+          <PipelineStageCard
+            stage={tc.stage}
+            data={{ ...sampleStageData, stale_upstream: false, output: tc.output }}
+            scorecard={scorecard}
+            isAdmin={false}
+            aiAvailable={true}
+            canRerun={false}
+            isRunningAny={false}
+          />,
+        ))
+        expect(host.querySelector('[data-scorecard-mismatch]')).toBeNull()
+        expect(host.querySelector(`[data-scorecard-badge="${tc.stage}-D+1"]`)?.textContent).toContain('已验证命中')
+        if (tc.expectD3) {
+          expect(host.querySelector(`[data-scorecard-badge="${tc.stage}-D+3"]`)?.textContent).toContain(tc.expectD3)
+        }
+      }
+
+      // 旧归档缺失 direction_bias / regime_preference 时优雅降级不崩溃
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="index_style"
+          data={{
+            ...sampleStageData,
+            stale_upstream: false,
+            output: { stage: 'index_style', direction_bias: null, verdict_tag: '偏多', summary_80c: 'legacy', key_points: [], cited_memory_ids: [] },
+          }}
+          scorecard={scorecard}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={false}
+          isRunningAny={false}
+        />,
+      ))
+      expect(host.querySelector('[data-scorecard-badge="index_style-D+1"]')?.textContent).toContain('已验证命中')
+      expect(host.querySelector('[data-scorecard-mismatch]')).toBeNull()
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+
+  it('suppresses stage-level hit badge when Stage 4 rerun adds a new stock while keeping item-level matching exact', async () => {
+    const scorecard = {
+      d1_due_date: '2026-10-09',
+      d3_due_date: '2026-10-13',
+      stages: {
+        core_expectation: [
+          { symbol: '000001.SZ', polarity: 'negative_warning' as const, d1: 'hit' as const },
+        ],
+      },
+    }
+    const stage4WithAddedStock: PipelineStageRuntime = {
+      ...sampleStageData,
+      stale_upstream: false,
+      output: {
+        stage: 'core_expectation',
+        verdict_tag: '双标的负向预警',
+        summary_80c: '重跑保留甲并新增乙的负向预警',
+        key_points: ['甲延续弱势', '新增乙高位兑现风险'],
+        cited_memory_ids: [],
+        stock_warnings: [
+          { symbol: '000001.SZ', name: '甲', polarity: 'negative_warning', tag: '高位分歧预警', reason: '原冻结标的' },
+          { symbol: '000002.SZ', name: '乙', polarity: 'negative_warning', tag: '补跌风险预警', reason: '重跑新增标的' },
+        ],
+      },
+    }
+
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="core_expectation"
+          data={stage4WithAddedStock}
+          scorecard={scorecard}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={false}
+          isRunningAny={false}
+        />,
+      ))
+      expect(host.querySelector('[data-scorecard-badge]')).toBeNull()
+      const mismatch = host.querySelector('[data-scorecard-mismatch="core_expectation"]')
+      expect(mismatch?.textContent).toContain('原冻结名单（1 只）')
+      expect(mismatch?.textContent).toContain('D+1 已验证命中')
+      expect(mismatch?.textContent).toContain('重跑名单已变更')
+
+      const stockA = host.querySelector('[data-core-warning="000001.SZ"]')!
+      expect(stockA.querySelector('[data-core-scorecard-badge="000001.SZ-D+1"]')?.textContent).toContain('已验证命中')
+      expect(stockA.querySelector('[data-core-scorecard-mismatch]')).toBeNull()
+
+      const stockB = host.querySelector('[data-core-warning="000002.SZ"]')!
+      expect(stockB.querySelector('[data-core-scorecard-badge]')).toBeNull()
+      expect(stockB.querySelector('[data-core-scorecard-mismatch]')).toBeNull()
+      expect(stockB.textContent).not.toContain('已验证命中')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
+
+  it('suppresses stage-level hit badge when Stage 3 rerun adds a new branch while keeping exact-match sets intact', async () => {
+    const scorecard = {
+      d1_due_date: '2026-10-09',
+      d3_due_date: '2026-10-13',
+      stages: {
+        branch_verdict: [
+          { sector_id: 'b_a', sector_name: 'Branch A', tag: '真主线扩张', d1: 'hit' as const, d3: 'hit' as const },
+        ],
+      },
+    }
+    const stage3WithAddedBranch: PipelineStageRuntime = {
+      ...sampleStageData,
+      stale_upstream: false,
+      output: {
+        stage: 'branch_verdict',
+        verdict_tag: '主线与套利并存',
+        summary_80c: '重跑保留 Branch A 并新增 Branch B',
+        key_points: ['Branch A 延续扩张', '新增 Branch B 套利观察'],
+        cited_memory_ids: [],
+        branch_verdicts: [
+          { sector_id: 'b_a', sector_name: 'Branch A', tag: '真主线扩张', reason: '原冻结分支' },
+          { sector_id: 'b_b', sector_name: 'Branch B', tag: '一波流套利', reason: '重跑新增分支' },
+        ],
+      },
+    }
+    const stage3ExactMatch: PipelineStageRuntime = {
+      ...sampleStageData,
+      stale_upstream: false,
+      output: {
+        stage: 'branch_verdict',
+        verdict_tag: '真主线扩张',
+        summary_80c: '与冻结分支名单完全一致',
+        key_points: ['Branch A 维持原判'],
+        cited_memory_ids: [],
+        branch_verdicts: [
+          { sector_id: 'b_a', sector_name: 'Branch A', tag: '真主线扩张', reason: '原冻结分支' },
+        ],
+      },
+    }
+
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="branch_verdict"
+          data={stage3WithAddedBranch}
+          scorecard={scorecard}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={false}
+          isRunningAny={false}
+        />,
+      ))
+      expect(host.querySelector('[data-scorecard-badge]')).toBeNull()
+      const mismatch = host.querySelector('[data-scorecard-mismatch="branch_verdict"]')
+      expect(mismatch?.textContent).toContain('原冻结分支（1 个）')
+      expect(mismatch?.textContent).toContain('D+1 已验证命中')
+      expect(mismatch?.textContent).toContain('重跑名单已变更')
+
+      const branchA = host.querySelector('[data-branch-verdict="b_a"]')!
+      expect(branchA.querySelector('[data-branch-scorecard-badge="b_a-D+1"]')?.textContent).toContain('已验证命中')
+      expect(branchA.querySelector('[data-branch-scorecard-badge="b_a-D+3"]')?.textContent).toContain('已验证命中')
+      expect(branchA.querySelector('[data-branch-scorecard-mismatch]')).toBeNull()
+
+      const branchB = host.querySelector('[data-branch-verdict="b_b"]')!
+      expect(branchB.querySelector('[data-branch-scorecard-badge]')).toBeNull()
+      expect(branchB.querySelector('[data-branch-scorecard-mismatch]')).toBeNull()
+      expect(branchB.textContent).not.toContain('已验证命中')
+
+      // 名单与方向完全一致时正常展示整步核销徽章
+      await act(async () => root.render(
+        <PipelineStageCard
+          stage="branch_verdict"
+          data={stage3ExactMatch}
+          scorecard={scorecard}
+          isAdmin={false}
+          aiAvailable={true}
+          canRerun={false}
+          isRunningAny={false}
+        />,
+      ))
+      expect(host.querySelector('[data-scorecard-mismatch]')).toBeNull()
+      expect(host.querySelector('[data-scorecard-badge="branch_verdict-D+1"]')?.textContent).toContain('已验证命中')
+      expect(host.querySelector('[data-scorecard-badge="branch_verdict-D+3"]')?.textContent).toContain('已验证命中')
+    } finally {
+      await act(async () => root.unmount())
+    }
+  })
 })
 
 describe('recapPipelineStore', () => {

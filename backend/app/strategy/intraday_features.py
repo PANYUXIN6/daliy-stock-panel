@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime
 
 import polars as pl
@@ -28,6 +29,10 @@ INTRADAY_FEATURES: dict[str, str] = {
     "vol_ratio_1m_today": "1分钟放量比(今日基准)",
     "vol_ratio_3m_today": "3分钟放量比(今日基准)",
     "vol_ratio_5m_today": "5分钟放量比(今日基准)",
+    "day_high": "当日累计最高价",
+    "day_low": "当日累计最低价",
+    "intraday_pos": "日内相对位置",
+    "ret_5m": "5分钟涨跌幅",
     "day_high_dist": "距当日最高价",
     "day_low_dist": "距当日最低价",
     "open_30m_high_dist": "距开盘30分钟最高价",
@@ -124,15 +129,32 @@ def build_feature_frame(
     else:
         cols["pct_from_open"] = pl.lit(None, dtype=pl.Float64)
 
+    close_f = pl.col("close").cast(pl.Float64)
+    high_src = pl.col("high").cast(pl.Float64) if "high" in df.columns else close_f
+    low_src = pl.col("low").cast(pl.Float64) if "low" in df.columns else close_f
+    cum_high = high_src.cum_max().over(_DAY_KEY)
+    cum_low = low_src.cum_min().over(_DAY_KEY)
+    cols["day_high"] = cum_high
+    cols["day_low"] = cum_low
+    cols["intraday_pos"] = (
+        pl.when(cum_high > cum_low)
+        .then((close_f - cum_low) / (cum_high - cum_low))
+        .when(cum_high.is_not_null() & cum_low.is_not_null() & close_f.is_not_null())
+        .then(pl.lit(0.50))
+    )
+    if "open" in df.columns:
+        open_shift4 = pl.col("open").cast(pl.Float64).shift(4).over(_SESSION_KEY)
+        cols["ret_5m"] = pl.when(open_shift4 > 0).then(close_f / open_shift4 - 1.0)
+    else:
+        cols["ret_5m"] = pl.lit(None, dtype=pl.Float64)
+
     if "high" in df.columns:
-        day_high = pl.col("high").cast(pl.Float64).cum_max().over(_DAY_KEY)
-        cols["day_high_dist"] = pl.when(day_high > 0).then(pl.col("close") / day_high - 1.0)
+        cols["day_high_dist"] = pl.when(cum_high > 0).then(close_f / cum_high - 1.0)
     else:
         cols["day_high_dist"] = pl.lit(None, dtype=pl.Float64)
 
     if "low" in df.columns:
-        day_low = pl.col("low").cast(pl.Float64).cum_min().over(_DAY_KEY)
-        cols["day_low_dist"] = pl.when(day_low > 0).then(pl.col("close") / day_low - 1.0)
+        cols["day_low_dist"] = pl.when(cum_low > 0).then(close_f / cum_low - 1.0)
     else:
         cols["day_low_dist"] = pl.lit(None, dtype=pl.Float64)
 
@@ -176,3 +198,105 @@ def build_feature_frame(
     return df.with_columns([expr.cast(pl.Float64).alias(name) for name, expr in cols.items()]).select(
         ["symbol", "date", "datetime", *INTRADAY_FEATURES.keys()]
     )
+
+
+def _positive_finite(value: float | int | None) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) and f > 0.0 else None
+
+
+def confirm_intraday_dip_5m_entry(
+    feature_frame: pl.DataFrame | None,
+    support_price: float,
+    stop_price: float,
+    *,
+    eps: float = 1e-10,
+) -> dict | None:
+    """低吸标的（B / S-T0 / W）5 分钟右侧企稳入场共享纯函数（实盘与回测严格复用）。
+
+    当分钟序号 `_idx >= 4` 时同时满足四项即触发：
+      1) day_low <= support_price * 1.01
+      2) price >= stop_price
+      3) ret_5m > 0.0
+      4) price >= min(vwap, support_price)
+    返回首次触发行的 dict（含 price/datetime/idx/vwap/day_low/ret_5m），未触发返回 None。
+    """
+    support = _positive_finite(support_price)
+    stop = _positive_finite(stop_price)
+    if support is None or stop is None or feature_frame is None or feature_frame.is_empty():
+        return None
+
+    needed = {"price", "vwap", "day_low", "ret_5m"}
+    feats = feature_frame
+    if not needed.issubset(feats.columns):
+        raw = feats if "symbol" in feats.columns else feats.with_columns(pl.lit("_").alias("symbol"))
+        feats = build_feature_frame(raw)
+    if feats.is_empty() or not needed.issubset(feats.columns):
+        return None
+
+    hits = (
+        feats.with_row_index("_idx")
+        .filter(
+            (pl.col("_idx") >= 4)
+            & pl.col("day_low").is_not_null()
+            & pl.col("price").is_not_null()
+            & pl.col("ret_5m").is_not_null()
+            & pl.col("vwap").is_not_null()
+            & (pl.col("vwap") > 0.0)
+            & (pl.col("day_low") <= support * 1.01 + eps)
+            & (pl.col("price") >= stop - eps)
+            & (pl.col("ret_5m") > 0.0)
+            & (pl.col("price") >= pl.min_horizontal(pl.col("vwap"), pl.lit(support)) - eps)
+        )
+    )
+    if hits.is_empty():
+        return None
+    row = hits.row(0, named=True)
+    trig_price = _positive_finite(row.get("price"))
+    if trig_price is None:
+        return None
+    return {
+        "price": trig_price,
+        "datetime": row.get("datetime"),
+        "idx": int(row["_idx"]),
+        "vwap": _positive_finite(row.get("vwap")),
+        "day_low": _positive_finite(row.get("day_low")),
+        "ret_5m": float(row["ret_5m"]),
+    }
+
+
+def confirm_tail_1430_pullback_entry(
+    price_1430: float | None,
+    day_high_1430: float | None,
+    day_low_1430: float | None,
+    vwap_1430: float | None,
+    support_price: float | None,
+    stop_price: float | None,
+    *,
+    eps: float = 1e-10,
+) -> bool:
+    """B / S(T0) 在 D+1 14:30 尾盘先手准入的唯一权威谓词（实盘与回测严格复用）。
+
+    同时满足：
+      1) stop_price <= price_1430 <= support_price * 1.02
+      2) vwap_1430 is None or vwap_1430 <= 0 or price_1430 >= vwap_1430 * 0.99
+      3) 基于 <= 14:30 因果极值计算的 close_position_1430 >= 0.50
+    """
+    p = _positive_finite(price_1430)
+    hi = _positive_finite(day_high_1430)
+    lo = _positive_finite(day_low_1430)
+    sup = _positive_finite(support_price)
+    stp = _positive_finite(stop_price)
+    if p is None or hi is None or lo is None or sup is None or stp is None or hi < lo:
+        return False
+    if not (stp - eps <= p <= sup * 1.02 + eps):
+        return False
+    if vwap_1430 is not None and not isinstance(vwap_1430, bool):
+        if not isinstance(vwap_1430, (int, float)) or not math.isfinite(vwap_1430):
+            return False
+        if vwap_1430 > 0.0 and p < float(vwap_1430) * 0.99 - eps:
+            return False
+    cpos_1430 = (p - lo) / (hi - lo) if hi > lo else 0.50
+    return cpos_1430 >= 0.50 - eps

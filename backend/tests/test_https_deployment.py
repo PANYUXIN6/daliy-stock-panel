@@ -63,6 +63,22 @@ def test_https_configuration_scopes_proxy_trust_and_preserves_certificate_storag
     assert {"caddy_data", "caddy_config"} <= set(config["volumes"])
 
 
+def test_caddyfile_enables_compression_with_streaming_exclusions():
+    caddyfile = (ROOT / "deploy" / "Caddyfile").read_text()
+    assert "encode @compressible zstd gzip" in caddyfile
+    assert "not path /api/intraday/stream" in caddyfile
+    # Explicit response Content-Type whitelist must include static/JSON assets
+    # and omit SSE / NDJSON streaming types so proxies never buffer chunks.
+    assert "header Content-Type application/json*" in caddyfile
+    assert "header Content-Type text/javascript*" in caddyfile
+    assert "header Content-Type text/css*" in caddyfile
+    assert "header Content-Type text/html*" in caddyfile
+    assert "header Content-Type image/svg+xml*" in caddyfile
+    assert "header Content-Type text/*" not in caddyfile
+    assert "header Content-Type text/event-stream" not in caddyfile
+    assert "header Content-Type application/x-ndjson" not in caddyfile
+
+
 @pytest.mark.parametrize("custom_network", [False, True], ids=["defaults", "custom-network"])
 def test_compose_https_replaces_legacy_public_http_mapping(tmp_path, custom_network):
     docker = shutil.which("docker")

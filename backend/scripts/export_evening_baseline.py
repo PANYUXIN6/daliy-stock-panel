@@ -145,6 +145,19 @@ def main():
     parser.add_argument("--end", type=date.fromisoformat, default=None, help="自定义回放截止交易日（YYYY-MM-DD）")
     parser.add_argument("--oos-start", type=date.fromisoformat, default=None, help="样本外起始日期（YYYY-MM-DD）")
     parser.add_argument("--stop-exit", action="store_true", help="启用次日起盘中破止损价退出模拟")
+    parser.add_argument(
+        "--dip-entry",
+        choices=("intraday_dip_5m", "tail_1430", "support_touch"),
+        default="intraday_dip_5m",
+        help="低吸池(B/W/S-T0)零穿越买入基准",
+    )
+    parser.add_argument(
+        "--stop-slippage-bps",
+        type=float,
+        default=25.0,
+        help="止损破位替代滑点(bps, 0..200, 默认 25.0)",
+    )
+    parser.add_argument("--pit-only", action="store_true", help="仅统计零前视穿越的点时概念样本")
     args = parser.parse_args()
     engine = args.engine_backend.resolve(strict=True)
     if not (engine / "app/services/evening_report_rules.py").is_file():
@@ -157,7 +170,7 @@ def main():
 
     allowed_versions = {
         "baseline": ("theme-observation-v2",),
-        "current": ("mainline-track-v3", "mainline-track-v4"),
+        "current": ("mainline-track-v3", "mainline-track-v4", "mainline-track-v5"),
     }[args.selection]
     if SELECTION_POLICY_VERSION not in allowed_versions:
         parser.error(f"所选引擎 {SELECTION_POLICY_VERSION} 不在允许范围 {allowed_versions} 内")
@@ -186,9 +199,10 @@ def main():
         result = analyze(
             root, evaluation_days[0], evaluation_days[-1], pool="sandbox", basis=basis, support="either",
             gap_min=-0.04, gap_max=0.02, dimension="wave", benchmark="auto", mode="causal",
-            stop_exit=args.stop_exit,
+            stop_exit=args.stop_exit, dip_entry=args.dip_entry,
+            stop_slippage_bps=args.stop_slippage_bps, pit_only=args.pit_only,
         )
-        if result["reports"] != len(evaluation_days):
+        if not args.pit_only and result["reports"] != len(evaluation_days):
             raise ValueError(f"{basis} 读取到 {result['reports']}/{len(evaluation_days)} 份完整报告")
         for note in result["diagnostics"]:
             print(f"{basis} {note['day']} {note['reason']}", file=sys.stderr)

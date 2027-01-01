@@ -216,7 +216,10 @@ def test_managed_rules_rotate_after_publication_and_preserve_manual_disable(tmp_
     assert client.post("/api/monitor-rules", json={**paused, "enabled": True}).status_code == 400
     assert custom_signals.load_all(tmp_path)[0]["enabled"] is False
     dip = monitor_rules.load_one(tmp_path, "evening_b_600001_sh")
-    assert [c["value"] for c in dip["conditions"]] == [10.1, 9.3]
+    assert dip["type"] == "signal"
+    assert dip["conditions"] == [{"field": monitor.DIP_SIGNAL_FIELD, "op": "truth"}]
+    assert dip["source"]["support_price"] == pytest.approx(10.0)
+    assert dip["source"]["stop_price"] == pytest.approx(9.3)
     monitor.sync_after_publication(tmp_path, report("A"))
     restored = monitor_rules.load_one(tmp_path, "evening_a_attack")
     assert restored["enabled"] and not monitor_rules.load_one(tmp_path, dip["id"])
@@ -731,8 +734,8 @@ def test_v4_version_constants_values_frame_and_member_facts_compat(inputs):
     from app.services.evening_report_rules import RULE_VERSION, SELECTION_POLICY_VERSION
     from app.services.evening_report_tracks import VERSION as TRACK_VERSION
 
-    assert RULE_VERSION == "evening-v4"
-    assert SELECTION_POLICY_VERSION == "mainline-track-v4"
+    assert RULE_VERSION == "evening-v5"
+    assert SELECTION_POLICY_VERSION == "mainline-track-v5"
     assert TRACK_VERSION == "attack-rule-v4"
 
     cal = inputs.calendar

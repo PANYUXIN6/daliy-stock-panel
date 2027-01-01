@@ -34,26 +34,122 @@ def minute_allowed(capset) -> bool:
     return kline_sync._resolve_minute_provider(provider) is not None
 
 
+def _evening_report_pool_symbols(data_dir, today: str) -> set[str]:
+    """只读读取最新已发布 v5 晚报的次日/当日可交易池（A / B / W / S-T0）。"""
+    from app.services import evening_report_monitor
+    from app.services.evening_report_rules import is_tradable_record
+    from app.services.evening_report_store import EveningReportStore
+
+    try:
+        store = EveningReportStore(data_dir)
+        latest_day = store.latest_published_date(today)
+        if not latest_day:
+            return set()
+        report = store.get(latest_day, view=False)
+        if not report:
+            return set()
+        trade_date = report.get("trade_date") or latest_day
+        next_trade_date = report.get("next_trade_date")
+        if not next_trade_date and trade_date:
+            cal_path = data_dir / "calendar" / "trading_days.json"
+            if cal_path.is_file():
+                next_trade_date = evening_report_monitor._next_session(
+                    data_dir, trade_date, cal_path.stat().st_mtime_ns,
+                )
+        if next_trade_date != today and trade_date != today:
+            return set()
+        return {
+            str(row["symbol"])
+            for row in (report.get("records") or [])
+            if row.get("symbol") and is_tradable_record(row)
+        }
+    except Exception:  # noqa: BLE001 - 晚报只读失败不阻塞普通分钟采集
+        logger.warning("普通分钟池读取晚报可交易股失败", exc_info=True)
+        return set()
+
+
+def _prev_day_gem_first_board_symbols(repo, data_dir, today: str) -> set[str]:
+    """读取上一已收盘交易日（D-1）正式 enriched 中的非 ST 300/301 首板涨停股。"""
+    import polars as pl
+
+    from app.price_limits import is_risk_warning_name
+    from app.services import evening_report_intraday
+
+    try:
+        prev_day = evening_report_intraday._previous_trade_date(data_dir, today)
+        if not prev_day:
+            return set()
+        prev_d = date.fromisoformat(prev_day)
+        st_symbols, _ = evening_report_intraday._instrument_meta(repo, data_dir)
+        frame = evening_report_intraday._scan_formal_enriched(
+            repo,
+            data_dir,
+            [prev_d],
+            columns=["symbol", "date", "volume", "raw_close", "close", "consecutive_limit_ups", "quote_ts"],
+        )
+        if frame.is_empty() or "consecutive_limit_ups" not in frame.columns:
+            return set()
+        sub = frame.filter(
+            pl.col("symbol").str.starts_with("300") | pl.col("symbol").str.starts_with("301")
+        ).filter(pl.col("consecutive_limit_ups") == 1)
+        out: set[str] = set()
+        for row in sub.iter_rows(named=True):
+            sym = row.get("symbol")
+            if not sym or sym in st_symbols or is_risk_warning_name(row.get("name")):
+                continue
+            vol = row.get("volume")
+            rc = row.get("raw_close", row.get("close"))
+            if (vol is not None and float(vol) <= 0) or rc is None or float(rc) <= 0:
+                continue
+            out.add(str(sym))
+        return out
+    except Exception:  # noqa: BLE001 - 上一交易日首板读取失败不阻塞普通分钟采集
+        logger.warning("普通分钟池读取 D-1 创业板首板失败", exc_info=True)
+        return set()
+
+
+def _paper_evening_stop_symbols(data_dir) -> set[str]:
+    """在当前 user_scope 内只读收集带有 evening_stop_price 的未平仓持仓标的。"""
+    from app.strategy import paper
+
+    out: set[str] = set()
+    try:
+        for account_id in paper.list_account_ids(data_dir):
+            for sym, pos in paper.load_positions(data_dir, account_id).items():
+                if (pos.get("qty") or 0) > 0 and pos.get("evening_stop_price") is not None:
+                    out.add(str(sym))
+    except Exception:  # noqa: BLE001 - 单用户模拟盘持仓异常记日志跳过，不阻塞分钟采集
+        logger.warning("普通分钟池读取用户模拟盘晚报止损持仓失败", exc_info=True)
+    return out
+
+
 def collection_pool(repo) -> dict[str, list[str]]:
     """只依据共享工作区配置选池，不接受浏览行为添加订阅。"""
     from contextlib import suppress
 
+    data_dir = repo.store.data_dir
     symbols = set(CORE_INDEX_SYMBOLS)
     from app.services.auth import AuthError, get_store
     from app.services.evening_report_monitor import active_on
     from app.services.user_context import UserContext, user_scope
+
     today = cn_today().isoformat()
-    for user in get_store().list_active_users():
-        with suppress(AuthError), user_scope(UserContext(user['id'], user['role'], repo.store.data_dir)):
+    symbols.update(_evening_report_pool_symbols(data_dir, today))
+    symbols.update(_prev_day_gem_first_board_symbols(repo, data_dir, today))
+    for user in get_store(data_dir).list_active_users():
+        if user.get("deletion_pending") or not user.get("is_active", True):
+            continue
+        with suppress(AuthError), user_scope(UserContext(user['id'], user['role'], data_dir)):
             symbols.update(row["symbol"] for row in watchlist.list_symbols())
-            for rule in monitor_rules.load_all(repo.store.data_dir):
-                if rule.get("managed_by") and not active_on(rule, repo.store.data_dir, today):
+            for rule in monitor_rules.load_all(data_dir):
+                if rule.get("managed_by") and not active_on(rule, data_dir, today):
                     continue
                 if rule.get("enabled", True) and monitor_rules.runtime_rule_allowed(rule, user['role']):
                     symbols.update(rule.get("symbols", []))
+            symbols.update(_paper_evening_stop_symbols(data_dir))
     from app.services.etf_flow import enabled_symbols
 
-    board_etfs = set(enabled_symbols(repo.store.data_dir))
+    board_etfs = set(enabled_symbols(data_dir))
     groups = {asset: [] for asset in MINUTE_TABLES}
     for symbol in sorted(symbols - board_etfs):
         groups[repo.resolve_asset_type(symbol)].append(symbol)

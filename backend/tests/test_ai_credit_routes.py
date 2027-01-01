@@ -120,10 +120,14 @@ def test_each_generation_entry_uses_personal_key_without_point_limit(credit_clie
     for _ in range(3):
         response = client.post(path, json=payload)
         assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store, no-cache, no-transform"
+        assert response.headers["x-accel-buffering"] == "no"
         events = [json.loads(line) for line in response.text.splitlines()]
         assert events[-1]["type"] == "done"
         assert not any(event["type"] == "error" for event in events)
-    status = client.get("/api/ai/credits").json()
+    status_resp = client.get("/api/ai/credits")
+    assert status_resp.headers["cache-control"] == "no-store"
+    status = status_resp.json()
     assert status["unlimited"] is True
     assert status["using_personal_key"] is True
     assert status["key_configured"] is True
@@ -350,6 +354,8 @@ async def test_response_cancelled_before_first_iteration_releases_reservation(tm
             raise asyncio.CancelledError
 
     response = CreditStreamingResponse(events(), credit_task=task)
+    assert response.headers["cache-control"] == "no-cache, no-transform"
+    assert response.headers["x-accel-buffering"] == "no"
     with pytest.raises(asyncio.CancelledError):
         await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
     assert not entered

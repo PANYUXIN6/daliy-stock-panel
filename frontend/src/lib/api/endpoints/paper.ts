@@ -81,6 +81,12 @@ export const paperEndpoints = {
       body: JSON.stringify(body),
     }),
 
+  paperAutoRuleUpdate: (id: string, body: Omit<PaperAutoRule, 'id' | 'created_at'>, account?: string) =>
+    request<{ rule: PaperAutoRule }>(accUrl(`/api/paper/auto_rules/${encodeURIComponent(id)}`, account), {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
   paperAutoRuleSetEnabled: (id: string, enabled: boolean, account?: string) =>
     request<{ rule: PaperAutoRule }>(accUrl(`/api/paper/auto_rules/${encodeURIComponent(id)}/enabled?enabled=${enabled}`, account), { method: 'POST' }),
 

@@ -896,7 +896,9 @@ def _run_now(
         for kind in ("concept", "industry"):
             try:
                 prepared = prefetch.result("prefetch_" + kind)
-                classifications[prepared.config.id] = ext_presets.commit_prepared_preset(prepared, repo.store.data_dir)
+                classifications[prepared.config.id] = ext_presets.commit_prepared_preset(
+                    prepared, repo.store.data_dir, target_day=today,
+                )
                 observation = getattr(prepared, "observation", None)
                 if observation:
                     classification_observations.append({**observation, "kind": kind})
@@ -926,6 +928,7 @@ def _run_now(
         asyncio.run(ext_presets.sync_classifications(
             repo.store.data_dir, classifications,
             lambda _stage, pct, msg: emit("sync_classifications", 89, msg, stage_pct=pct),
+            target_day=today,
         ))
         invalidate_rotation_cache()
 
@@ -1265,6 +1268,14 @@ def _run_now(
                               if postmarket else _sync_recap_boards(repo))
     emit("publish_review", 99, "发布市场复盘快照…")
     publish_review_if_ready(repo, getattr(state, "quote_service", None), getattr(state, "depth_service", None))
+    if postmarket:
+        try:
+            from app.services import recap_scorecard
+
+            emit("recap_scorecard", 99, "核销到期四步复盘台账…", skip_log=True)
+            recap_scorecard.sync_scorecard(repo.store.data_dir, today.isoformat())
+        except Exception as exc:  # noqa: BLE001 - 复盘核销台账非阻塞，失败只记告警
+            logger.warning("盘后复盘核销台账同步跳过(%s): %s", today, exc)
     emit("done", 100, "完成")
     return result
 

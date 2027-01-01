@@ -119,7 +119,7 @@ it('keeps selected dates isolated across delayed, out-of-order and cached respon
     <MemoryRouter><QueryClientProvider client={client}><Indices /></QueryClientProvider></MemoryRouter>,
   ))
   await settle()
-  expect(fixtures.boxes).toHaveBeenCalledWith('000001.SH', 'daily', expect.objectContaining({ start: expect.any(String), end: expect.any(String) }), expect.any(AbortSignal))
+  expect(fixtures.boxes).toHaveBeenCalledWith('000001.SH', 'daily', expect.objectContaining({ start: expect.any(String), end: expect.any(String) }), expect.any(AbortSignal), { include_rows: false })
   expect([...host.querySelectorAll('button')].find(button => button.textContent === '箱体')?.getAttribute('aria-pressed')).toBe('true')
   const chart = () => host.querySelector<HTMLElement>('[data-chart]')
   await resolveDay('2026-09-11', 11)

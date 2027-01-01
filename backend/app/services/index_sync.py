@@ -193,6 +193,11 @@ def _commit_index_daily_batch(raw: pl.DataFrame, repo: KlineRepository) -> int:
     if raw.is_empty():
         return 0
     repo.append_index_daily(raw)
+    from app.services.index_quotes_fallback import invalidate_index_fallback_cache
+    from app.services.index_wave_regime import invalidate_index_wave_cache
+
+    invalidate_index_fallback_cache()
+    invalidate_index_wave_cache()
     symbols = raw["symbol"].drop_nulls().unique().to_list() if "symbol" in raw.columns else []
     target_dates = (
         raw["date"].cast(pl.Date, strict=False).drop_nulls().unique().to_list()

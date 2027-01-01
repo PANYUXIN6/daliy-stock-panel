@@ -138,7 +138,8 @@ it('默认展示最近交易日的缺报状态，不为历史日期提供生成�
   expect((host.querySelector('[aria-label="报告日期"]') as HTMLInputElement).value).toBe('2026-11-13')
   expect(host.textContent?.match(/2026-11-13 · 未发布/g)).toHaveLength(1)
   expect(host.textContent).not.toContain('今日生成状态')
-  expect(mocks.get.mock.calls.every(([date]) => date === '2026-11-13')).toBe(true)
+  expect(mocks.get).toHaveBeenCalledTimes(1)
+  expect(mocks.get).toHaveBeenCalledWith('', '', expect.any(AbortSignal))
   expect(host.textContent).not.toContain('生成管理')
   expect(mocks.rebuild).not.toHaveBeenCalled()
 })
@@ -156,11 +157,13 @@ it('手动选择历史日期后只显示所选日期状态，最近日失败不�
   expect(host.textContent).not.toContain('2026-11-13')
 })
 it('没有已知交易日时显示日历提示，不向自然日请求报告或提供生成操作', async () => {
-  mocks.status.mockResolvedValue({ date: '', status: 'waiting', reason: '交易日历尚未就绪，暂时无法确定最近交易日' })
+  const noCalendar = { date: '', status: 'waiting', reason: '交易日历尚未就绪，暂时无法确定最近交易日' }
+  mocks.status.mockResolvedValue(noCalendar)
+  mocks.get.mockResolvedValue(noCalendar)
   await render('admin')
   expect(host.textContent).toContain('暂时无法确定最近交易日')
   expect(host.textContent).not.toContain('生成管理')
-  expect(mocks.get).not.toHaveBeenCalled()
+  expect(mocks.get.mock.calls.every(([date]) => date === '')).toBe(true)
 })
 
 it('按归档名单顺序展示且每股只出现一次', async () => {
@@ -208,9 +211,10 @@ it('刷新进入下一份定稿或切换日期时关闭行情，并读取对应�
   let latestDay = '2026-11-02'
   mocks.status.mockImplementation(async (date: string) => ({ date: date || latestDay, status: 'published' }))
   mocks.get.mockImplementation(async (date: string) => {
-    const report = fixture(date === '2026-11-03' ? 'v2' : 'v1')
-    report.date = report.trade_date = date
-    report.records[0].name = date === '2026-11-03' ? '次日股票' : '首日股票'
+    const effective = date || latestDay
+    const report = fixture(effective === '2026-11-03' ? 'v2' : 'v1')
+    report.date = report.trade_date = effective
+    report.records[0].name = effective === '2026-11-03' ? '次日股票' : '首日股票'
     return report
   })
   await render(); await act(async () => (host.querySelector('[data-report-stock] button') as HTMLButtonElement).click())
@@ -270,7 +274,7 @@ it('管理员显式提交，失败可见且切日后迟到结果不串任务', a
   const today = '2026-11-02'
   const pending = { date: today, status: 'waiting', can_generate: true }
   mocks.status.mockImplementation(async (date: string) => !date || date === today ? pending : { date, status: 'unpublished' })
-  mocks.get.mockImplementation(async (date: string) => date === today ? pending : { date, status: 'unpublished' })
+  mocks.get.mockImplementation(async (date: string) => !date || date === today ? pending : { date, status: 'unpublished' })
   await render('admin'); expect(mocks.rebuild).not.toHaveBeenCalled()
   await click('生成晚报'); expect(host.textContent).toContain('输入未就绪')
   let resolve!: (value: unknown)=>void
@@ -451,7 +455,7 @@ it('详情按钮打开独立弹窗，关闭后恢复焦点，切股与切报告�
 })
 
 it('日期切换不保留上一报告筛选', async () => {
-  mocks.get.mockImplementation(async (day: string) => ({ ...newFixture(), date: day, trade_date: day }))
+  mocks.get.mockImplementation(async (day: string) => ({ ...newFixture(), date: day || '2026-11-02', trade_date: day || '2026-11-02' }))
   mocks.personal.mockResolvedValue({ user_id: 'test', ready: false, records: [] })
   await render()
   await change('题材', 'theme0'); await change('生态位', 'dragon')
@@ -546,10 +550,11 @@ it('当日晚报未发布前默认展示上一份定稿并保留当日生成入�
       : { date, status: 'published' }
   })
   mocks.get.mockImplementation(async (date: string) => {
-    if (date === '2026-11-03' && !publishedToday) return { date: '2026-11-03', status: 'waiting', reason: '等待正式收盘数据' }
-    const report = fixture(date === '2026-11-03' ? 'v2' : 'v1')
-    report.date = report.trade_date = date
-    report.records[0].name = date === '2026-11-03' ? '今日新股' : '昨日旧股'
+    const effective = date || (publishedToday ? '2026-11-03' : '2026-11-02')
+    if (effective === '2026-11-03' && !publishedToday) return { date: '2026-11-03', status: 'waiting', reason: '等待正式收盘数据' }
+    const report = fixture(effective === '2026-11-03' ? 'v2' : 'v1')
+    report.date = report.trade_date = effective
+    report.records[0].name = effective === '2026-11-03' ? '今日新股' : '昨日旧股'
     return report
   })
   mocks.rebuild.mockResolvedValue({ job_id: 'today-gen-1', status: 'generating' })
@@ -647,9 +652,45 @@ it('挂载四步白盒只读影子裁决徽章并正确链接到对应复盘环�
   expect(branchLink.textContent).toContain('过期')
   expect(stockLink.getAttribute('href')).toBe('/review?date=2026-11-02&stage=core_expectation')
   expect(stockLink.textContent).toContain('AI 绕异动次日滞涨')
+
+  // 支持按 sector_name 回退匹配分支徽章，且正向卡位 stock_badge 渲染正向色
+  mocks.recapSummary.mockResolvedValue({
+    status: 'ok',
+    date: '2026-11-02',
+    mindset_badge: null,
+    branch_badges: {
+      [report.branches![0].name]: {
+        tag: '真主线扩张',
+        reason: '中位承接强',
+        tone: 'positive',
+        sector_id: branchId,
+        sector_name: report.branches![0].name,
+        stage: 'branch_verdict',
+        stale_upstream: false,
+      },
+    },
+    stock_badges: {
+      [symbol]: {
+        tag: '弱转强卡位',
+        reason: '主动卡位封板',
+        tone: 'positive',
+        polarity: 'positive_karwei',
+        stage: 'core_expectation',
+        stale_upstream: false,
+      },
+    },
+  })
+  await act(async () => root.render(null))
+  client.clear()
+  await render()
+  const posBranch = host.querySelector<HTMLAnchorElement>('[data-shadow-badge="branch_verdict"]')!
+  const posStock = host.querySelector<HTMLAnchorElement>('[data-shadow-badge="core_expectation"]')!
+  expect(posBranch.textContent).toContain('AI 真主线扩张')
+  expect(posStock.textContent).toContain('AI 弱转强卡位')
+  expect(posStock.className).toContain('emerald')
 })
 
-it('观察详情正确展示 v4 分钟均价站稳率与新增预期差变量（并兼容旧阳额占比）', async () => {
+it('观察详情正确展示分钟均价站稳率与新增预期差变量（并兼容旧阳额占比）', async () => {
   const report = newFixture(2)
   report.records[0].observation.attack = {
     grade: 'A1',
@@ -961,4 +1002,203 @@ it('历史旧报告缺 consolidation_watch 时正常渲染，items 为空时展�
   await change('报告日期', '2026-12-21')
   expect(host.querySelector('[data-consolidation-watch]')).toBeNull()
   expect(host.textContent).toContain('样例股份')
+})
+
+it('默认无 ?date 时并行请求 status 与 report，回填具体日期缓存且不重复请求；状态领先时以采集状态为准', async () => {
+  let resolveStatus!: (value: unknown) => void
+  let resolveReport!: (value: unknown) => void
+  mocks.personal.mockResolvedValue({ user_id: 'test', date: '2026-11-02', version: 'v1', ready: true, records: [] })
+  mocks.status.mockImplementation(() => new Promise(resolve => { resolveStatus = resolve }))
+  mocks.get.mockImplementation((date: string) => {
+    if (!date) return new Promise(resolve => { resolveReport = resolve })
+    const r = fixture('v2')
+    r.date = r.trade_date = date
+    r.records[0].name = '新发布日股票'
+    return Promise.resolve(r)
+  })
+
+  await act(async () => root.render(
+    <AuthContext.Provider value={{ id: 'test', role: 'guest' } as User}>
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/evening-report']}><EveningReport /></MemoryRouter>
+      </QueryClientProvider>
+    </AuthContext.Provider>,
+  ))
+  await settle()
+
+  // status 尚未返回时，eveningReport('') 已并行发出
+  expect(mocks.status).toHaveBeenCalledTimes(1)
+  expect(mocks.get).toHaveBeenCalledTimes(1)
+  expect(mocks.get).toHaveBeenCalledWith('', '', expect.any(AbortSignal))
+
+  // report 先返回 2026-11-02，立即回填具体日期缓存
+  const prevReport = fixture('v1')
+  await act(async () => resolveReport(prevReport))
+  await settle()
+  expect(client.getQueryData(QK.eveningReport('2026-11-02', ''))).toEqual(prevReport)
+  expect(host.textContent).toContain('样例股份')
+
+  // status 同日返回 -> 不触发重复 eveningReport('2026-11-02') 请求
+  await act(async () => resolveStatus({ date: '2026-11-02', status: 'published' }))
+  await settle()
+  expect(mocks.get).toHaveBeenCalledTimes(1)
+
+  // 发布边界竞态：status 返回更新日期 2026-11-03 已发布时，以 status 为准补拉 2026-11-03
+  await act(async () => {
+    client.setQueryData(QK.eveningReportStatus(), { date: '2026-11-03', status: 'published' })
+  })
+  await settle(); await settle()
+  expect(mocks.get).toHaveBeenCalledWith('2026-11-03', '', expect.any(AbortSignal))
+  expect(host.textContent).toContain('新发布日股票')
+})
+
+it('同日默认报告返回 waiting 后状态转为 published 时，自动补拉该日定稿并展示正文', async () => {
+  mocks.personal.mockResolvedValue({ user_id: 'test', date: '2026-11-03', version: 'v2', ready: true, records: [] })
+  mocks.status.mockResolvedValue({ date: '2026-11-03', status: 'waiting', reason: '等待正式收盘数据' })
+  mocks.get.mockImplementation(async (date: string) => {
+    if (!date) return { date: '2026-11-03', status: 'waiting', reason: '等待正式收盘数据' }
+    const report = fixture('v2')
+    report.date = report.trade_date = date
+    report.records[0].name = '同日发布定稿股'
+    return report
+  })
+
+  await render()
+  expect(host.textContent).toContain('2026-11-03 · 等待数据')
+  expect(mocks.get).toHaveBeenCalledTimes(1)
+  expect(mocks.get).toHaveBeenCalledWith('', '', expect.any(AbortSignal))
+
+  // 同日状态轮询从 waiting 转为 published：defaultReport 仍是同日 waiting，不能跳过 datedReport
+  await act(async () => {
+    client.setQueryData(QK.eveningReportStatus(), { date: '2026-11-03', status: 'published' })
+  })
+  await settle(); await settle()
+  expect(mocks.get).toHaveBeenCalledWith('2026-11-03', '', expect.any(AbortSignal))
+  expect(host.textContent).toContain('同日发布定稿股')
+})
+
+it('路径A：跨日发布刷新中及失败时不得把昨日晚报正文或空已发布卡片串用到新日', async () => {
+  const prevReport = fixture('v1')
+  prevReport.date = prevReport.trade_date = '2026-11-02'
+  prevReport.records[0].name = '昨日定稿股'
+
+  let rejectRefresh!: (err: Error) => void
+  let defaultCalls = 0
+  mocks.personal.mockResolvedValue({ user_id: 'test', date: '2026-11-02', version: 'v1', ready: true, records: [] })
+  mocks.status
+    .mockResolvedValueOnce({ date: '2026-11-03', status: 'waiting', latest_published_date: '2026-11-02' })
+    .mockResolvedValueOnce({ date: '2026-11-03', status: 'published', can_regenerate: true })
+  mocks.get.mockImplementation((date: string) => {
+    if (!date) {
+      defaultCalls += 1
+      if (defaultCalls === 1) return Promise.resolve(prevReport)
+      return new Promise((_resolve, reject) => { rejectRefresh = reject })
+    }
+    return Promise.reject(new Error('不应重复请求 datedReport'))
+  })
+
+  await render('admin')
+  expect(host.textContent).toContain('昨日定稿股')
+
+  // 点击刷新：status 先返回 2026-11-03 published，defaultReport 仍在请求中
+  await click('刷新')
+  expect(host.textContent).toContain('正在读取 2026-11-03 晚报观察名单')
+  expect(host.textContent).not.toContain('昨日定稿股')
+  expect(host.textContent).not.toContain('2026-11-03 · 已发布')
+  expect(host.textContent).not.toContain('重新生成')
+
+  // defaultReport 请求失败：展示错误提示，不串用昨日正文，不重复触发 datedReport，也不渲染空“已发布”卡
+  await act(async () => rejectRefresh(new Error('网络超时')))
+  await settle()
+  expect(host.textContent).toContain('读取失败：网络超时')
+  expect(host.textContent).not.toContain('昨日定稿股')
+  expect(host.textContent).not.toContain('2026-11-03 · 已发布')
+  expect(mocks.get).toHaveBeenCalledTimes(2)
+  expect(mocks.get).not.toHaveBeenCalledWith('2026-11-03', '', expect.any(AbortSignal))
+})
+
+it('路径B：同日 waiting 转 published 经 datedReport 展示后，刷新中与失败均保留已加载正文不闪没', async () => {
+  const todayReport = fixture('v2')
+  todayReport.date = todayReport.trade_date = '2026-11-03'
+  todayReport.records[0].name = '同日正式定稿股'
+
+  let rejectRefresh!: (err: Error) => void
+  let defaultCalls = 0
+  mocks.personal.mockResolvedValue({ user_id: 'test', date: '2026-11-03', version: 'v2', ready: true, records: [] })
+  mocks.status
+    .mockResolvedValueOnce({ date: '2026-11-03', status: 'waiting', reason: '等待正式收盘数据' })
+    .mockResolvedValue({ date: '2026-11-03', status: 'published' })
+  mocks.get.mockImplementation((date: string) => {
+    if (!date) {
+      defaultCalls += 1
+      if (defaultCalls === 1) return Promise.resolve({ date: '2026-11-03', status: 'waiting', reason: '等待正式收盘数据' })
+      return new Promise((_resolve, reject) => { rejectRefresh = reject })
+    }
+    return Promise.resolve(todayReport)
+  })
+
+  await render()
+  expect(host.textContent).toContain('2026-11-03 · 等待数据')
+
+  await act(async () => {
+    client.setQueryData(QK.eveningReportStatus(), { date: '2026-11-03', status: 'published' })
+  })
+  await settle(); await settle()
+  expect(host.textContent).toContain('同日正式定稿股')
+
+  // 点击刷新：defaultReport 仍持有旧 waiting 且 isFetching=true，正文不得卸载或退化为等待/空白状态卡
+  await click('刷新')
+  expect(host.textContent).toContain('同日正式定稿股')
+  expect(host.textContent).not.toContain('2026-11-03 · 已发布')
+
+  // 刷新失败后仍保留有效正文，并提示错误
+  await act(async () => rejectRefresh(new Error('归档刷新失败')))
+  await settle()
+  expect(host.textContent).toContain('读取失败：归档刷新失败')
+  expect(host.textContent).toContain('同日正式定稿股')
+})
+
+it('路径C：盘前加载昨日定稿后经轮询切换至今日定稿，刷新中与失败不得倒退回昨日定稿', async () => {
+  const prevReport = fixture('v1')
+  prevReport.date = prevReport.trade_date = '2026-11-02'
+  prevReport.records[0].name = '昨日旧定稿股'
+  const todayReport = fixture('v2')
+  todayReport.date = todayReport.trade_date = '2026-11-03'
+  todayReport.records[0].name = '今日新定稿股'
+
+  let resolveRefresh!: (value: unknown) => void
+  let defaultCalls = 0
+  mocks.personal.mockResolvedValue({ user_id: 'test', date: '2026-11-03', version: 'v2', ready: true, records: [] })
+  mocks.status
+    .mockResolvedValueOnce({ date: '2026-11-03', status: 'waiting', latest_published_date: '2026-11-02' })
+    .mockResolvedValue({ date: '2026-11-03', status: 'published' })
+  mocks.get.mockImplementation((date: string) => {
+    if (!date) {
+      defaultCalls += 1
+      if (defaultCalls === 1) return Promise.resolve(prevReport)
+      return new Promise(resolve => { resolveRefresh = resolve })
+    }
+    return Promise.resolve(todayReport)
+  })
+
+  await render()
+  expect(host.textContent).toContain('昨日旧定稿股')
+
+  // 轮询切今日已发布，经 datedReport 渲染今日定稿
+  await act(async () => {
+    client.setQueryData(QK.eveningReportStatus(), { date: '2026-11-03', status: 'published' })
+  })
+  await settle(); await settle()
+  expect(host.textContent).toContain('今日新定稿股')
+  expect(host.textContent).not.toContain('昨日旧定稿股')
+
+  // 点击刷新：defaultReport 重新拉取期间绝不倒退回昨日定稿
+  await click('刷新')
+  expect(host.textContent).toContain('今日新定稿股')
+  expect(host.textContent).not.toContain('昨日旧定稿股')
+
+  await act(async () => resolveRefresh(todayReport))
+  await settle()
+  expect(host.textContent).toContain('今日新定稿股')
+  expect(host.textContent).not.toContain('昨日旧定稿股')
 })

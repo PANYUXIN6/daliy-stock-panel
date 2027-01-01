@@ -8,10 +8,20 @@ import polars as pl
 from app.indicators.price_gaps import compute_price_gaps
 
 
-def get_price_gaps(repo, symbol: str, end: date, live_row=None) -> dict:
+def get_price_gaps(
+    repo,
+    symbol: str,
+    end: date,
+    live_row=None,
+    *,
+    bars: pl.DataFrame | None = None,
+) -> dict:
     asset = repo.resolve_asset_type(symbol)
     columns = ["symbol", "date", "open", "high", "low", "close", "volume", "amount"]
-    bars = repo.get_daily_asset(asset, symbol, date(1990, 1, 1), end, columns=columns)
+    if bars is None:
+        bars = repo.get_daily_asset(asset, symbol, date(1990, 1, 1), end, columns=columns)
+    elif not bars.is_empty():
+        bars = bars.select([c for c in columns if c in bars.columns])
     if live_row is not None:
         live = pl.DataFrame([live_row]).with_columns(pl.col("date").str.to_date())
         bars = pl.concat([bars.filter(pl.col("date") != live["date"][0]), live],

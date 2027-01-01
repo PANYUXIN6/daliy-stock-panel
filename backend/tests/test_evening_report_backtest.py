@@ -67,9 +67,9 @@ def test_t1_to_t5_sellable_dates_fee_and_peak_excluding_entry_day():
     assert [w["date"] for w in sample["windows"]] == DAYS[2:]
     assert [w["hit"] for w in sample["windows"]] == [False, True, True, True, True]
     window = sample["windows"][0]
-    assert window["net"] == pytest.approx(0.9995 / 1.0005 - 1)
+    assert window["net"] == pytest.approx(0.99875 / 1.00075 - 1)
     assert sample["windows"][1]["broken"] is True
-    assert sample["windows"][-1]["net"] == pytest.approx(57 * 0.9995 / (50 * 1.0005) - 1)
+    assert sample["windows"][-1]["net"] == pytest.approx(57 * 0.99875 / (50 * 1.00075) - 1)
     assert evaluate(basis="report_close")["entry_date"] == DAYS[0]
     assert evaluate(as_of=DAYS[3])["windows"][2]["status"] == "未到期"
 
@@ -165,7 +165,7 @@ def test_api_isolates_pools_and_revalues_archived_support_on_split(
             "trade_date": DAYS[1],
             "records": [row, {**row, "symbol": "600002.SH", "observation": {
                 **row["observation"], "pool": {"id": "C"}, "attack": {"grade": "A2"}}}],
-            "mode": "sandbox", "selection_policy_version": "mainline-track-v4",
+            "mode": "sandbox", "selection_policy_version": "mainline-track-v5",
             "status": "complete",
             "coverage": {"missing": 0},
         },
@@ -266,7 +266,7 @@ def test_selected_support_overrides_plan_only_for_explicit_line(basis, support, 
     record = {**RECORD, "observation": {**RECORD["observation"], "pool": {"id": "B"},
                                         "next_day_plan": {"support_price": 97., "basis_close": 100.}}}
     result = evaluate_sample(record, DAYS, market(), set(), basis=basis, support=support,
-                             gap_min=-.04, gap_max=.02, as_of=DAYS[-1])
+                             gap_min=-.04, gap_max=.02, as_of=DAYS[-1], dip_entry="support_touch")
     assert result["entry"] == pytest.approx(fill)
 
 
@@ -316,7 +316,7 @@ def test_stop_exit_obeys_t1_and_locks_subsequent_windows():
     assert res["stopped_on"] == DAYS[3]
     assert res["windows"][0]["status"] == "可评价"
     assert res["windows"][0]["hit"] is True
-    expected_stop_net = 46.5 * 0.9995 / (50.0 * 1.0005) - 1
+    expected_stop_net = (46.5 * (1 - 0.0025) * (1 - 0.00025 - 0.0005)) / (50.0 * 1.00075) - 1
     assert res["windows"][1]["status"] == "止损离场"
     assert res["windows"][1]["net"] == pytest.approx(expected_stop_net)
     assert res["windows"][2]["status"] == "已止损"
@@ -361,13 +361,15 @@ def test_a_entry_intraday_5m_confirm_and_track_auto_basis():
     )
     assert short_res["entry"] is None and short_res["status"] == "分钟数据不足"
 
-    # W / S(T0) 自动走 support_touch，S(T1) 自动走 report_close 观察
+    # W / S(T0) 自动默认走 intraday_dip_5m，显式 dip_entry="support_touch" 走 support_touch，S(T1) 走 report_close 观察
     s_t0 = {**RECORD, "observation": {**RECORD["observation"], "track": "slow_climb",
                                       "pool": {"id": "S"}, "slow_climb": {"grade": "T0"}}}
     s_t1 = {**RECORD, "observation": {**RECORD["observation"], "track": "slow_climb",
                                       "pool": {"id": "S"}, "slow_climb": {"grade": "T1"}}}
     assert evaluate_sample(s_t0, DAYS, p, set(), basis="auto", support="either",
-                           gap_min=-0.04, gap_max=0.02, as_of=DAYS[-1])["entry_basis"] == "support_touch"
+                           gap_min=-0.04, gap_max=0.02, as_of=DAYS[-1])["entry_basis"] == "intraday_dip_5m"
+    assert evaluate_sample(s_t0, DAYS, p, set(), basis="auto", support="either",
+                           gap_min=-0.04, gap_max=0.02, as_of=DAYS[-1], dip_entry="support_touch")["entry_basis"] == "support_touch"
     assert evaluate_sample(s_t1, DAYS, p, set(), basis="auto", support="either",
                            gap_min=-0.04, gap_max=0.02, as_of=DAYS[-1])["entry_basis"] == "report_close"
 
@@ -412,7 +414,7 @@ def test_track_excludes_observations_and_pool_splits_slow_climb_grades(private_o
     atomic_json(sandbox_path(tmp_path, DAYS[0]), {
         "trade_date": DAYS[0], "market": {"phase": "repair"}, "audit": {},
         "selected": [s for s, *_ in syms], "records": recs,
-        "mode": "sandbox", "selection_policy_version": "mainline-track-v4",
+        "mode": "sandbox", "selection_policy_version": "mainline-track-v5",
         "status": "complete", "coverage": {"missing": 0},
     })
 
@@ -691,7 +693,7 @@ def test_sandbox_replay_backfills_high_low_switch_keeps_core_cap_in_b_pool(tmp_p
             for code in ("000001.SH", "000002.SH", "399006.SZ")
         ]).with_columns(pl.col("quote_ts").cast(pl.Int64)).write_parquet(p_idx)
 
-    # 写入旧版 readiness.market：触发核按钮熔断但缺少高低切三字段（未补齐时心法会被错降为 no_open）
+    # 写入旧版 readiness.market：触发核按钮连续扣仓但缺少高低切三字段（未补齐时扣全额 0.40 降至 0.60）
     legacy_market = {
         "phase": "rally", "state": "strong", "method_version": regime_builder.VERSION, "exclude_st": True,
         "limit_up": 55, "limit_down": 5, "previous_limit_up_valid": 20,
@@ -704,7 +706,9 @@ def test_sandbox_replay_backfills_high_low_switch_keeps_core_cap_in_b_pool(tmp_p
             },
         }},
     }
-    assert mindset_from_market(legacy_market)["tier"] == "no_open"
+    raw_decision = mindset_from_market(legacy_market)
+    assert raw_decision["flags"]["high_low_switch_tolerate"] is False
+    assert raw_decision["position_cap"] == pytest.approx(0.60)
     EveningReportStore(tmp_path).save_readiness(day_s, {
         "date": day_s, "complete": True, "market": legacy_market, "metadata": meta_rows,
         "active_symbols": all_syms, "halted_symbols": [], "halted_evidence": [],
@@ -719,15 +723,17 @@ def test_sandbox_replay_backfills_high_low_switch_keeps_core_cap_in_b_pool(tmp_p
     assert res["days"] == 1
     snap = read_json(evening_report_sandbox.sandbox_path(tmp_path, day_s))
     assert snap is not None and snap["status"] == "complete"
-    assert snap["regime_route"]["tier"] == "defensive_converge"
+    assert snap["regime_route"]["tier"] == "active_rotation"
     assert snap["regime_route"]["flags"]["high_low_switch_tolerate"] is True
+    assert snap["regime_route"]["position_cap"] > raw_decision["position_cap"]
+    assert snap["regime_route"]["a_min_grade"] == "A1"
     core_rec = next(r for r in snap["records"] if r["symbol"] == core_sym)
     assert core_rec["observation"]["niche"]["id"] == "core_cap"
     assert core_rec["observation"]["pool"]["id"] == "B"
 
 
 def test_sandbox_replay_d3_d2_ge2_nuclear_blocks_false_high_low_switch(tmp_path, monkeypatch):
-    """P2-2 回归：D-3/D-2 曾二板今日跌停股必须计入核按钮分母(3/4=75%<85%)，防止误放行高低切。"""
+    """P2-2 回归：D-3/D-2 曾二板今日跌停股必须计入核按钮分母(2/4=50%<65%)，防止误放行高低切。"""
     from datetime import date, timedelta
     from types import SimpleNamespace
 
@@ -743,11 +749,11 @@ def test_sandbox_replay_d3_d2_ge2_nuclear_blocks_false_high_low_switch(tmp_path,
     day_obj = date.fromisoformat(day_s)
     atomic_json(tmp_path / "calendar/trading_days.json", {"days": cal, "start": cal[0], "end": day_s})
 
-    ge3_syms = [f"60000{i}.SH" for i in range(1, 4)]  # 3 只 D-1 三板、D 日跌停
-    d2_ge2_sym = "600004.SH"  # D-2 二板、D-1 非涨停、D 日跌停 -> 真实分母为 4、ratio=3/4=75%
+    ge3_syms = [f"60000{i}.SH" for i in range(1, 3)]  # 2 只 D-1 三板、D 日跌停
+    d2_ge2_syms = ["600003.SH", "600004.SH"]  # 2 只 D-2 二板、D-1 非涨停、D 日跌停 -> 真实分母为 4、ratio=2/4=50%<65%
     low_syms = [f"60001{i}.SH" for i in range(6)]
     core_sym = "600100.SH"
-    all_syms = [*ge3_syms, d2_ge2_sym, *low_syms, core_sym]
+    all_syms = [*ge3_syms, *d2_ge2_syms, *low_syms, core_sym]
     meta_rows = [
         {"symbol": s, "name": f"股{idx}", "type": "stock", "exchange": "SH", "board": "main",
          "security_type": "a_share", "is_st": False, "is_current": True, "listing_date": "2020-01-01", "as_of": day_s}
@@ -782,7 +788,7 @@ def test_sandbox_replay_d3_d2_ge2_nuclear_blocks_false_high_low_switch(tmp_path,
                     lu = 3
                 elif i == n_days - 1:
                     o, h, lo, c, ld = 12.5, 12.5, 11.98, 11.98, 1
-            elif s == d2_ge2_sym:
+            elif s in d2_ge2_syms:
                 if i == n_days - 4:
                     o = h = lo = c = 11.0
                     lu = 1
@@ -840,7 +846,7 @@ def test_sandbox_replay_d3_d2_ge2_nuclear_blocks_false_high_low_switch(tmp_path,
     })
     classifications = [{"kind": "concept", "source": "concept", "memberships": [
         *[{"symbol": s, "sector_id": "S1", "sector_name": "主线低位", "source": "concept"} for s in [*low_syms, core_sym]],
-        *[{"symbol": s, "sector_id": "S2", "sector_name": "高位核按钮", "source": "concept"} for s in [*ge3_syms, d2_ge2_sym]],
+        *[{"symbol": s, "sector_id": "S2", "sector_name": "高位核按钮", "source": "concept"} for s in [*ge3_syms, *d2_ge2_syms]],
     ]}]
     monkeypatch.setattr(evening_report_sandbox, "_classifications", lambda _reader: classifications)
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), get_minute_by_dates=lambda *_a, **_kw: pl.DataFrame())
@@ -848,13 +854,8 @@ def test_sandbox_replay_d3_d2_ge2_nuclear_blocks_false_high_low_switch(tmp_path,
     assert res["days"] == 1
     snap = read_json(evening_report_sandbox.sandbox_path(tmp_path, day_s))
     assert snap is not None and snap["status"] == "complete"
-    assert snap["regime_route"]["tier"] == "no_open"
     assert snap["regime_route"]["flags"].get("high_low_switch_tolerate") is not True
-    core_rec = next(r for r in snap["records"] if r["symbol"] == core_sym)
-    assert core_rec["observation"]["niche"]["id"] == "core_cap"
-    assert core_rec["observation"]["pool"]["id"] == "C"
-    assert (core_rec["observation"].get("dip") or {}).get("status") in (None, "none")
-    assert not core_rec["observation"].get("next_day_plan")
+    assert any("核按钮连续扣仓-0.40" in d for d in snap["regime_route"]["position_cap_deductions"])
 
 
 def test_backfill_high_low_switch_uses_frozen_nuclear_count_and_keeps_d3_symbol(tmp_path):

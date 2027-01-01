@@ -100,50 +100,11 @@ def _index_quotes(repo, quote_service, as_of: date | None = None) -> list[dict]:
             rows = df.to_dicts()
 
     if not rows and repo:
-        placeholders = ", ".join("?" for _ in CORE_INDEX_SYMBOLS)
-        try:
-            db_rows = repo.execute_all(
-                f"""
-                WITH ranked AS (
-                    SELECT symbol, date, close,
-                           row_number() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
-                    FROM kline_index_daily
-                    WHERE symbol IN ({placeholders})
-                      AND (? IS NULL OR date <= ?)
-                ), latest AS (
-                    SELECT symbol,
-                           max(CASE WHEN rn = 1 THEN date END) AS date,
-                           max(CASE WHEN rn = 1 THEN close END) AS last_price,
-                           max(CASE WHEN rn = 2 THEN close END) AS prev_close
-                    FROM ranked
-                    WHERE rn <= 2
-                    GROUP BY symbol
-                )
-                SELECT symbol, date, last_price, prev_close
-                FROM latest
-                """,
-                [*CORE_INDEX_SYMBOLS, as_of, as_of],
-            )
-        except Exception:  # noqa: BLE001
-            db_rows = []
-        for symbol, dt, last_price, prev_close in db_rows:
-            change_amount = None
-            change_pct = None
-            lp = _finite(last_price)
-            pc = _finite(prev_close)
-            if lp is not None and pc not in (None, 0):
-                change_amount = lp - pc
-                change_pct = change_amount / pc * 100
-            rows.append({
-                "symbol": symbol,
-                "name": CORE_INDEX_NAMES.get(symbol),
-                "date": str(dt) if dt else None,
-                "last_price": lp,
-                "close": lp,
-                "prev_close": pc,
-                "change_amount": change_amount,
-                "change_pct": change_pct,
-            })
+        from app.services.index_quotes_fallback import read_fallback_index_quotes
+
+        rows = read_fallback_index_quotes(
+            repo, symbols=list(CORE_INDEX_SYMBOLS), as_of=as_of
+        )
 
     by_symbol = {r.get("symbol"): r for r in rows}
     out = []
@@ -157,6 +118,33 @@ def _index_quotes(repo, quote_service, as_of: date | None = None) -> list[dict]:
             "change_amount": _finite(r.get("change_amount")),
         })
     return out
+
+
+def _enriched_date_range(data_dir) -> dict[str, str | None]:
+    """O(1) 目录名扫描 kline_daily_enriched/date=* 提取最早/最晚日期（零 parquet 读取）。"""
+    enriched_dir = data_dir / "kline_daily_enriched"
+    earliest: str | None = None
+    latest: str | None = None
+    try:
+        with os.scandir(enriched_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if not (entry.is_dir() and name.startswith("date=")):
+                    continue
+                ds = name[5:]
+                if len(ds) != 10:
+                    continue
+                try:
+                    date.fromisoformat(ds)
+                except ValueError:
+                    continue
+                if earliest is None or ds < earliest:
+                    earliest = ds
+                if latest is None or ds > latest:
+                    latest = ds
+    except OSError:
+        return {"earliest_date": None, "latest_date": None}
+    return {"earliest_date": earliest, "latest_date": latest}
 
 
 # ================================================================
@@ -182,27 +170,33 @@ def _ext_files(data_dir, config: ExtConfig) -> list[str]:
     return [str(p) for p in sorted(base.glob("*.parquet")) if p.is_file()]
 
 
-# (文件集+mtime 签名, 维度字段) → 解析结果缓存 — 总览每次重建都重读 ext parquet,
-# 与 api/screener._load_ext_value_maps 同模式; 新导入/覆盖文件因 mtime 变化自动失效
+# (文件集+mtime+size 签名, 维度字段) → 解析结果缓存 — 总览每次重建都重读 ext parquet,
+# 与 api/screener._load_ext_value_maps 同模式; 新导入/覆盖文件因 mtime/size 变化自动失效
 _EXT_ROWS_CACHE: dict[tuple, tuple[MappingProxyType, ...]] = {}
+_EXT_PARSED_CACHE: dict[tuple, tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]] = {}
 _EXT_ROWS_CACHE_LOCK = threading.Lock()
 _EXT_ROWS_CACHE_MAX = 64
 
 
-def _read_ext_rows(data_dir, config: ExtConfig, dimension_field: str) -> tuple[MappingProxyType, ...]:
-    files = _ext_files(data_dir, config)
-    if not files:
-        return ()
+def _ext_cache_sig(files: list[str], config: ExtConfig, dimension_field: str) -> tuple | None:
     try:
-        sig = (
-            tuple((f, os.stat(f).st_mtime_ns) for f in files),
+        file_sig = tuple((f, st.st_mtime_ns, st.st_size) for f in files for st in (os.stat(f),))
+        return (
+            file_sig,
             config.mode,
             json.dumps(config.symbol_map, sort_keys=True, default=str),
             json.dumps(config.code_map, sort_keys=True, default=str),
             dimension_field,
         )
     except OSError:
-        sig = None
+        return None
+
+
+def _read_ext_rows(data_dir, config: ExtConfig, dimension_field: str) -> tuple[MappingProxyType, ...]:
+    files = _ext_files(data_dir, config)
+    if not files:
+        return ()
+    sig = _ext_cache_sig(files, config, dimension_field)
     if sig is not None:
         with _EXT_ROWS_CACHE_LOCK:
             cached = _EXT_ROWS_CACHE.get(sig)
@@ -240,6 +234,55 @@ def _read_ext_rows(data_dir, config: ExtConfig, dimension_field: str) -> tuple[M
                 _EXT_ROWS_CACHE.clear()
             _EXT_ROWS_CACHE[sig] = rows
     return rows
+
+
+def _read_ext_dimension_entries(
+    data_dir,
+    config: ExtConfig,
+    dimension_field: str,
+    level: int | None = None,
+) -> tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]:
+    """按 mtime/size 签名缓存预解析的 (symbol_keys, group_values) 映射，避免热路径重复正则拆分。"""
+    files = _ext_files(data_dir, config)
+    if not files:
+        return ()
+    base_sig = _ext_cache_sig(files, config, dimension_field)
+    parsed_sig = (base_sig, level) if base_sig is not None else None
+    if parsed_sig is not None:
+        with _EXT_ROWS_CACHE_LOCK:
+            cached = _EXT_PARSED_CACHE.get(parsed_sig)
+        if cached is not None:
+            return cached
+
+    rows = _read_ext_rows(data_dir, config, dimension_field)
+    if not rows:
+        return ()
+    parsed: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    for ext_row in rows:
+        keys = tuple(_symbol_keys(ext_row, config))
+        if not keys:
+            continue
+        raw_vals = _dimension_values(ext_row.get(dimension_field))
+        if not raw_vals:
+            continue
+        if level is not None:
+            vals = tuple(
+                (parts[level - 1] if level <= len(parts) else parts[-1])
+                if "-" in v
+                else v
+                for v in raw_vals
+                for parts in (v.split("-"),)
+            )
+        else:
+            vals = tuple(raw_vals)
+        parsed.append((keys, vals))
+    result = tuple(parsed)
+    if parsed_sig is not None:
+        with _EXT_ROWS_CACHE_LOCK:
+            if len(_EXT_PARSED_CACHE) >= _EXT_ROWS_CACHE_MAX:
+                _EXT_PARSED_CACHE.clear()
+            _EXT_PARSED_CACHE[parsed_sig] = result
+    return result
 
 
 def _dimension_values(raw: Any) -> list[str]:
@@ -303,20 +346,18 @@ def _dimension_rank(rows: list[dict], repo, kind: str, limit: int = 5, level: in
         if not field:
             continue
         source_field = f"{config.id}.{field}"
-        for ext_row in _read_ext_rows(repo.store.data_dir, config, field):
+        for sym_keys, group_values in _read_ext_dimension_entries(
+            repo.store.data_dir, config, field, level=level
+        ):
             quote = None
-            for key in _symbol_keys(ext_row, config):
+            for key in sym_keys:
                 quote = quote_map.get(key)
                 if quote:
                     break
             if not quote:
                 continue
             symbol = str(quote.get("symbol") or "")
-            for value in _dimension_values(ext_row.get(field)):
-                # 行业按 "-" 拆分级: "银行-银行-股份制银行" → level=2 取"银行"(二级)
-                if level is not None and "-" in value:
-                    parts = value.split("-")
-                    value = parts[level - 1] if level <= len(parts) else parts[-1]
+            for value in group_values:
                 groups.setdefault(value, {})[symbol] = quote
                 group_source.setdefault(value, source_field)
 
@@ -418,12 +459,14 @@ def build_market_overview(
     # 其余装配仍以解析出的真实日期为准。显式指定日期(历史复盘)时才回退数据库。
     explicit_as_of = as_of is not None
     as_of = as_of or svc.latest_date()
+    date_range = _enriched_date_range(repo.store.data_dir)
     status = _quote_status(quote_service)
     indices = _index_quotes(repo, quote_service, None if not explicit_as_of else as_of)
 
     if not as_of:
         return {
             "as_of": None,
+            "date_range": date_range,
             "quote_status": status,
             "indices": indices,
             "breadth": {"total": 0, "up": 0, "down": 0, "flat": 0, "up_pct": 0, "down_pct": 0},
@@ -601,19 +644,25 @@ def build_market_overview(
     concept_rank = _dimension_rank(rows, repo, "concept")
     industry_rank = _dimension_rank(rows, repo, "industry", level=2)
 
-    # Shared daily statistics deliberately use the dated daily index, never live quotes.
-    daily = regime_builder._aggregate_daily(
-        df.with_columns(pl.lit(as_of).alias("date")) if not df.is_empty() else df,
-        regime_builder._load_index_pct(repo, as_of, as_of),
-    )
-    daily = regime_builder._attach_daily_context(daily, repo, exclude_st)
-    current = daily.to_dicts()[0] if not daily.is_empty() else {"date": as_of}
-    current["is_complete_day"] = False
+    current: dict | None = None
     hist = regime_builder.load_regime_history(repo.store.data_dir)
     if not hist.is_empty() and "method_version" in hist.columns and "exclude_st" in hist.columns:
-        persisted = hist.filter((pl.col("date") == as_of) & (pl.col("method_version") == regime_builder.VERSION) & (pl.col("exclude_st") == exclude_st))
+        persisted = hist.filter(
+            (pl.col("date") == as_of)
+            & (pl.col("method_version") == regime_builder.VERSION)
+            & (pl.col("exclude_st") == exclude_st)
+        )
         if not persisted.is_empty():
             current = persisted.to_dicts()[0]
+    if current is None:
+        # Shared daily statistics deliberately use the dated daily index, never live quotes.
+        daily = regime_builder._aggregate_daily(
+            df.with_columns(pl.lit(as_of).alias("date")) if not df.is_empty() else df,
+            regime_builder._load_index_pct(repo, as_of, as_of),
+        )
+        daily = regime_builder._attach_daily_context(daily, repo, exclude_st)
+        current = daily.to_dicts()[0] if not daily.is_empty() else {"date": as_of}
+        current["is_complete_day"] = False
     sentiment = load_observation(repo.store.data_dir, str(as_of)) if current.get("is_complete_day") is not False else None
     if sentiment is None:
         sentiment = observe_current(repo.store.data_dir, current)
@@ -639,6 +688,7 @@ def build_market_overview(
 
     return _json_safe({
         "as_of": str(as_of),
+        "date_range": date_range,
         "quote_status": status,
         "indices": indices,
         "breadth": {

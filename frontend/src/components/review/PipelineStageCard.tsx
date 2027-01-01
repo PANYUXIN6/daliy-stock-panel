@@ -9,13 +9,21 @@ import {
   RefreshCw,
   RotateCcw,
 } from 'lucide-react'
-import type { InjectedMemorySnapshot, SkippedMemory, StageId, UpstreamTag } from '@/lib/api'
+import type { InjectedMemorySnapshot, RecapDayScorecard, SkippedMemory, StageId, UpstreamTag } from '@/lib/api'
 import { cn } from '@/lib/cn'
 import { STAGE_META, type PipelineStageRuntime } from '@/lib/recapPipelineStore'
+import {
+  resolveBranchItemScorecard,
+  resolveCoreItemScorecard,
+  resolveStageScorecard,
+  SCORECARD_STATUS_META,
+  Stage3WhiteboxPanels,
+} from './StageWhiteboxPanels'
 
 export interface PipelineStageCardProps {
   stage: StageId
   data: PipelineStageRuntime
+  scorecard?: RecapDayScorecard | null
   isAdmin: boolean
   aiAvailable: boolean
   aiDisabledReason?: string | null
@@ -306,6 +314,7 @@ function UpstreamAndMemoriesPanel({
 export function PipelineStageCard({
   stage,
   data,
+  scorecard,
   isAdmin,
   aiAvailable,
   aiDisabledReason,
@@ -330,6 +339,11 @@ export function PipelineStageCard({
   const citedIds = new Set(output?.cited_memory_ids ?? [])
   const skippedMemories = data.skipped_memories ?? []
   const elapsed = fmtElapsed(data.elapsed_ms)
+  const { badges: scorecardBadges, mismatch: scorecardMismatch } = data.status === 'done'
+    ? resolveStageScorecard(stage, scorecard, output)
+    : { badges: [], mismatch: null }
+  const frozenBranchItems = scorecard?.stages.branch_verdict ?? null
+  const frozenCoreItems = scorecard?.stages.core_expectation ?? null
   const hasAuditContent = Boolean(
     (data.data_slice && Object.keys(data.data_slice).length > 0)
     || data.upstream_tags.length > 0
@@ -401,6 +415,33 @@ export function PipelineStageCard({
                 命中 #{memId}
               </button>
             ))}
+            {scorecardBadges.map(badge => {
+              const sMeta = SCORECARD_STATUS_META[badge.status]
+              const tip = [
+                badge.dueDate ? `${badge.window} 到期日 ${badge.dueDate}` : badge.window,
+                badge.detail,
+              ].filter(Boolean).join(' · ')
+              return (
+                <span
+                  key={badge.window}
+                  data-scorecard-badge={`${stage}-${badge.window}`}
+                  title={tip}
+                  className={cn('inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium', sMeta.cls)}
+                >
+                  <span className="font-mono">{badge.window}</span>
+                  <span>{sMeta.label}</span>
+                </span>
+              )
+            })}
+            {scorecardMismatch && (
+              <span
+                data-scorecard-mismatch={stage}
+                title={scorecardMismatch.title}
+                className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-elevated/60 px-2 py-0.5 text-[10px] text-muted"
+              >
+                {scorecardMismatch.label}
+              </span>
+            )}
           </div>
         </div>
 
@@ -464,47 +505,102 @@ export function PipelineStageCard({
 
             {output.branch_verdicts && output.branch_verdicts.length > 0 && (
               <div className="grid gap-2 pt-1 sm:grid-cols-2">
-                {output.branch_verdicts.map(bv => (
-                  <div key={bv.sector_id} className="rounded-btn border border-border/60 bg-elevated/35 px-3 py-2 text-xs">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-medium text-foreground">{bv.sector_name}</span>
-                      <span className={cn('rounded-full border px-2 py-0.5 text-[10px] font-medium', branchTagCls(bv.tag))}>
-                        {bv.tag}
-                      </span>
+                {output.branch_verdicts.map(bv => {
+                  const bScore = resolveBranchItemScorecard(bv, frozenBranchItems)
+                  return (
+                    <div key={bv.sector_id} data-branch-verdict={bv.sector_id} className="rounded-btn border border-border/60 bg-elevated/35 px-3 py-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium text-foreground">{bv.sector_name}</span>
+                        <span className={cn('rounded-full border px-2 py-0.5 text-[10px] font-medium', branchTagCls(bv.tag))}>
+                          {bv.tag}
+                        </span>
+                        {bScore.kind === 'matched' && (
+                          <span
+                            data-branch-scorecard-badge={`${bv.sector_id}-D+1`}
+                            className={cn('rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-medium', SCORECARD_STATUS_META[bScore.entry.d1].cls)}
+                          >
+                            D+1 {SCORECARD_STATUS_META[bScore.entry.d1].label}
+                          </span>
+                        )}
+                        {bScore.kind === 'matched' && (
+                          <span
+                            data-branch-scorecard-badge={`${bv.sector_id}-D+3`}
+                            className={cn('rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-medium', SCORECARD_STATUS_META[bScore.entry.d3].cls)}
+                          >
+                            D+3 {SCORECARD_STATUS_META[bScore.entry.d3].label}
+                          </span>
+                        )}
+                        {bScore.kind === 'mismatched' && (
+                          <span
+                            data-branch-scorecard-mismatch={bv.sector_id}
+                            title={bScore.title}
+                            className="rounded-full border border-border/70 bg-elevated/60 px-1.5 py-0.5 text-[9px] text-muted"
+                          >
+                            {bScore.label}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-secondary">{bv.reason}</p>
                     </div>
-                    <p className="mt-1 text-[11px] leading-relaxed text-secondary">{bv.reason}</p>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             )}
 
             {output.stock_warnings && output.stock_warnings.length > 0 && (
               <div className="grid gap-2 pt-1 sm:grid-cols-2">
-                {output.stock_warnings.map(sw => (
-                  <div key={sw.symbol} className="rounded-btn border border-border/60 bg-elevated/35 px-3 py-2 text-xs">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {onOpenStock ? (
-                        <button
-                          type="button"
-                          onClick={() => onOpenStock(sw.symbol)}
-                          className="font-medium text-foreground transition-colors hover:text-accent"
-                        >
-                          {sw.name}
-                          <span className="ml-1 font-mono text-[10px] text-muted">{sw.symbol}</span>
-                        </button>
-                      ) : (
-                        <span className="font-medium text-foreground">
-                          {sw.name}
-                          <span className="ml-1 font-mono text-[10px] text-muted">{sw.symbol}</span>
+                {output.stock_warnings.map(sw => {
+                  const cScore = resolveCoreItemScorecard(sw, frozenCoreItems)
+                  const isPositive = sw.polarity === 'positive_karwei'
+                  const normSym = sw.symbol.trim().toUpperCase()
+                  return (
+                    <div key={sw.symbol} data-core-warning={normSym} className="rounded-btn border border-border/60 bg-elevated/35 px-3 py-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {onOpenStock ? (
+                          <button
+                            type="button"
+                            onClick={() => onOpenStock(sw.symbol)}
+                            className="font-medium text-foreground transition-colors hover:text-accent"
+                          >
+                            {sw.name}
+                            <span className="ml-1 font-mono text-[10px] text-muted">{sw.symbol}</span>
+                          </button>
+                        ) : (
+                          <span className="font-medium text-foreground">
+                            {sw.name}
+                            <span className="ml-1 font-mono text-[10px] text-muted">{sw.symbol}</span>
+                          </span>
+                        )}
+                        <span className={cn(
+                          'rounded-full border px-2 py-0.5 text-[10px] font-medium',
+                          isPositive
+                            ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-400'
+                            : 'border-danger/35 bg-danger/10 text-danger',
+                        )}>
+                          {sw.tag}
                         </span>
-                      )}
-                      <span className="rounded-full border border-warning/35 bg-warning/10 px-2 py-0.5 text-[10px] font-medium text-warning">
-                        {sw.tag}
-                      </span>
+                        {cScore.kind === 'matched' && (
+                          <span
+                            data-core-scorecard-badge={`${normSym}-D+1`}
+                            className={cn('rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-medium', SCORECARD_STATUS_META[cScore.entry.d1].cls)}
+                          >
+                            D+1 {SCORECARD_STATUS_META[cScore.entry.d1].label}
+                          </span>
+                        )}
+                        {cScore.kind === 'mismatched' && (
+                          <span
+                            data-core-scorecard-mismatch={normSym}
+                            title={cScore.title}
+                            className="rounded-full border border-border/70 bg-elevated/60 px-1.5 py-0.5 text-[9px] text-muted"
+                          >
+                            {cScore.label}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-secondary">{sw.reason}</p>
                     </div>
-                    <p className="mt-1 text-[11px] leading-relaxed text-secondary">{sw.reason}</p>
-                  </div>
-                ))}
+                  )
+                })}
               </div>
             )}
           </>
@@ -540,6 +636,7 @@ export function PipelineStageCard({
                 <Database className="h-3.5 w-3.5 text-accent" />
                 <span>原始数据切片 (data_slice)</span>
               </div>
+              {stage === 'branch_verdict' && <Stage3WhiteboxPanels slice={data.data_slice} />}
               <DataSliceTable slice={data.data_slice} />
             </div>
             <div className="min-w-0">

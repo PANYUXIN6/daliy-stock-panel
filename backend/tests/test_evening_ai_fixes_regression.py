@@ -12,23 +12,25 @@ from app.market_time import CN_TZ
 
 
 def test_dip_tracks_stop_strictly_below_support():
-    """W/S/B 三条低吸轨止损价必须严格低于支撑价（<= support * 0.995），无合格候选回退 7% 兜底。"""
+    """W/S/B 三条低吸轨止损价必须严格低于支撑价（<= support * 0.995），禁止倒挂。"""
     from app.services.evening_report_gem_washout import washout_plan
     from app.services.evening_report_slow_climb import _slow_climb_plan
     from app.services.evening_report_tracks import next_day_plan
 
-    # W 轨：D-1 最低价 11.00 > MA5(10.68) 时不得倒挂，应回退 7% 兜底
+    # W 轨（gem-washout-v2）：D-1 最低价 11.00 > MA5(10.68) 时不得倒挂，取 MA5下方3%
     w_plan = washout_plan({"close": 11.4, "raw_close": 11.4, "ma5": 10.68}, prev_low=11.0)
     assert w_plan is not None
     assert w_plan["stop_price"] < w_plan["support_price"]
-    assert w_plan["stop_price"] == pytest.approx(10.68 * 0.93)
-    assert w_plan["floor_applied"] is True
+    assert w_plan["stop_price"] == pytest.approx(10.68 * 0.97)
+    assert w_plan["stop_basis"] == "MA5下方3%"
+    assert w_plan["floor_applied"] is False
 
-    # S 轨：MA20(10.5) > MA10(10.0) 且 多空线*0.97(10.2) > MA10(10.0) 时不得倒挂
+    # S 轨（slow-climb-v2）：MA20(10.5) > MA10(10.0) 且 多空线*0.97(10.2) > MA10(10.0) 时不得倒挂，回退 5% 兜底
     s_plan = _slow_climb_plan({"close": 10.1, "raw_close": 10.1, "ma10": 10.0, "ma20": 10.5, "bull_bear_line": 10.52})
     assert s_plan is not None
     assert s_plan["stop_price"] < s_plan["support_price"]
-    assert s_plan["stop_price"] == pytest.approx(10.0 * 0.93)
+    assert s_plan["stop_price"] == pytest.approx(10.0 * 0.95)
+    assert s_plan["stop_basis"] == "5%兜底"
     assert s_plan["floor_applied"] is True
 
     # B 轨：close(11.0) > support(10.0) 且 low_5d(10.5) 落在 (support, close] 时不得倒挂

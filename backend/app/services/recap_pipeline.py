@@ -24,7 +24,13 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app import secrets_store
 from app.market_time import cn_now
-from app.services import ai_provider, recap_memories, recap_slices
+from app.services import (
+    ai_provider,
+    recap_catalysts,
+    recap_memories,
+    recap_scorecard,
+    recap_slices,
+)
 from app.services.ai_credits import credit_task_scope, get_credit_store
 from app.services.fs_utils import atomic_write_text
 from app.services.path_locks import path_lock
@@ -38,6 +44,8 @@ from app.services.shared_runtime import publish_data_update
 from app.services.user_context import UserContext, user_scope
 
 logger = logging.getLogger(__name__)
+
+PIPELINE_VERSION = "recap-pipeline-v2"
 
 _running_lock = threading.Lock()
 _running_dates: dict[str, str] = {}
@@ -77,10 +85,22 @@ def _strip_str(value: Any) -> Any:
     return value.strip() if isinstance(value, str) else value
 
 
-class UpstreamTag(BaseModel):
+DirectionBias = Literal["bullish", "range_structural", "defensive_bearish"]
+RegimePreference = Literal["multi_wave", "bypass_group", "contracting"]
+StockPolarity = Literal["positive_karwei", "negative_warning"]
+BranchVerdictTag = Literal["真主线扩张", "主线证伪降级轮动", "一波流套利"]
+
+
+class UpstreamStageContext(BaseModel):
     stage: StageId
     verdict_tag: str = Field(min_length=1, max_length=24)
     summary_80c: str = Field(min_length=1, max_length=80)
+    direction_bias: DirectionBias | None = None
+    invalidation: str | None = None
+    degraded_constraints: list[str] | None = None
+    regime_preference: RegimePreference | None = None
+    benchmark_symbols: list[str] | None = None
+    branch_verdicts: list[dict[str, str]] | None = None
 
     @field_validator("verdict_tag", "summary_80c", mode="before")
     @classmethod
@@ -88,7 +108,7 @@ class UpstreamTag(BaseModel):
         return _strip_str(value)
 
 
-BranchVerdictTag = Literal["真主线扩张", "主线证伪降级轮动", "一波流套利"]
+UpstreamTag = UpstreamStageContext
 
 
 class BranchVerdict(BaseModel):
@@ -106,6 +126,7 @@ class BranchVerdict(BaseModel):
 class StockWarning(BaseModel):
     symbol: str = Field(min_length=1, max_length=32)
     name: str = Field(min_length=1, max_length=64)
+    polarity: StockPolarity
     tag: str = Field(min_length=1, max_length=24)
     reason: str = Field(min_length=1, max_length=300)
 
@@ -137,7 +158,23 @@ class StageOutputBase(BaseModel):
 
 class IndexStyleStageOutput(StageOutputBase):
     stage: Literal["index_style"]
+    direction_bias: DirectionBias
     invalidation: str | None = Field(default=None, max_length=160)
+
+
+class AbnormalEcologyStageOutput(StageOutputBase):
+    stage: Literal["abnormal_ecology"]
+    regime_preference: RegimePreference
+    benchmark_symbols: list[str] = Field(default_factory=list, max_length=5)
+
+    @field_validator("benchmark_symbols", mode="before")
+    @classmethod
+    def _clean_benchmarks(cls, value: Any) -> Any:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            return value
+        return [str(item).strip().upper() for item in value if str(item).strip()]
 
 
 class BranchVerdictStageOutput(StageOutputBase):
@@ -152,7 +189,7 @@ class CoreExpectationStageOutput(StageOutputBase):
 
 _STAGE_OUTPUT_MODELS: dict[StageId, type[StageOutputBase]] = {
     "index_style": IndexStyleStageOutput,
-    "abnormal_ecology": StageOutputBase,
+    "abnormal_ecology": AbnormalEcologyStageOutput,
     "branch_verdict": BranchVerdictStageOutput,
     "core_expectation": CoreExpectationStageOutput,
 }
@@ -161,31 +198,38 @@ _STAGE_ROLES: dict[StageId, str] = {
     "index_style": (
         "你负责第 1 步【指数与风格真伪】白盒研判。请基于给定切片判定真实周期基准、"
         "深 V 属于反转节点还是斜率修正、防御权重走强属于增量进攻还是存量避险。"
-        "previous_view 仅为上个交易日的待检验观点，不作行情证据。给出本次判断可观测的失效条件。"
-        "注明数据缺口，缺失周期不得视作已确认。不得将同源指标重复当作独立证据。"
+        "必填 direction_bias（仅可选：bullish / range_structural / defensive_bearish）。"
+        "previous_view 仅为上个交易日的待检验观点，不作行情证据；previous_scorecard 为历史客观核销记录供纠偏参考。"
+        "给出本次判断可观测的失效条件。注明数据缺口，缺失周期不得视作已确认。不得将同源指标重复当作独立证据。"
     ),
     "abnormal_ecology": (
         "你负责第 2 步【投机异动生态周期】白盒研判。请基于给定切片识别市场当前奖励"
-        "「进异动多波」还是「绕异动抱团」，以及是否出现正在被模仿的新标杆股。"
+        "「进异动多波（multi_wave）」「绕异动抱团（bypass_group）」还是「生态收缩退潮（contracting）」，"
+        "必填 regime_preference，并从本步切片 samples 中提取至多 5 只正在被模仿的新旧标杆股填入 benchmark_symbols。"
     ),
     "branch_verdict": (
-        "你负责第 3 步【分支主线与轮动证伪】白盒研判。请逐一对热门分支定性"
-        "（仅可选：真主线扩张 / 主线证伪降级轮动 / 一波流套利），按 sector_id 输出 branch_verdicts。"
+        "你负责第 3 步【分支主线与轮动证伪】白盒研判。请结合当日/前日首封时序（seal_sequence / prev_seal_sequence）、"
+        "中位健康度与巨潮公告催化（news_catalyst，fetch_unavailable 时不得断言无消息），"
+        "逐一对 top_branches 全部分支定性（仅可选：真主线扩张 / 主线证伪降级轮动 / 一波流套利），"
+        "按原样 sector_id 完整输出 branch_verdicts 不得遗漏。"
     ),
     "core_expectation": (
-        "你负责第 4 步【核心股异动预期差检验】白盒研判。请执行同方向核心股横向对比"
+        "你负责第 4 步【核心股异动预期差检验】白盒研判。请结合上游第 3 步各分支定性（branch_verdicts）"
+        "与本步切片中核心股近 5 日轨迹（recent_5d）执行同方向横向对比"
         "（无异动者是否主动卡位、前日刚绕过异动者是否加速或分歧、受限者是否只跟跌不跟涨），"
-        "按 symbol 输出 stock_warnings。"
+        "按本步切片 stocks 中合法 symbol 输出 stock_warnings，每条必填 polarity（positive_karwei 或 negative_warning）。"
     ),
 }
 
 _STAGE_SCHEMAS: dict[StageId, str] = {
     "index_style": (
-        '{"stage":"index_style","verdict_tag":"<=24字结论标签","summary_80c":"<=80字精炼摘要",'
+        '{"stage":"index_style","direction_bias":"bullish|range_structural|defensive_bearish",'
+        '"verdict_tag":"<=24字结论标签","summary_80c":"<=80字精炼摘要",'
         '"key_points":["客观要点1","客观要点2"],"invalidation":"<=160字，可验证的失效条件","cited_memory_ids":["M01"]}'
     ),
     "abnormal_ecology": (
-        '{"stage":"abnormal_ecology","verdict_tag":"<=24字结论标签","summary_80c":"<=80字精炼摘要",'
+        '{"stage":"abnormal_ecology","regime_preference":"multi_wave|bypass_group|contracting",'
+        '"benchmark_symbols":["000001.SZ"],"verdict_tag":"<=24字结论标签","summary_80c":"<=80字精炼摘要",'
         '"key_points":["客观要点1","客观要点2"],"cited_memory_ids":["M04"]}'
     ),
     "branch_verdict": (
@@ -196,7 +240,7 @@ _STAGE_SCHEMAS: dict[StageId, str] = {
     "core_expectation": (
         '{"stage":"core_expectation","verdict_tag":"<=24字结论标签","summary_80c":"<=80字精炼摘要",'
         '"key_points":["客观要点1"],"cited_memory_ids":["M06"],'
-        '"stock_warnings":[{"symbol":"000001.SZ","name":"...","tag":"<=24字预警标签","reason":"<=300字依据"}]}'
+        '"stock_warnings":[{"symbol":"000001.SZ","name":"...","polarity":"positive_karwei|negative_warning","tag":"<=24字预警标签","reason":"<=300字依据"}]}'
     ),
 }
 
@@ -251,11 +295,11 @@ def list_dates(data_dir: Path) -> list[str]:
 
 
 def _normalize_archive(raw: dict[str, Any]) -> dict[str, Any]:
-    """向后兼容历史归档：补齐 skipped_memories、revision、verification_status 与当次注入状态默认值。"""
+    """向后兼容历史归档：补齐 skipped_memories、revision、verification_status 与 v2 枚举默认值。"""
     stages = raw.get("stages")
     if not isinstance(stages, dict):
         return raw
-    for entry in stages.values():
+    for stage_id, entry in stages.items():
         if not isinstance(entry, dict):
             continue
         snaps = entry.get("injected_memories_snapshot")
@@ -282,6 +326,20 @@ def _normalize_archive(raw: dict[str, Any]) -> dict[str, Any]:
                 if not isinstance(item.get("missing_data"), list):
                     item["missing_data"] = []
                 item.setdefault("reason", "")
+        output = entry.get("output")
+        if isinstance(output, dict):
+            if stage_id == "index_style":
+                output.setdefault("direction_bias", None)
+            elif stage_id == "abnormal_ecology":
+                output.setdefault("regime_preference", None)
+                if not isinstance(output.get("benchmark_symbols"), list):
+                    output["benchmark_symbols"] = []
+            elif stage_id == "core_expectation":
+                warnings = output.get("stock_warnings")
+                if isinstance(warnings, list):
+                    for sw in warnings:
+                        if isinstance(sw, dict):
+                            sw.setdefault("polarity", "negative_warning")
     return raw
 
 
@@ -358,7 +416,7 @@ def _format_memory_for_llm(card: dict[str, Any]) -> dict[str, Any]:
 def build_stage_messages(
     stage: StageId,
     data_slice: dict[str, Any],
-    upstream_tags: list[dict[str, str]],
+    upstream_tags: list[dict[str, Any]],
     injected_memories: list[dict[str, Any]],
     *,
     focus: str = "",
@@ -409,6 +467,7 @@ def _validate_stage_output(
     stage: StageId,
     raw_text: str,
     allowed_memory_ids: set[str],
+    data_slice: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cleaned = strip_json_fence(raw_text)
     if not cleaned:
@@ -422,6 +481,75 @@ def _validate_stage_output(
     model_cls = _STAGE_OUTPUT_MODELS[stage]
     validated = model_cls.model_validate(parsed)
     dumped = validated.model_dump()
+
+    # 实体白名单与覆盖强校验（§5.1）
+    sl = data_slice if isinstance(data_slice, dict) else {}
+    if stage == "abnormal_ecology":
+        valid_s2_syms = {
+            str(item.get("symbol") or "").strip().upper()
+            for item in (sl.get("samples") or [])
+            if isinstance(item, dict) and item.get("symbol")
+        }
+        dedup_bm: list[str] = []
+        seen_bm: set[str] = set()
+        for sym in dumped.get("benchmark_symbols") or []:
+            norm = str(sym).strip().upper()
+            if norm not in valid_s2_syms:
+                raise ValueError(f"benchmark_symbols 包含不在本步切片样本中的股票代码: {norm}")
+            if norm not in seen_bm:
+                seen_bm.add(norm)
+                dedup_bm.append(norm)
+        dumped["benchmark_symbols"] = dedup_bm
+
+    elif stage == "branch_verdict":
+        top_branches = [b for b in (sl.get("top_branches") or []) if isinstance(b, dict)]
+        valid_sids = {
+            str(b.get("sector_id") or "").strip()
+            for b in top_branches
+            if str(b.get("sector_id") or "").strip()
+        }
+        name_to_sids: dict[str, list[str]] = {}
+        sid_to_name: dict[str, str] = {}
+        for b in top_branches:
+            sid = str(b.get("sector_id") or "").strip()
+            sname = str(b.get("sector_name") or "").strip()
+            if sid:
+                sid_to_name[sid] = sname or sid
+                if sname:
+                    name_to_sids.setdefault(sname, []).append(sid)
+        unique_name_to_sid = {k: v[0] for k, v in name_to_sids.items() if len(v) == 1}
+        branch_verdicts = dumped.get("branch_verdicts") or []
+        if not valid_sids:
+            if branch_verdicts:
+                raise ValueError("当日切片无热门分支，branch_verdicts 必须为空列表 []")
+        else:
+            covered_sids: set[str] = set()
+            for bv in branch_verdicts:
+                sid = str(bv.get("sector_id") or "").strip()
+                if sid not in valid_sids:
+                    if sid in unique_name_to_sid:
+                        sid = unique_name_to_sid[sid]
+                        bv["sector_id"] = sid
+                        bv["sector_name"] = sid_to_name.get(sid, bv.get("sector_name") or sid)
+                    else:
+                        raise ValueError(f"branch_verdicts 包含非法 sector_id: {sid}")
+                covered_sids.add(sid)
+            missing = sorted(valid_sids - covered_sids)
+            if missing:
+                raise ValueError(f"branch_verdicts 未完整覆盖当日全部热门分支，缺失: {', '.join(missing)}")
+
+    elif stage == "core_expectation":
+        valid_syms = {
+            str(st.get("symbol") or "").strip().upper()
+            for st in (sl.get("stocks") or [])
+            if isinstance(st, dict) and st.get("symbol")
+        }
+        for sw in dumped.get("stock_warnings") or []:
+            sym = str(sw.get("symbol") or "").strip().upper()
+            sw["symbol"] = sym
+            if sym not in valid_syms:
+                raise ValueError(f"stock_warnings 包含不在本步切片中的非法股票代码: {sym}")
+
     # 仅保留当次注入快照内合法卡片 ID，去重保序
     seen_ids: set[str] = set()
     filtered_ids: list[str] = []
@@ -436,7 +564,7 @@ def _validate_stage_output(
 async def _run_single_stage_llm(
     stage: StageId,
     data_slice: dict[str, Any],
-    upstream_tags: list[dict[str, str]],
+    upstream_tags: list[dict[str, Any]],
     injected_memories: list[dict[str, Any]],
     *,
     focus: str = "",
@@ -458,7 +586,7 @@ async def _run_single_stage_llm(
             max_tokens=None,
         )
         try:
-            return _validate_stage_output(stage, raw, allowed_ids)
+            return _validate_stage_output(stage, raw, allowed_ids, data_slice)
         except (json.JSONDecodeError, ValidationError, ValueError) as exc:
             retry_error = str(exc)
             logger.warning(
@@ -472,9 +600,9 @@ async def _run_single_stage_llm(
     raise StageSchemaInvalidError(f"环节 {stage} 输出未通过 Schema 校验")
 
 
-def _collect_upstream_tags(stages: dict[str, Any], up_to_stage: StageId) -> list[dict[str, str]]:
+def _collect_upstream_tags(stages: dict[str, Any], up_to_stage: StageId) -> list[dict[str, Any]]:
     idx = STAGE_IDS.index(up_to_stage)
-    tags: list[dict[str, str]] = []
+    tags: list[dict[str, Any]] = []
     for stage in STAGE_IDS[:idx]:
         entry = stages.get(stage)
         if not isinstance(entry, dict) or entry.get("status") != "done":
@@ -482,12 +610,45 @@ def _collect_upstream_tags(stages: dict[str, Any], up_to_stage: StageId) -> list
         output = entry.get("output")
         if not isinstance(output, dict):
             continue
-        tag = UpstreamTag(
-            stage=stage,
-            verdict_tag=str(output["verdict_tag"]),
-            summary_80c=str(output["summary_80c"]),
-        )
-        tags.append(tag.model_dump())
+        kwargs: dict[str, Any] = {
+            "stage": stage,
+            "verdict_tag": str(output["verdict_tag"]),
+            "summary_80c": str(output["summary_80c"]),
+        }
+        if stage == "index_style":
+            if output.get("direction_bias") is not None:
+                kwargs["direction_bias"] = output["direction_bias"]
+            if output.get("invalidation"):
+                kwargs["invalidation"] = str(output["invalidation"])
+            constraints = [
+                str(snap["runtime_constraint"])
+                for snap in (entry.get("injected_memories_snapshot") or [])
+                if isinstance(snap, dict)
+                and snap.get("injection_status") == "degraded"
+                and snap.get("runtime_constraint")
+            ]
+            if constraints:
+                kwargs["degraded_constraints"] = constraints
+        elif stage == "abnormal_ecology":
+            if output.get("regime_preference") is not None:
+                kwargs["regime_preference"] = output["regime_preference"]
+            bms = output.get("benchmark_symbols")
+            if isinstance(bms, list) and bms:
+                kwargs["benchmark_symbols"] = [str(s) for s in bms[:5]]
+        elif stage == "branch_verdict":
+            bvs = output.get("branch_verdicts")
+            if isinstance(bvs, list):
+                kwargs["branch_verdicts"] = [
+                    {
+                        "sector_id": str(v.get("sector_id") or ""),
+                        "sector_name": str(v.get("sector_name") or ""),
+                        "tag": str(v.get("tag") or ""),
+                    }
+                    for v in bvs
+                    if isinstance(v, dict)
+                ]
+        ctx = UpstreamStageContext(**kwargs)
+        tags.append(ctx.model_dump(exclude_none=True))
     return tags
 
 
@@ -533,6 +694,44 @@ def _emit(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _safe_sync_scorecard(data_dir: Path, as_of: str) -> None:
+    try:
+        recap_scorecard.sync_scorecard(data_dir, as_of)
+    except Exception:  # noqa: BLE001 - 核销同步失败记录日志，不阻断复盘流水线
+        logger.warning("复盘核销台账同步失败(%s)", as_of, exc_info=True)
+
+
+_PREFETCH_BUDGET_S = 20.0
+
+
+def _safe_prefetch_announcements(
+    data_dir: Path,
+    as_of: str,
+    *,
+    budget_s: float = _PREFETCH_BUDGET_S,
+) -> None:
+    try:
+        recap_catalysts.prefetch_recap_announcements(data_dir, as_of, budget_s=budget_s)
+    except Exception:  # noqa: BLE001 - 公告预取异常记录日志，不阻断第 3 步切片装配
+        logger.warning("复盘巨潮公告预取失败(%s)", as_of, exc_info=True)
+
+
+async def _run_prefetch_with_budget(
+    data_dir: Path,
+    as_of: str,
+    *,
+    budget_s: float | None = None,
+) -> None:
+    eff_budget = _PREFETCH_BUDGET_S if budget_s is None else max(0.0, float(budget_s))
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(_safe_prefetch_announcements, data_dir, as_of, budget_s=eff_budget),
+            timeout=eff_budget,
+        )
+    except TimeoutError:
+        logger.warning("复盘巨潮公告预取超过总预算(%.2fs)，已超时跳过(%s)", eff_budget, as_of)
+
+
 async def stream_pipeline_run(
     data_dir: Path,
     as_of: str,
@@ -551,8 +750,10 @@ async def stream_pipeline_run(
 
     try:
         await asyncio.to_thread(recap_memories.ensure_seeded, base)
+        await asyncio.to_thread(_safe_sync_scorecard, base, iso)
         avail = await asyncio.to_thread(recap_slices.check_slice_availability, base, iso)
         archive: dict[str, Any] = {
+            "version": PIPELINE_VERSION,
             "as_of": iso,
             "status": "failed",
             "updated_at": cn_now().isoformat(timespec="seconds"),
@@ -564,6 +765,8 @@ async def stream_pipeline_run(
         for index, stage in enumerate(STAGE_IDS, start=1):
             yield _emit({"type": "stage_start", "stage": stage, "index": index})
             t0 = time.perf_counter()
+            if stage == "branch_verdict":
+                await _run_prefetch_with_budget(base, iso)
             data_slice, meta = await asyncio.to_thread(
                 recap_slices.build_stage_slice, base, iso, stage,
             )
@@ -655,6 +858,7 @@ async def stream_pipeline_run(
                 "elapsed_ms": elapsed_ms,
             })
 
+        await asyncio.to_thread(_safe_sync_scorecard, base, iso)
         yield _emit({"type": "done", "as_of": iso, "status": archive["status"]})
     finally:
         if owner_token is not None:
@@ -694,6 +898,9 @@ async def stream_pipeline_rerun(
         if reuse_slice and isinstance(prev_entry, dict) and isinstance(prev_entry.get("data_slice"), dict):
             data_slice = prev_entry["data_slice"]
         else:
+            await asyncio.to_thread(_safe_sync_scorecard, base, iso)
+            if stage == "branch_verdict":
+                await _run_prefetch_with_budget(base, iso)
             data_slice, meta = await asyncio.to_thread(
                 recap_slices.build_stage_slice, base, iso, stage,
             )
@@ -780,9 +987,11 @@ async def stream_pipeline_rerun(
             if isinstance(stages.get(downstream), dict):
                 stages[downstream]["stale_upstream"] = True
 
+        archive["version"] = PIPELINE_VERSION
         archive["status"] = _compute_archive_status(stages)
         archive["updated_at"] = cn_now().isoformat(timespec="seconds")
         await asyncio.to_thread(_save_archive, base, iso, archive)
+        await asyncio.to_thread(_safe_sync_scorecard, base, iso)
         yield _emit({
             "type": "stage_done",
             "stage": stage,
@@ -852,10 +1061,13 @@ def build_summary(data_dir: Path, as_of: str | None = None) -> dict[str, Any]:
     s3 = stages.get("branch_verdict")
     if isinstance(s3, dict) and s3.get("status") == "done" and isinstance(s3.get("output"), dict):
         s3_stale = bool(s3.get("stale_upstream", False))
-        for item in s3["output"].get("branch_verdicts") or []:
-            sid = str(item.get("sector_id") or "")
+        verdicts_list = s3["output"].get("branch_verdicts") or []
+        # 优先按 sector_id 精确索引，次级按 sector_name 回退匹配
+        for item in verdicts_list:
+            sid = str(item.get("sector_id") or "").strip()
             if not sid:
                 continue
+            sname = str(item.get("sector_name") or "").strip()
             tag = str(item.get("tag") or "")
             branch_badges[sid] = {
                 "tag": tag,
@@ -863,21 +1075,40 @@ def build_summary(data_dir: Path, as_of: str | None = None) -> dict[str, Any]:
                 "tone": _infer_badge_tone(tag, stage="branch_verdict"),
                 "stage": "branch_verdict",
                 "stale_upstream": s3_stale,
+                "sector_id": sid,
+                "sector_name": sname,
             }
+        for item in verdicts_list:
+            sid = str(item.get("sector_id") or "").strip()
+            sname = str(item.get("sector_name") or "").strip()
+            if sname and sname not in branch_badges:
+                tag = str(item.get("tag") or "")
+                branch_badges[sname] = {
+                    "tag": tag,
+                    "reason": str(item.get("reason") or ""),
+                    "tone": _infer_badge_tone(tag, stage="branch_verdict"),
+                    "stage": "branch_verdict",
+                    "stale_upstream": s3_stale,
+                    "sector_id": sid,
+                    "sector_name": sname,
+                }
 
     stock_badges: dict[str, dict[str, Any]] = {}
     s4 = stages.get("core_expectation")
     if isinstance(s4, dict) and s4.get("status") == "done" and isinstance(s4.get("output"), dict):
         s4_stale = bool(s4.get("stale_upstream", False))
         for item in s4["output"].get("stock_warnings") or []:
-            sym = str(item.get("symbol") or "")
+            sym = str(item.get("symbol") or "").strip().upper()
             if not sym:
                 continue
             tag = str(item.get("tag") or "")
+            polarity = str(item.get("polarity") or "negative_warning")
+            tone: BadgeTone = "positive" if polarity == "positive_karwei" else "danger"
             stock_badges[sym] = {
                 "tag": tag,
                 "reason": str(item.get("reason") or ""),
-                "tone": _infer_badge_tone(tag, stage="core_expectation"),
+                "tone": tone,
+                "polarity": polarity,
                 "stage": "core_expectation",
                 "stale_upstream": s4_stale,
             }
@@ -896,7 +1127,7 @@ def render_pipeline_markdown(archive: dict[str, Any]) -> str:
     as_of = str(archive.get("as_of") or "")
     lines = [f"# {as_of} 四步白盒复盘简报", ""]
     if archive.get("degraded_without_evening_report"):
-        lines.append("> 提示：目标日无 v4 晚报定稿，分支与核心股环节已按盘眼/主线降级生成。")
+        lines.append("> 提示：目标日无正式晚报定稿，分支与核心股环节已按盘眼/主线降级生成。")
         lines.append("")
     stages = archive.get("stages") or {}
     for idx, stage in enumerate(STAGE_IDS, start=1):

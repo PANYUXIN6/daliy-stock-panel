@@ -1,8 +1,38 @@
 import { useEffect, useRef, useCallback, useMemo } from 'react'
 import { chartTheme, getTheme, useTheme } from '@/lib/theme'
 import { fmtPct, pricePrecision } from '@/lib/format'
-import * as echarts from 'echarts'
+import * as echarts from 'echarts/core'
+import { CandlestickChart, BarChart, LineChart, CustomChart } from 'echarts/charts'
+import {
+  GridComponent,
+  TooltipComponent,
+  AxisPointerComponent,
+  GraphicComponent,
+  DataZoomInsideComponent,
+  MarkPointComponent,
+  MarkLineComponent,
+  MarkAreaComponent,
+} from 'echarts/components'
+import { LabelLayout } from 'echarts/features'
+import { CanvasRenderer } from 'echarts/renderers'
 import type { EChartsOption } from 'echarts'
+
+echarts.use([
+  CandlestickChart,
+  BarChart,
+  LineChart,
+  CustomChart,
+  GridComponent,
+  TooltipComponent,
+  AxisPointerComponent,
+  GraphicComponent,
+  DataZoomInsideComponent,
+  MarkPointComponent,
+  MarkLineComponent,
+  MarkAreaComponent,
+  LabelLayout,
+  CanvasRenderer,
+])
 import type { BoxOscillation, PriceGap } from '@/lib/api'
 import { useEChartsInstance } from '@/lib/useEChartsInstance'
 import { buildBullBearLineSeries, BULL_BEAR_UP, BULL_BEAR_DOWN } from '@/lib/bullBearLine'

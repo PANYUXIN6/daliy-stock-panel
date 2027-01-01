@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import io
 import json
 import logging
@@ -28,14 +29,14 @@ from app.tickflow.capabilities import Cap, CapabilityLimits, CapabilitySet
 logger = logging.getLogger(__name__)
 runtime_bus = EventBus()
 _publish_lock = threading.Lock()
-_FRAME_FIELDS = (
+_QUOTE_FRAME_FIELDS = (
     '_enriched_cache', '_etf_enriched_cache', '_index_enriched_cache',
-    '_live_agg_cache', '_etf_live_agg_cache', '_instruments_cache',
-    '_index_instruments_cache', '_etf_instruments_cache',
 )
-_DATE_FIELDS = (
+_INSTRUMENT_FRAME_FIELDS = (
+    '_instruments_cache', '_index_instruments_cache', '_etf_instruments_cache',
+)
+_QUOTE_DATE_FIELDS = (
     '_enriched_cache_date', '_etf_enriched_cache_date', '_index_enriched_cache_date',
-    '_live_agg_cache_date', '_etf_live_agg_cache_date',
 )
 
 
@@ -43,21 +44,73 @@ def _directory(data_dir: Path) -> Path:
     return Path(data_dir) / 'runtime'
 
 
+def _write_arrow_zip(target: Path, filename: str, metadata: dict, frames: dict[str, pl.DataFrame]) -> None:
+    temporary = target / f'{filename}.{os.getpid()}.{uuid.uuid4().hex}.tmp'
+    try:
+        with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr('metadata.json', json.dumps(metadata))
+            for key, frame in frames.items():
+                output = io.BytesIO()
+                frame.write_ipc(output)
+                archive.writestr(key + '.arrow', output.getvalue())
+        os.replace(temporary, target / filename)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _publish_instruments_locked(repo, target: Path, *, force: bool = False) -> str:
+    """仅当维表快照缺失或维表实际更新时，原子发布独立 instruments.zip。"""
+    instruments_path = target / 'instruments.zip'
+    version = getattr(repo, '_instruments_version', 0)
+    raw_frames = tuple(getattr(repo, key, None) for key in _INSTRUMENT_FRAME_FIELDS)
+    prev = getattr(repo, '_last_published_instruments', None)
+    if (
+        not force
+        and instruments_path.exists()
+        and prev is not None
+        and prev[0] == str(target)
+        and prev[1] == version
+        and all(a is b for a, b in zip(raw_frames, prev[2], strict=True))
+    ):
+        return prev[3]
+    token = uuid.uuid4().hex
+    frames = {
+        key: frame if frame is not None else pl.DataFrame()
+        for key, frame in zip(_INSTRUMENT_FRAME_FIELDS, raw_frames, strict=True)
+    }
+    _write_arrow_zip(target, 'instruments.zip', {'version': token}, frames)
+    repo._last_published_instruments = (str(target), version, raw_frames, token)
+    return token
+
+
+def publish_instruments(repo) -> str | None:
+    """显式发布静态维表快照（instruments / index / etf）。"""
+    if repo is None:
+        return None
+    target = _directory(repo.store.data_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    with _publish_lock:
+        return _publish_instruments_locked(repo, target, force=True)
+
+
 def publish_quotes(quote_service) -> None:
-    """原子保存一份有 schema 的行情快照；不会重新计算指标。"""
+    """原子保存一份精简的实时行情快照；不打包 live_agg，维表仅在变更时独立发布。"""
     repo = quote_service._repo
     if repo is None:
         return
     target = _directory(repo.store.data_dir)
     target.mkdir(parents=True, exist_ok=True)
     with _publish_lock:
+        instruments_version = _publish_instruments_locked(repo, target)
         app_state = getattr(quote_service, '_app_state', None)
         capset = getattr(app_state, 'capabilities', CapabilitySet())
         metadata = {
             'status': quote_service.status(),
             'capabilities': capset.to_dict(),
             'dates': {key: str(value) if (value := getattr(repo, key, None)) else None
-                      for key in _DATE_FIELDS},
+                      for key in _QUOTE_DATE_FIELDS},
+            'instruments_version': instruments_version,
         }
         depth = getattr(app_state, 'depth_service', None)
         if depth is not None:
@@ -66,20 +119,9 @@ def publish_quotes(quote_service) -> None:
                                      'date': str(depth._sealed_date) if depth._sealed_date else None,
                                      'fetched_at': depth._sealed_fetched_at}
         frames = {key: value if (value := getattr(repo, key, None)) is not None else pl.DataFrame()
-                  for key in _FRAME_FIELDS}
+                  for key in _QUOTE_FRAME_FIELDS}
         frames['indices'] = quote_service.get_index_quotes()
-        temporary = target / f'quotes.{os.getpid()}.{uuid.uuid4().hex}.zip.tmp'
-        try:
-            with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_STORED) as archive:
-                archive.writestr('metadata.json', json.dumps(metadata))
-                for key, frame in frames.items():
-                    output = io.BytesIO()
-                    frame.write_ipc(output)
-                    archive.writestr(key + '.arrow', output.getvalue())
-            os.replace(temporary, target / 'quotes.zip')
-        except BaseException:
-            temporary.unlink(missing_ok=True)
-            raise
+        _write_arrow_zip(target, 'quotes.zip', metadata, frames)
 
 
 def publish_runtime_status(app_state) -> None:
@@ -121,6 +163,7 @@ class QuoteMirror:
         self._lock = threading.Lock()
         self._symbol_count = 0
         self._interval = 30
+        self._loaded_instruments_sig: tuple | None = None
 
     def status(self) -> dict:
         result = dict(self._status)
@@ -169,6 +212,36 @@ class QuoteMirror:
         if event == 'data_updated':
             runtime_bus.publish(event, payload, '*')
 
+    def _load_instruments_snapshot(
+        self, frames: dict[str, pl.DataFrame], metadata: dict,
+    ) -> None:
+        """按需安装独立 instruments.zip；缺失时兼容旧版内嵌于 quotes.zip 的维表。"""
+        instruments_path = _directory(self._repo.store.data_dir) / 'instruments.zip'
+        if not instruments_path.exists():
+            self._loaded_instruments_sig = None
+            return
+        try:
+            st = instruments_path.stat()
+        except FileNotFoundError:
+            self._loaded_instruments_sig = None
+            return
+        inst_sig = (metadata.get('instruments_version'), st.st_mtime_ns, st.st_size)
+        missing_local = any(getattr(self._repo, k, None) is None for k in _INSTRUMENT_FRAME_FIELDS)
+        if self._loaded_instruments_sig == inst_sig and not missing_local:
+            for key in _INSTRUMENT_FRAME_FIELDS:
+                frames.pop(key, None)
+            return
+        try:
+            with zipfile.ZipFile(instruments_path) as archive:
+                for name in archive.namelist():
+                    if name.endswith('.arrow'):
+                        key = name[:-6]
+                        if key in _INSTRUMENT_FRAME_FIELDS:
+                            frames[key] = pl.read_ipc(io.BytesIO(archive.read(name)))
+            self._loaded_instruments_sig = inst_sig
+        except FileNotFoundError:
+            self._loaded_instruments_sig = None
+
     def load_snapshot(self, state) -> bool:
         path = _directory(self._repo.store.data_dir) / 'quotes.zip'
         if not path.exists():
@@ -178,9 +251,18 @@ class QuoteMirror:
             frames = {name[:-6]: pl.read_ipc(io.BytesIO(archive.read(name)))
                       for name in archive.namelist() if name.endswith('.arrow')}
         self._indices = frames.pop('indices', pl.DataFrame())
+        # 网页进程不调用 get_live_agg()；安装空表以保持 repo.enriched_ready 契约成立。
+        frames['_live_agg_cache'] = pl.DataFrame()
+        frames['_etf_live_agg_cache'] = pl.DataFrame()
+        self._load_instruments_snapshot(frames, metadata)
+        dates = {
+            key: value
+            for key, value in metadata['dates'].items()
+            if key in _QUOTE_DATE_FIELDS
+        }
         dates_changed = any(
             str(getattr(self._repo, key, None)) != str(value)
-            for key, value in metadata['dates'].items()
+            for key, value in dates.items()
         )
         if dates_changed:
             if hasattr(self._repo, 'rebuild_views'):
@@ -188,7 +270,7 @@ class QuoteMirror:
             else:
                 with self._repo._lock:
                     self._repo.store._register_views()
-        self._repo.install_shared_snapshot(frames, metadata['dates'])
+        self._repo.install_shared_snapshot(frames, dates)
         depth = getattr(state, 'depth_service', None)
         saved_depth = metadata.get('depth')
         if depth is not None and saved_depth:
@@ -207,10 +289,30 @@ class QuoteMirror:
         return True
 
 
+def _call_optional_invalidator(module_name: str, attr_name: str) -> None:
+    try:
+        module = importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        if exc.name == module_name or (exc.name and module_name.startswith(exc.name + '.')):
+            return
+        raise
+    fn = getattr(module, attr_name, None)
+    if callable(fn):
+        fn()
+
+
 def refresh_web_data(state, datasets: list[str]) -> None:
     """刷新文件视图和相关缓存；行情热路径只安装已经计算好的最新日快照。"""
-    if datasets and set(datasets) <= {"evening_report", "evening_report_tracking", "config", "review"}:
+    dataset_set = set(datasets)
+    if datasets and dataset_set <= {"evening_report", "evening_report_tracking", "config", "review"}:
         # 晚报与复盘/记忆卡直读原子归档；config/个人写操作不改变行情 parquet 与 DuckDB 视图。
+        # 但全局 config 可能切换 sentiment_exclude_st 等统计口径，须失效总览与市场环境缓存。
+        if "config" in dataset_set:
+            from app.api.overview import invalidate_overview_cache
+            from app.api.regime import invalidate_regime_cache
+
+            invalidate_overview_cache()
+            invalidate_regime_cache()
         return
     from app.api.data import invalidate_data_cache
     from app.api.ext_data import invalidate_dimension_intraday_cache
@@ -219,6 +321,21 @@ def refresh_web_data(state, datasets: list[str]) -> None:
     from app.services.screener import ScreenerService
 
     repo = state.repo
+    if not datasets or any(name in {'calendar', 'pipeline', 'all'} for name in datasets):
+        from app.services.trading_day import calendar_status, invalidate_calendar_cache
+
+        invalidate_calendar_cache(repo.store.data_dir)
+        calendar_status(repo.store.data_dir)
+        if hasattr(repo, 'invalidate_boxes_cache'):
+            repo.invalidate_boxes_cache()
+    if dataset_set == {'calendar'}:
+        invalidate_data_cache()
+        invalidate_overview_cache()
+        invalidate_regime_cache()
+        _call_optional_invalidator('app.services.index_wave_regime', 'invalidate_index_wave_cache')
+        _call_optional_invalidator('app.services.index_quotes_fallback', 'invalidate_index_fallback_cache')
+        return
+
     if hasattr(repo, 'rebuild_views'):
         repo.rebuild_views()
     else:
@@ -228,16 +345,24 @@ def refresh_web_data(state, datasets: list[str]) -> None:
         repo._enriched_history_cache = None
         repo._enriched_history_start = None
         repo._enriched_history_generation = None
+        if hasattr(repo, 'invalidate_single_stock_cache'):
+            repo.invalidate_single_stock_cache()
         ScreenerService.clear_history_cache()
     invalidate_data_cache()
     invalidate_overview_cache()
     invalidate_regime_cache()
+    _call_optional_invalidator('app.services.index_wave_regime', 'invalidate_index_wave_cache')
+    _call_optional_invalidator('app.services.index_quotes_fallback', 'invalidate_index_fallback_cache')
     if any(name in {'ext_data', 'minute', 'daily', 'pipeline', 'all'} for name in datasets):
         invalidate_dimension_intraday_cache()
     if any(name in {'ext_data', 'pipeline', 'all'} for name in datasets):
         from app.services.rps_rotation import invalidate_cache
 
         invalidate_cache()
+    if (not datasets or any(name in {'instruments', 'pipeline', 'all'} for name in datasets)) and hasattr(
+        state.quote_service, '_loaded_instruments_sig'
+    ):
+        state.quote_service._loaded_instruments_sig = None
     state.quote_service.load_snapshot(state)
 
 
@@ -288,6 +413,8 @@ async def bridge_events(app, collector_url: str) -> None:
                             else:
                                 if event == 'depth_updated':
                                     await asyncio.to_thread(state.quote_service.load_snapshot, state)
+                                    from app.api.overview import invalidate_overview_cache
+                                    invalidate_overview_cache()
                                 state.quote_service.dispatch(event, payload)
             except asyncio.CancelledError:
                 raise

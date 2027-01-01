@@ -319,3 +319,68 @@ def test_phase_reason_pending_and_confirmed_preserves_existing_phase():
     assert result[2]["phase"] == "ice"  # Pending switch keeps the prior confirmed phase.
     assert result[2]["phase_reason"] == "pending_confirmation"
     assert result[3]["phase_candidate_count"] == 2
+
+
+class TestPhaseDynamicQuantilesAndColdStartScale:
+    def test_cold_start_scales_count_thresholds_but_not_height(self):
+        # N < 40, change_valid_count = 2250 -> scale = 0.5:
+        # rally primary: ge2 >= max(10.0, 15.0 * 0.5)=10.0, height >= max(5.0, 7.0)=7.0 (NOT scaled!), promo >= 0.23
+        # rally alt: promo >= 0.30, ge2 >= 12.0 * 0.5 = 6.0, height >= 5.0
+        # ice: ge2 <= max(3.0, 6.0 * 0.5)=3.0, first <= max(12.0, 24.0 * 0.5)=12.0, height <= 4.0
+        dates = _days(6)
+        # height=6 (< 7.0 unscaled) with promo=0.25 (< 0.30 alt), ge2=11 (>= 10.0): must NOT trigger rally!
+        df_unscaled_height = pl.DataFrame({
+            "date": dates,
+            "max_consecutive": [6] * 6,
+            "first_board": [30] * 6,
+            "ge2_count": [11] * 6,
+            "promo_rate": [0.25] * 6,
+            "seal_rate": [0.70] * 6,
+            "change_valid_count": [2250] * 6,
+        })
+        assert PHASE_RALLY not in classify_phase_series(df_unscaled_height)["phase"].to_list()
+
+        # height=7 (>= 7.0) with same ge2=11, promo=0.25 -> triggers rally!
+        df_height_ok = df_unscaled_height.with_columns(pl.lit(7).alias("max_consecutive"))
+        assert classify_phase_series(df_height_ok)["phase"].to_list()[-1] == PHASE_RALLY
+
+        # change_valid_count = 9000 -> scale = 1.8 (clipped):
+        # ice: ge2 <= max(3.0, 6.0 * 1.8)=10.8, first <= max(12.0, 24.0 * 1.8)=43.2, height <= 4.0
+        df_large_ice = pl.DataFrame({
+            "date": dates,
+            "max_consecutive": [4] * 6,
+            "first_board": [40] * 6,
+            "ge2_count": [10] * 6,
+            "promo_rate": [0.15] * 6,
+            "seal_rate": [0.60] * 6,
+            "change_valid_count": [9000] * 6,
+        })
+        assert classify_phase_series(df_large_ice)["phase"].to_list()[-1] == PHASE_ICE
+
+    def test_120d_causal_quantile_adapts_thresholds_and_is_prefix_invariant(self):
+        # Build 45 complete baseline days in a high-capacity market (ge2=30, first=100, height=8),
+        # then 4 days with ge2=20, first=70, height=4, promo=0.18, seal=0.65:
+        # Q(ge2_s, 0.15) == 30.0 -> ge2_s <= 30.0 & first_s <= 100.0 & height_s <= 4.0 -> ice!
+        # Under static v4 thresholds (ge2 <= 6, first <= 24), this could NEVER be ice.
+        rows = []
+        for _ in range(45):
+            rows.append({
+                "date": None, "max_consecutive": 8, "first_board": 100, "ge2_count": 30,
+                "promo_rate": 0.21, "seal_rate": 0.65, "is_complete_day": True,
+                "method_version": "observations-v1", "exclude_st": True, "change_valid_count": 4500,
+            })
+        for _ in range(10):
+            rows.append({
+                "date": None, "max_consecutive": 3, "first_board": 40, "ge2_count": 15,
+                "promo_rate": 0.18, "seal_rate": 0.65, "is_complete_day": True,
+                "method_version": "observations-v1", "exclude_st": True, "change_valid_count": 4500,
+            })
+        dates = _days(len(rows))
+        for r, d in zip(rows, dates, strict=True):
+            r["date"] = d
+        df = pl.DataFrame(rows)
+        full = classify_phase_series(df)
+        assert full["phase"].to_list()[-1] == PHASE_ICE
+        # Strictly causal prefix invariance
+        for cut in (40, 45, 50, len(rows)):
+            assert classify_phase_series(df.head(cut))["phase"].to_list() == full["phase"].head(cut).to_list()

@@ -93,6 +93,24 @@ def sync_calendar(data_dir: Path | None = None) -> dict:
     return {"updated": True, "start": payload["start"], "end": payload["end"]}
 
 
+def calendar_fingerprint(data_dir: Path | None = None) -> tuple[int, int] | None:
+    """返回本地交易日历文件的 (mtime_ns, size) 指纹，缺失时返回 None。"""
+    try:
+        st = _path(data_dir).stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def invalidate_calendar_cache(data_dir: Path | None = None) -> None:
+    """失效本地交易日历内存缓存；用于采集更新通知后的网页端刷新。"""
+    with _CACHE_LOCK:
+        if data_dir is None:
+            _CALENDAR_CACHE.clear()
+        else:
+            _CALENDAR_CACHE.pop(str(_path(data_dir)), None)
+
+
 def calendar_status(data_dir: Path | None = None) -> dict:
     _, raw = _load_cached(data_dir)
     return dict(raw)

@@ -265,7 +265,16 @@ def _filter_earnings_signals(repo, frame: pl.DataFrame, *, gap: bool,
     )
 
 
-def get_earnings_breakout(repo, symbol: str, start: date, end: date, live_row=None, *, include_latest=False) -> dict:
+def get_earnings_breakout(
+    repo,
+    symbol: str,
+    start: date,
+    end: date,
+    live_row=None,
+    *,
+    include_latest=False,
+    bars: pl.DataFrame | None = None,
+) -> dict:
     source = preferences.get_financial_provider()
     versions = repo.get_financial_versions("income", symbol, VERSION_COLUMNS)
     if not versions.is_empty() and "source" in versions.columns:
@@ -285,8 +294,14 @@ def get_earnings_breakout(repo, symbol: str, start: date, end: date, live_row=No
         result["status"] = "data_insufficient"
         return result
     # 前序 EMA/COUNT 不在可见窗口重置；存储列下推跳过其他指标与全市场计算。
-    bars = repo.get_daily_asset("stock", symbol, date(1990, 1, 1), end,
-                                columns=["symbol", "date", "open", "high", "low", "close", "volume", "amount"])
+    if bars is None:
+        bars = repo.get_daily_asset("stock", symbol, date(1990, 1, 1), end,
+                                    columns=PRICE_COLUMNS)
+    elif not bars.is_empty():
+        bars = bars.select([c for c in PRICE_COLUMNS if c in bars.columns])
+        if "symbol" not in bars.columns:
+            bars = bars.with_columns(pl.lit(symbol).alias("symbol"))
+        bars = bars.filter(pl.col("date") <= end)
     if live_row is not None:
         live = pl.DataFrame([live_row]).with_columns(pl.col("date").str.to_date()).filter(pl.col("date") <= end)
         if not live.is_empty():

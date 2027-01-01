@@ -431,7 +431,7 @@ def test_mindset_v4_relative_median_index_distortion_and_rebound_order():
         assert intra["tier"] == "active_rotation"
 
 
-def test_mindset_v4_high_low_switch_nuclear_tolerance_and_hard_guards():
+def test_mindset_v5_continuous_nuclear_penalty_high_low_switch_and_hard_guards():
     from app.services.evening_report_mindset import evaluate_mindset
 
     tol_sent = {
@@ -442,13 +442,14 @@ def test_mindset_v4_high_low_switch_nuclear_tolerance_and_hard_guards():
         "prev_lu_valid": 20,
         "prev_lu_red_rate": 0.50,
         "prev_lu_big_loss_rate": 0.20,
-        "nuclear_button_count": 4,
-        "nuclear_ge3_ratio": 0.80,
+        "nuclear_button_count": 4,  # r = 20% -> raw_penalty = 0.40
+        "nuclear_ge3_ratio": 0.70,  # >= 0.65
         "low_board_touched_count": 5,
-        "low_board_seal_rate": 0.75,
+        "low_board_seal_rate": 0.70,
         "loss_effect_trend": "neutral",
     }
-    # Satisfies all tolerance thresholds -> exempted to defensive_converge (base 0.3, still deducts down wave)
+    # High-low switch halves nuclear_penalty (0.40 -> 0.20); r >= 0.10 forces A1 and closes relay;
+    # active_rotation + single down wave: 1.0 -> 0.8 (non-dual-rising) - 0.2 (down wave) - 0.2 (halved nuclear) = 0.4
     ok = evaluate_mindset({
         "slot": "close",
         "breadth": {"state": "strong"},
@@ -457,22 +458,33 @@ def test_mindset_v4_high_low_switch_nuclear_tolerance_and_hard_guards():
     })
     assert ok["pre_ok"] is True
     assert ok["pre_ok_reasons"] == []
-    assert ok["tier"] == "defensive_converge"
+    assert ok["tier"] == "active_rotation"
+    assert ok["a_min_grade"] == "A1"
+    assert "relay" not in ok["open_tracks"]["mainline_A"]
+    assert "dragon" in ok["open_tracks"]["mainline_A"]
     assert ok["flags"]["high_low_switch_tolerate"] is True
-    assert ok["position_cap"] == pytest.approx(0.1)  # 0.3 - 0.2
+    assert ok["position_cap"] == pytest.approx(0.4)
 
-    # Missing any threshold -> no tolerance
-    for patch in ({"nuclear_ge3_ratio": 0.79}, {"low_board_touched_count": 4}, {"low_board_seal_rate": 0.74}):
-        denied = evaluate_mindset({"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**tol_sent, **patch}})
-        assert denied["pre_ok"] is False and denied["tier"] == "no_open" and denied["flags"]["high_low_switch_tolerate"] is False
+    # Without high-low switch structure: full raw_penalty=0.40 -> 1.0 - 0.40 = 0.60 (still open, not hard no_open)
+    for patch in ({"nuclear_ge3_ratio": 0.64}, {"low_board_touched_count": 4}, {"low_board_seal_rate": 0.69}):
+        full_pen = evaluate_mindset({"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**tol_sent, **patch}})
+        assert full_pen["pre_ok"] is True and full_pen["tier"] == "active_rotation"
+        assert full_pen["flags"]["high_low_switch_tolerate"] is False
+        assert full_pen["position_cap"] == pytest.approx(0.6)
+        assert full_pen["a_min_grade"] == "A1" and "relay" not in full_pen["open_tracks"]["mainline_A"]
 
-    # Must NEVER override hard no_open or other circuit breakers
+    # Hard circuit-breakers (exact 4 systemic conditions):
+    # default active_non_st=None -> 4500 * 0.005 = 22.5 -> round=22
+    not_breached = evaluate_mindset({"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**tol_sent, "limit_down": 21}})
+    assert not_breached["pre_ok"] is True and not_breached["tier"] == "active_rotation"
+
     hard_cases = [
-        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**tol_sent, "limit_down": 20}},
+        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**tol_sent, "limit_down": 22}},
+        {"slot": "close", "breadth": {"state": "strong", "active_non_st": 5000}, "sentiment": {**tol_sent, "limit_down": 25}},
         {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**tol_sent, "phase": "ice"}},
         {"slot": "close", "breadth": {"state": "weak"}, "sentiment": {**tol_sent, "phase": "ebb"}},
         {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**tol_sent, "sentiment_state": "cold"}},
-        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**tol_sent, "prev_lu_red_rate": 0.30, "prev_lu_big_loss_rate": 0.30}},
+        {"slot": "close", "breadth": {"state": "strong"}, "sentiment": {**tol_sent, "prev_lu_red_rate": 0.29, "prev_lu_big_loss_rate": 0.30}},
         {
             "slot": "0925",
             "breadth": {"state": "strong"},
@@ -484,7 +496,53 @@ def test_mindset_v4_high_low_switch_nuclear_tolerance_and_hard_guards():
         res = evaluate_mindset(snap)
         assert res["tier"] == "no_open"
         assert res["pre_ok"] is False
+        assert res["position_cap"] == 0.0
         assert res["flags"]["high_low_switch_tolerate"] is False
+
+
+def test_classify_sentiment_120d_quantiles_and_cold_start_scale():
+    from datetime import timedelta
+
+    # 1) Cold-start (N < 40) with change_valid_count = 2250 -> scale = 0.5 -> medium=20, high=30
+    res_small = classify_sentiment(daily(n=30, b=0.20, p=0.01, change_valid_count=2250), [])
+    assert res_small["heat_level"] == "high"
+    assert res_small["sentiment_state"] == "hot"
+    res_small_cold = classify_sentiment(daily(n=19, b=0.40, p=-0.01, change_valid_count=2250), [])
+    assert res_small_cold["heat_level"] == "low"
+    assert res_small_cold["sentiment_state"] == "cold"
+
+    # Cold-start with change_valid_count = 9000 -> scale = 1.8 -> medium=72, high=108
+    res_large = classify_sentiment(daily(n=70, b=0.40, p=-0.01, change_valid_count=9000), [])
+    assert res_large["heat_level"] == "low"
+    assert res_large["sentiment_state"] == "cold"
+
+    # 2) Full causal history (N = 50 >= 40 complete comparable days): limit_up in [80..129]
+    # Q(0.40) = 99.6, Q(0.70) = 114.3 -> n=80 is below medium_thresh (cold) instead of old hardcoded 60 (hot)!
+    base_d = date(2026, 1, 1)
+    prior_50 = [
+        daily(
+            n=80 + i,
+            b=0.20,
+            p=0.01,
+            date=(base_d + timedelta(days=i)).isoformat(),
+            previous_trade_date=(base_d + timedelta(days=i - 1)).isoformat(),
+        )
+        for i in range(50)
+    ]
+    target_day = (base_d + timedelta(days=50)).isoformat()
+    prev_day = (base_d + timedelta(days=49)).isoformat()
+    shifted_cold = classify_sentiment(
+        daily(n=80, b=0.40, p=-0.01, date=target_day, previous_trade_date=prev_day),
+        prior_50,
+    )
+    assert shifted_cold["heat_level"] == "low"
+    assert shifted_cold["sentiment_state"] == "cold"
+    shifted_high = classify_sentiment(
+        daily(n=120, b=0.20, p=0.01, date=target_day, previous_trade_date=prev_day),
+        prior_50,
+    )
+    assert shifted_high["heat_level"] == "high"
+    assert shifted_high["sentiment_state"] == "hot"
 
 
 def test_intraday_0925_and_1430_pass_through_limit_up_median_20d(tmp_path):

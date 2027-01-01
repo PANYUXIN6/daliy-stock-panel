@@ -14,14 +14,20 @@ from app.services.recap_pipeline import PipelineRunningError, UpstreamStageMissi
 
 
 def _valid_stage_json(stage: str, *, suffix: str = "") -> str:
-    base = {
+    base: dict = {
         "stage": stage,
         "verdict_tag": f"{stage[:6]}结论{suffix}"[:24],
         "summary_80c": f"{stage} 客观结论摘要{suffix}"[:80],
         "key_points": [f"{stage} 关键证据 1"],
         "cited_memory_ids": ["M01", "M04", "M05", "M06", "M_HALLUCINATED"],
     }
-    if stage == "branch_verdict":
+    if stage == "index_style":
+        base["direction_bias"] = "range_structural"
+        base["invalidation"] = "上证放量跌破前低"
+    elif stage == "abnormal_ecology":
+        base["regime_preference"] = "multi_wave"
+        base["benchmark_symbols"] = ["000001.SZ"]
+    elif stage == "branch_verdict":
         base["branch_verdicts"] = [
             {
                 "sector_id": "S1",
@@ -41,11 +47,74 @@ def _valid_stage_json(stage: str, *, suffix: str = "") -> str:
             {
                 "symbol": "000001.SZ",
                 "name": "算力龙",
-                "tag": "主动卡位偏强",
+                "polarity": "positive_karwei",
+                "tag": "弱转强卡位",
                 "reason": "逆势封板且无异动束缚",
             }
         ]
     return json.dumps(base, ensure_ascii=False)
+
+
+def _mock_stage_slice(day: str, stage: str, *, available: bool = True) -> dict:
+    if stage == "index_style":
+        return {
+            "as_of": day,
+            "evening_report_available": available,
+            "indices": {
+                "000001.SH": {
+                    "continuous_days": 5,
+                    "daily": [
+                        ["2026-10-19", 3000.0, 3010.0, 2990.0, 3005.0, 0.002],
+                        [day, 3005.0, 3020.0, 3000.0, 3015.0, 0.003],
+                    ],
+                },
+                "399006.SZ": {
+                    "continuous_days": 5,
+                    "daily": [
+                        ["2026-10-19", 2000.0, 2010.0, 1990.0, 2005.0, 0.002],
+                        [day, 2005.0, 2020.0, 2000.0, 2015.0, 0.005],
+                    ],
+                },
+            },
+        }
+    if stage == "abnormal_ecology":
+        return {
+            "as_of": day,
+            "evening_report_available": available,
+            "samples": [{"symbol": "000001.SZ", "name": "算力龙", "kind": "severe"}],
+        }
+    if stage == "branch_verdict":
+        return {
+            "as_of": day,
+            "evening_report_available": available,
+            "top_branches": [
+                {"sector_id": "S1", "sector_name": "AI算力", "mid_health": {"mid_big_loss_rate": 0.1}, "seal_sequence": []},
+                {"sector_id": "S2", "sector_name": "机器人", "mid_health": {"mid_big_loss_rate": 0.5}, "seal_sequence": []},
+            ],
+            "news_catalyst": {
+                "coverage_status": "complete",
+                "ext_news_enabled": False,
+                "branches": {
+                    "S1": {"status": "no_recent_material_announcement", "covered_leaders": 1, "total_leaders": 1, "items": []},
+                    "S2": {"status": "no_recent_material_announcement", "covered_leaders": 1, "total_leaders": 1, "items": []},
+                },
+            },
+        }
+    return {
+        "as_of": day,
+        "evening_report_available": available,
+        "degraded_without_evening_report": not available,
+        "stocks": [
+            {
+                "symbol": "000001.SZ",
+                "name": "算力龙",
+                "remaining_abnormal_headroom": {"status": "known"},
+                "beta_pos": 1.3,
+                "beta_neg": 0.7,
+                "recent_5d": [[day, 0.1, 5e8, 1.0, 3]],
+            }
+        ],
+    }
 
 
 def _patch_slices(monkeypatch, *, available: bool = True):
@@ -61,7 +130,7 @@ def _patch_slices(monkeypatch, *, available: bool = True):
         recap_slices,
         "build_stage_slice",
         lambda _dir, day, stage: (
-            {"as_of": day, "stage_marker": stage, "sample": 1},
+            _mock_stage_slice(day, stage, available=available),
             {
                 "evening_report_available": available,
                 "degraded_without_evening_report": not available,
@@ -418,10 +487,21 @@ async def test_tiered_injection_prompt_whitelist_frozen_revision_and_reuse_slice
         "indices": {
             "000001.SH": {
                 "continuous_days": 14,
+                "daily": [
+                    ["2026-10-19", 3000.0, 3010.0, 2990.0, 3005.0, 0.002],
+                    ["2026-10-20", 3005.0, 3020.0, 3000.0, 3015.0, 0.003],
+                ],
                 "daily_nine": {"direction": "low", "count": 9, "trigger": "low", "left_censored": False},
                 "levels": {},
                 "ma": {"20": None},
-            }
+            },
+            "399006.SZ": {
+                "continuous_days": 14,
+                "daily": [
+                    ["2026-10-19", 2000.0, 2010.0, 1990.0, 2005.0, 0.002],
+                    ["2026-10-20", 2005.0, 2020.0, 2000.0, 2015.0, 0.005],
+                ],
+            },
         },
         "intraday": {"indices": {"000001.SH": {"gaps": {"2026-10-20": "分钟不完整"}, "triggers": None}}},
     }
@@ -434,7 +514,7 @@ async def test_tiered_injection_prompt_whitelist_frozen_revision_and_reuse_slice
         recap_slices,
         "build_stage_slice",
         lambda _dir, day, stage: (
-            old_slice if stage == "index_style" else {"as_of": day, "evening_report_available": True},
+            old_slice if stage == "index_style" else _mock_stage_slice(day, stage),
             {"evening_report_available": True, "degraded_without_evening_report": False},
         ),
     )
@@ -448,6 +528,7 @@ async def test_tiered_injection_prompt_whitelist_frozen_revision_and_reuse_slice
             return json.dumps(
                 {
                     "stage": "index_style",
+                    "direction_bias": "range_structural",
                     "verdict_tag": "缩量观察",
                     "summary_80c": "日线低九但小时线与20日位置缺失",
                     "key_points": ["上证60分钟线存在缺口"],
@@ -550,3 +631,220 @@ def test_legacy_archive_loads_with_safe_defaults(tmp_path):
     assert snap["injection_status"] == "full"
     assert snap["missing_data"] == []
     assert snap["runtime_constraint"] is None
+
+
+async def test_v2_upstream_context_whitelists_polarity_badges_and_legacy_defaults(tmp_path, monkeypatch):
+    _patch_slices(monkeypatch)
+    monkeypatch.setattr(recap_pipeline, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(recap_memories, "publish_data_update", lambda *_a, **_kw: None)
+
+    hooks: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        recap_pipeline.recap_scorecard,
+        "sync_scorecard",
+        lambda _dir, day: hooks.append(("sync_scorecard", day)) or {},
+    )
+    monkeypatch.setattr(
+        recap_pipeline.recap_catalysts,
+        "prefetch_recap_announcements",
+        lambda _dir, day, **_kw: hooks.append(("prefetch", day)) or {},
+    )
+
+    recorded_msgs: list[tuple[str, list[dict]]] = []
+    # Stage 2 首轮给非法 benchmark_symbols -> 触发带错重试；
+    # Stage 3 首轮遗漏 S2 -> 重试后用 sector_name "AI算力" 误填 sector_id 触发唯一归一；
+    # Stage 4 首轮给非法 symbol -> 重试后输出 "弱转强卡位" + positive_karwei 验证正向色（防“弱”字误染红）
+    responses = [
+        _valid_stage_json("index_style"),
+        json.dumps({
+            "stage": "abnormal_ecology",
+            "regime_preference": "multi_wave",
+            "benchmark_symbols": ["999999.SZ"],
+            "verdict_tag": "多波试错",
+            "summary_80c": "非法标杆测试",
+            "key_points": [],
+            "cited_memory_ids": [],
+        }, ensure_ascii=False),
+        _valid_stage_json("abnormal_ecology"),
+        json.dumps({
+            "stage": "branch_verdict",
+            "verdict_tag": "主线分化",
+            "summary_80c": "遗漏分支测试",
+            "key_points": [],
+            "cited_memory_ids": [],
+            "branch_verdicts": [{"sector_id": "S1", "sector_name": "AI算力", "tag": "真主线扩张", "reason": "强势"}],
+        }, ensure_ascii=False),
+        json.dumps({
+            "stage": "branch_verdict",
+            "verdict_tag": "主线分化",
+            "summary_80c": "归一分支测试",
+            "key_points": [],
+            "cited_memory_ids": ["M05"],
+            "branch_verdicts": [
+                {"sector_id": "AI算力", "sector_name": "AI算力", "tag": "真主线扩张", "reason": "强扩张"},
+                {"sector_id": "S2", "sector_name": "机器人", "tag": "主线证伪降级轮动", "reason": "中位崩塌"},
+            ],
+        }, ensure_ascii=False),
+        json.dumps({
+            "stage": "core_expectation",
+            "verdict_tag": "核心检验",
+            "summary_80c": "非法代码测试",
+            "key_points": [],
+            "cited_memory_ids": [],
+            "stock_warnings": [{"symbol": "888888.SZ", "name": "编造股", "polarity": "negative_warning", "tag": "警示", "reason": "x"}],
+        }, ensure_ascii=False),
+        _valid_stage_json("core_expectation"),
+    ]
+
+    async def fake_llm(messages, **_kw):
+        recorded_msgs.append((messages[1]["content"], list(messages)))
+        return responses.pop(0)
+
+    monkeypatch.setattr(recap_pipeline.ai_provider, "generate_ai_text", fake_llm)
+    events = [json.loads(line) async for line in recap_pipeline.stream_pipeline_run(tmp_path, "2026-10-20")]
+    assert events[-1] == {"type": "done", "as_of": "2026-10-20", "status": "completed"}
+
+    # 校验前置钩子顺序：sync_scorecard 在第 1 步前，prefetch 在第 3 步前，结束后再次 sync_scorecard
+    assert hooks[0] == ("sync_scorecard", "2026-10-20")
+    assert ("prefetch", "2026-10-20") in hooks
+    assert hooks[-1] == ("sync_scorecard", "2026-10-20")
+
+    # 第 4 步请求必须携带第 3 步完整 branch_verdicts
+    s4_user_prompt = recorded_msgs[-1][0]
+    assert '"branch_verdicts"' in s4_user_prompt
+    assert '"真主线扩张"' in s4_user_prompt
+    assert '"主线证伪降级轮动"' in s4_user_prompt
+
+    # 第 3 步 sector_name "AI算力" 已自动归一为 "S1"
+    archive = recap_pipeline.get_archive(tmp_path, "2026-10-20")
+    assert archive is not None
+    assert archive["version"] == recap_pipeline.PIPELINE_VERSION
+    s3_bvs = archive["stages"]["branch_verdict"]["output"]["branch_verdicts"]
+    assert [bv["sector_id"] for bv in s3_bvs] == ["S1", "S2"]
+
+    # 影子徽章：即使 tag 含“弱”字（"弱转强卡位"），polarity="positive_karwei" 确定性映射为 positive
+    summary = recap_pipeline.build_summary(tmp_path, "2026-10-20")
+    assert summary["stock_badges"]["000001.SZ"]["tone"] == "positive"
+    assert summary["stock_badges"]["000001.SZ"]["polarity"] == "positive_karwei"
+    # 分支徽章支持 sector_id 优先 + sector_name 回退匹配
+    assert summary["branch_badges"]["S1"]["tone"] == "positive"
+    assert summary["branch_badges"]["AI算力"]["tone"] == "positive"
+    assert summary["branch_badges"]["机器人"]["tone"] == "danger"
+
+    # 旧归档缺 direction_bias / regime_preference / polarity 优雅补默认值
+    legacy_path = recap_pipeline.archive_path(tmp_path, "2026-10-14")
+    legacy_path.write_text(
+        json.dumps({
+            "as_of": "2026-10-14",
+            "status": "completed",
+            "updated_at": "2026-10-14T16:10:00+08:00",
+            "evening_report_available": True,
+            "degraded_without_evening_report": False,
+            "stages": {
+                "index_style": {"status": "done", "output": {"stage": "index_style", "verdict_tag": "偏强", "summary_80c": "旧1", "key_points": [], "cited_memory_ids": []}},
+                "abnormal_ecology": {"status": "done", "output": {"stage": "abnormal_ecology", "verdict_tag": "常态", "summary_80c": "旧2", "key_points": [], "cited_memory_ids": []}},
+                "core_expectation": {"status": "done", "output": {"stage": "core_expectation", "verdict_tag": "警示", "summary_80c": "旧4", "key_points": [], "cited_memory_ids": [], "stock_warnings": [{"symbol": "000001.SZ", "name": "甲", "tag": "分歧预警", "reason": "旧理由"}]}},
+            },
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    loaded = recap_pipeline.get_archive(tmp_path, "2026-10-14")
+    assert loaded is not None
+    assert loaded["stages"]["index_style"]["output"]["direction_bias"] is None
+    assert loaded["stages"]["abnormal_ecology"]["output"]["regime_preference"] is None
+    assert loaded["stages"]["core_expectation"]["output"]["stock_warnings"][0]["polarity"] == "negative_warning"
+    legacy_sum = recap_pipeline.build_summary(tmp_path, "2026-10-14")
+    assert legacy_sum["stock_badges"]["000001.SZ"]["tone"] == "danger"
+
+
+async def test_empty_top_branches_rejects_fabricated_branch_verdicts(tmp_path, monkeypatch):
+    """P2 #8 回归：top_branches 为空时仍须强制白名单校验，拒绝 LLM 编造的分支定性。"""
+    empty_slice = {"as_of": "2026-10-20", "top_branches": []}
+    fabricated_raw = json.dumps({
+        "stage": "branch_verdict",
+        "verdict_tag": "编造主线",
+        "summary_80c": "无热门分支却输出 A",
+        "key_points": [],
+        "cited_memory_ids": [],
+        "branch_verdicts": [
+            {"sector_id": "A", "sector_name": "编造分支", "tag": "真主线扩张", "reason": "捏造"},
+        ],
+    }, ensure_ascii=False)
+    with pytest.raises(ValueError, match="branch_verdicts"):
+        recap_pipeline._validate_stage_output("branch_verdict", fabricated_raw, set(), empty_slice)
+
+    valid_empty_raw = json.dumps({
+        "stage": "branch_verdict",
+        "verdict_tag": "无明显主线",
+        "summary_80c": "当日无热门分支",
+        "key_points": [],
+        "cited_memory_ids": [],
+        "branch_verdicts": [],
+    }, ensure_ascii=False)
+    ok = recap_pipeline._validate_stage_output("branch_verdict", valid_empty_raw, set(), empty_slice)
+    assert ok["branch_verdicts"] == []
+
+    # 流水线中连续 2 次编造分支 -> STAGE_SCHEMA_INVALID，绝不入库第 4 步
+    monkeypatch.setattr(recap_pipeline, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(recap_memories, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        recap_slices,
+        "check_slice_availability",
+        lambda _dir, _day: {"evening_report_available": True, "degraded_without_evening_report": False},
+    )
+    monkeypatch.setattr(
+        recap_slices,
+        "build_stage_slice",
+        lambda _dir, day, stage: (
+            empty_slice if stage == "branch_verdict" else _mock_stage_slice(day, stage),
+            {"evening_report_available": True, "degraded_without_evening_report": False},
+        ),
+    )
+    monkeypatch.setattr(recap_pipeline.recap_catalysts, "prefetch_recap_announcements", lambda *_a, **_kw: {})
+
+    responses = [
+        _valid_stage_json("index_style"),
+        _valid_stage_json("abnormal_ecology"),
+        fabricated_raw,
+        fabricated_raw,
+    ]
+
+    async def fake_llm(_msgs, **_kw):
+        return responses.pop(0)
+
+    monkeypatch.setattr(recap_pipeline.ai_provider, "generate_ai_text", fake_llm)
+    events = [json.loads(line) async for line in recap_pipeline.stream_pipeline_run(tmp_path, "2026-10-20")]
+    err = next(e for e in events if e["type"] == "error")
+    assert err["stage"] == "branch_verdict"
+    assert err["code"] == "STAGE_SCHEMA_INVALID"
+    assert events[-1]["status"] == "partial"
+
+
+async def test_pipeline_prefetch_wait_is_bounded_by_budget(tmp_path, monkeypatch):
+    """P2 #10 回归：流水线调用公告预取受 asyncio.wait_for 总预算封顶，不阻塞第 3 步执行。"""
+    import time
+
+    _patch_slices(monkeypatch)
+    monkeypatch.setattr(recap_pipeline, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(recap_memories, "publish_data_update", lambda *_a, **_kw: None)
+    monkeypatch.setattr(recap_pipeline, "_PREFETCH_BUDGET_S", 0.20)
+    monkeypatch.setattr(
+        recap_pipeline.recap_catalysts,
+        "prefetch_recap_announcements",
+        lambda *_a, **_kw: time.sleep(2.0),
+    )
+
+    counter = {"i": 0}
+
+    async def fake_llm(_msgs, **_kw):
+        stage = STAGE_IDS[counter["i"]]
+        counter["i"] += 1
+        return _valid_stage_json(stage)
+
+    monkeypatch.setattr(recap_pipeline.ai_provider, "generate_ai_text", fake_llm)
+
+    t0 = time.monotonic()
+    events = [json.loads(line) async for line in recap_pipeline.stream_pipeline_run(tmp_path, "2026-10-20")]
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0
+    assert events[-1] == {"type": "done", "as_of": "2026-10-20", "status": "completed"}

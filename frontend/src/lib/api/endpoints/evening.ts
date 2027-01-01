@@ -28,7 +28,11 @@ export const eveningEndpoints = {
     request<{job_id: string}>('/api/evening-report/backtest/replay', { method: 'POST', body: JSON.stringify({ start, end }) }),
   eveningPersonal: (date: string, version: string, signal?: AbortSignal) => request<EveningPersonal>(`/api/evening-report/personal?${new URLSearchParams({ date, version })}`, { signal, quiet: true }),
   eveningHistory: (month: string, signal?: AbortSignal) => request<EveningPersonalHistory>(`/api/evening-report/history?${new URLSearchParams({ month })}`, { signal, quiet: true }),
-  eveningReport: (date: string, version = '', signal?: AbortSignal) => request<EveningReport | EveningReportStatus>(`/api/evening-report?${new URLSearchParams({ date, mode: 'live', ...(version ? { version } : {}) })}`, { signal, quiet: true }),
+  eveningReport: (date = '', version = '', signal?: AbortSignal) =>
+    request<EveningReport | EveningReportStatus>(
+      `/api/evening-report?${new URLSearchParams({ ...(date ? { date } : {}), mode: 'live', ...(version ? { version } : {}) })}`,
+      { signal, quiet: true },
+    ),
   // 未指定日期时返回本地日历中截至北京时间今日的最近交易日状态。
   eveningReportStatus: (date = '', signal?: AbortSignal) => request<EveningReportStatus>(`/api/evening-report/status${date ? `?date=${encodeURIComponent(date)}` : ''}`, { signal, quiet: true }),
   eveningReportRebuild: (date: string, force = false) => request<{ job_id?: string; status: string; version?: string }>('/api/evening-report/rebuild', { method: 'POST', body: JSON.stringify(force ? { date, force: true } : { date }), quiet: true }),

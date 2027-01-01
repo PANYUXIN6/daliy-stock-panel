@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import threading
+from collections import OrderedDict
 from datetime import date, timedelta
-from functools import lru_cache
 from pathlib import Path
 
 import polars as pl
@@ -14,9 +16,22 @@ from app.market_time import cn_now
 from app.parquet import scan_daily_parquet
 from app.polars_guard import guarded_collect
 from app.services.trading_day import calendar_status
-from app.tickflow.sector_review_reader import SectorReviewReader, fingerprint
+from app.tickflow.sector_review_reader import SectorReviewReader
 
 BENCHMARKS = ("000001.SH", "399006.SZ")
+
+_TIMELINE_LOCK = threading.Lock()
+_TIMELINE_GENERATION = 0
+_TIMELINE_CACHE: OrderedDict[tuple, dict[str, list[dict]]] = OrderedDict()
+_TIMELINE_CACHE_MAX = 4
+
+
+def invalidate_index_wave_cache() -> None:
+    """Explicitly clear cached official index wave timelines."""
+    global _TIMELINE_GENERATION
+    with _TIMELINE_LOCK:
+        _TIMELINE_GENERATION += 1
+        _TIMELINE_CACHE.clear()
 
 
 def closed_through() -> date:
@@ -72,10 +87,8 @@ def save_adjustment(root, symbol, start, end, regime, wave, pattern, *, previous
             )
 
 
-@lru_cache(maxsize=4)
-def _timeline(paths, file_version, days):
-    # Cache only shared algorithm output, keyed by both official bars and session order.
-    source = scan_daily_parquet(list(paths), hive_partitioning=True)
+def _compute_timeline(paths: list[Path], days: tuple[str, ...]) -> dict[str, list[dict]]:
+    source = scan_daily_parquet(paths, hive_partitioning=True)
     result = {symbol: [] for symbol in BENCHMARKS}
     quotes = source.filter(
         pl.col("quote_ts").is_null()
@@ -108,18 +121,91 @@ def _timeline(paths, file_version, days):
     return result
 
 
+def _lightweight_index_sig(root: Path, first_day: str, last_day: str) -> tuple | None:
+    """Lightweight dir mtime + partition count + latest partition check (< 1 ms, no 710-file stat)."""
+    idx_dir = root / "kline_index_daily"
+    try:
+        dir_mtime_ns = os.stat(idx_dir).st_mtime_ns
+    except OSError:
+        return None
+
+    count = 0
+    earliest: str | None = None
+    latest: str | None = None
+    latest_path: str | None = None
+    try:
+        with os.scandir(idx_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if not (entry.is_dir() and name.startswith("date=")):
+                    continue
+                ds = name[5:]
+                if len(ds) != 10 or ds < first_day or ds > last_day:
+                    continue
+                try:
+                    date.fromisoformat(ds)
+                except ValueError:
+                    continue
+                count += 1
+                if earliest is None or ds < earliest:
+                    earliest = ds
+                if latest is None or ds > latest:
+                    latest = ds
+                    latest_path = entry.path
+    except OSError:
+        return None
+
+    if count == 0 or latest_path is None:
+        return (dir_mtime_ns, 0, None, None, ())
+
+    try:
+        part_mtime_ns = os.stat(latest_path).st_mtime_ns
+        latest_files: list[tuple[str, int, int]] = []
+        with os.scandir(latest_path) as it:
+            for f in it:
+                if f.is_file() and f.name.endswith(".parquet"):
+                    st = f.stat()
+                    latest_files.append((f.name, st.st_mtime_ns, st.st_size))
+        latest_files.sort()
+    except OSError:
+        return None
+
+    return (dir_mtime_ns, count, earliest, latest, part_mtime_ns, tuple(latest_files))
+
+
 def _official_timeline(root):
+    resolved_root = Path(root).resolve()
     through = closed_through().isoformat()
     days = tuple(d for d in calendar_status(root).get("days", []) if d <= through)
     result = {symbol: [] for symbol in BENCHMARKS}
     if not days:
         return result
-    paths = SectorReviewReader(root).files(
+
+    light_sig = _lightweight_index_sig(resolved_root, days[0], days[-1])
+    if light_sig is None or light_sig[1] == 0:
+        return result
+
+    cache_key = (str(resolved_root), days, light_sig)
+    with _TIMELINE_LOCK:
+        gen = _TIMELINE_GENERATION
+        cached = _TIMELINE_CACHE.get(cache_key)
+        if cached is not None:
+            _TIMELINE_CACHE.move_to_end(cache_key)
+            return cached
+
+    paths = SectorReviewReader(resolved_root).files(
         "kline_index_daily", date.fromisoformat(days[0]), date.fromisoformat(days[-1])
     )
     if not paths:
         return result
-    return _timeline(tuple(paths), fingerprint(paths, root), days)
+    computed = _compute_timeline(paths, days)
+    with _TIMELINE_LOCK:
+        if gen == _TIMELINE_GENERATION:
+            _TIMELINE_CACHE[cache_key] = computed
+            _TIMELINE_CACHE.move_to_end(cache_key)
+            while len(_TIMELINE_CACHE) > _TIMELINE_CACHE_MAX:
+                _TIMELINE_CACHE.popitem(last=False)
+    return computed
 
 
 def index_history(root, start: str, end: str) -> dict:

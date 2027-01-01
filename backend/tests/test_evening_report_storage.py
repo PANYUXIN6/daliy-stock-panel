@@ -38,7 +38,7 @@ def test_three_tiers_keep_comparable_snapshots_and_audit_denominators(tmp_path, 
     saved = store.save(inputs.trade_date, payload, {'stock_generation': 'current'})
     assert payload == original  # Projection cannot mutate the live continuation state.
     assert saved['storage_version'] == SCHEMA_VERSION
-    assert saved['selection_policy_version'] == 'mainline-track-v4'
+    assert saved['selection_policy_version'] == 'mainline-track-v5'
     assert saved == store.get(inputs.trade_date)
     expected = {r['symbol']: r for r in payload['calculations']
                 if r['selected'] or r['observation']['decision']['comparison_eligible']}
@@ -279,7 +279,7 @@ def test_archive_report_view_and_assistant_catalog_expose_v4_fields(tmp_path):
     ctx = SimpleNamespace(data_dir=tmp_path, report_date=day)
     summary_res = get_evening_report({'date': day}, ctx)
     assert summary_res['abnormal_ecology'] == ecology
-    assert summary_res['selection_policy_version'] == 'mainline-track-v4'
+    assert summary_res['selection_policy_version'] == 'mainline-track-v5'
     assert summary_res['branches'][0]['mid_health']['mid_sample_count'] == 3
     assert summary_res['branches'][0]['rotation_degraded'] is False
     rec = summary_res['records'][0]
@@ -655,3 +655,52 @@ def test_consolidation_watch_headroom_invariant_across_ex_dividend_and_unknown_o
         assert hr['severe_headroom_pct'] is None
         assert '次日涨停触及严重异动' not in post_items[sym]['risks']
         assert '严重异动空间受限' not in post_items[sym]['risks']
+
+
+def test_same_day_v4_pointer_switches_atomically_to_v5_and_historical_v4_stays_readonly_unpublished(tmp_path, monkeypatch):
+    from app.api.evening_report import report as read_report
+    from app.services import evening_report_store as store_mod
+
+    store = EveningReportStore(tmp_path)
+    today_str = '2026-12-30'
+    hist_str = '2026-12-29'
+    monkeypatch.setattr(store_mod, 'cn_today', lambda: date.fromisoformat(today_str))
+    monkeypatch.setattr(jobs, 'cn_now', lambda: datetime(2026, 12, 30, 17, 0, tzinfo=CN_TZ))
+
+    def _write_legacy_v4(day_s: str, ver: str):
+        header = {
+            'version': ver, 'kind': 'original', 'generated_at': f'{day_s}T16:30:00+08:00',
+            'rule_version': 'evening-v4', 'scope_version': 's1',
+            'selection_policy_version': 'mainline-track-v4', 'storage_version': SCHEMA_VERSION,
+        }
+        archive_p = store.root / 'archive' / f'{ver}.json.gz'
+        atomic_json(archive_p, {'trade_date': day_s, **header, 'selected': [], 'records': [], 'audit': {}})
+        atomic_json(store._path(day_s), {'versions': [header]})
+        return archive_p
+
+    v4_today_archive = _write_legacy_v4(today_str, 'a' * 32)
+    v4_hist_archive = _write_legacy_v4(hist_str, 'b' * 32)
+    v4_today_bytes = v4_today_archive.read_bytes()
+
+    # 1) Historical v4 returns unpublished via API and store.get() -> None, and save() refuses overwrite=False
+    assert store.get(hist_str) is None
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path)))))
+    hist_resp = read_report(req, date.fromisoformat(hist_str), version=None)
+    assert hist_resp['status'] == 'unpublished'
+    with pytest.raises(ValueError, match='已发布'):
+        store.save(hist_str, {'trade_date': hist_str, 'rule_version': 'evening-v5', 'audit': {}, 'records': []}, {})
+    assert v4_hist_archive.exists()
+
+    # 2) Same-day v4 pointer: save(overwrite=False) atomically switches pointer to v5 without deleting old .json.gz
+    v5_saved = store.save(
+        today_str,
+        {'trade_date': today_str, 'rule_version': 'evening-v5', 'selected': [], 'audit': {}, 'records': []},
+        {'stock_generation': 'g5'},
+        overwrite=False,
+    )
+    assert v5_saved['selection_policy_version'] == 'mainline-track-v5'
+    assert store.get(today_str)['version'] == v5_saved['version']
+    # Old v4 archive file preserved untouched on disk, and retained in pointer history
+    assert v4_today_archive.exists() and v4_today_archive.read_bytes() == v4_today_bytes
+    pointer = json.loads(store._path(today_str).read_text(encoding='utf-8'))
+    assert [e['selection_policy_version'] for e in pointer['versions']] == ['mainline-track-v5', 'mainline-track-v4']

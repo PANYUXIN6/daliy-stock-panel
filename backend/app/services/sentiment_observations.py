@@ -125,7 +125,7 @@ def _build_observations(rows: list[dict], today: str, after_close: bool) -> list
                 extreme_streak=streaks[key], extreme_side=side))
             history[key].append((value if complete else None, row.get("exclude_st")))
         row["sentiment"] = dict(version=VERSION, as_of=str(row["date"]),
-            classification=classify_sentiment({**row, "is_complete_day": current and complete}, rows[max(0, i - 5):i]),
+            classification=classify_sentiment({**row, "is_complete_day": current and complete}, rows[:i]),
             universe=dict(exclude_st=row.get("exclude_st"), suspension_rule="仅剔除成交量明确为零且涨跌幅明确为零的股票"),
             coverage=dict(sample_count=finite(row.get("total_count")), valid_change_count=finite(row.get("change_valid_count")), method_current=current, is_complete_day=complete, is_closed_day=complete, market_coverage_verified=False, completeness_note="来源收盘口径已确认，不证明全市场覆盖验收通过" if complete else "盘中或缺少收盘来源状态，需刷新或重算"), observations=observations,
             context=_context(observations) if current else [],

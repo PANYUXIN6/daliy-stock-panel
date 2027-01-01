@@ -31,6 +31,7 @@ import type {
   RecapPipelineStreamEvent,
   RecapPipelineSummary,
   RecapPushResult,
+  ReviewInitResponse,
   ReviewPublication,
   StageId,
 } from '../types/review'
@@ -162,6 +163,9 @@ export const aiEndpoints = {
   },
 
   // ===== 大盘复盘 =====
+  recapInit: (date?: string) =>
+    request<ReviewInitResponse>(`/api/market-recap/init${date ? `?date=${encodeURIComponent(date)}` : ''}`),
+
   reviewPublication: (date?: string) =>
     request<ReviewPublication>(`/api/market-recap/publication${date ? `?date=${encodeURIComponent(date)}` : ''}`),
 

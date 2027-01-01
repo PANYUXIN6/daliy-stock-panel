@@ -30,22 +30,36 @@ def _num(value) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
 
-def _compute_pre_ok(sentiment: dict, slot: str, auction: dict | None) -> tuple[bool | None, list[str], bool]:
+def _compute_pre_ok(
+    sentiment: dict,
+    breadth: dict,
+    slot: str,
+    auction: dict | None,
+) -> tuple[bool | None, list[str]]:
     reasons: list[str] = []
+    phase = sentiment.get("phase") or "unknown"
+    state = breadth.get("state") or "unavailable"
+    strong_state = state in ("strong", "lean_strong", "range")
+    sentiment_state = sentiment.get("sentiment_state")
+    if phase == "ice" or (phase == "ebb" and not strong_state) or sentiment_state == "cold":
+        reasons.append("周期禁止开仓")
+
+    active_non_st = _num(breadth.get("active_non_st"))
+    down_limit_thresh = max(20, round((active_non_st if active_non_st and active_non_st > 0 else 4500.0) * 0.005))
+    limit_down = _num(sentiment.get("limit_down"))
+    if limit_down is not None and limit_down >= down_limit_thresh:
+        reasons.append("全市场跌停家数过多，周期禁止开仓")
+
     valid = _num(sentiment.get("prev_lu_valid"))
     red = _num(sentiment.get("prev_lu_red_rate"))
     big_loss = _num(sentiment.get("prev_lu_big_loss_rate"))
-    nuclear = _num(sentiment.get("nuclear_button_count"))
-    nuclear_triggered = False
-    red_loss_triggered = False
-    auction_triggered = False
-    if valid is not None and valid >= 10:
-        if nuclear is not None and nuclear >= 4 and (nuclear / valid) >= 0.10:
-            nuclear_triggered = True
-            reasons.append("核按钮扩散触发熔断")
-        if red is not None and big_loss is not None and red < 0.35 and big_loss >= 0.25:
-            red_loss_triggered = True
-            reasons.append("昨涨停低红盘且高大面触发熔断")
+    if (
+        valid is not None and valid >= 10
+        and red is not None and big_loss is not None
+        and red < 0.30 and big_loss >= 0.30
+    ):
+        reasons.append("昨涨停低红盘且高大面触发熔断")
+
     if slot == "0925" and isinstance(auction, dict):
         sh_gap = _num(auction.get("sh_gap"))
         cyb_gap = _num(auction.get("cyb_gap"))
@@ -54,14 +68,13 @@ def _compute_pre_ok(sentiment: dict, slot: str, auction: dict | None) -> tuple[b
             sh_gap is not None and cyb_gap is not None and prem is not None
             and sh_gap <= -0.015 and cyb_gap <= -0.015 and prem <= -0.010
         ):
-            auction_triggered = True
             reasons.append("09:25 双指数深幅低开且昨涨停负溢价熔断")
-    nuclear_only = nuclear_triggered and not red_loss_triggered and not auction_triggered
+
     if reasons:
-        return False, reasons, nuclear_only
+        return False, reasons
     if valid is None or valid < 10 or red is None or big_loss is None:
-        return None, [], False
-    return True, [], False
+        return None, []
+    return True, []
 
 
 def _compute_index_distortion(
@@ -113,37 +126,11 @@ def evaluate_mindset(
     state = breadth.get("state") or "unavailable"
     sentiment_state = sentiment.get("sentiment_state")
     limit_up = _num(sentiment.get("limit_up"))
-    limit_down = _num(sentiment.get("limit_down"))
     loss_trend = sentiment.get("loss_effect_trend") or "unknown"
-    pre_ok, pre_reasons, nuclear_only = _compute_pre_ok(sentiment, slot, snapshot.get("auction"))
+    pre_ok, pre_reasons = _compute_pre_ok(sentiment, breadth, slot, snapshot.get("auction"))
 
     strong_state = state in ("strong", "lean_strong", "range")
-    down_limit_breach = limit_down is not None and limit_down >= 20
-    hard_no_open = (
-        phase == "ice"
-        or (phase == "ebb" and not strong_state)
-        or sentiment_state == "cold"
-        or down_limit_breach
-    )
-    nuclear_ge3_ratio = _num(sentiment.get("nuclear_ge3_ratio"))
-    low_board_touched = _num(sentiment.get("low_board_touched_count"))
-    low_board_seal = _num(sentiment.get("low_board_seal_rate"))
-    high_low_switch_tolerate = (
-        nuclear_only
-        and not hard_no_open
-        and nuclear_ge3_ratio is not None
-        and nuclear_ge3_ratio >= 0.80
-        and low_board_touched is not None
-        and low_board_touched >= 5
-        and low_board_seal is not None
-        and low_board_seal >= 0.75
-    )
-
-    if high_low_switch_tolerate:
-        pre_ok = True
-        pre_reasons = []
-        tier = "defensive_converge"
-    elif hard_no_open or pre_ok is False:
+    if pre_ok is False:
         tier = "no_open"
     elif (phase == "ebb" and strong_state) or (
         phase == "unclassified" and strong_state and limit_up is not None and limit_up < lu_threshold
@@ -170,8 +157,18 @@ def evaluate_mindset(
     attack, dip, reason = ROUTES[tier]
     if pre_ok is False and pre_reasons:
         reason = "；".join(pre_reasons)
-    elif down_limit_breach and tier == "no_open":
-        reason = "全市场跌停家数过多，周期禁止开仓"
+
+    a_min_grade = "A1" if tier == "conservative" else "A2"
+    valid = _num(sentiment.get("prev_lu_valid"))
+    nuclear = _num(sentiment.get("nuclear_button_count"))
+    nuclear_ratio = (
+        (nuclear / valid)
+        if (valid is not None and valid >= 10 and nuclear is not None and nuclear > 0)
+        else 0.0
+    )
+    if tier != "no_open" and nuclear_ratio >= 0.10 - 1e-12:
+        a_min_grade = "A1"
+        attack = tuple(n for n in attack if n != "relay")
 
     gem_open = tier in ("ignite_repair", "active_rotation") or (
         tier == "defensive_converge" and loss_trend != "expanding"
@@ -195,7 +192,23 @@ def evaluate_mindset(
     if tier == "active_rotation" and cap > 0 and wave_items and any(w.get("regime") != "上升" for w in wave_items):
         cap = 0.8
         deductions.append("指数非双上升浪基线降至0.8")
-    if cap > 0 and any(w.get("regime") == "下杀" or w.get("pattern") in ("锯齿", "破位") for w in wave_items):
+
+    has_down_wave = any(w.get("regime") == "下杀" or w.get("pattern") == "破位" for w in wave_items)
+    sh_above_ma5 = eff_index_context.get("sh_above_ma5") if isinstance(eff_index_context, dict) else None
+    cyb_above_ma5 = eff_index_context.get("cyb_above_ma5") if isinstance(eff_index_context, dict) else None
+    reversal_confirmed = (
+        rebound_status == "confirmed"
+        or (
+            sh_above_ma5 is True
+            and cyb_above_ma5 is True
+            and state in ("strong", "lean_strong")
+            and loss_trend != "expanding"
+        )
+    )
+    reversal_wave_lag_exempt = bool(
+        cap > 0 and tier == "ignite_repair" and has_down_wave and reversal_confirmed
+    )
+    if cap > 0 and has_down_wave and not reversal_wave_lag_exempt:
         cap -= 0.2
         deductions.append("基准指数下杀浪-0.2")
     if cap > 0 and loss_trend == "expanding":
@@ -204,7 +217,41 @@ def evaluate_mindset(
     if index_distortion is True and tier in ("active_rotation", "ignite_repair") and cap > 0:
         cap -= 0.2
         deductions.append("上证护盘失真-0.2")
-    cap = round(max(0.0, cap), 2)
+
+    high_low_switch_tolerate = False
+    if cap > 0 and nuclear_ratio > 0.05 + 1e-12:
+        raw_penalty = min(0.40, max(0.0, (nuclear_ratio - 0.05) / 0.15 * 0.40))
+        nuclear_ge3_ratio = _num(sentiment.get("nuclear_ge3_ratio"))
+        low_board_touched = _num(sentiment.get("low_board_touched_count"))
+        low_board_seal = _num(sentiment.get("low_board_seal_rate"))
+        if (
+            nuclear_ge3_ratio is not None and nuclear_ge3_ratio >= 0.65 - 1e-12
+            and low_board_touched is not None and low_board_touched >= 5
+            and low_board_seal is not None and low_board_seal >= 0.70 - 1e-12
+        ):
+            high_low_switch_tolerate = True
+            nuclear_penalty = 0.5 * raw_penalty
+            deductions.append(f"核按钮连续扣仓(高低切减半)-{nuclear_penalty:.2f}")
+        else:
+            nuclear_penalty = raw_penalty
+            deductions.append(f"核按钮连续扣仓-{nuclear_penalty:.2f}")
+        cap -= nuclear_penalty
+
+    pre_dust_cap = max(0.0, cap)
+    if tier != "no_open" and pre_dust_cap < 0.15 - 1e-12:
+        cap = 0.0
+        tier = "no_open"
+        attack, dip = (), ()
+        open_tracks = {
+            "mainline_A": [],
+            "mainline_B": [],
+            "gem_washout": False,
+            "slow_climb": [],
+        }
+        reason = "扣减后可用仓位低于 15% 防碎仓不开仓"
+        deductions.append("低于15%防碎仓截断至0")
+    else:
+        cap = round(pre_dust_cap, 4)
 
     return {
         "tier": tier,
@@ -219,13 +266,14 @@ def evaluate_mindset(
         "loss_effect_trend": loss_trend,
         "open_tracks": open_tracks,
         "pools": {"A": list(attack), "B": list(dip), "C": True},
-        "a_min_grade": "A1" if tier == "conservative" else "A2",
+        "a_min_grade": a_min_grade,
         "no_open": tier == "no_open",
         "reason": reason,
         "rebound_status": rebound_status,
         "flags": {
             "index_distortion": index_distortion,
             "high_low_switch_tolerate": high_low_switch_tolerate,
+            "reversal_wave_lag_exempt": reversal_wave_lag_exempt,
         },
     }
 
@@ -243,15 +291,24 @@ def mindset_from_market(
     sentiment_obj = market.get("sentiment") or {}
     classification = sentiment_obj.get("classification") or market.get("classification") or {}
     evidence = classification.get("evidence") or {}
+    coverage = sentiment_obj.get("coverage") or {}
     prem = evidence.get("previous_limit_up_premium") or {}
     lu_med = (
         limit_up_median_20d
         if limit_up_median_20d is not None
         else evidence.get("limit_up_median_20d", market.get("limit_up_median_20d"))
     )
+    active_non_st = market.get("active_non_st")
+    if active_non_st is None:
+        active_non_st = market.get("change_valid_count")
+    if active_non_st is None:
+        active_non_st = coverage.get("valid_change_count")
     snapshot = {
         "slot": "close",
-        "breadth": {"state": market.get("state") or "unavailable"},
+        "breadth": {
+            "state": market.get("state") or "unavailable",
+            "active_non_st": active_non_st,
+        },
         "sentiment": {
             "phase": market.get("phase") or classification.get("phase") or "unknown",
             "sentiment_state": classification.get("sentiment_state"),

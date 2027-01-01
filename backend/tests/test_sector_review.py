@@ -463,11 +463,12 @@ def test_publication_revision_during_read_is_discarded_and_retried(market, monke
         return frame
 
     monkeypatch.setattr(market.reader, "prices", prices)
-    row = service.get_snapshot(market.repo, mode="event", event_date=market.days[80]).payload[
-        "rows"
-    ][0]
+    snap = service.get_snapshot(market.repo, mode="event", event_date=market.days[80])
+    row = snap.payload["rows"][0]
     assert len(calls) == 2
     assert row["latest"]["amount_ratio"] == pytest.approx(4)
+    import json
+    assert json.loads(snap.json_bytes)["rows"][0]["latest"]["amount_ratio"] == pytest.approx(4)
 
 
 def test_split_adjustment_amount_units_and_future_core_ranking(market):
@@ -679,3 +680,137 @@ def test_shared_review_requires_login_but_is_available_to_guest(market):
     client.cookies.set("tf_session", token)
     assert client.get(path, params={"event_date": str(market.days[80])}).status_code == 200
     assert not collector_owns("GET", path)
+
+
+def test_progressive_availability_batches_and_equivalence(market, monkeypatch):
+    assert [len(b) for b in service._progressive_batches(market.days[:85])] == [5, 15, 60, 5]
+    assert [d for b in service._progressive_batches(market.days[:85]) for d in b] == market.days[:85]
+
+    calls: list[tuple[date, date]] = []
+    orig_prices = market.reader.prices
+
+    def spy_prices(start, end, instruments):
+        calls.append((start, end))
+        return orig_prices(start, end, instruments)
+
+    monkeypatch.setattr(market.reader, "prices", spy_prices)
+
+    # Latest day is complete -> only the first 5-day batch is read.
+    avail = service.availability(market.repo)
+    assert avail["default_date"] == str(market.days[-1])
+    assert len(calls) == 1
+    assert calls[0] == (market.days[-5], market.days[-1])
+
+    # Mark the latest 22 days as non-formal snapshots -> batches progress 5 -> 15 -> 60.
+    for d in market.days[-22:]:
+        path = market.root / f"kline_daily/date={d}/part.parquet"
+        pl.read_parquet(path).with_columns(pl.lit(1790000000000).alias("quote_ts")).write_parquet(
+            path
+        )
+    calls.clear()
+    avail2 = service.availability(market.repo)
+    assert avail2["default_date"] == str(market.days[-23])
+    assert len(avail2["audit"]) == 5
+    assert [a["date"] for a in avail2["audit"]] == [d.isoformat() for d in reversed(market.days[-5:])]
+    assert len(calls) == 3
+    assert calls[0] == (market.days[-5], market.days[-1])
+    assert calls[1] == (market.days[-20], market.days[-6])
+    assert calls[2] == (market.days[-80], market.days[-21])
+
+
+def test_get_snapshot_uses_lightweight_metadata_versions_and_detects_external_edits(
+    market, monkeypatch
+):
+    version_calls: list[tuple[date | None, date | None]] = []
+    orig_versions = market.reader.versions
+
+    def spy_versions(start=None, end=None):
+        version_calls.append((start, end))
+        return orig_versions(start, end)
+
+    monkeypatch.setattr(market.reader, "versions", spy_versions)
+
+    meta = market.reader.metadata_versions()
+    assert set(meta) == {"stock", "etf", "calendar", "classification", "etf_basket"}
+
+    snap1 = service.get_snapshot(market.repo, mode="event", event_date=market.days[80])
+    # Never performs an unwindowed full-history versions(None, None) scan.
+    assert version_calls and all(s is not None and e is not None for s, e in version_calls)
+
+    # Cache hit still verifies windowed disk versions once, without full-history scan.
+    version_calls.clear()
+    snap2 = service.get_snapshot(market.repo, mode="event", event_date=market.days[80])
+    assert snap2.payload["snapshot_id"] == snap1.payload["snapshot_id"]
+    assert len(version_calls) == 1 and all(v is not None for v in version_calls[0])
+
+    # Cross-process external disk modification must be visible on the very next read.
+    path = market.root / f"kline_daily/date={market.days[80]}/part.parquet"
+    pl.read_parquet(path).with_columns((pl.col("amount") * 3).alias("amount")).write_parquet(path)
+    snap3 = service.get_snapshot(market.repo, mode="event", event_date=market.days[80])
+    assert snap3.payload["snapshot_id"] != snap1.payload["snapshot_id"]
+    assert snap3.payload["rows"][0]["latest"]["amount_ratio"] == pytest.approx(6)
+
+    # External classification drift between metadata_versions() and versions() fails closed.
+    orig_calendar = service._calendar
+
+    def calendar_with_concurrent_edit(reader):
+        cal = orig_calendar(reader)
+        cfg = market.root / "ext_data/test_industry/config.json"
+        cfg.write_text(cfg.read_text() + " ")
+        return cal
+
+    monkeypatch.setattr(service, "_calendar", calendar_with_concurrent_edit)
+    with pytest.raises(service.ReviewDataUnavailableError, match="日历或分类"):
+        service.get_snapshot(market.repo, mode="event", event_date=market.days[80])
+
+
+def test_snapshot_preserializes_json_bytes_skips_jsonable_encoder_and_forbids_nan(
+    market, monkeypatch
+):
+    import json
+
+    import fastapi.routing
+
+    snap = service.get_snapshot(market.repo, mode="event", event_date=market.days[80])
+    assert isinstance(snap.json_bytes, bytes)
+    assert json.loads(snap.json_bytes) == snap.payload
+
+    # Direct Response(content=snapshot.json_bytes) bypasses FastAPI's jsonable_encoder.
+    def fail_encoder(*_args, **_kwargs):
+        raise AssertionError("jsonable_encoder should not run for pre-serialized sector review")
+
+    monkeypatch.setattr(fastapi.routing, "jsonable_encoder", fail_encoder)
+    for path, params in (
+        ("/api/sector-review/event", {"event_date": str(market.days[80])}),
+        ("/api/sector-review/countertrend", {"as_of": str(market.days[80])}),
+    ):
+        resp = market.client.get(path, params=params)
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == "application/json"
+        assert resp.json()["snapshot_id"] == (
+            snap.payload["snapshot_id"]
+            if path.endswith("/event")
+            else service.get_snapshot(
+                market.repo, mode="countertrend", as_of=market.days[80]
+            ).payload["snapshot_id"]
+        )
+
+    # OpenAPI schema still advertises ReviewResponse for both endpoints.
+    schema = market.client.app.openapi()
+    for path in ("/api/sector-review/event", "/api/sector-review/countertrend"):
+        ref = schema["paths"][path]["get"]["responses"]["200"]["content"]["application/json"][
+            "schema"
+        ]["$ref"]
+        assert ref.endswith("/ReviewResponse")
+
+    # allow_nan=False is strictly preserved during pre-serialization.
+    orig_index_evidence = service._index_evidence
+
+    def nan_evidence(*args, **kwargs):
+        data = orig_index_evidence(*args, **kwargs)
+        data["day_return"] = float("nan")
+        return data
+
+    monkeypatch.setattr(service, "_index_evidence", nan_evidence)
+    with pytest.raises(ValueError, match=r"(?i)nan"):
+        service.get_snapshot(market.repo, mode="event", event_date=market.days[79])

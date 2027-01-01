@@ -129,9 +129,9 @@ async def test_classification_cancel_preserves_written_table_and_reuses_shared_j
     async def fetch(config_id, data_dir, on_progress=None):
         return [{"symbol": "600000.SH", "name": "示例", "concepts": ["机器人", "人工智能"]}]
 
-    def held_commit(prepared, root):
+    def held_commit(prepared, root, **kwargs):
         calls.append(prepared.config.id)
-        rows = original(prepared, root)
+        rows = original(prepared, root, **kwargs)
         written.set()
         assert release.wait(3)
         return rows

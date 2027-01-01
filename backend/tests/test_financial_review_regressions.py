@@ -78,7 +78,7 @@ async def test_provider_cancelling_metrics_at_bps_gate_does_not_send_waiting_req
     def wait_slot(cancel_event=None):
         nonlocal gate_calls
         gate_calls += 1
-        target = 2 if endpoint.endswith("valuations/snapshot") else 3
+        target = 1 if endpoint.endswith("valuations/snapshot") else 2
         if gate_calls == target:
             waiting.set()
             assert release.wait(3)

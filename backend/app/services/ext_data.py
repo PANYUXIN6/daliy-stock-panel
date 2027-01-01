@@ -333,6 +333,31 @@ class ExtConfig:
             market_level=bool(d.get("market_level", False)),
         )
 
+    def clone(self, *, mode: Literal["snapshot", "timeseries"] | None = None) -> ExtConfig:
+        """显式克隆 __slots__ 配置对象，支持安全切换读取模式（禁用 dataclasses.replace）。"""
+        return ExtConfig(
+            id=self.id,
+            label=self.label,
+            mode=mode or self.mode,
+            fields=[ExtField(f.name, f.dtype, f.label) for f in self.fields],
+            description=self.description,
+            symbol_map=copy.deepcopy(self.symbol_map),
+            code_map=copy.deepcopy(self.code_map),
+            created_at=self.created_at,
+            updated_at=self.updated_at,
+            pull=PullConfig.from_dict(copy.deepcopy(self.pull.to_dict())) if self.pull else None,
+            market_level=self.market_level,
+        )
+
+
+def clone_ext_config(
+    config: ExtConfig,
+    *,
+    mode: Literal["snapshot", "timeseries"] | None = None,
+) -> ExtConfig:
+    """克隆 ExtConfig 实例并可选覆盖 mode。"""
+    return config.clone(mode=mode)
+
 
 # ---------------------------------------------------------------------------
 # 配置持久化
